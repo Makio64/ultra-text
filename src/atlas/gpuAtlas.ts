@@ -91,11 +91,20 @@ export interface AtlasDevice {
     layout: 'auto'
     compute: { module: unknown; entryPoint: string }
   }): AtlasPipeline
+  readonly createComputePipelineAsync?: (descriptor: {
+    layout: 'auto'
+    compute: { module: unknown; entryPoint: string }
+  }) => Promise<AtlasPipeline>
   createRenderPipeline(descriptor: {
     layout: 'auto'
     vertex: { module: unknown; entryPoint: string }
     fragment: { module: unknown; entryPoint: string; targets: { format: string }[] }
   }): AtlasPipeline
+  readonly createRenderPipelineAsync?: (descriptor: {
+    layout: 'auto'
+    vertex: { module: unknown; entryPoint: string }
+    fragment: { module: unknown; entryPoint: string; targets: { format: string }[] }
+  }) => Promise<AtlasPipeline>
   createBindGroup(descriptor: {
     layout: unknown
     entries: { binding: number; resource: unknown }[]
@@ -229,6 +238,14 @@ interface AtlasPipelines {
  * graphs (about 15 and 3 ms on an M3 Max).
  */
 const devicePipelines = new WeakMap<AtlasDevice, AtlasPipelines>()
+const devicePipelinePromises = new WeakMap<AtlasDevice, Promise<AtlasPipelines>>()
+
+function supportsAsyncAtlasPipelines(device: AtlasDevice): boolean {
+  return (
+    typeof device.createComputePipelineAsync === 'function' &&
+    typeof device.createRenderPipelineAsync === 'function'
+  )
+}
 
 function atlasPipelines(device: AtlasDevice): AtlasPipelines {
   let pipelines = devicePipelines.get(device)
@@ -250,6 +267,38 @@ function atlasPipelines(device: AtlasDevice): AtlasPipelines {
   return pipelines
 }
 
+function atlasPipelinesAsync(device: AtlasDevice): Promise<AtlasPipelines> {
+  const cached = devicePipelines.get(device)
+  if (cached) return Promise.resolve(cached)
+  let inFlight = devicePipelinePromises.get(device)
+  if (!inFlight) {
+    const module = device.createShaderModule({ label: 'ultra-text atlas', code: JFA_WGSL })
+    const computeAsync = (entryPoint: string): Promise<AtlasPipeline> =>
+      device.createComputePipelineAsync!({ layout: 'auto', compute: { module, entryPoint } })
+    inFlight = Promise.all([
+      computeAsync('seedMain'),
+      computeAsync('jumpMain'),
+      device.createRenderPipelineAsync!({
+        layout: 'auto',
+        vertex: { module, entryPoint: 'fullscreenVert' },
+        fragment: { module, entryPoint: 'resolveFrag', targets: [{ format: 'r8unorm' }] },
+      }),
+    ]).then(
+      ([seed, jump, resolve]) => {
+        const pipelines: AtlasPipelines = { seed, jump, resolve }
+        devicePipelines.set(device, pipelines)
+        return pipelines
+      },
+      (error: unknown) => {
+        devicePipelinePromises.delete(device)
+        throw error
+      },
+    )
+    devicePipelinePromises.set(device, inFlight)
+  }
+  return inFlight
+}
+
 /**
  * @internal Starts the native compile of the device's atlas passes ahead of its first atlas,
  * while the caller reads the DOM: the device compiles them meanwhile (about 2.5 ms on an M3 Max
@@ -259,8 +308,16 @@ function atlasPipelines(device: AtlasDevice): AtlasPipelines {
  */
 export function prepareAtlasPasses(renderer: WebGPURenderer): void {
   const device = atlasDevice(renderer)
-  if (device?.createShaderModule && !devicePipelines.has(device)) {
-    atlasPipelines(device)
+  if (
+    device?.createShaderModule &&
+    !devicePipelines.has(device) &&
+    !devicePipelinePromises.has(device)
+  ) {
+    if (supportsAsyncAtlasPipelines(device)) {
+      void atlasPipelinesAsync(device).catch(() => undefined)
+    } else {
+      atlasPipelines(device)
+    }
     device.queue.submit([])
   }
 }
@@ -310,13 +367,23 @@ export async function encodeGpuSdf(
   if (!device?.createCommandEncoder || !buffers || !textures)
     throw new Error('buildGpuSdfAtlas: device cannot run the atlas passes')
   if (device.limits) checkAtlasLimits(device.limits, width, height)
+  let prebuilt = devicePipelines.get(device)
+  if (!prebuilt && supportsAsyncAtlasPipelines(device)) {
+    try {
+      prebuilt = await atlasPipelinesAsync(device)
+    } catch (error: unknown) {
+      throw new Error(
+        `buildGpuSdfAtlas: the device rejected the atlas passes: ${error instanceof Error ? error.message : String(error)}`,
+      )
+    }
+  }
   const transient: { destroy(): void }[] = []
   let output: AtlasGpuTexture | undefined
   try {
     const scopes = openErrorScopes(device)
     let reported: Promise<string | null>
     try {
-      const pipelines = atlasPipelines(device)
+      const pipelines = prebuilt ?? atlasPipelines(device)
       const steps = jfaSteps(pxRange)
       const rowBytes = rasterRowBytes(width)
       const buffer = (size: number, usage: number): AtlasGpuBuffer => {
@@ -411,6 +478,7 @@ export async function encodeGpuSdf(
     if (rejection !== null) {
       // A later build makes its pipelines again rather than reusing ones the device rejected.
       devicePipelines.delete(device)
+      devicePipelinePromises.delete(device)
       throw new Error(`buildGpuSdfAtlas: the device rejected the atlas passes: ${rejection}`)
     }
     const retained = output
