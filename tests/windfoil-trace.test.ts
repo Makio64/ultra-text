@@ -199,4 +199,41 @@ describe('outline tracer core', () => {
     expect(Math.abs(areaOf(quadratics))).toBeCloseTo(12 * 20, 0)
     for (const [index, value] of [0, 0, 12, 20].entries()) expect(bbox[index]).toBeCloseTo(value, 6)
   })
+
+  it('traces a sub-tile inside a larger sheet via rowStride identically to an isolated mask', () => {
+    const tileW = 28
+    const tileH = 24
+    const sheetW = 96
+    const sheetH = 64
+    const tileX = 31
+    const tileY = 19
+    const solo = new Uint8ClampedArray(tileW * tileH * 4)
+    const sheet = new Uint8ClampedArray(sheetW * sheetH * 4).fill(200)
+    for (let y = 0; y < tileH; y++) {
+      for (let x = 0; x < tileW; x++) {
+        const a = x >= 6 && x < 20 && y >= 4 && y < 18 ? (x === 6 ? 140 : 255) : 0
+        solo[(y * tileW + x) * 4 + 3] = a
+        sheet[((tileY + y) * sheetW + (tileX + x)) * 4 + 3] = a
+      }
+    }
+    const standalone = traceCoverage(
+      { alpha: solo, width: tileW, height: tileH, stride: 4, offset: 3, originX: 4, baselineY: 20 },
+      0.25,
+    )
+    const embedded = traceCoverage(
+      {
+        alpha: sheet,
+        width: tileW,
+        height: tileH,
+        stride: 4,
+        offset: (tileY * sheetW + tileX) * 4 + 3,
+        rowStride: sheetW * 4,
+        originX: 4,
+        baselineY: 20,
+      },
+      0.25,
+    )
+    expect(embedded.bbox).toEqual(standalone.bbox)
+    expect(embedded.quadratics).toEqual(standalone.quadratics)
+  })
 })

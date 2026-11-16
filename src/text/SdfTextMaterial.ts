@@ -120,11 +120,31 @@ class GeometryProbeNode extends Node {
 
 /** Retained single-channel SDF text with TSL motion, clipping, and shadows. */
 export class SdfTextMaterial extends GlyphTextMaterial {
-  readonly threshold: UniformNode<'float', number> = uniform(0.5)
-  readonly shadowCutoff: UniformNode<'float', number> = uniform(0.5)
-  readonly stemDarkening: UniformNode<'float', number> = uniform(0)
-  readonly unitRange: UniformNode<'vec2', Vector2> = uniform(new Vector2())
+  readonly #th: UniformNode<'float', number> = uniform(0.5)
+  readonly #sc: UniformNode<'float', number> = uniform(0.5)
+  readonly #sd: UniformNode<'float', number> = uniform(0)
+  readonly #ur: UniformNode<'vec2', Vector2> = uniform(new Vector2())
   readonly quality: SdfTextQuality
+
+  get threshold(): UniformNode<'float', number> {
+    return this.#th
+  }
+  get shadowCutoff(): UniformNode<'float', number> {
+    return this.#sc
+  }
+  get stemDarkening(): UniformNode<'float', number> {
+    return this.#sd
+  }
+  get unitRange(): UniformNode<'vec2', Vector2> {
+    return this.#ur
+  }
+
+  /** @internal */
+  protected override copySubclassUniforms(target: this): void {
+    target.threshold.value = this.#th.value
+    target.shadowCutoff.value = this.#sc.value
+    target.stemDarkening.value = this.#sd.value
+  }
 
   constructor(options: SdfTextMaterialOptions) {
     const outline = options.outline

@@ -548,7 +548,7 @@ export interface DomSdfStats {
   colorGlyphs: number
   /** Captured SVG paint-layer instances, excluded from `glyphs`. */
   shapes: number
-  /** Text glyphs without a Windfoil outline, drawn by the SDF companion of the Windfoil backend. */
+  /** Text glyphs without an outline, drawn only by the SDF companion of Windfoil or Slug. */
   fallbackGlyphs: number
   /**
    * Glyph and SVG-layer instances that `windfoil.sdfBelowPx` draws from the SDF companion
@@ -569,15 +569,15 @@ export interface DomSdfStats {
   lines: number
   /** Number of retained meshes (draw calls) in the generated group. */
   draws: number
-  /** Atlas texture width in texels; `0` for Windfoil. */
+  /** Atlas texture width in texels; `0` for Windfoil or Slug without an SDF companion. */
   atlasWidth: number
-  /** Atlas texture height in texels; `0` for Windfoil. */
+  /** Atlas texture height in texels; `0` for Windfoil or Slug without an SDF companion. */
   atlasHeight: number
   /** Which retained text implementation is active. */
   textBackend: DomTextBackend
   /** Which generator produced the retained SDF atlas; `null` for Windfoil. */
   atlasMode: 'gpu' | 'cpu' | null
-  /** Retained atlas texture or Windfoil curve/row storage only, in bytes. */
+  /** Retained atlas texture or Windfoil/Slug curve storage only, in bytes. */
   textStorageBytes: number
 }
 
@@ -586,12 +586,12 @@ export interface DomSdfOptions {
   colorGlyphs?: ColorGlyphMode
   /** Capture inline SVGs with the Range engine. Lazily loaded; off by default. */
   svg?: boolean | DomSvgOptions
-  /** Custom TSL fill inside the glyph mask, for either text backend. */
+  /** Custom TSL fill inside the glyph mask, for every text backend. */
   fill?: TextFill
-  /** Custom TSL vertex position in capture-local coordinates, for either text backend and decorations. */
+  /** Custom TSL vertex position in capture-local coordinates, for every text backend and decorations. */
   vertex?: TextVertex
   /**
-   * Shows text ink at the weight a browser gives it, for either text backend; see
+   * Shows text ink at the weight a browser gives it, for every text backend; see
    * `TextToneOptions`. Each capture resolves the `'auto'` values from the page: the model
    * from the platform and the source's computed font smoothing and `text-rendering`, the
    * backdrop from the captured rectangles behind the text, over the background colours
@@ -601,7 +601,7 @@ export interface DomSdfOptions {
    */
   tone?: TextToneOptions | false
   /**
-   * Outward outline, for either text backend; independent of scene shadow casting. On
+   * Outward outline, for every text backend; independent of scene shadow casting. On
    * Windfoil and Slug, glyphs drawn from outlines keep their exact fill, and the outline and
    * drop shadow come from an SDF underlay: those glyphs are also baked into the SDF companion
    * atlas, and one more draw, under the fill at the same render order, blends its ring and
@@ -614,7 +614,7 @@ export interface DomSdfOptions {
    */
   outline?: SdfOutlineOptions
   /**
-   * Hard drop shadow in the text plane, for either text backend; on Windfoil and Slug the SDF
+   * Hard drop shadow in the text plane, for every text backend; on Windfoil and Slug the SDF
    * underlay of `outline` draws it. A zero opacity draws and bakes nothing.
    */
   dropShadow?: SdfDropShadowOptions
@@ -666,12 +666,13 @@ export interface DomSdfOptions {
    * characters that CSS `text-transform` displays.
    *
    * Text that changes after capture — a live counter, a timing readout — would
-   * otherwise need a new atlas the first time it shows a digit it has never
+   * otherwise need atlas work the first time it shows a digit it has never
    * shown before. Listing those characters up front keeps the atlas signature
-   * stable, so later rebuilds only repack instances. Missing one is not a
-   * hiccup: a single new character or emoji sequence re-rasterizes, re-encodes and re-uploads
-   * the whole atlas — a main-thread stall that can reach hundreds of
-   * milliseconds at large atlas sizes, especially on the CPU fallback path.
+   * stable, so later rebuilds only repack instances. A missing character or
+   * emoji sequence is drawn into the live atlas when it fits; a larger batch, or
+   * one that no longer fits, re-rasterizes, re-encodes and re-uploads the whole
+   * atlas — a main-thread stall that can reach hundreds of milliseconds at large
+   * atlas sizes, especially on the CPU fallback path.
    */
   extraGlyphs?: string
   /**
@@ -1067,3 +1068,72 @@ export interface SvgEmojiOutlineProviderOptions {
   readonly text: WindfoilOutlineProvider
   readonly em?: WindfoilEmBox
 }
+
+/** Rebuild options for `DomSlug` (`ultra-text/slug`). */
+export interface DomSlugRebuildOptions {
+  /**
+   * Regenerate the glyph outlines and GPU curve buffers even when the requested
+   * face/codepoint set has not changed. Alias `atlas` is accepted for `DomText`
+   * drop-in compatibility.
+   */
+  outlines?: boolean
+  atlas?: boolean
+}
+
+/** Options for the SDF-free Three.js `DomSlug` controller (`ultra-text/slug`). */
+export interface DomSlugOptions extends Omit<
+  DomSdfOptions,
+  | 'adaptiveBakeSize'
+  | 'atlasMode'
+  | 'bakeSize'
+  | 'cpuWorker'
+  | 'dropShadow'
+  | 'maxAtlasSize'
+  | 'outline'
+  | 'padding'
+  | 'quality'
+  | 'sharedAtlas'
+  | 'slug'
+  | 'stemDarkening'
+  | 'textBackend'
+  | 'threshold'
+  | 'windfoil'
+> {
+  /**
+   * Maps a captured CSS font request to quadratic outlines (e.g. via
+   * `createTrueTypeOutlineProvider(ttfBuffer)` or `createSvgEmojiOutlineProvider(...)`).
+   * When omitted, `DomSlug` traces the browser's loaded webfonts on a 2D canvas
+   * using the built-in `createTracedOutlineProvider`.
+   */
+  outlineProvider?: WindfoilOutlineProvider
+  /**
+   * How to handle glyphs for which `outlineProvider` returns `null` (such as
+   * bitmap colour emoji when tracing fonts without an SVG emoji provider).
+   * Defaults to `'skip'` when using built-in traced outlines, or `'error'` when
+   * a custom `outlineProvider` is supplied.
+   */
+  missingGlyphs?: 'skip' | 'error'
+  /** Target monotone-piece count per Slug band. Defaults to `2`. */
+  targetPiecesPerBand?: number
+  /** Trace resolution in pixels per em when using built-in traced outlines. Defaults to `256`. */
+  traceSize?: number
+  /** Quadratic curve fit tolerance in trace pixels when using built-in traced outlines. Defaults to `0.25`. */
+  traceTolerance?: number
+  /** Nested `slug` options accepted for drop-in compatibility with `DomText` from `ultra-text`. */
+  slug?: Omit<SlugOptions, 'fallback' | 'sdfBelowPx' | 'compositing'>
+}
+
+/** Options for direct string text with `SlugText` (`Text` in `ultra-text/slug`). */
+export interface SlugTextOptions extends DomSlugOptions {
+  /** Initialized WebGPU renderer used to build the retained Slug text. */
+  renderer: WebGPURenderer
+  /** Inline declarations. Numeric lengths use px; unitless properties keep plain numbers. */
+  css?: TextCss
+  /** Classes from loaded CSS, including stylesheets compiled from Sass or Stylus. */
+  cssClass?: TextClass
+  /** Connected container for inheritance and ancestor selectors. Defaults to `document.body`. */
+  parent?: HTMLElement
+}
+
+/** Retained statistics reported by `DomSlug.stats` (`ultra-text/slug`). */
+export type DomSlugStats = DomSdfStats

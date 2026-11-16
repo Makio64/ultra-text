@@ -6,6 +6,40 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.0.1] - 2026-11-16
+
+### Added
+
+- `ultra-text/slug` (Three.js `WebGPURenderer` + TSL) and `ultra-text/slug-vanilla`
+  (Three.js-free raw WebGPU with `SLUG_WGSL` and `createVanillaSlugPipeline`): Slug-only entries
+  with none of the SDF rasterizer, GPU jump flood, CPU distance-transform worker or SDF
+  materials. Both trace any loaded WOFF2/OTF/TTF or system font with the Canvas 2D
+  `createTracedOutlineProvider`, and include a small TrueType reader (`parseTrueTypeFont`,
+  `createTrueTypeOutlineProvider`) for exact quadratic font curves.
+- A progressive Agent Skill in `skills/ultra-text/` (`SKILL.md` plus Three.js/TSL, framework and
+  vanilla WebGPU references), shipped in the npm package; install it with
+  `npx skills add Makio64/ultra-text`.
+
+### Changed
+
+- Faster cold first frame with the same resident GPU memory and render passes: GPU atlas error
+  checks overlap geometry and material staging, the layout signature is hashed later, DOM
+  capture caches more of its measurements, and redundant `document.fonts.check()` calls are
+  skipped once every face is loaded. Materials keep their non-stage uniforms private, so
+  Three.js hashes only live stage roots; static motion uniforms, wireframe nodes and Slug's
+  shadow graph are built only when used.
+- Faster GPU SDF atlases: jump-flood seeds pack into 4 bytes per texel (half the memory, twice
+  the atlas area under `maxStorageBufferBindingSize`), core devices use 16 × 16 workgroups (8 × 8
+  on compatibility-mode devices), and adapters with `texture-formats-tier1` write the last step
+  straight into the `r8unorm` atlas without the resolve render pass. Atlas bytes are unchanged
+  within one level.
+- Faster Windfoil preprocessing and fragment integration (endpoint-first curve storage, band
+  clipping of monotone curves, deduplicated glyph requests), browser-traced outlines
+  (bit-parallel marching squares, an exact linear-time spline solver) and CPU distance-transform
+  encoding (byte-identical output).
+- Slug band headers are a single word, and `targetPiecesPerBand` defaults to 2 (was 4); collinear
+  straight segments are clipped exactly to their bands, reducing stem drift in clipped text.
+
 ## [1.0.0] - 2026-11-14
 
 First public release, for Three.js r187 (`>=0.187.0 <0.188.0`).

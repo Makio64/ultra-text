@@ -1,7 +1,7 @@
 import type { DomLayoutSnapshot, GlyphRequest, SdfAtlas } from '../types.js'
 import type { WindfoilGlyphHeader } from './preprocess.js'
 import type { WindfoilBuildOptions } from './runtime.js'
-import { abortable, throwIfAborted } from './storage.js'
+import { abortable, throwIfAborted } from './abortable.js'
 /** Optional inline-SVG request conversion; ordinary font requests bypass this module. */
 export async function resolveShapeRequest(
   request: GlyphRequest,

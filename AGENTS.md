@@ -20,8 +20,9 @@ pnpm install --frozen-lockfile
 
 ## Source of truth
 
-- `src/index.ts` and `src/vanilla.ts` define the supported package boundary (`ultra-text`,
-  `ultra-text/vanilla`, and `./package.json`); do not introduce or document deep imports.
+- `src/index.ts`, `src/vanilla.ts`, `src/slug.ts`, and `src/slug-vanilla.ts` define the supported
+  package boundary (`ultra-text`, `ultra-text/vanilla`, `ultra-text/slug`,
+  `ultra-text/slug-vanilla`, and `./package.json`); do not introduce or document deep imports.
 - `src/types.ts` defines the public data and option contracts.
 - `package.json` defines canonical commands, package contents, peer ranges, and the measured
   size budgets of the public entries and each optional chunk.
@@ -31,16 +32,19 @@ pnpm install --frozen-lockfile
 
 ## Repository map
 
-| Path             | Responsibility                                                                    |
-| ---------------- | --------------------------------------------------------------------------------- |
-| `src/dom/`       | DOM capture, layout engines, retained `DomText` lifecycle, observers, disposal.   |
-| `src/atlas/`     | Glyph rasterization plus CPU EDT and WebGPU/TSL atlas generation.                 |
-| `src/text/`      | Instanced geometry, TSL materials, motion, clipping, shadows, and reflow.         |
-| `src/windfoil/`  | Experimental analytic-outline backend, SVG conversion, colour layers and emoji.   |
-| `src/slug/`      | Experimental Slug analytic-outline backend sharing Windfoil's outline provider.   |
-| `src/vanilla.ts` | Three.js-free `ultra-text/vanilla` entry: raw WebGPU/CPU atlases and typed packs. |
-| `tests/`         | jsdom unit tests for CPU logic, graph wiring, lifecycle, and public behavior.     |
-| `.github/`       | CI and tag-driven npm release workflows.                                          |
+| Path                  | Responsibility                                                                     |
+| --------------------- | ---------------------------------------------------------------------------------- |
+| `src/dom/`            | DOM capture, layout engines, retained `DomText` lifecycle, observers, disposal.    |
+| `src/atlas/`          | Glyph rasterization plus CPU EDT and WebGPU/TSL atlas generation.                  |
+| `src/text/`           | Instanced geometry, TSL materials, motion, clipping, shadows, and reflow.          |
+| `src/windfoil/`       | Experimental analytic-outline backend, SVG conversion, colour layers and emoji.    |
+| `src/slug/`           | Experimental Slug analytic-outline backend sharing Windfoil's outline provider.    |
+| `src/vanilla.ts`      | Three.js-free `ultra-text/vanilla` entry: raw WebGPU/CPU atlases and typed packs.  |
+| `src/slug.ts`         | `ultra-text/slug` entry: Three.js Slug-only `DomSlug`/`SlugText` with no SDF code. |
+| `src/slug-vanilla.ts` | Three.js-free `ultra-text/slug-vanilla` entry: raw WebGPU Slug and WGSL pipeline.  |
+| `skills/`             | The Agent Skill shipped in the npm package.                                        |
+| `tests/`              | jsdom unit tests for CPU logic, graph wiring, lifecycle, and public behavior.      |
+| `.github/`            | CI and tag-driven npm release workflows.                                           |
 
 ## Invariants
 

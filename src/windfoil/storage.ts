@@ -1,7 +1,11 @@
 import { StorageBufferAttribute, type BufferAttribute, type WebGPURenderer } from 'three/webgpu'
 import { storage } from 'three/tsl'
 import type { DomSdfOptions } from '../types.js'
+import { abortable, throwIfAborted } from './abortable.js'
 import type { WindfoilStorage } from './WindfoilMaterial.js'
+
+export { abortable, throwIfAborted }
+
 /** The text effects of `DomSdfOptions` that an SDF underlay draws for analytic text. */
 export type TextEffects = Pick<DomSdfOptions, 'outline' | 'dropShadow'>
 /**
@@ -14,35 +18,6 @@ export function drawnEffects({ outline, dropShadow }: TextEffects): TextEffects 
   if (outline && outline.width !== 0 && !((outline.opacity ?? 1) <= 0)) drawn.outline = outline
   if (dropShadow && !((dropShadow.opacity ?? 0.5) <= 0)) drawn.dropShadow = dropShadow
   return (drawn.outline ?? drawn.dropShadow) ? drawn : null
-}
-export function throwIfAborted(signal?: AbortSignal): void {
-  if (signal?.aborted)
-    throw signal.reason ?? new DOMException('The Windfoil build was aborted', 'AbortError')
-}
-export function abortable<T>(promise: PromiseLike<T>, signal?: AbortSignal): Promise<T> {
-  throwIfAborted(signal)
-  if (!signal) return Promise.resolve(promise)
-  return new Promise<T>((resolve, reject) => {
-    const cleanup = (): void => signal.removeEventListener('abort', abort)
-    const abort = (): void => {
-      cleanup()
-      // Caller-defined AbortSignal reasons propagate verbatim.
-      // eslint-disable-next-line @typescript-eslint/prefer-promise-reject-errors
-      reject(signal.reason ?? new DOMException('The Windfoil build was aborted', 'AbortError'))
-    }
-    signal.addEventListener('abort', abort, { once: true })
-    void Promise.resolve(promise).then(
-      (value) => {
-        cleanup()
-        resolve(value)
-      },
-      (error: unknown) => {
-        cleanup()
-        // eslint-disable-next-line @typescript-eslint/prefer-promise-reject-errors
-        reject(error)
-      },
-    )
-  })
 }
 export function disposeWindfoilStorage(renderer: WebGPURenderer, attribute: BufferAttribute): void {
   attribute.dispose()

@@ -115,20 +115,19 @@ function edt1d(
     const costPlusQSquared = cost + q * q
     while (
       envelopeEnd > 0 &&
-      (costPlusQSquared - parabolaOffsets[envelopeEnd]!) * 0.5 <=
+      costPlusQSquared - parabolaOffsets[envelopeEnd]! <=
         boundaries[envelopeEnd]! * (q - parabolaIndices[envelopeEnd]!)
     ) {
       envelopeEnd--
     }
-    const intersection =
-      ((costPlusQSquared - parabolaOffsets[envelopeEnd]!) * 0.5) /
-      (q - parabolaIndices[envelopeEnd]!)
+    const twiceIntersection =
+      (costPlusQSquared - parabolaOffsets[envelopeEnd]!) / (q - parabolaIndices[envelopeEnd]!)
 
     envelopeEnd++
     parabolaIndices[envelopeEnd] = q
     parabolaCosts[envelopeEnd] = cost
     parabolaOffsets[envelopeEnd] = costPlusQSquared
-    boundaries[envelopeEnd] = intersection
+    boundaries[envelopeEnd] = twiceIntersection
   }
 
   const minOut = first - maxRadius > outStart ? first - maxRadius : outStart
@@ -136,7 +135,7 @@ function edt1d(
   const maxOut = lastSeed + maxRadius < outEnd ? lastSeed + maxRadius : outEnd
   let b0 = minOut
   for (let e = 0; e <= envelopeEnd; e++) {
-    const b1 = e === envelopeEnd ? maxOut : Math.floor(boundaries[e + 1]!)
+    const b1 = e === envelopeEnd ? maxOut : Math.floor(boundaries[e + 1]! * 0.5)
     if (b1 >= b0) {
       const nearest = parabolaIndices[e]!
       const cost = parabolaCosts[e]!
@@ -162,7 +161,8 @@ function edt1d(
 
 const SEED_COST = Float32Array.from({ length: 256 }, (_, coverage) => {
   const edgeOffset = 0.5 - coverage / 255
-  return Math.fround(edgeOffset * edgeOffset)
+  const sq = Math.fround(edgeOffset * edgeOffset)
+  return coverage < 128 ? sq : -sq
 })
 
 let scratchDistances = new Float32Array(0)
@@ -201,10 +201,10 @@ function horizontalRowDistances(
       const sign = isZero ? 1 : -1
       const lCov = a > 0 ? alpha[alphaRow + a - 1]! : -1
       const rCov = x + 1 < width ? alpha[alphaRow + x + 1]! : -1
-      const lCost =
-        lCov < 0 ? FAR_DISTANCE_SQUARED : (isZero ? lCov < 128 : lCov >= 128) ? SEED_COST[lCov]! : 0
-      const rCost =
-        rCov < 0 ? FAR_DISTANCE_SQUARED : (isZero ? rCov < 128 : rCov >= 128) ? SEED_COST[rCov]! : 0
+      const lSc = lCov < 0 ? FAR_DISTANCE_SQUARED : sign * SEED_COST[lCov]!
+      const rSc = rCov < 0 ? FAR_DISTANCE_SQUARED : sign * SEED_COST[rCov]!
+      const lCost = lSc > 0 ? lSc : 0
+      const rCost = rSc > 0 ? rSc : 0
       const mid = rCov < 0 ? x : lCov < 0 ? a - 1 : (a + x - (rCost < lCost ? 1 : 0)) >> 1
       const lEnd = lCov < 0 ? a - 1 : mid < a + maxRadius - 1 ? mid : a + maxRadius - 1
       const rStart = rCov < 0 ? x + 1 : mid + 1 > x - maxRadius + 1 ? mid + 1 : x - maxRadius + 1
@@ -218,7 +218,7 @@ function horizontalRowDistances(
         distances[distRow + p] = sign * (d * d + rCost)
       }
     } else {
-      distances[distRow + x] = coverage < 128 ? SEED_COST[coverage]! : -SEED_COST[coverage]!
+      distances[distRow + x] = SEED_COST[coverage]!
     }
   }
   return lastNonZero
@@ -351,8 +351,6 @@ export function encodeSdfFromAlpha(
       : width - 1
 
     for (let x = colStart; x <= colEnd; x++) {
-      // Transform contiguous columns in scratch instead of repeatedly traversing
-      // two atlas-sized grids at a cache-unfriendly stride.
       let r = 0
       let offset = x
       while (r < bandCount && distances[offset]! >= clampSqDist) {
@@ -380,10 +378,9 @@ export function encodeSdfFromAlpha(
           negCount++
         }
       }
-      const hasPositive = negCount < bandHeight
       let yStart = bandMinY
       let yEnd = bandMaxY
-      if (hasPositive) {
+      if (negCount < bandHeight) {
         edt1d(inside, firstInSeed, lastInSeed, bandMinY, bandMaxY, clampSqDist, maxRadius)
         yStart = edtMinOut
         yEnd = edtMaxOut

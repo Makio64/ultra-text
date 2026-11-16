@@ -3,14 +3,13 @@ import {
   readBox,
   readFiniteFloat32,
   readFlatNumbers,
-  splitQuadraticIntoMonotonePieces,
   type WindfoilGlyphHeader,
   type WindfoilGlyphSource,
   type WindfoilLayerHeader,
   type WindfoilPreprocessOptions,
   type WindfoilPreprocessResult,
   type WindfoilPreprocessStats,
-} from '../windfoil/preprocessCore.js'
+} from '../windfoil/outlineValidation.js'
 
 export const SLUG_ROW_STRIDE = 1
 export const SLUG_TARGET_PIECES_PER_BAND = 2
@@ -157,7 +156,7 @@ function splitOutline(quadratics: ArrayLike<number>, signal: AbortSignal | undef
   return at
 }
 
-let bucketCapacity = 256
+let bucketCapacity = 64
 let hBucketData = new Int32Array(SLUG_MAX_BANDS * bucketCapacity)
 let vBucketData = new Int32Array(SLUG_MAX_BANDS * bucketCapacity)
 const hBucketCounts = new Int32Array(SLUG_MAX_BANDS)
@@ -279,29 +278,60 @@ function emitDirectionalBands(
 
       if (bandCount > 1 && bandStep > 0 && !(u0 === u1 && u0 === uc)) {
         const rising = v0 < v1
-        const ta = rising
-          ? v0 < vLo
-            ? solveMonotoneT(v0, vc, v1, vLo)
-            : 0
-          : v0 > vHi
-            ? solveMonotoneT(v0, vc, v1, vHi)
-            : 0
-        const tb = rising
-          ? v1 > vHi
-            ? solveMonotoneT(v0, vc, v1, vHi)
-            : 1
-          : v1 < vLo
-            ? solveMonotoneT(v0, vc, v1, vLo)
-            : 1
+        const collinear = Math.abs(u0 - 2 * uc + u1) <= 1e-7 && Math.abs(v0 - 2 * vc + v1) <= 1e-7
+        let ta: number
+        let tb: number
+        if (collinear && v1 !== v0) {
+          const invDv = 1 / (v1 - v0)
+          ta = rising
+            ? v0 < vLo
+              ? Math.min(Math.max((vLo - v0) * invDv, 0), 1)
+              : 0
+            : v0 > vHi
+              ? Math.min(Math.max((vHi - v0) * invDv, 0), 1)
+              : 0
+          tb = rising
+            ? v1 > vHi
+              ? Math.min(Math.max((vHi - v0) * invDv, 0), 1)
+              : 1
+            : v1 < vLo
+              ? Math.min(Math.max((vLo - v0) * invDv, 0), 1)
+              : 1
+        } else {
+          ta = rising
+            ? v0 < vLo
+              ? solveMonotoneT(v0, vc, v1, vLo)
+              : 0
+            : v0 > vHi
+              ? solveMonotoneT(v0, vc, v1, vHi)
+              : 0
+          tb = rising
+            ? v1 > vHi
+              ? solveMonotoneT(v0, vc, v1, vHi)
+              : 1
+            : v1 < vLo
+              ? solveMonotoneT(v0, vc, v1, vLo)
+              : 1
+        }
         if ((ta > 0 || tb < 1) && tb > ta) {
-          const ua = 1 - ta
-          const ub = 1 - tb
-          q0u = ua * ua * u0 + 2 * ua * ta * uc + ta * ta * u1
-          q0v = ta === 0 ? v0 : rising ? vLo : vHi
-          q2u = ub * ub * u0 + 2 * ub * tb * uc + tb * tb * u1
-          q2v = tb === 1 ? v1 : rising ? vHi : vLo
-          q1u = ua * ub * u0 + (ua * tb + ta * ub) * uc + ta * tb * u1
-          q1v = ua * ub * v0 + (ua * tb + ta * ub) * vc + ta * tb * v1
+          if (collinear) {
+            const du = u1 - u0
+            q0u = Math.fround(u0 + du * ta)
+            q0v = Math.fround(ta === 0 ? v0 : rising ? vLo : vHi)
+            q2u = Math.fround(u0 + du * tb)
+            q2v = Math.fround(tb === 1 ? v1 : rising ? vHi : vLo)
+            q1u = Math.fround((q0u + q2u) * 0.5)
+            q1v = Math.fround((q0v + q2v) * 0.5)
+          } else {
+            const ua = 1 - ta
+            const ub = 1 - tb
+            q0u = ua * ua * u0 + 2 * ua * ta * uc + ta * ta * u1
+            q0v = ta === 0 ? v0 : rising ? vLo : vHi
+            q2u = ub * ub * u0 + 2 * ub * tb * uc + tb * tb * u1
+            q2v = tb === 1 ? v1 : rising ? vHi : vLo
+            q1u = ua * ub * u0 + (ua * tb + ta * ub) * uc + ta * tb * u1
+            q1v = ua * ub * v0 + (ua * tb + ta * ub) * vc + ta * tb * v1
+          }
         }
       }
 
@@ -597,21 +627,23 @@ interface NormalizedOutline {
 function readQuadraticsFast(value: unknown, label: string): ArrayLike<number> {
   if (value instanceof Float32Array) {
     let check = 0
-    for (const v of value) {
+    for (let i = 0, len = value.length; i < len; i++) {
+      const v = value[i]!
       check += v - v
     }
     if (!Number.isNaN(check)) return value
   } else if (value instanceof Float64Array) {
     let check = 0
-    for (const raw of value) {
-      const v = Math.fround(raw)
+    for (let i = 0, len = value.length; i < len; i++) {
+      const v = Math.fround(value[i]!)
       check += v - v
     }
     if (!Number.isNaN(check)) return value
   } else if (Array.isArray(value)) {
     const list = value as readonly unknown[]
     let valid = true
-    for (const item of list) {
+    for (let i = 0, len = list.length; i < len; i++) {
+      const item = list[i]
       if (typeof item !== 'number') {
         valid = false
         break
@@ -703,7 +735,6 @@ function outlinesEqual(left: NormalizedOutline, right: NormalizedOutline): boole
   return equalValues(left.layers, right.layers) && equalValues(left.clipBox, right.clipBox)
 }
 
-export { splitQuadraticIntoMonotonePieces }
 export type { GlyphRequest, WindfoilBoundingBox, WindfoilGlyphOutline }
 
 /**

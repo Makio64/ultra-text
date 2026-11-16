@@ -120,10 +120,18 @@ describe('Windfoil quadratic preprocessing', () => {
     expect(splitQuadraticIntoMonotonePieces(quadratic)).toEqual([quadratic])
     const prepared = preprocessWindfoilGlyphs([source('font:Q', outline(quadratic))])
     expect(prepared.stats.monotonePieces).toBe(1)
-    // Nonhorizontal segments are stored in both traversal orders without changing
-    // their control points. Horizontal segments retain their density/bounds only.
+    // Nonhorizontal segments are stored in both traversal orders in SoA [q1, q3] | [q2]
+    // order without changing their control points. Horizontal segments retain density/bounds only.
     if (quadratic[1] !== quadratic[3] || quadratic[1] !== quadratic[5]) {
-      expect([...prepared.curves]).toEqual([...quadratic, ...quadratic])
+      const soa = [
+        quadratic[0],
+        quadratic[1],
+        quadratic[4],
+        quadratic[5],
+        quadratic[2],
+        quadratic[3],
+      ]
+      expect([...prepared.curves]).toEqual([...soa, ...soa])
     } else expect(prepared.curves).toHaveLength(0)
   })
 
@@ -229,8 +237,8 @@ describe('Windfoil quadratic preprocessing', () => {
     ])
 
     expect(result.rows[1]).toBe(5)
-    expect([0, 1, 2, 3, 4].map((index) => result.curves[index * 6])).toEqual([8, 6, 4, 2, 0])
-    expect([5, 6, 7, 8, 9].map((index) => result.curves[index * 6])).toEqual([0, 2, 4, 6, 8])
+    expect([0, 1, 2, 3, 4].map((index) => result.curves[index * 4])).toEqual([8, 6, 4, 2, 0])
+    expect([0, 1, 2, 3, 4].map((index) => result.curves[30 + index * 4])).toEqual([0, 2, 4, 6, 8])
     expect(floatFromBits(result.rows[2]!)).toBeCloseTo(2.5)
     // Left of x = 4, fewer bars start before a pixel than end after it.
     expect(floatFromBits(result.rows[5]!)).toBe(4)
@@ -239,7 +247,9 @@ describe('Windfoil quadratic preprocessing', () => {
     const short = preprocessWindfoilGlyphs([
       source('font:pair', outline([...line(2, 0, 2, 10), ...line(6, 10, 6, 0)], [2, 0, 6, 10])),
     ])
-    expect([0, 1, 2, 3].map((index) => short.curves[index * 6])).toEqual([6, 2, 2, 6])
+    expect([short.curves[0], short.curves[4], short.curves[12], short.curves[16]]).toEqual([
+      6, 2, 2, 6,
+    ])
     expect(floatFromBits(short.rows[5]!)).toBe(4)
   })
 
@@ -248,6 +258,10 @@ describe('Windfoil quadratic preprocessing', () => {
       second = line(4, 10, 4, 0),
       left = line(0, 0, 0, 10),
       right = line(8, 10, 8, 0)
+    const packSoA = (pieces: readonly (readonly number[])[]) => [
+      ...pieces.flatMap((p) => [p[0]!, p[1]!, p[4]!, p[5]!]),
+      ...pieces.flatMap((p) => [p[2]!, p[3]!]),
+    ]
     const result = preprocessWindfoilGlyphs([
       source(
         'font:ties',
@@ -255,14 +269,8 @@ describe('Windfoil quadratic preprocessing', () => {
       ),
     ])
     expect([...result.curves]).toEqual([
-      ...right,
-      ...first,
-      ...second,
-      ...left,
-      ...left,
-      ...first,
-      ...second,
-      ...right,
+      ...packSoA([right, first, second, left]),
+      ...packSoA([left, first, second, right]),
     ])
     expect(result.rows[1]).toBe(4)
     expect(floatFromBits(result.rows[5]!)).toBe(4)
@@ -300,21 +308,30 @@ describe('Windfoil quadratic preprocessing', () => {
     // Area between one piece and the pixel's left edge inside a row window, by
     // dense sampling: the quantity the shader evaluates in closed form.
     const leftEdgeArea = (
-      index: number,
+      walkFloatBase: number,
+      count: number,
+      offset: number,
       centerX: number,
       halfX: number,
       low: number,
       high: number,
     ): number => {
-      const [x0, y0, cx, cy, x1, y1] = result.curves.subarray(index * 6, index * 6 + 6)
+      const pair = walkFloatBase + offset * 4
+      const mid = walkFloatBase + count * 4 + offset * 2
+      const x0 = result.curves[pair]!,
+        y0 = result.curves[pair + 1]!,
+        x1 = result.curves[pair + 2]!,
+        y1 = result.curves[pair + 3]!,
+        cx = result.curves[mid]!,
+        cy = result.curves[mid + 1]!
       let area = 0
-      let previousX = x0!
-      let previousY = y0!
+      let previousX = x0
+      let previousY = y0
       for (let step = 1; step <= 2048; step++) {
         const t = step / 2048
         const u = 1 - t
-        const x = u * u * x0! + 2 * u * t * cx! + t * t * x1!
-        const y = u * u * y0! + 2 * u * t * cy! + t * t * y1!
+        const x = u * u * x0 + 2 * u * t * cx + t * t * x1
+        const y = u * u * y0 + 2 * u * t * cy + t * t * y1
         const middle = clamp((previousX + x) / 2 - centerX, -halfX, halfX)
         area += (middle + halfX) * (clamp(y, low, high) - clamp(previousY, low, high))
         previousX = x
@@ -332,21 +349,22 @@ describe('Windfoil quadratic preprocessing', () => {
     ): { integral: number; visited: number } => {
       const start = result.rows[row * WINDFOIL_ROW_STRIDE]!
       const count = result.rows[row * WINDFOIL_ROW_STRIDE + 1]!
+      const walkFloatBase = (start + (leftward ? count : 0)) * 6
       let integral = 0
       let visited = 0
       for (let offset = 0; offset < count; offset++) {
-        const index = start + (leftward ? count : 0) + offset
-        const x0 = result.curves[index * 6]! - centerX
-        const x1 = result.curves[index * 6 + 4]! - centerX
+        const pair = walkFloatBase + offset * 4
+        const x0 = result.curves[pair]! - centerX
+        const x1 = result.curves[pair + 2]! - centerX
         // The shader's far-side stop: wholly left of the pixel for the
         // descending-xMax walk, wholly right of it for the ascending-xMin walk.
         if ((leftward ? -Math.min(x0, x1) : Math.max(x0, x1)) <= -halfX) break
         visited++
         const rise =
-          clamp(result.curves[index * 6 + 5]!, low, high) -
-          clamp(result.curves[index * 6 + 1]!, low, high)
+          clamp(result.curves[pair + 3]!, low, high) - clamp(result.curves[pair + 1]!, low, high)
         integral +=
-          leftEdgeArea(index, centerX, halfX, low, high) - (leftward ? 2 * halfX * rise : 0)
+          leftEdgeArea(walkFloatBase, count, offset, centerX, halfX, low, high) -
+          (leftward ? 2 * halfX * rise : 0)
       }
       return { integral, visited }
     }

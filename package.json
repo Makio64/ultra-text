@@ -1,6 +1,6 @@
 {
   "name": "ultra-text",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "DOM to WebGPU/TSL: real HTML, laid out by the browser, rendered as live 3D text (Three.js, R3F, TresJS, Mini3, and vanilla JS).",
   "keywords": [
     "three",
@@ -23,7 +23,9 @@
     "mini3",
     "emoji",
     "svg",
-    "vanilla"
+    "vanilla",
+    "slug",
+    "agent-skills"
   ],
   "homepage": "https://ultra-text.makio.io/docs",
   "bugs": {
@@ -42,6 +44,7 @@
   "sideEffects": false,
   "files": [
     "dist",
+    "skills",
     "LICENSE",
     "README.md",
     "THIRD_PARTY_NOTICES.md",
@@ -59,6 +62,14 @@
     "./vanilla": {
       "types": "./dist/vanilla.d.ts",
       "import": "./dist/vanilla.js"
+    },
+    "./slug": {
+      "types": "./dist/slug.d.ts",
+      "import": "./dist/slug.js"
+    },
+    "./slug-vanilla": {
+      "types": "./dist/slug-vanilla.d.ts",
+      "import": "./dist/slug-vanilla.js"
     },
     "./package.json": "./package.json"
   },
@@ -123,7 +134,7 @@
     {
       "name": "public entry",
       "path": "dist/index.js",
-      "limit": "35 kB",
+      "limit": "38.5 kB",
       "ignore": [
         "three",
         "@chenglou/pretext",
@@ -152,7 +163,7 @@
     {
       "name": "vanilla entry (Three-free)",
       "path": "dist/vanilla.js",
-      "limit": "28.5 kB",
+      "limit": "31 kB",
       "ignore": [
         "@chenglou/pretext",
         "./dist/dom/browserShaping.js",
@@ -162,6 +173,44 @@
         "./dist/dom/svgCapture.js",
         "./dist/atlas/shapeRaster.js",
         "./dist/windfoil/svg/pathConverter.js"
+      ]
+    },
+    {
+      "name": "slug entry (Three.js)",
+      "path": "dist/slug.js",
+      "limit": "44 kB",
+      "ignore": [
+        "three",
+        "@chenglou/pretext",
+        "./dist/dom/browserShaping.js",
+        "./dist/dom/pretextLayout.js",
+        "./dist/dom/svgCapture.js",
+        "./dist/atlas/colorGlyphs.js",
+        "./dist/windfoil/requests.js",
+        "./dist/windfoil/layerNormalization.js",
+        "./dist/windfoil/color.js",
+        "./dist/windfoil/svg/convert.js",
+        "./dist/windfoil/svg/pathConverter.js",
+        "./dist/windfoil/emoji.js",
+        "./dist/windfoil/emojiMetrics.js"
+      ]
+    },
+    {
+      "name": "slug-vanilla entry (Three-free)",
+      "path": "dist/slug-vanilla.js",
+      "limit": "38 kB",
+      "ignore": [
+        "@chenglou/pretext",
+        "./dist/dom/browserShaping.js",
+        "./dist/dom/pretextLayout.js",
+        "./dist/dom/svgCapture.js",
+        "./dist/atlas/colorGlyphs.js",
+        "./dist/windfoil/requests.js",
+        "./dist/windfoil/layerNormalization.js",
+        "./dist/windfoil/svg/convert.js",
+        "./dist/windfoil/svg/pathConverter.js",
+        "./dist/windfoil/emoji.js",
+        "./dist/windfoil/emojiMetrics.js"
       ]
     },
     {
@@ -182,7 +231,7 @@
     {
       "name": "optional Windfoil backend",
       "path": "dist/windfoil/runtime.js",
-      "limit": "16 kB",
+      "limit": "16.5 kB",
       "ignore": [
         "three",
         "@chenglou/pretext",
@@ -233,7 +282,7 @@
     {
       "name": "optional Windfoil shapes",
       "path": "dist/windfoil/shapes.js",
-      "limit": "17.5 kB",
+      "limit": "18.5 kB",
       "ignore": [
         "three",
         "@chenglou/pretext",
@@ -354,7 +403,7 @@
     {
       "name": "optional atlas append",
       "path": "dist/atlas/appendAtlas.js",
-      "limit": "4 kB",
+      "limit": "4.5 kB",
       "ignore": [
         "three",
         "./dist/atlas/rasterize.js",
@@ -366,7 +415,7 @@
     {
       "name": "optional traced outlines",
       "path": "dist/windfoil/tracedOutlines.js",
-      "limit": "7 kB",
+      "limit": "8.5 kB",
       "ignore": [
         "three",
         "./dist/atlas/rasterize.js",

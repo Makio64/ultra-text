@@ -1,4 +1,3 @@
-import type { normalizeLayers } from './layerNormalization.js'
 import type {
   GlyphRequest,
   WindfoilBoundingBox,
@@ -6,8 +5,38 @@ import type {
   WindfoilPaint,
   WindfoilQuadratic,
 } from '../types.js'
+import {
+  checkFloat32,
+  float32Bits,
+  readBox,
+  readFiniteFloat32,
+  readFlatCoordinates,
+  readFlatNumbers,
+  WINDFOIL_MAX_LAYERS,
+  type NormalizedLayer,
+  type WindfoilGlyphHeader,
+  type WindfoilGlyphSource,
+  type WindfoilLayerHeader,
+  type WindfoilPreprocessOptions,
+  type WindfoilPreprocessResult,
+  type WindfoilPreprocessStats,
+} from './outlineValidation.js'
 
-export type { WindfoilBoundingBox, WindfoilGlyphOutline, WindfoilQuadratic } from '../types.js'
+export {
+  readBox,
+  readFiniteFloat32,
+  readFlatCoordinates,
+  readFlatNumbers,
+  WINDFOIL_MAX_LAYERS,
+  type NormalizedLayer,
+  type WindfoilGlyphHeader,
+  type WindfoilGlyphSource,
+  type WindfoilLayerHeader,
+  type WindfoilPreprocessOptions,
+  type WindfoilPreprocessResult,
+  type WindfoilPreprocessStats,
+}
+export type { GlyphRequest, WindfoilBoundingBox, WindfoilGlyphOutline, WindfoilQuadratic }
 
 /**
  * CPU preprocessing for the horizontal-band acceleration structure described by
@@ -18,91 +47,9 @@ export type { WindfoilBoundingBox, WindfoilGlyphOutline, WindfoilQuadratic } fro
 export const WINDFOIL_ROW_STRIDE = 6
 export const WINDFOIL_TARGET_PIECES_PER_BAND = 10
 export const WINDFOIL_MAX_BANDS = 64
-export const WINDFOIL_MAX_LAYERS = 1024
 
 const FLOAT32_FAR = 3e38
 
-export interface WindfoilGlyphSource {
-  readonly request: GlyphRequest
-  readonly outline: WindfoilGlyphOutline
-}
-
-export interface WindfoilLayerHeader {
-  readonly rowBase: number
-  readonly bandCount: number
-  readonly bandH: number
-  readonly invH: number
-  readonly bbox: WindfoilBoundingBox
-  readonly monotonePieceCount: number
-  readonly paintKind: 0 | 1 | 2
-  readonly rgba: readonly [number, number, number, number]
-  readonly paint: WindfoilPaint
-  readonly paintLabel: string
-  /** Bands run along x: the stored pieces and band header have x and y swapped. */
-  readonly transposed?: boolean
-  paintIndex?: number
-}
-
-export interface WindfoilGlyphHeader {
-  /** Index of the first row record, not the first u32. */
-  readonly rowBase: number
-  readonly bandCount: number
-  readonly bandH: number
-  readonly invH: number
-  readonly unitsPerEm: number
-  readonly ascent: number
-  readonly descent: number
-  readonly bbox: WindfoilBoundingBox
-  readonly monotonePieceCount: number
-  readonly layers?: readonly WindfoilLayerHeader[]
-  readonly clipBox?: WindfoilBoundingBox
-}
-
-export interface WindfoilPreprocessStats {
-  readonly paintLayers: number
-  readonly uniqueGlyphs: number
-  readonly monotonePieces: number
-  readonly bandCount: number
-  readonly bandedPieces: number
-  readonly duplication: number
-}
-
-export interface WindfoilPreprocessResult {
-  /**
-   * Three vec2 values per band-duplicated monotone quadratic. From `curveStart`,
-   * each band stores its `curveCount` pieces by descending x-maximum, then the
-   * same pieces again by ascending x-minimum.
-   */
-  readonly layered: boolean
-  readonly curves: Float32Array
-  /** `[curveStart, curveCount, densityBits, xMinBits, xMaxBits, splitBits]` per band. */
-  readonly rows: Uint32Array
-  /** Glyph metadata keyed by `GlyphRequest.key`. */
-  readonly glyphs: ReadonlyMap<string, WindfoilGlyphHeader>
-  readonly stats: WindfoilPreprocessStats
-}
-
-export interface WindfoilPreprocessOptions {
-  /** Target monotone-piece count before band overlap; defaults to `10`. */
-  readonly targetPiecesPerBand?: number
-  readonly signal?: AbortSignal
-  readonly normalizeLayers?: typeof normalizeLayers
-  /**
-   * Layered outlines this returns true for are drawn only by the composite shader, which may
-   * integrate a layer along x: such a layer is filed in vertical bands when that walks fewer
-   * pieces (wide, short layers), and its header is marked `transposed`.
-   */
-  readonly orientLayers?: (outline: { readonly clipBox?: WindfoilBoundingBox }) => boolean
-}
-
-export interface NormalizedLayer {
-  readonly bbox: WindfoilBoundingBox
-  readonly quadratics: ArrayLike<number>
-  readonly paint: WindfoilPaint
-  readonly paintLabel: string
-  readonly paintKind: 0 | 1 | 2
-  readonly rgba: readonly [number, number, number, number]
-}
 interface NormalizedOutline {
   readonly unitsPerEm: number
   readonly ascent: number
@@ -129,96 +76,6 @@ function throwIfAborted(signal?: AbortSignal): void {
   if (signal?.aborted) {
     throw signal.reason ?? new DOMException('Windfoil preprocessing was aborted', 'AbortError')
   }
-}
-
-export function readFiniteFloat32(value: unknown, label: string): number {
-  if (typeof value !== 'number' || !Number.isFinite(value)) {
-    throw new TypeError(`${label} must be a finite number`)
-  }
-  if (!Number.isFinite(Math.fround(value))) {
-    throw new RangeError(`${label} must be representable as a finite float32`)
-  }
-  return value
-}
-
-export function readFlatNumbers(
-  value: unknown,
-  label: string,
-  expectedLength?: number,
-): readonly number[] {
-  if (typeof value !== 'object' || value === null || !('length' in value)) {
-    throw new TypeError(`${label} must be an array-like list of numbers`)
-  }
-
-  const length = (value as { readonly length: unknown }).length
-  if (!Number.isSafeInteger(length) || (length as number) < 0) {
-    throw new RangeError(`${label}.length must be a non-negative safe integer`)
-  }
-  if (expectedLength !== undefined && length !== expectedLength) {
-    throw new RangeError(`${label} must contain exactly ${expectedLength} numbers`)
-  }
-
-  const source = value as Readonly<Record<number, unknown>>
-  const result = new Array<number>(length as number)
-  for (let index = 0; index < result.length; index++) {
-    const item = source[index]
-    // Most outlines contain thousands of valid coordinates. Build the indexed
-    // diagnostic only on failure, while retaining the shared validation errors.
-    result[index] =
-      typeof item === 'number' && Number.isFinite(item) && Number.isFinite(Math.fround(item))
-        ? item
-        : readFiniteFloat32(item, `${label}[${index}]`)
-  }
-  return result
-}
-
-export function readFlatCoordinates(value: unknown, label: string): ArrayLike<number> {
-  if (value instanceof Float32Array) {
-    for (let index = 0; index < value.length; index++) {
-      if (!Number.isFinite(value[index])) {
-        readFiniteFloat32(value[index], `${label}[${index}]`)
-      }
-    }
-    return value
-  }
-  if (value instanceof Float64Array) {
-    for (let index = 0; index < value.length; index++) {
-      if (!Number.isFinite(Math.fround(value[index]!))) {
-        readFiniteFloat32(value[index], `${label}[${index}]`)
-      }
-    }
-    return value
-  }
-  if (Array.isArray(value)) {
-    const arr = value as readonly unknown[]
-    const len = arr.length
-    for (let index = 0; index < len; index++) {
-      const item = arr[index]
-      if (typeof item !== 'number' || !Number.isFinite(Math.fround(item))) {
-        readFiniteFloat32(item, `${label}[${index}]`)
-      }
-    }
-    return arr as readonly number[]
-  }
-  return readFlatNumbers(value, label)
-}
-
-export function readBox(value: unknown, label: string): WindfoilBoundingBox {
-  const v =
-    Array.isArray(value) &&
-    value.length === 4 &&
-    typeof value[0] === 'number' &&
-    typeof value[1] === 'number' &&
-    typeof value[2] === 'number' &&
-    typeof value[3] === 'number' &&
-    Number.isFinite(
-      Math.fround(value[0]) + Math.fround(value[1]) + Math.fround(value[2]) + Math.fround(value[3]),
-    )
-      ? (value as readonly number[])
-      : readFlatNumbers(value, label, 4)
-  if (v[0]! > v[2]! || v[1]! > v[3]!)
-    throw new RangeError(`${label} minima must not exceed its maxima`)
-  return [v[0]!, v[1]!, v[2]!, v[3]!]
 }
 
 function normalizeOutline(
@@ -317,6 +174,12 @@ function equalValues(left: unknown, right: unknown): boolean {
   return keys.length === otherKeys.length && keys.every((key) => equalValues(a[key], b[key]))
 }
 
+function sameNums(a: ArrayLike<number>, b: ArrayLike<number>): boolean {
+  if (a.length !== b.length) return false
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false
+  return true
+}
+
 function layersEqual(
   left: readonly NormalizedLayer[] | undefined,
   right: readonly NormalizedLayer[] | undefined,
@@ -329,43 +192,28 @@ function layersEqual(
       b = right[i]!
     if (
       a.paintKind !== b.paintKind ||
-      a.bbox[0] !== b.bbox[0] ||
-      a.bbox[1] !== b.bbox[1] ||
-      a.bbox[2] !== b.bbox[2] ||
-      a.bbox[3] !== b.bbox[3] ||
-      a.rgba[0] !== b.rgba[0] ||
-      a.rgba[1] !== b.rgba[1] ||
-      a.rgba[2] !== b.rgba[2] ||
-      a.rgba[3] !== b.rgba[3] ||
-      a.quadratics.length !== b.quadratics.length
+      !sameNums(a.bbox, b.bbox) ||
+      !sameNums(a.rgba, b.rgba) ||
+      !sameNums(a.quadratics, b.quadratics) ||
+      !equalValues(a.paint, b.paint)
     ) {
       return false
     }
-    for (let j = 0; j < a.quadratics.length; j++) {
-      if (a.quadratics[j] !== b.quadratics[j]) return false
-    }
-    if (!equalValues(a.paint, b.paint)) return false
   }
   return true
 }
 
 function outlinesEqual(left: NormalizedOutline, right: NormalizedOutline): boolean {
-  if (left === right) return true
-  if (
-    left.unitsPerEm !== right.unitsPerEm ||
-    left.ascent !== right.ascent ||
-    left.descent !== right.descent
-  ) {
-    return false
-  }
-  for (let index = 0; index < left.bbox.length; index++) {
-    if (left.bbox[index] !== right.bbox[index]) return false
-  }
-  if (left.quadratics.length !== right.quadratics.length) return false
-  for (let index = 0; index < left.quadratics.length; index++) {
-    if (left.quadratics[index] !== right.quadratics[index]) return false
-  }
-  return layersEqual(left.layers, right.layers) && equalValues(left.clipBox, right.clipBox)
+  return (
+    left === right ||
+    (left.unitsPerEm === right.unitsPerEm &&
+      left.ascent === right.ascent &&
+      left.descent === right.descent &&
+      sameNums(left.bbox, right.bbox) &&
+      sameNums(left.quadratics, right.quadratics) &&
+      layersEqual(left.layers, right.layers) &&
+      equalValues(left.clipBox, right.clipBox))
+  )
 }
 
 function extremumParameter(start: number, control: number, end: number): number | undefined {
@@ -375,55 +223,24 @@ function extremumParameter(start: number, control: number, end: number): number 
   return parameter > 0 && parameter < 1 ? parameter : undefined
 }
 
-function subdivideQuadratic(
-  quadratic: WindfoilQuadratic,
-  parameter: number,
-): readonly [WindfoilQuadratic, WindfoilQuadratic] {
-  const interpolate = (start: number, end: number): number => start + (end - start) * parameter
-  const x01 = interpolate(quadratic[0], quadratic[2])
-  const y01 = interpolate(quadratic[1], quadratic[3])
-  const x12 = interpolate(quadratic[2], quadratic[4])
-  const y12 = interpolate(quadratic[3], quadratic[5])
-  const xMid = interpolate(x01, x12)
-  const yMid = interpolate(y01, y12)
-  return [
-    [quadratic[0], quadratic[1], x01, y01, xMid, yMid],
-    [xMid, yMid, x12, y12, quadratic[4], quadratic[5]],
-  ]
-}
-
-function splitValidatedQuadratic(quadratic: WindfoilQuadratic): readonly WindfoilQuadratic[] {
-  const xExtremum = extremumParameter(quadratic[0], quadratic[2], quadratic[4])
-  const yExtremum = extremumParameter(quadratic[1], quadratic[3], quadratic[5])
-  if (xExtremum === undefined && yExtremum === undefined) return [quadratic]
-  const first =
-    xExtremum === undefined
-      ? yExtremum!
-      : yExtremum === undefined
-        ? xExtremum
-        : Math.min(xExtremum, yExtremum)
-  const [left, remainder] = subdivideQuadratic(quadratic, first)
-  if (xExtremum === undefined || yExtremum === undefined || xExtremum === yExtremum)
-    return [left, remainder]
-  const parameter = (Math.max(xExtremum, yExtremum) - first) / (1 - first)
-  if (!(parameter > 0 && parameter < 1)) return [left, remainder]
-  const [middle, right] = subdivideQuadratic(remainder, parameter)
-  return [left, middle, right]
-}
-
 /** Splits one quadratic at each interior x/y extremum, producing one to three pieces. */
 export function splitQuadraticIntoMonotonePieces(
   quadratic: ArrayLike<number>,
 ): readonly WindfoilQuadratic[] {
   const values = readFlatNumbers(quadratic, 'quadratic', 6)
-  return splitValidatedQuadratic([
-    values[0]!,
-    values[1]!,
-    values[2]!,
-    values[3]!,
-    values[4]!,
-    values[5]!,
-  ])
+  const len = splitOutline(values, undefined)
+  const out: WindfoilQuadratic[] = []
+  for (let i = 0; i < len; i += 6) {
+    out.push([
+      scratchPieces[i]!,
+      scratchPieces[i + 1]!,
+      scratchPieces[i + 2]!,
+      scratchPieces[i + 3]!,
+      scratchPieces[i + 4]!,
+      scratchPieces[i + 5]!,
+    ])
+  }
+  return out
 }
 
 function writeSubdividedQuadratic(
@@ -479,23 +296,14 @@ function splitOutline(quadratics: ArrayLike<number>, signal: AbortSignal | undef
     // A control point inside the endpoint interval makes that coordinate monotone.
     // Most font/SVG segments already satisfy both axes, so emit them without any
     // per-segment parameter, tuple or subdivision arrays during a cold build.
-    if (
-      controlX >= (x0 < x1 ? x0 : x1) &&
-      controlX <= (x0 > x1 ? x0 : x1) &&
-      controlY >= (y0 < y1 ? y0 : y1) &&
-      controlY <= (y0 > y1 ? y0 : y1)
-    ) {
-      output[outLen] = x0
-      output[outLen + 1] = y0
-      output[outLen + 2] = controlX
-      output[outLen + 3] = controlY
-      output[outLen + 4] = x1
-      output[outLen + 5] = y1
-      outLen += 6
-      continue
-    }
-    const xExtremum = extremumParameter(x0, controlX, x1)
-    const yExtremum = extremumParameter(y0, controlY, y1)
+    const xExtremum =
+      controlX >= (x0 < x1 ? x0 : x1) && controlX <= (x0 > x1 ? x0 : x1)
+        ? undefined
+        : extremumParameter(x0, controlX, x1)
+    const yExtremum =
+      controlY >= (y0 < y1 ? y0 : y1) && controlY <= (y0 > y1 ? y0 : y1)
+        ? undefined
+        : extremumParameter(y0, controlY, y1)
     if (xExtremum === undefined && yExtremum === undefined) {
       output[outLen] = x0
       output[outLen + 1] = y0
@@ -569,14 +377,16 @@ function monotoneRoot(
 
 function bandWindingArea(
   pieces: Float64Array,
-  bucket: readonly number[],
+  bucketData: Int32Array,
+  bucketOffset: number,
+  bucketLen: number,
   xReference: number,
   bandMin: number,
   bandMax: number,
 ): number {
   let area = 0
-  for (let i = 0, n = bucket.length; i < n; i++) {
-    const offset = bucket[i]! * 6
+  for (let i = 0; i < bucketLen; i++) {
+    const offset = bucketData[bucketOffset + i]! * 6
     const y0 = pieces[offset + 1]!
     const y1 = pieces[offset + 5]!
     if (y0 === y1) continue
@@ -633,17 +443,6 @@ function bandWindingArea(
   return area
 }
 
-const scratchF32 = new Float32Array(1)
-const scratchU32 = new Uint32Array(scratchF32.buffer)
-
-function float32Bits(value: number, label: string): number {
-  scratchF32[0] = value
-  if (!Number.isFinite(scratchF32[0])) {
-    throw new RangeError(`${label} must be representable as a finite float32`)
-  }
-  return scratchU32[0]!
-}
-
 /**
  * The x at which as many band pieces start left of a fragment as end right of it.
  *
@@ -693,11 +492,19 @@ function assertUint32(value: number, label: string): void {
 let scratchPieceXMin = new Float64Array(256)
 let scratchPieceXMax = new Float64Array(256)
 let scratchPieceHasYSpan = new Uint8Array(256)
+let scratchPieceFirstBand = new Uint8Array(256)
+let scratchPieceLastBand = new Uint8Array(256)
 let scratchGather = new Int32Array(256)
 let scratchByXMin = new Int32Array(256)
 let scratchCurves = new Float32Array(0)
 let scratchRows = new Uint32Array(0)
-const scratchBuckets = Array.from({ length: WINDFOIL_MAX_BANDS }, () => [] as number[])
+let scratchBucketData = new Int32Array(512)
+const scratchBucketCounts = new Int32Array(WINDFOIL_MAX_BANDS)
+const scratchBucketOffsets = new Int32Array(WINDFOIL_MAX_BANDS + 1)
+let scratchBandClipped = new Float64Array(256)
+let scratchBandSource = new Int32Array(256)
+let scratchBandXMin = new Float64Array(256)
+let scratchBandXMax = new Float64Array(256)
 
 interface PackedBuffers {
   curveLen: number
@@ -725,26 +532,34 @@ function fileBands(
   pieceCount: number,
   y0: number,
   y1: number,
+  clipScale: number,
   packed: PackedBuffers,
   targetPiecesPerBand: number,
   signal: AbortSignal | undefined,
 ): BandHeader {
   const bandCount = chooseBandCount(pieceCount, targetPiecesPerBand)
   const invH = bandCount > 1 && y1 > y0 ? bandCount / (y1 - y0) : 0
-  const buckets = scratchBuckets
-  for (let band = 0; band < bandCount; band++) buckets[band]!.length = 0
+  scratchBucketCounts.fill(0, 0, bandCount)
   if (pieceCount > scratchPieceXMin.length) {
     const cap = Math.max(scratchPieceXMin.length * 2, pieceCount)
     scratchPieceXMin = new Float64Array(cap)
     scratchPieceXMax = new Float64Array(cap)
     scratchPieceHasYSpan = new Uint8Array(cap)
+    scratchPieceFirstBand = new Uint8Array(cap)
+    scratchPieceLastBand = new Uint8Array(cap)
     scratchGather = new Int32Array(cap)
     scratchByXMin = new Int32Array(cap)
+    scratchBandSource = new Int32Array(cap)
+    scratchBandXMin = new Float64Array(cap)
+    scratchBandXMax = new Float64Array(cap)
   }
   const pieceXMin = scratchPieceXMin
   const pieceXMax = scratchPieceXMax
   const pieceHasYSpan = scratchPieceHasYSpan
+  const pieceFirstBand = scratchPieceFirstBand
+  const pieceLastBand = scratchPieceLastBand
   let xLeft = Number.POSITIVE_INFINITY
+  let xRight = Number.NEGATIVE_INFINITY
 
   for (let pieceIndex = 0; pieceIndex < pieceCount; pieceIndex++) {
     if ((pieceIndex & 255) === 0) throwIfAborted(signal)
@@ -758,7 +573,11 @@ function fileBands(
     if (py2 > yMax) yMax = py2
     const firstBand = bandIndex(yMin, y0, invH, bandCount)
     const lastBand = bandIndex(yMax, y0, invH, bandCount)
-    for (let band = firstBand; band <= lastBand; band++) buckets[band]!.push(pieceIndex)
+    pieceFirstBand[pieceIndex] = firstBand
+    pieceLastBand[pieceIndex] = lastBand
+    for (let band = firstBand; band <= lastBand; band++) {
+      scratchBucketCounts[band]!++
+    }
     const fPy0 = Math.fround(py0)
     pieceHasYSpan[pieceIndex] = fPy0 !== Math.fround(py1) || fPy0 !== Math.fround(py2) ? 1 : 0
     const px0 = pieces[offset]!
@@ -771,91 +590,197 @@ function fileBands(
     pieceXMin[pieceIndex] = xMin
     pieceXMax[pieceIndex] = xMax
     if (xMin < xLeft) xLeft = xMin
+    if (xMax > xRight) xRight = xMax
+  }
+
+  let totalBanded = 0
+  for (let band = 0; band < bandCount; band++) {
+    scratchBucketOffsets[band] = totalBanded
+    totalBanded += scratchBucketCounts[band]!
+    scratchBucketCounts[band] = scratchBucketOffsets[band]!
+  }
+  scratchBucketOffsets[bandCount] = totalBanded
+  if (totalBanded > scratchBucketData.length) {
+    scratchBucketData = new Int32Array(Math.max(scratchBucketData.length * 2, totalBanded))
+  }
+  const bucketData = scratchBucketData
+  for (let pieceIndex = 0; pieceIndex < pieceCount; pieceIndex++) {
+    const firstBand = pieceFirstBand[pieceIndex]!
+    const lastBand = pieceLastBand[pieceIndex]!
+    for (let band = firstBand; band <= lastBand; band++) {
+      bucketData[scratchBucketCounts[band]!++] = pieceIndex
+    }
   }
 
   const rowBase = packed.rowLen / WINDFOIL_ROW_STRIDE
   assertUint32(rowBase, 'rowBase')
   const exactBandH = bandCount > 1 ? (y1 - y0) / bandCount : y1 - y0
-  const roundedInvH = Math.fround(invH)
-  if (!Number.isFinite(roundedInvH)) {
-    throw new RangeError('inverse band height must be representable as a finite float32')
-  }
-  const bandH =
-    bandCount > 1 && roundedInvH > 0 ? Math.fround(1 / roundedInvH) : Math.fround(exactBandH)
-  if (!Number.isFinite(bandH)) {
-    throw new RangeError('band height must be representable as a finite float32')
-  }
+  const roundedInvH = checkFloat32(invH, 'inverse band height')
+  const bandH = checkFloat32(
+    bandCount > 1 && roundedInvH > 0 ? 1 / roundedInvH : exactBandH,
+    'band height',
+  )
 
   const gather = scratchGather
   const byXMin = scratchByXMin
+  const bandSource = scratchBandSource
+  const bandXMin = scratchBandXMin
+  const bandXMax = scratchBandXMax
   const rows = ensureRowCapacity(packed.rowLen + bandCount * WINDFOIL_ROW_STRIDE, packed.rowLen)
+  const fY0 = Math.fround(y0)
+  const clipEps = Math.max(exactBandH, bandH) * 2e-3 + clipScale * 6.103515625e-5
+  const clipBands = clipScale > 0 && bandCount > 1 && exactBandH > 0
+  const minClipSpan = xRight > xLeft ? (xRight - xLeft) * 0.04 : 0
 
   for (let band = 0; band < bandCount; band++) {
     throwIfAborted(signal)
-    const bucket = buckets[band]!
-    const bucketLen = bucket.length
-    for (let i = 1; i < bucketLen; i++) {
-      const idx = bucket[i]!
-      const key = pieceXMax[idx]!
-      let j = i - 1
-      while (j >= 0 && pieceXMax[bucket[j]!]! < key) {
-        bucket[j + 1] = bucket[j]!
-        j--
-      }
-      bucket[j + 1] = idx
-    }
+    const bucketOffset = scratchBucketOffsets[band]!
+    const bucketLen = scratchBucketOffsets[band + 1]! - bucketOffset
     let gatherLen = 0
+    let clippedFloats = 0
     let xMin = FLOAT32_FAR
     let xMax = -FLOAT32_FAR
+    const clipLo =
+      !clipBands || band === 0
+        ? -Infinity
+        : Math.min(y0 + band * exactBandH, fY0 + band * bandH) - clipEps
+    const clipHi =
+      !clipBands || band + 1 === bandCount
+        ? Infinity
+        : Math.max(y0 + (band + 1) * exactBandH, fY0 + (band + 1) * bandH) + clipEps
+
     for (let i = 0; i < bucketLen; i++) {
-      const pieceIndex = bucket[i]!
-      const pMin = pieceXMin[pieceIndex]!
-      const pMax = pieceXMax[pieceIndex]!
+      const pieceIndex = bucketData[bucketOffset + i]!
+      let pMin = pieceXMin[pieceIndex]!
+      let pMax = pieceXMax[pieceIndex]!
+      if (!pieceHasYSpan[pieceIndex]) {
+        if (pMin < xMin) xMin = pMin
+        if (pMax > xMax) xMax = pMax
+        continue
+      }
+      const offset = pieceIndex * 6
+      let sourceOff = offset
+      if (clipBands && pMax - pMin > minClipSpan) {
+        const needLo = pieceFirstBand[pieceIndex]! < band
+        const needHi = pieceLastBand[pieceIndex]! > band
+        if (needLo || needHi) {
+          const py0 = pieces[offset + 1]!
+          const py1 = pieces[offset + 3]!
+          const py2 = pieces[offset + 5]!
+          const rising = py2 >= py0
+          const ay = py0 - 2 * py1 + py2
+          const hy = py1 - py0
+          const ta = rising
+            ? needLo
+              ? monotoneRoot(ay, hy, py0, py2, clipLo, true)
+              : 0
+            : needHi
+              ? monotoneRoot(ay, hy, py0, py2, clipHi, false)
+              : 0
+          const tb = rising
+            ? needHi
+              ? monotoneRoot(ay, hy, py0, py2, clipHi, true)
+              : 1
+            : needLo
+              ? monotoneRoot(ay, hy, py0, py2, clipLo, false)
+              : 1
+          if ((ta > 0 || tb < 1) && tb > ta) {
+            const px0 = pieces[offset]!,
+              px1 = pieces[offset + 2]!,
+              px2 = pieces[offset + 4]!,
+              ua = 1 - ta,
+              ub = 1 - tb,
+              qx0 = ua * ua * px0 + 2 * ua * ta * px1 + ta * ta * px2,
+              qy0 = ua * ua * py0 + 2 * ua * ta * py1 + ta * ta * py2,
+              qx2 = ub * ub * px0 + 2 * ub * tb * px1 + tb * tb * px2,
+              qy2 = ub * ub * py0 + 2 * ub * tb * py1 + tb * tb * py2,
+              cMinX = qx0 < qx2 ? qx0 : qx2,
+              cMaxX = qx0 > qx2 ? qx0 : qx2,
+              cMinY = qy0 < qy2 ? qy0 : qy2,
+              cMaxY = qy0 > qy2 ? qy0 : qy2
+            let qx1 = ua * ub * px0 + (ua * tb + ta * ub) * px1 + ta * tb * px2,
+              qy1 = ua * ub * py0 + (ua * tb + ta * ub) * py1 + ta * tb * py2
+            if (qx1 < cMinX) qx1 = cMinX
+            else if (qx1 > cMaxX) qx1 = cMaxX
+            if (qy1 < cMinY) qy1 = cMinY
+            else if (qy1 > cMaxY) qy1 = cMaxY
+            pMin = cMinX
+            pMax = cMaxX
+            if (clippedFloats + 6 > scratchBandClipped.length) {
+              const grown = new Float64Array(
+                Math.max(scratchBandClipped.length * 2, clippedFloats + 6),
+              )
+              grown.set(scratchBandClipped.subarray(0, clippedFloats))
+              scratchBandClipped = grown
+            }
+            scratchBandClipped[clippedFloats] = qx0
+            scratchBandClipped[clippedFloats + 1] = qy0
+            scratchBandClipped[clippedFloats + 2] = qx1
+            scratchBandClipped[clippedFloats + 3] = qy1
+            scratchBandClipped[clippedFloats + 4] = qx2
+            scratchBandClipped[clippedFloats + 5] = qy2
+            sourceOff = ~clippedFloats
+            clippedFloats += 6
+          }
+        }
+      }
       if (pMin < xMin) xMin = pMin
       if (pMax > xMax) xMax = pMax
-      if (pieceHasYSpan[pieceIndex]) {
-        gather[gatherLen] = pieceIndex
-        byXMin[gatherLen] = pieceIndex
-        gatherLen++
-      }
+      bandSource[gatherLen] = sourceOff
+      bandXMin[gatherLen] = pMin
+      bandXMax[gatherLen] = pMax
+      gather[gatherLen] = gatherLen
+      byXMin[gatherLen] = gatherLen
+      gatherLen++
     }
-    for (let i = 1; i < gatherLen; i++) {
-      const idx = byXMin[i]!
-      const key = pieceXMin[idx]!
-      let j = i - 1
-      while (j >= 0 && pieceXMin[byXMin[j]!]! > key) {
-        byXMin[j + 1] = byXMin[j]!
-        j--
-      }
-      byXMin[j + 1] = idx
-    }
+
     const curveStart = packed.curveLen / 6
     assertUint32(curveStart, 'curveStart')
     assertUint32(gatherLen, 'curveCount')
     const curves = ensureCurveCapacity(packed.curveLen + gatherLen * 12, packed.curveLen)
+    const bandClipped = scratchBandClipped
     let curveWrite = packed.curveLen
-    // Both traversal orders of the same pieces. The shader integrates either
-    // toward the pixel's left edge (descending xMax) or its right edge
-    // (ascending xMin); over closed contours the two integrals are equal.
     for (let traversal = 0; traversal < 2; traversal++) {
       const list = traversal ? byXMin : gather
-      for (let i = 0; i < gatherLen; i++) {
-        const offset = list[i]! * 6
-        curves[curveWrite] = pieces[offset]!
-        curves[curveWrite + 1] = pieces[offset + 1]!
-        curves[curveWrite + 2] = pieces[offset + 2]!
-        curves[curveWrite + 3] = pieces[offset + 3]!
-        curves[curveWrite + 4] = pieces[offset + 4]!
-        curves[curveWrite + 5] = pieces[offset + 5]!
-        curveWrite += 6
+      const keys = traversal ? bandXMin : bandXMax
+      for (let i = 1; i < gatherLen; i++) {
+        const idx = list[i]!,
+          key = keys[idx]!
+        let j = i - 1
+        while (j >= 0 && (traversal ? keys[list[j]!]! > key : keys[list[j]!]! < key)) {
+          list[j + 1] = list[j]!
+          j--
+        }
+        list[j + 1] = idx
       }
+      const q2Start = curveWrite + gatherLen * 4
+      for (let i = 0; i < gatherLen; i++) {
+        const srcOff = bandSource[list[i]!]!
+        const src = srcOff < 0 ? bandClipped : pieces
+        const off = srcOff < 0 ? ~srcOff : srcOff
+        const pairOff = curveWrite + i * 4
+        const midOff = q2Start + i * 2
+        curves[pairOff] = src[off]!
+        curves[pairOff + 1] = src[off + 1]!
+        curves[pairOff + 2] = src[off + 4]!
+        curves[pairOff + 3] = src[off + 5]!
+        curves[midOff] = src[off + 2]!
+        curves[midOff + 1] = src[off + 3]!
+      }
+      curveWrite += gatherLen * 6
     }
     packed.curveLen = curveWrite
-    // The sorted indices already reference the cached bounds. Reading them directly
-    // avoids two mapped scratch arrays and a traversal-pair array for every band.
-    const split = balancedSplit(byXMin, gather, gatherLen, pieceXMin, pieceXMax)
+    const split = balancedSplit(byXMin, gather, gatherLen, bandXMin, bandXMax)
     const area = pieceCount
-      ? bandWindingArea(pieces, bucket, xLeft, y0 + band * exactBandH, y0 + (band + 1) * exactBandH)
+      ? bandWindingArea(
+          pieces,
+          bucketData,
+          bucketOffset,
+          bucketLen,
+          xLeft,
+          y0 + band * exactBandH,
+          y0 + (band + 1) * exactBandH,
+        )
       : 0
     const density = area / Math.max(bandH * (xMax - xMin), 1e-30)
     const rowWrite = packed.rowLen
@@ -869,13 +794,6 @@ function fileBands(
   }
 
   return { rowBase, bandCount, bandH, invH: roundedInvH }
-}
-
-function compareKeys(
-  left: readonly [string, NormalizedOutline],
-  right: readonly [string, NormalizedOutline],
-): number {
-  return left[0] < right[0] ? -1 : left[0] > right[0] ? 1 : 0
 }
 
 function shouldTransposeLayer(
@@ -972,42 +890,54 @@ export function preprocessWindfoilGlyphs(
   let paintLayers = 0
   let layered = false
   try {
-    const sortedGlyphs = [...unique.entries()].sort(compareKeys)
+    const sortedGlyphs = [...unique.entries()].sort((a, b) =>
+      a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0,
+    )
     for (const [key, outline] of sortedGlyphs) {
       throwIfAborted(options.signal)
-      const layers: WindfoilLayerHeader[] = []
-      const orient = outline.layers && options.orientLayers?.(outline)
-      const inputs = outline.layers ?? [
-        {
-          quadratics: outline.quadratics,
-          bbox: outline.bbox,
-          paint: { type: 'foreground' } as const,
-          paintKind: 0 as const,
-          rgba: [0, 0, 0, 1] as const,
-          paintLabel: 'paint',
-        },
-      ]
-      for (const layer of inputs) {
+      let rowBase = 0
+      let bandCount = 0
+      let bandH = 0
+      let invH = 0
+      let hasFirst = false
+      let glyphPieces = 0
+      const richLayers = outline.layers
+      const layers: WindfoilLayerHeader[] | undefined = richLayers ? [] : undefined
+      const orient = richLayers && options.orientLayers?.(outline)
+      const glyphBox = outline.clipBox ?? outline.bbox
+      const glyphScale = richLayers
+        ? 0
+        : Math.max(
+            Math.abs(outline.bbox[0]),
+            Math.abs(outline.bbox[1]),
+            Math.abs(outline.bbox[2]),
+            Math.abs(outline.bbox[3]),
+            Math.abs(glyphBox[0]) + (glyphBox[2] - glyphBox[0]),
+            Math.abs(glyphBox[1]) + (glyphBox[3] - glyphBox[1]),
+            1e-6,
+          )
+      const layerCount = richLayers ? richLayers.length : 1
+      for (let l = 0; l < layerCount; l++) {
         throwIfAborted(options.signal)
-        if (
-          outline.layers &&
-          (!layer.quadratics.length || (layer.paintKind === 1 && layer.rgba[3] === 0))
-        )
+        const rich = richLayers?.[l]
+        if (rich && (!rich.quadratics.length || (rich.paintKind === 1 && rich.rgba[3] === 0)))
           continue
-        const pieceFloats = splitOutline(layer.quadratics, options.signal)
+        const pieceFloats = splitOutline(
+          rich ? rich.quadratics : outline.quadratics,
+          options.signal,
+        )
         const monotonePieceCount = pieceFloats / 6
-        if (outline.layers && monotonePieceCount === 0) continue
+        if (rich && monotonePieceCount === 0) continue
         monotonePieces += monotonePieceCount
+        glyphPieces += monotonePieceCount
+        if (monotonePieceCount > 0) paintLayers++
         const pieces = scratchPieces
-        // A pixel spans about `size / (extent / bands)` bands of about `(1 + span × bands /
-        // extent) / bands` of the pieces each: pieces walked per unit of pixel size along an axis
-        // (0: vertical bands). A degenerate extent yields NaN, which keeps rows. Bands clip ink
-        // only along their own axis, so a box that cuts into the ink also keeps rows.
+        const bbox = rich ? rich.bbox : outline.bbox
         const bands = chooseBandCount(monotonePieceCount, targetPiecesPerBand)
         const transposed =
           !!orient &&
           bands > 1 &&
-          shouldTransposeLayer(pieces, pieceFloats, layer.bbox, monotonePieceCount, bands)
+          shouldTransposeLayer(pieces, pieceFloats, bbox, monotonePieceCount, bands)
         if (transposed) {
           for (let i = 0; i < pieceFloats; i += 2) {
             const temp = pieces[i]!
@@ -1015,64 +945,80 @@ export function preprocessWindfoilGlyphs(
             pieces[i + 1] = temp
           }
         }
-        const bandHeader = fileBands(
+        const h = fileBands(
           pieces,
           monotonePieceCount,
-          layer.bbox[transposed ? 0 : 1],
-          layer.bbox[transposed ? 2 : 3],
+          bbox[transposed ? 0 : 1],
+          bbox[transposed ? 2 : 3],
+          glyphScale,
           packed,
           targetPiecesPerBand,
           options.signal,
         )
-        const layerHeader: WindfoilLayerHeader = transposed
-          ? {
-              rowBase: bandHeader.rowBase,
-              bandCount: bandHeader.bandCount,
-              bandH: bandHeader.bandH,
-              invH: bandHeader.invH,
-              transposed: true,
-              bbox: layer.bbox,
-              monotonePieceCount,
-              paintKind: layer.paintKind,
-              rgba: layer.rgba,
-              paint: layer.paint,
-              paintLabel: layer.paintLabel,
-            }
-          : {
-              rowBase: bandHeader.rowBase,
-              bandCount: bandHeader.bandCount,
-              bandH: bandHeader.bandH,
-              invH: bandHeader.invH,
-              bbox: layer.bbox,
-              monotonePieceCount,
-              paintKind: layer.paintKind,
-              rgba: layer.rgba,
-              paint: layer.paint,
-              paintLabel: layer.paintLabel,
-            }
-        layers.push(layerHeader)
+        if (!hasFirst) {
+          hasFirst = true
+          rowBase = h.rowBase
+          bandCount = h.bandCount
+          bandH = h.bandH
+          invH = h.invH
+        }
+        if (rich && layers) {
+          if (!layered && (rich.paintKind !== 0 || rich.rgba[3] !== 1)) layered = true
+          const lh: {
+            rowBase: number
+            bandCount: number
+            bandH: number
+            invH: number
+            transposed?: true
+            bbox: WindfoilBoundingBox
+            monotonePieceCount: number
+            paintKind: 0 | 1 | 2
+            rgba: readonly [number, number, number, number]
+            paint: WindfoilPaint
+            paintLabel: string
+          } = {
+            rowBase: h.rowBase,
+            bandCount: h.bandCount,
+            bandH: h.bandH,
+            invH: h.invH,
+            bbox: rich.bbox,
+            monotonePieceCount,
+            paintKind: rich.paintKind,
+            rgba: rich.rgba,
+            paint: rich.paint,
+            paintLabel: rich.paintLabel,
+          }
+          if (transposed) lh.transposed = true
+          layers.push(lh)
+        }
       }
-      const first = layers[0] ?? { rowBase: 0, bandCount: 0, bandH: 0, invH: 0 }
-      let glyphPieces = 0
-      for (const layer of layers) {
-        if (layer.monotonePieceCount > 0) paintLayers++
-        glyphPieces += layer.monotonePieceCount
-        if (!layered && (layer.paintKind !== 0 || layer.rgba[3] !== 1)) layered = true
-      }
-      if (layers.length > 1) layered = true
-      glyphs.set(key, {
-        rowBase: first.rowBase,
-        bandCount: first.bandCount,
-        bandH: first.bandH,
-        invH: first.invH,
+      if (layers && layers.length > 1) layered = true
+      const header: {
+        rowBase: number
+        bandCount: number
+        bandH: number
+        invH: number
+        unitsPerEm: number
+        ascent: number
+        descent: number
+        bbox: WindfoilBoundingBox
+        monotonePieceCount: number
+        layers?: WindfoilLayerHeader[]
+        clipBox?: WindfoilBoundingBox
+      } = {
+        rowBase,
+        bandCount,
+        bandH,
+        invH,
         unitsPerEm: outline.unitsPerEm,
         ascent: outline.ascent,
         descent: outline.descent,
         bbox: outline.bbox,
         monotonePieceCount: glyphPieces,
-        ...(outline.layers ? { layers } : {}),
-        ...(outline.clipBox ? { clipBox: outline.clipBox } : {}),
-      })
+      }
+      if (layers) header.layers = layers
+      if (outline.clipBox) header.clipBox = outline.clipBox
+      glyphs.set(key, header)
     }
     throwIfAborted(options.signal)
 
@@ -1097,17 +1043,23 @@ export function preprocessWindfoilGlyphs(
     }
   } finally {
     if (scratchPieces.length > 98304) {
-      for (let i = 0; i < WINDFOIL_MAX_BANDS; i++) scratchBuckets[i]!.length = 0
       scratchPieces = new Float64Array(1024)
     }
+    if (scratchBucketData.length > 65536) scratchBucketData = new Int32Array(512)
+    if (scratchBandClipped.length > 65536) scratchBandClipped = new Float64Array(256)
     if (scratchCurves.length > 262144) scratchCurves = new Float32Array(0)
     if (scratchRows.length > 65536) scratchRows = new Uint32Array(0)
     if (scratchPieceXMin.length > 16384) {
       scratchPieceXMin = new Float64Array(256)
       scratchPieceXMax = new Float64Array(256)
       scratchPieceHasYSpan = new Uint8Array(256)
+      scratchPieceFirstBand = new Uint8Array(256)
+      scratchPieceLastBand = new Uint8Array(256)
       scratchGather = new Int32Array(256)
       scratchByXMin = new Int32Array(256)
+      scratchBandSource = new Int32Array(256)
+      scratchBandXMin = new Float64Array(256)
+      scratchBandXMax = new Float64Array(256)
     }
   }
 }

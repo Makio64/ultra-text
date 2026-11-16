@@ -1,4 +1,4 @@
-import type { Node, UniformNode } from 'three/webgpu'
+import type { Node } from 'three/webgpu'
 import {
   Break,
   Continue,
@@ -19,10 +19,8 @@ import {
   min,
   mix,
   modelViewMatrix,
-  renderGroup,
   step,
   uint,
-  uniform,
   vec2,
   vec4,
   viewportSize,
@@ -30,7 +28,10 @@ import {
 } from 'three/tsl'
 
 import type { GlyphVertexExtension } from '../text/GlyphTextMaterial.js'
+import { windfoilKernelSkirt, type WindfoilDilation } from './skirt.js'
 import type { WindfoilStorage } from './WindfoilMaterial.js'
+
+export { windfoilKernelSkirt, type WindfoilDilation }
 
 /*
  * Adapted from texel-org/windfoil's Apache-2.0 reference implementation,
@@ -130,46 +131,7 @@ fn windfoil_band_window(origin: f32, halfY: f32, height: f32, count: u32, band: 
 `)
 
 const ROW_STRIDE = 6
-// The skirt must leave no ink outside the quad, on single-sampled and 4-sample passes alike.
-// A fragment integrates a box reaching half a pixel from its centre. A multisampled pass also
-// stores it only in the samples its quad covers, and WebGPU's only such count, 4, puts them
-// 1/8 and 3/8 px from the centre along the screen axes: 3/8 px across an axis-aligned edge,
-// √10/8 px across a rotated one at most. Each skirt adds 1/16 px for the rasterizer's
-// sub-pixel grid, which holds that rotated case too.
-const KERNEL_SKIRT_PX = 0.5625
-const MULTISAMPLE_SKIRT_PX = 0.9375
 const SKIRT_MAX_SCALE = 16
-
-let kernelSkirt: UniformNode<'float', number> | undefined
-/**
- * The skirt of the pass being drawn, in pixels: one uniform for every Windfoil material, set
- * from the pass's sample count at each render, whenever its shader was compiled. The count is
- * that of the target the pass draws into: a render target, three's frame buffer target in its
- * place, or else an output render target; the renderer's own count only without any.
- */
-export function windfoilKernelSkirt(): UniformNode<'float', number> {
-  return (kernelSkirt ??= uniform(KERNEL_SKIRT_PX)
-    .setName('ultraWindfoilSkirt')
-    .setGroup(renderGroup)
-    .onRenderUpdate(({ renderer }) => {
-      const target = renderer?.getRenderTarget() ?? renderer?.getOutputRenderTarget()
-      const samples = target ? target.samples : (renderer?.currentSamples ?? 0)
-      return samples >= 4 ? MULTISAMPLE_SKIRT_PX : KERNEL_SKIRT_PX
-    }))
-}
-
-/** What a tone model that dilates the outline adds to the quad of each glyph. */
-export interface WindfoilDilation {
-  /** (ems, pixels at most, pixels per em from which it stops): `TextTone.dilation`. */
-  readonly law: Node<'vec3'>
-  /** The glyph's font size in local units; zero where the outline must stay as it is. */
-  readonly em: Node<'float'>
-  /**
-   * Receives the glyph's dilation in pixels of the pass being drawn, for its fragments; below
-   * zero from the size where the model stops.
-   */
-  readonly amount: Node<'float'>
-}
 
 export function windfoilVertexExtension(
   bounds: Node<'vec4'>,
@@ -333,13 +295,17 @@ export function createWindfoilCoverage(storage: WindfoilStorage) {
       ).toConst()
       const leftward = center.x.lessThan(split).toConst()
       const leftF = float(leftward).toConst()
-      const listStart = uint(rows.element(row)).add(uint(leftward).mul(pieceCount)).toConst()
+      const listStart = uint(rows.element(row))
+        .add(uint(leftward).mul(pieceCount))
+        .mul(uint(3))
+        .toConst()
+      const q2Base = listStart.add(pieceCount.shiftLeft(uint(1))).toConst()
       const direction = float(1).sub(leftF.mul(2)).toConst()
       const bandAcc = localVar(float(0))
       Loop({ start: uint(0), end: pieceCount, type: 'uint' }, ({ i: k }) => {
-        const base = listStart.add(k).mul(3).toConst()
+        const base = listStart.add(k.shiftLeft(uint(1))).toConst()
         const q1 = vec2(curves.element(base)).sub(center).toConst()
-        const q3 = vec2(curves.element(base.add(2)))
+        const q3 = vec2(curves.element(base.add(uint(1))))
           .sub(center)
           .toConst()
         const sx1 = q1.x.mul(direction).toConst()
@@ -367,7 +333,7 @@ export function createWindfoilCoverage(storage: WindfoilStorage) {
           )
           Continue()
         })
-        const q2 = vec2(curves.element(base.add(1)))
+        const q2 = vec2(curves.element(q2Base.add(k)))
           .sub(center)
           .toConst()
         bandAcc.addAssign(

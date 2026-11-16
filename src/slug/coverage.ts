@@ -19,7 +19,7 @@ import {
 } from 'three/tsl'
 
 import type { GlyphVertexExtension } from '../text/GlyphTextMaterial.js'
-import { windfoilKernelSkirt, type WindfoilDilation } from '../windfoil/coverage.js'
+import { windfoilKernelSkirt, type WindfoilDilation } from '../windfoil/skirt.js'
 import type { WindfoilStorage } from '../windfoil/WindfoilMaterial.js'
 
 const vertexSkirt = wgslFn<{

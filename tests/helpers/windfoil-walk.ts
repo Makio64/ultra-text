@@ -244,13 +244,15 @@ export function layerCoverage(
         direction = leftward ? -1 : 1,
         halfX = sx / 2,
         edgeOffset = leftward ? -sx : 0,
-        ulp = Math.max(Math.abs(x), Math.abs(y)) * 1.2e-7
+        ulp = Math.max(Math.abs(x), Math.abs(y)) * 1.2e-7,
+        bandFloatBase = start * 6,
+        q2FloatBase = bandFloatBase + pieces * 4
       for (let k = 0; k < pieces; k++) {
         if (counters) counters.pieces++
-        const c = (start + k) * 6,
-          q1 = [curves[c]! - x, curves[c + 1]! - y],
-          q2 = [curves[c + 2]! - x, curves[c + 3]! - y],
-          q3 = [curves[c + 4]! - x, curves[c + 5]! - y],
+        const pair = bandFloatBase + k * 4,
+          mid = q2FloatBase + k * 2,
+          q1 = [curves[pair]! - x, curves[pair + 1]! - y],
+          q3 = [curves[pair + 2]! - x, curves[pair + 3]! - y],
           xMax = Math.max(q1[0]!, q3[0]!),
           xMin = Math.min(q1[0]!, q3[0]!)
         if ((leftward ? -xMin : xMax) <= -halfX) break
@@ -270,6 +272,7 @@ export function layerCoverage(
             (Math.min(Math.max((q1[0]! + q3[0]!) / 2, -halfX), halfX) + halfX + edgeOffset) * rise
           continue
         }
+        const q2 = [curves[mid]! - x, curves[mid + 1]! - y]
         integral += integratePiece(q1, q2, q3, lo, hi, halfX) + edgeOffset * rise
       }
     }

@@ -88,11 +88,38 @@ export function layoutSignatureOf(snapshot: DomLayoutSnapshot): string {
   strings.clear()
   const glyphs = snapshot.glyphs
   push(glyphs.length)
+  let prevKey: string | undefined
+  let prevKeyId = -1
   for (let index = 0, length = glyphs.length; index < length; index++) {
     const g = glyphs[index]!
     const { clip, color } = g
-    walkString(g.glyphKey)
-    walkString(g.breakBefore)
+    const glyphKey = g.glyphKey
+    if (glyphKey === prevKey) {
+      push(STRING_ID)
+      push(prevKeyId)
+    } else {
+      prevKey = glyphKey
+      let id = strings.get(glyphKey)
+      if (id === undefined) {
+        id = strings.size
+        strings.set(glyphKey, id)
+        push(STRING)
+        push(glyphKey.length)
+        for (let i = 0; i < glyphKey.length; i++) push(glyphKey.charCodeAt(i))
+      } else {
+        push(STRING_ID)
+        push(id)
+      }
+      prevKeyId = id
+    }
+    const breakBefore: string = g.breakBefore
+    if (breakBefore === 'none') push(0)
+    else if (breakBefore === 'soft') push(1)
+    else if (breakBefore === 'hard') push(2)
+    else {
+      push(3)
+      walkString(breakBefore)
+    }
     if (count > WORDS - 24) flush()
     words[count++] = g.fontSize + 0
     words[count++] = g.originX + 0

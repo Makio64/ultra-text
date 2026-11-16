@@ -21,6 +21,8 @@ export interface CoverageMask {
   readonly stride?: number
   /** Element of the coverage within a texel, `3` for canvas alpha; defaults to `0`. */
   readonly offset?: number
+  /** Elements between adjacent rows; defaults to `width * stride`. Set for sub-tiles in a sheet. */
+  readonly rowStride?: number
   /** Mask x of the pen position the glyph was drawn at. */
   readonly originX: number
   /** Mask y of the baseline the glyph was drawn on. */
@@ -29,12 +31,12 @@ export interface CoverageMask {
 
 /** Reusable working memory of one tracer; it only ever grows while the tracer lives. */
 export interface TraceScratch {
-  value: Float32Array
   next: Int32Array
+  active: Int32Array
   matrix: Float64Array
-  rhsX: Float64Array
-  rhsY: Float64Array
+  rhs: Float64Array
   ratio: Float64Array
+  work: Float64Array
 }
 
 /** `fitClosedPolyline`: a closed chain of quadratics in the polyline's own units. */

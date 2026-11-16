@@ -85,13 +85,18 @@ export function physicalAlign(value: string, rtl: boolean): TextAlign {
       : 'left'
 }
 
-type CachedWidthRun = [string, GlyphBox[], GlyphBox | undefined]
+type CachedWidthRun = [string, Float64Array, GlyphBox | undefined]
+type MetricsContext = Pick<CanvasRenderingContext2D, 'font' | 'measureText'>
+const INV_2_22 = 2 ** -22
+const MAX_SHARED_FONT_CACHES = 256
+const SINGLE_CHAR: readonly string[] = Array.from({ length: 128 }, (_, i) => String.fromCharCode(i))
 const sameBox = (a: GlyphBox, b: GlyphBox | undefined): boolean =>
   !!b && a.left === b.left && a.top === b.top && a.width === b.width && a.height === b.height
 
 let colorProbe: CanvasRenderingContext2D | null = null
 let sharedKerningContext: OffscreenCanvasRenderingContext2D | null | undefined
 let sharedWidthsByFont = new Map<string, Map<string, number>>()
+let sharedAsciiWidthsByFont = new Map<string, Float64Array>()
 let cachedTextRuns = new WeakMap<Text, CachedWidthRun>()
 let lastFontSetSize = -1
 
@@ -149,7 +154,7 @@ function canvasFont(style: CSSStyleDeclaration, bakeSize: number): string {
 type CanvasFontMetrics = readonly [number, number]
 
 function fontMetrics(
-  context: CanvasRenderingContext2D,
+  context: MetricsContext,
   font: string,
   fontSize: number,
   cache: Map<string, CanvasFontMetrics>,
@@ -178,16 +183,21 @@ function fontMetrics(
  * Chromium positions layout in 1/64ths of a layout pixel. Client rectangles are 32-bit
  * floats, so the slack grows with the coordinates themselves, not with their difference.
  */
-function offLayoutGrid(coordinate: number, origin: number, scale: number): boolean {
-  const units = (coordinate - origin) * 64 * scale
+function offLayoutGrid(
+  coordinate: number,
+  origin: number,
+  scale64: number,
+  absOrigin: number,
+): boolean {
+  const units = (coordinate - origin) * scale64
   return (
     Math.abs(units - Math.round(units)) >
-    0.02 + (Math.abs(coordinate) + Math.abs(origin)) * 64 * scale * 2 ** -22
+    0.02 + (Math.abs(coordinate) + absOrigin) * scale64 * INV_2_22
   )
 }
 
 function layoutDescents(
-  context: CanvasRenderingContext2D,
+  context: MetricsContext,
   boxHeights: ReadonlyMap<FontStyleSnapshot, number>,
   scales: readonly number[],
   bakeSize: number,
@@ -339,14 +349,36 @@ function collectDomSnapshotSync(
   if (nativeBrowser && fonts.size !== lastFontSetSize) {
     lastFontSetSize = fonts.size
     sharedWidthsByFont = new Map()
+    sharedAsciiWidthsByFont = new Map()
     cachedTextRuns = new WeakMap()
   }
+  const getContextDescriptor = Object.getOwnPropertyDescriptor(
+    view.HTMLCanvasElement.prototype,
+    'getContext',
+  )?.value as object | undefined
+  const nativeCanvas = nativeBrowser && !(getContextDescriptor && 'mock' in getContextDescriptor)
   let share = !svg && !('mock' in (view as { getComputedStyle: object }).getComputedStyle)
-  try {
-    for (const s of (root.getRootNode() as { styleSheets?: StyleSheetList }).styleSheets ?? [])
-      for (const r of s.cssRules) if (/[:+~]/.test(r.cssText)) share = false
-  } catch {
-    share = false
+  let shareChecked = false
+  const canShare = (): boolean => {
+    if (!share) return false
+    if (!shareChecked) {
+      shareChecked = true
+      try {
+        for (const s of (root.getRootNode() as { styleSheets?: StyleSheetList }).styleSheets ??
+          []) {
+          for (const r of s.cssRules) {
+            if (/[:+~]/.test(r.cssText)) {
+              share = false
+              return false
+            }
+          }
+        }
+      } catch {
+        share = false
+        return false
+      }
+    }
+    return share
   }
   const pathStyles = new Map<string, NodeRecord>()
   const nodes = new Map<Element, NodeRecord>()
@@ -365,7 +397,8 @@ function collectDomSnapshotSync(
               ? a.value.replace(/(?:^|;)\s*(?:left|top|right|bottom|inset)\s*:[^;]*/gi, '')
               : a.value
           }`
-      const p = k ? pathStyles.get(k) : undefined
+      let p = k ? pathStyles.get(k) : undefined
+      if (p !== undefined && !canShare()) p = undefined
       rec = {
         el,
         u,
@@ -500,7 +533,7 @@ function collectDomSnapshotSync(
   let range: Range | undefined
   const appendBrowserRuns = shaping?.createBrowserCapture(document)
   // Font metrics for decorations, and advances that split a text-transform expansion.
-  let fontProbe: CanvasRenderingContext2D | null | undefined
+  let fontProbe: MetricsContext | null | undefined
   // Metrics are size-dependent, so key by the full Canvas font, not the atlas key.
   // Keep the cache local: a subsequent capture may run after a webfont has loaded.
   const metricsByFont = new Map<string, CanvasFontMetrics>()
@@ -514,11 +547,17 @@ function collectDomSnapshotSync(
   const boxHeights = new Map<FontStyleSnapshot, number>()
   let offCssGrid = false
   let offDeviceGrid = false
-  const offBox = (l: number, w: number, scale: number): boolean =>
-    offLayoutGrid(l, rootLeft, scale) || offLayoutGrid(l + w, rootLeft, scale)
+  let gridDone = false
+  const absRootLeft = Math.abs(rootLeft)
+  const scale64Device = 64 * deviceScale
+  const offBox = (l: number, w: number, scale64: number): boolean =>
+    offLayoutGrid(l, rootLeft, scale64, absRootLeft) ||
+    offLayoutGrid(l + w, rootLeft, scale64, absRootLeft)
   const trackLayoutGrid = (l: number, w: number): void => {
-    if (!offCssGrid) offCssGrid = offBox(l, w, 1)
-    if (deviceScale !== 1 && !offDeviceGrid) offDeviceGrid = offBox(l, w, deviceScale)
+    if (gridDone) return
+    if (!offCssGrid) offCssGrid = offBox(l, w, 64)
+    if (deviceScale !== 1 && !offDeviceGrid) offDeviceGrid = offBox(l, w, scale64Device)
+    if (offCssGrid && (deviceScale === 1 || offDeviceGrid)) gridDone = true
   }
   // A layout pixel can only be the device's or the CSS one where every glyph edge is whole
   // on that grid; text laid out at a device scale leaves edges between CSS grid lines.
@@ -526,6 +565,37 @@ function collectDomSnapshotSync(
     ...(deviceScale === 1 || offDeviceGrid ? [] : [deviceScale]),
     ...(offCssGrid ? [] : [1]),
   ]
+
+  // Pair kerning and lone widths as Canvas shapes them, at the run's CSS size, for the Range
+  // walk's kerning shift (below), on a context of their own: an OffscreenCanvas, which every
+  // browser that can draw the result has, and jsdom does not. Keyed per layout font.
+  const measuresKerning = 'OffscreenCanvas' in view
+  let kerningContext: OffscreenCanvasRenderingContext2D | null | undefined
+  let lastKerningFont = ''
+  const ensureKerningContext = (): OffscreenCanvasRenderingContext2D | null => {
+    if (kerningContext === undefined) {
+      kerningContext =
+        (nativeBrowser ? sharedKerningContext : undefined) ??
+        new (view as Window & { OffscreenCanvas: typeof OffscreenCanvas }).OffscreenCanvas(
+          1,
+          1,
+        ).getContext('2d')
+      if (kerningContext) kerningContext.letterSpacing = '0px'
+      if (nativeBrowser) sharedKerningContext = kerningContext
+    }
+    return kerningContext
+  }
+  const ensureFontProbe = (): MetricsContext | null => {
+    if (fontProbe === undefined) {
+      if (nativeCanvas) {
+        const probe = ensureKerningContext()
+        if (probe) return (fontProbe = probe)
+      }
+      fontProbe = document.createElement('canvas').getContext('2d')
+    }
+    return fontProbe
+  }
+
   const readDecorations = (
     parent: HTMLElement,
     layoutFont: string,
@@ -534,10 +604,11 @@ function collectDomSnapshotSync(
   ): readonly TextDecorationLayout[] => {
     const owners = decorationsOf(parent)
     if (owners.length === 0) return EMPTY_DECORATION_OWNERS
-    fontProbe ??= document.createElement('canvas').getContext('2d')
-    const [ascent, descent] = fontProbe
-      ? fontMetrics(fontProbe, layoutFont, fontSize, metricsByFont)
+    const probe = ensureFontProbe()
+    const [ascent, descent] = probe
+      ? fontMetrics(probe, layoutFont, fontSize, metricsByFont)
       : [fontSize * 0.8, fontSize * 0.2]
+    if (probe && probe === kerningContext) lastKerningFont = ''
     const result: TextDecorationLayout[] = []
     for (const owner of owners) {
       const style = styleOf(owner)
@@ -569,9 +640,11 @@ function collectDomSnapshotSync(
     readonly decorations: readonly TextDecorationLayout[]
     readonly font: FontStyleSnapshot
     readonly keys: Map<string, string>
+    readonly asciiKeys: (string | undefined)[]
     readonly fontSize: number
     readonly layoutFont: string
     readonly widths: Map<string, number>
+    readonly asciiWidths: Float64Array
     readonly letterSpacing: number
     readonly wordSpacing: number
     /**
@@ -592,8 +665,10 @@ function collectDomSnapshotSync(
     string,
     Map<string, number>,
     number,
+    (string | undefined)[],
+    Float64Array,
   ]
-  const capturedKeys = new Map<string, Map<string, string>>()
+  const capturedKeys = new Map<string, readonly [Map<string, string>, (string | undefined)[]]>()
   const fontEntries = new Map<string, FontEntry>()
   // Automatic optical sizing can select a different outline at each CSS size.
   // Keep SDF's usual size-independent atlas sharing, but distinguish those
@@ -606,7 +681,19 @@ function collectDomSnapshotSync(
     font: FontStyleSnapshot,
     keys: Map<string, string>,
     character: string,
+    asciiKeys?: (string | undefined)[],
   ): string => {
+    const code = asciiKeys && character.length === 1 ? character.charCodeAt(0) : -1
+    if (code >= 0 && code < 128) {
+      let key = asciiKeys![code]
+      if (key === undefined) {
+        key = `${fontRequestKey(font)}\u0000${character}`
+        asciiKeys![code] = key
+        keys.set(character, key)
+        requests.set(key, { key, character, font })
+      }
+      return key
+    }
     let key = keys.get(character)
     if (key === undefined) {
       key = `${fontRequestKey(font)}\u0000${character}`
@@ -616,29 +703,32 @@ function collectDomSnapshotSync(
     return key
   }
 
-  // Pair kerning and lone widths as Canvas shapes them, at the run's CSS size, for the Range
-  // walk's kerning shift (below), on a context of their own: an OffscreenCanvas, which every
-  // browser that can draw the result has, and jsdom does not. Keyed per layout font.
-  const measuresKerning = 'OffscreenCanvas' in view
-  let kerningContext: OffscreenCanvasRenderingContext2D | null | undefined
-  let lastKerningFont = ''
-  const canvasWidth = (cssFont: string, widths: Map<string, number>, text: string): number => {
+  const canvasWidth = (
+    cssFont: string,
+    widths: Map<string, number>,
+    asciiWidths: Float64Array,
+    text: string,
+  ): number => {
+    const code = text.length === 1 ? text.charCodeAt(0) : -1
+    if (code >= 0 && code < 128) {
+      let width = asciiWidths[code]!
+      if (width < 0) {
+        const ctx = ensureKerningContext()
+        if (ctx && lastKerningFont !== cssFont) {
+          ctx.font = lastKerningFont = cssFont
+        }
+        width = ctx?.measureText(text).width ?? 0
+        asciiWidths[code] = width
+      }
+      return width
+    }
     let width = widths.get(text)
     if (width === undefined) {
-      if (kerningContext === undefined) {
-        kerningContext =
-          (nativeBrowser ? sharedKerningContext : undefined) ??
-          new (view as Window & { OffscreenCanvas: typeof OffscreenCanvas }).OffscreenCanvas(
-            1,
-            1,
-          ).getContext('2d')
-        if (kerningContext) kerningContext.letterSpacing = '0px'
-        if (nativeBrowser) sharedKerningContext = kerningContext
+      const ctx = ensureKerningContext()
+      if (ctx && lastKerningFont !== cssFont) {
+        ctx.font = lastKerningFont = cssFont
       }
-      if (kerningContext && lastKerningFont !== cssFont) {
-        kerningContext.font = lastKerningFont = cssFont
-      }
-      width = kerningContext?.measureText(text).width ?? 0
+      width = ctx?.measureText(text).width ?? 0
       widths.set(text, width)
     }
     return width
@@ -688,20 +778,35 @@ function collectDomSnapshotSync(
         size,
       }
       const reqKey = fontRequestKey(font)
-      let keys = capturedKeys.get(reqKey)
-      if (!keys) capturedKeys.set(reqKey, (keys = new Map<string, string>()))
+      let captured = capturedKeys.get(reqKey)
+      if (!captured) {
+        captured = [new Map<string, string>(), new Array<string | undefined>(128)]
+        capturedKeys.set(reqKey, captured)
+      }
+      const [keys, asciiKeys] = captured
       const layoutFont = font.canvasFont.replace(`${bakeSize}px`, `${size}px`)
       let widths = nativeBrowser ? sharedWidthsByFont.get(layoutFont) : undefined
-      if (!widths) {
-        widths = new Map<string, number>()
-        if (nativeBrowser) sharedWidthsByFont.set(layoutFont, widths)
+      let asciiWidths = nativeBrowser ? sharedAsciiWidthsByFont.get(layoutFont) : undefined
+      if (!widths || !asciiWidths) {
+        if (nativeBrowser && sharedWidthsByFont.size >= MAX_SHARED_FONT_CACHES) {
+          sharedWidthsByFont.clear()
+          sharedAsciiWidthsByFont.clear()
+        }
+        widths ??= new Map<string, number>()
+        asciiWidths ??= new Float64Array(128).fill(-1)
+        if (nativeBrowser) {
+          sharedWidthsByFont.set(layoutFont, widths)
+          sharedAsciiWidthsByFont.set(layoutFont, asciiWidths)
+        }
       }
       entry = [
         font,
         keys,
         layoutFont,
         widths,
-        measuresKerning ? canvasWidth(layoutFont, widths, ' ') : 0,
+        measuresKerning ? canvasWidth(layoutFont, widths, asciiWidths, ' ') : 0,
+        asciiKeys,
+        asciiWidths,
       ]
       fontEntries.set(cacheKey, entry)
     }
@@ -714,7 +819,7 @@ function collectDomSnapshotSync(
     if (isHidden(style)) return null
     const opacity = opacityOf(parent)
     if (opacity <= 0) return null
-    const [font, keys, layoutFont, widths, space] = resolveFont(style)
+    const [font, keys, layoutFont, widths, space, asciiKeys, asciiWidths] = resolveFont(style)
     const spacing = parsePx(style.letterSpacing, 0, font.size)
     const wordSpacing = parsePx(style.wordSpacing, 0, font.size)
     const whiteSpace = style.whiteSpace
@@ -722,9 +827,11 @@ function collectDomSnapshotSync(
       decorations: readDecorations(parent, layoutFont, font.size, opacity),
       font,
       keys,
+      asciiKeys,
       fontSize: font.size * invScale,
       layoutFont,
       widths,
+      asciiWidths,
       letterSpacing: spacing,
       wordSpacing,
       space: space && (space + spacing + wordSpacing) * invScale,
@@ -740,26 +847,33 @@ function collectDomSnapshotSync(
 
   const expansionBoxes = (
     share: string,
-    box: GlyphBox,
+    bLeft: number,
+    bTop: number,
+    bBottom: number,
+    bWidth: number,
+    bHeight: number,
     font: FontStyleSnapshot,
   ): (GlyphBox & { readonly c: string })[] | undefined => {
     if (share.length <= (share.codePointAt(0)! > 0xffff ? 2 : 1)) return undefined
     const parts = Array.from(share)
-    fontProbe ??= document.createElement('canvas').getContext('2d')
-    if (fontProbe) fontProbe.font = font.canvasFont
+    const probe = ensureFontProbe()
+    if (probe) {
+      probe.font = font.canvasFont
+      if (probe === kerningContext) lastKerningFont = ''
+    }
     const advances = parts.map((part) =>
-      /^\p{M}/u.test(part) ? 0 : (fontProbe?.measureText(part).width ?? 1),
+      /^\p{M}/u.test(part) ? 0 : (probe?.measureText(part).width ?? 1),
     )
     const total = advances.reduce((sum, advance) => sum + advance, 0)
-    let left = box.left
+    let left = bLeft
     return parts.map((c, index) => {
-      const width = total > 0 ? (box.width * advances[index]!) / total : box.width / parts.length
+      const width = total > 0 ? (bWidth * advances[index]!) / total : bWidth / parts.length
       const item = {
         left,
-        top: box.top,
-        bottom: box.bottom,
+        top: bTop,
+        bottom: bBottom,
         width,
-        height: box.height,
+        height: bHeight,
         c,
       }
       left += width
@@ -860,12 +974,14 @@ function collectDomSnapshotSync(
     let maxRight = blockRect.right
     let minTop = blockRect.top
     let maxBottom = blockRect.bottom
-    const includeTextBox = (box: GlyphBox): void => {
-      if (box.left < minLeft) minLeft = box.left
-      if (box.left + box.width > maxRight) maxRight = box.left + box.width
-      if (box.top < minTop) minTop = box.top
-      if (box.bottom > maxBottom) maxBottom = box.bottom
+    const includeTextBox = (left: number, top: number, bottom: number, width: number): void => {
+      if (left < minLeft) minLeft = left
+      if (left + width > maxRight) maxRight = left + width
+      if (top < minTop) minTop = top
+      if (bottom > maxBottom) maxBottom = bottom
     }
+    const includeTextBoxObj = (box: GlyphBox): void =>
+      includeTextBox(box.left, box.top, box.bottom, box.width)
     const blockStart = glyphs.length
     const lineCountBefore = lineCount
     let blockLeft = clip[0] + insetLeft * invScale
@@ -897,7 +1013,7 @@ function collectDomSnapshotSync(
             }
           : {}),
         box: (font, box) => {
-          includeTextBox(box)
+          includeTextBoxObj(box)
           if (measuresBaselines) {
             trackLayoutGrid(box.left, box.width)
             if (!boxHeights.has(font)) boxHeights.set(font, box.height)
@@ -916,9 +1032,17 @@ function collectDomSnapshotSync(
     } else if (layoutEngine === 'range') {
       range ??= document.createRange()
       sequences.clear()
+      let hasLastSeq = false
+      let lastSeqKey = 0
+      let lastSeqNext = 0
       const nextSequence = (lineKey: number): number => {
+        if (hasLastSeq && lineKey === lastSeqKey) return lastSeqNext++
+        if (hasLastSeq) sequences.set(lastSeqKey, lastSeqNext)
+        hasLastSeq = true
+        lastSeqKey = lineKey
         const seq = sequences.get(lineKey) ?? 0
-        sequences.set(lineKey, seq + 1)
+        lastSeqNext = seq + 1
+        sequences.set(lineKey, lastSeqNext)
         return seq
       }
       const walker = block.firstElementChild
@@ -984,9 +1108,11 @@ function collectDomSnapshotSync(
         const {
           font,
           keys,
+          asciiKeys,
           fontSize,
           layoutFont,
           widths,
+          asciiWidths,
           letterSpacing,
           wordSpacing,
           space,
@@ -1034,13 +1160,55 @@ function collectDomSnapshotSync(
             synced = blockSynced
           } else {
             blockSynced = false
-            cachedTextRuns.set(textNode, (hit = [runKey, [], undefined]))
+            cachedTextRuns.set(
+              textNode,
+              (hit = [runKey, new Float64Array(textData.length * 5), undefined]),
+            )
           }
         }
         const rects = hit?.[1]
+        const clusters = glyphClusters(textData)
+        const rawString = typeof clusters === 'string'
+        const clusterArr = rawString ? null : (clusters as readonly string[])
+        const totalItems = rawString ? textData.length : clusterArr!.length
+        let pos = 0
         let ci = -1
-        for (const cluster of glyphClusters(textData)) {
+        while (pos < totalItems) {
           ci++
+          if (rawString && !shown) {
+            const c0 = textData.charCodeAt(pos)
+            if (c0 === 32) {
+              if (!gap || keepsSpaces) gap += space
+              afterSpace = true
+              hasMarkAnchor = hasKernPrevious = false
+              previousCharacter = ''
+              pos++
+              utf16Offset++
+              continue
+            }
+          }
+          let cluster: string
+          let step: number
+          if (rawString) {
+            const c0 = textData.charCodeAt(pos)
+            if (
+              c0 >= 0xd800 &&
+              c0 <= 0xdbff &&
+              pos + 1 < totalItems &&
+              textData.charCodeAt(pos + 1) >= 0xdc00 &&
+              textData.charCodeAt(pos + 1) <= 0xdfff
+            ) {
+              step = 2
+              cluster = textData.slice(pos, pos + 2)
+            } else {
+              step = 1
+              cluster = c0 < 128 ? SINGLE_CHAR[c0]! : textData[pos]!
+            }
+          } else {
+            step = 1
+            cluster = clusterArr![pos]!
+          }
+          pos += step
           const share = shown ? shown[clusterIndex++]! : cluster
           const nextOffset = utf16Offset + cluster.length
 
@@ -1062,31 +1230,73 @@ function collectDomSnapshotSync(
             utf16Offset = nextOffset
             continue
           }
-          let r: GlyphBox
+          let bLeft: number
+          let bTop: number
+          let bBottom: number
+          let bWidth: number
+          let bHeight: number
+          const boxOff = ci * 5
           if (rects && synced) {
-            r = rects[ci]!
+            bLeft = rects[boxOff]!
+            bTop = rects[boxOff + 1]!
+            bBottom = rects[boxOff + 2]!
+            bWidth = rects[boxOff + 3]!
+            bHeight = rects[boxOff + 4]!
           } else {
             range.setEnd(textNode, nextOffset)
             range.setStart(textNode, utf16Offset)
             const d = range.getBoundingClientRect()
-            r = { left: d.left, top: d.top, bottom: d.bottom, width: d.width, height: d.height }
+            bLeft = d.left
+            bTop = d.top
+            bBottom = d.bottom
+            bWidth = d.width
+            bHeight = d.height
             if (rects) {
-              if (canSync && sameBox(r, rects[ci])) synced = true
-              else rects[ci] = r
+              if (
+                canSync &&
+                rects[boxOff] === bLeft &&
+                rects[boxOff + 1] === bTop &&
+                rects[boxOff + 3] === bWidth &&
+                rects[boxOff + 4] === bHeight
+              ) {
+                synced = true
+              } else {
+                rects[boxOff] = bLeft
+                rects[boxOff + 1] = bTop
+                rects[boxOff + 2] = bBottom
+                rects[boxOff + 3] = bWidth
+                rects[boxOff + 4] = bHeight
+              }
             }
           }
           utf16Offset = nextOffset
-          if (measuresBaselines) trackLayoutGrid(r.left, r.width)
-          const parts = share === cluster ? undefined : expansionBoxes(share, r, font)
-          for (let part = 0, partLen = parts ? parts.length : 1; part < partLen; part++) {
-            const box = parts ? parts[part]! : r
-            const character = parts ? parts[part]!.c : share
-            const { left: bLeft, top: bTop, bottom: bBottom, width: bWidth, height: bHeight } = box
-            if (bWidth <= 0 || bHeight <= 0) {
+          if (measuresBaselines) trackLayoutGrid(bLeft, bWidth)
+          const parts =
+            share === cluster
+              ? undefined
+              : expansionBoxes(share, bLeft, bTop, bBottom, bWidth, bHeight, font)
+          const partLen = parts ? parts.length : 1
+          for (let part = 0; part < partLen; part++) {
+            let pLeft = bLeft
+            let pTop = bTop
+            let pBottom = bBottom
+            let pWidth = bWidth
+            let pHeight = bHeight
+            let character = share
+            if (parts) {
+              const box = parts[part]!
+              pLeft = box.left
+              pTop = box.top
+              pBottom = box.bottom
+              pWidth = box.width
+              pHeight = box.height
+              character = box.c
+            }
+            if (pWidth <= 0 || pHeight <= 0) {
               const previous = glyphs[glyphs.length - 1]
               hasKernPrevious = false
               if (!hasMarkAnchor || !previous || !/^\p{M}/u.test(character)) continue
-              const key = requestKey(font, keys, character)
+              const key = requestKey(font, keys, character, asciiKeys)
               const sequence = nextSequence(markAnchorLineKey)
               if (options.pixelSnap) paintLines[glyphs.length] = paintLines[glyphs.length - 1]!
               glyphs.push({
@@ -1106,36 +1316,40 @@ function collectDomSnapshotSync(
               continue
             }
 
-            includeTextBox(box)
+            includeTextBox(pLeft, pTop, pBottom, pWidth)
 
-            const key = requestKey(font, keys, character)
+            const key = requestKey(font, keys, character, asciiKeys)
             const previous = glyphs[glyphs.length - 1]
             const sameBlock = previous?.block === blockIndex
             const emoji = emojiText && isEmojiCandidate(character)
             const sharesLine =
               sameBlock &&
               hasPrevBounds &&
-              Math.min(bBottom, prevBottom) - Math.max(bTop, prevTop) >
-                Math.min(bHeight, prevHeight) * 0.5
+              Math.min(pBottom, prevBottom) - Math.max(pTop, prevTop) >
+                Math.min(pHeight, prevHeight) * 0.5
             const sameEmojiLine = sharesLine && (emoji || previousEmoji)
-            const lineKey = sameEmojiLine ? markAnchorLineKey : Math.round(bTop * 4)
+            const lineKey = sameEmojiLine ? markAnchorLineKey : Math.round(pTop * 4)
             const sequence = nextSequence(lineKey)
 
             const lineBottom = sameEmojiLine
               ? previous.lineBottom
-              : (rootBottom - bBottom) * invScale
+              : (rootBottom - pBottom) * invScale
             const lineChanged = sameBlock && previous.lineBottom !== lineBottom
             let kernShift = 0
             let kernCarry = 0
             let charWidth = -1
             if (hasKernPrevious && measuresKerning && !parts && !emoji && !lineChanged) {
               const firstWidth =
-                kernPrevWidth >= 0 ? kernPrevWidth : canvasWidth(layoutFont, widths, kernPrevChar)
-              const shown = bLeft - kernPrevLeft - letterSpacing - firstWidth - kernPrevCarry
+                kernPrevWidth >= 0
+                  ? kernPrevWidth
+                  : canvasWidth(layoutFont, widths, asciiWidths, kernPrevChar)
+              const shown = pLeft - kernPrevLeft - letterSpacing - firstWidth - kernPrevCarry
               if (Math.abs(shown) > (nativeBrowser ? 0.02 : 0.0025)) {
-                charWidth = canvasWidth(layoutFont, widths, character)
+                charWidth = canvasWidth(layoutFont, widths, asciiWidths, character)
                 const pair =
-                  canvasWidth(layoutFont, widths, kernPrevChar + character) - firstWidth - charWidth
+                  canvasWidth(layoutFont, widths, asciiWidths, kernPrevChar + character) -
+                  firstWidth -
+                  charWidth
                 if (
                   Math.abs(pair) > 0.01 &&
                   Math.abs(shown - pair / 2) <= Math.min(0.25, Math.abs(pair) / 4)
@@ -1145,17 +1359,17 @@ function collectDomSnapshotSync(
                 }
               }
             }
-            const originX = (bLeft - rootLeft + kernShift) * invScale
-            boxHeight ||= bHeight
+            const originX = (pLeft - rootLeft + kernShift) * invScale
+            boxHeight ||= pHeight
             if (options.pixelSnap) {
-              if (sharesLine) lineTops[lineTops.length - 1] = Math.min(lineTops.at(-1)!, bTop)
-              else lineTops.push(bTop)
+              if (sharesLine) lineTops[lineTops.length - 1] = Math.min(lineTops.at(-1)!, pTop)
+              else lineTops.push(pTop)
               paintLines[glyphs.length] = lineTops.length - 1
             }
             hasPrevBounds = true
-            prevTop = bTop
-            prevBottom = bBottom
-            prevHeight = bHeight
+            prevTop = pTop
+            prevBottom = pBottom
+            prevHeight = pHeight
             previousEmoji = emoji
             const isCjkSoft =
               options.cjkLineBreaking === true && canBreakCjk(previousCharacter, character)
@@ -1168,14 +1382,15 @@ function collectDomSnapshotSync(
               measuresKerning && !parts && !emoji
                 ? (charWidth >= 0
                     ? charWidth
-                    : (charWidth = canvasWidth(layoutFont, widths, character))) + letterSpacing
-                : bWidth
+                    : (charWidth = canvasWidth(layoutFont, widths, asciiWidths, character))) +
+                  letterSpacing
+                : pWidth
             const glyph: MutableGlyph = {
               glyphKey: key,
               fontSize,
               originX,
               lineBottom,
-              advance: (Math.abs(lone - bWidth) < 0.04 ? lone : bWidth) * invScale,
+              advance: (Math.abs(lone - pWidth) < 0.04 ? lone : pWidth) * invScale,
               block: blockIndex,
               breakBefore: soft ? 'soft' : lineChanged ? 'hard' : 'none',
               clip,
@@ -1203,7 +1418,7 @@ function collectDomSnapshotSync(
             } else {
               hasKernPrevious = true
               kernPrevChar = character
-              kernPrevLeft = bLeft
+              kernPrevLeft = pLeft
               kernPrevWidth = charWidth
               kernPrevCarry = kernCarry
             }
@@ -1227,7 +1442,7 @@ function collectDomSnapshotSync(
         blockStyle,
         blockRect,
         clip,
-        includeTextBox,
+        includeTextBoxObj,
         align,
         lastAlign,
       )
@@ -1289,14 +1504,9 @@ function collectDomSnapshotSync(
   }
   if (textRuns.length > 0) {
     const scales = layoutScales()
-    if (scales.length > 0 && (fontProbe ??= document.createElement('canvas').getContext('2d'))) {
-      const [descents, scale] = layoutDescents(
-        fontProbe,
-        boxHeights,
-        scales,
-        bakeSize,
-        metricsByFont,
-      )
+    const probe = scales.length > 0 ? ensureFontProbe() : null
+    if (probe) {
+      const [descents, scale] = layoutDescents(probe, boxHeights, scales, bakeSize, metricsByFont)
       layoutScale = scale
       for (const [font, from, to] of textRuns) {
         const descent = descents.get(font)
@@ -1397,9 +1607,9 @@ function collectDomSnapshotSync(
   for (const character of glyphClusters(options.extraGlyphs ?? '')) {
     if (/^\s$/u.test(character)) continue
     const emoji = isEmojiCandidate(character)
-    for (const [font, keys] of fontEntries.values()) {
+    for (const [font, keys, , , , asciiKeys] of fontEntries.values()) {
       if (!emoji && /\bemoji\b/i.test(font.family)) continue
-      requestKey(font, keys, character)
+      requestKey(font, keys, character, asciiKeys)
     }
   }
 

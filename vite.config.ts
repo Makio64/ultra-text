@@ -4,6 +4,8 @@ import { defineConfig } from 'vite'
 
 const sourceEntry = fileURLToPath(new URL('./src/index.ts', import.meta.url))
 const vanillaEntry = fileURLToPath(new URL('./src/vanilla.ts', import.meta.url))
+const slugEntry = fileURLToPath(new URL('./src/slug.ts', import.meta.url))
+const slugVanillaEntry = fileURLToPath(new URL('./src/slug-vanilla.ts', import.meta.url))
 
 export default defineConfig({
   // Worker assets must resolve beside the installed package, not at the host's /assets root.
@@ -24,6 +26,8 @@ export default defineConfig({
       entry: {
         index: sourceEntry,
         vanilla: vanillaEntry,
+        slug: slugEntry,
+        'slug-vanilla': slugVanillaEntry,
       },
       formats: ['es'],
     },

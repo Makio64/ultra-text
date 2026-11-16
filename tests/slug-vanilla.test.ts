@@ -1,0 +1,410 @@
+import { existsSync, readFileSync } from 'node:fs'
+import { dirname, resolve } from 'node:path'
+
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+
+import type {
+  DomLayoutSnapshot,
+  DomSdfOptions,
+  FontStyleSnapshot,
+  GlyphRequest,
+} from '../src/types.js'
+import { installFakeFonts, installFakeGlyphCanvas } from './helpers/fake-glyph-canvas.js'
+
+const domMocks = vi.hoisted(() => ({
+  snapshot:
+    vi.fn<
+      (root: HTMLElement, options?: DomSdfOptions) => DomLayoutSnapshot | Promise<DomLayoutSnapshot>
+    >(),
+}))
+
+vi.mock('../src/dom/snapshot.js', () => ({
+  collectDomSnapshot: domMocks.snapshot,
+}))
+
+import * as slugVanilla from '../src/slug-vanilla.js'
+import {
+  buildSlugAtlas,
+  buildVanillaSlugAtlas,
+  createTrueTypeOutlineProvider,
+  createVanillaSlugPipeline,
+  DomSlug,
+  DomText,
+  packDecorationInstances,
+  packRectInstances,
+  packSlugGlyphInstances,
+  reflowSnapshot,
+  SLUG_WGSL,
+  SlugText,
+  Text,
+  updateSlugGlyphInstances,
+  uploadSlugGlyphBuffers,
+  VanillaDomSlug,
+  VanillaDomText,
+  VanillaSlugText,
+  VanillaText,
+  type VanillaGpuBuffer,
+  type VanillaSlugGpuDevice,
+  type VanillaSlugGpuRenderPass,
+} from '../src/slug-vanilla.js'
+
+const font: FontStyleSnapshot = {
+  key: 'face',
+  canvasFont: '32px "Noto Sans"',
+  family: '"Noto Sans", sans-serif',
+  weight: '400',
+  style: 'normal',
+  stretch: 'normal',
+  variant: 'normal',
+  kerning: 'auto',
+  featureSettings: 'normal',
+  variationSettings: 'normal',
+  opticalSizing: 'auto',
+  size: 32,
+}
+
+function makeSnapshot(chars = ['A', 'B']): DomLayoutSnapshot {
+  const requests: GlyphRequest[] = []
+  const seen = new Set<string>()
+  for (const ch of chars) {
+    const key = `face\u0000${ch}`
+    if (seen.has(key)) continue
+    seen.add(key)
+    requests.push({ key, character: ch, font })
+  }
+  return {
+    width: 240,
+    height: 80,
+    rects: [
+      {
+        rect: [0, 0, 240, 80],
+        radius: 6,
+        color: [0.1, 0.12, 0.16, 1],
+        z: -1,
+        receiveShadow: false,
+      },
+    ],
+    blocks: [
+      {
+        left: 10,
+        firstBaseline: 48,
+        linePitch: 36,
+        width: 220,
+        clip: [0, 0, 240, 80],
+      },
+    ],
+    glyphs: chars.map((ch, index) => ({
+      glyphKey: `face\u0000${ch}`,
+      fontSize: 32,
+      originX: 10 + index * 22,
+      lineBottom: 42,
+      baselineOffset: 6,
+      advance: 20,
+      decorationWidth: 20,
+      ...(index === 0
+        ? {
+            decorations: [
+              {
+                line: 'underline' as const,
+                color: [1, 1, 1, 1] as const,
+                thickness: 2,
+                offset: -4,
+              },
+            ],
+          }
+        : {}),
+      block: 0,
+      breakBefore: index === 1 ? ('soft' as const) : ('none' as const),
+      clip: [0, 0, 240, 80] as const,
+      color: [1, 1, 1, 1] as const,
+      sequence: 0,
+      z: 1,
+    })),
+    requests,
+    atlasSignature: requests.map((r) => r.key).join('|'),
+    lineCount: 1,
+  }
+}
+
+function makeFakeDevice() {
+  const buffers: (VanillaGpuBuffer & { destroyed: boolean; writes: number })[] = []
+  const shaders: string[] = []
+  const bindGroups: { entries: readonly { binding: number; resource: unknown }[] }[] = []
+
+  const device: VanillaSlugGpuDevice = {
+    limits: {
+      maxStorageBufferBindingSize: 64 * 1024 * 1024,
+      maxBufferSize: 64 * 1024 * 1024,
+      maxVertexBuffers: 8,
+    },
+    createBuffer(descriptor) {
+      const buf: VanillaGpuBuffer & { destroyed: boolean; writes: number } = {
+        ...(descriptor.label === undefined ? {} : { label: descriptor.label }),
+        size: descriptor.size,
+        usage: descriptor.usage,
+        destroyed: false,
+        writes: 0,
+        destroy() {
+          buf.destroyed = true
+        },
+      }
+      buffers.push(buf)
+      return buf
+    },
+    createShaderModule(descriptor) {
+      shaders.push(descriptor.code)
+      return { label: descriptor.label }
+    },
+    createRenderPipeline(descriptor) {
+      return {
+        descriptor,
+        getBindGroupLayout(index: number) {
+          return { index }
+        },
+      }
+    },
+    createBindGroup(descriptor) {
+      bindGroups.push({ entries: descriptor.entries })
+      return { label: descriptor.label, entries: descriptor.entries }
+    },
+    queue: {
+      writeBuffer(buffer) {
+        const tracked = buffer as VanillaGpuBuffer & { writes?: number }
+        tracked.writes = (tracked.writes ?? 0) + 1
+      },
+    },
+  }
+
+  return { device, buffers, shaders, bindGroups }
+}
+
+describe('ultra-text/slug-vanilla module boundary', () => {
+  it('has zero Three.js runtime imports and zero SDF atlas imports', () => {
+    const visited = new Set<string>()
+    const visit = (filePath: string): void => {
+      if (visited.has(filePath)) return
+      visited.add(filePath)
+      const source = readFileSync(filePath, 'utf8')
+      expect(source).not.toMatch(
+        /(?:import|export)\s+(?!type\b)[\s\S]*?from\s*['"]three(?:\/|['"])/,
+      )
+      for (const match of source.matchAll(
+        /(?:import|export)\s+(?!type\b)[\s\S]*?from\s*['"]([^'"]+)['"]|import\s*['"]([^'"]+)['"]/g,
+      )) {
+        const spec = match[1] ?? match[2]
+        if (!spec?.startsWith('.')) continue
+        const target = resolve(dirname(filePath), spec.replace(/\.js$/, '.ts'))
+        if (existsSync(target)) visit(target)
+      }
+    }
+    visit(resolve('src/slug-vanilla.ts'))
+
+    for (const mod of visited) {
+      expect(mod).not.toMatch(
+        /[\\/]atlas[\\/](?:buildAtlas|gpuAtlas|jfaWgsl|cpuAtlas|cpuSdf|cpuWorker|rasterize|appendAtlas|shapeRaster)\.ts$/,
+      )
+      expect(mod).not.toMatch(
+        /[\\/]text[\\/](?:SdfTextMaterial|GlyphTextMaterial|RectMaterial)\.ts$/,
+      )
+      expect(mod).not.toMatch(/[\\/]slug[\\/]SlugMaterial\.ts$/)
+    }
+
+    if (existsSync(resolve('dist/slug-vanilla.d.ts'))) {
+      const dts = readFileSync(resolve('dist/slug-vanilla.d.ts'), 'utf8')
+      expect(dts).not.toMatch(/from\s*['"]three/)
+    }
+  })
+
+  it('exports all Three-free Slug classes, aliases, packers, and WGSL pipeline helpers', () => {
+    expect(DomSlug).toBe(VanillaDomSlug)
+    expect(DomText).toBe(VanillaDomSlug)
+    expect(VanillaDomText).toBe(VanillaDomSlug)
+    expect(SlugText).toBe(VanillaSlugText)
+    expect(Text).toBe(VanillaSlugText)
+    expect(VanillaText).toBe(VanillaSlugText)
+    expect(buildSlugAtlas).toBe(buildVanillaSlugAtlas)
+    expect(typeof SLUG_WGSL).toBe('string')
+    expect(SLUG_WGSL).toMatch(/@vertex\s+fn slugVert/)
+    expect(SLUG_WGSL).toMatch(/@fragment\s+fn slugFrag/)
+    expect(typeof slugVanilla.createVanillaSlugPipeline).toBe('function')
+    expect(typeof slugVanilla.uploadSlugGlyphBuffers).toBe('function')
+  })
+})
+
+describe('buildVanillaSlugAtlas, packers, and createVanillaSlugPipeline', () => {
+  const latinBytes = readFileSync(resolve('tests/fixtures/fonts/latin.ttf'))
+  const latinBuffer = latinBytes.buffer.slice(
+    latinBytes.byteOffset,
+    latinBytes.byteOffset + latinBytes.byteLength,
+  )
+
+  it('builds curve/row GPU buffers, packs & updates instances, and records draw commands', async () => {
+    const { device, buffers, shaders, bindGroups } = makeFakeDevice()
+    const snap = makeSnapshot(['A', 'B'])
+
+    const atlas = await buildVanillaSlugAtlas(device, snap.requests, {
+      outlineProvider: createTrueTypeOutlineProvider(latinBuffer),
+    })
+
+    expect(atlas.curves.length).toBeGreaterThan(0)
+    expect(atlas.rows.length).toBeGreaterThan(0)
+    expect(atlas.curvesBuffer).toBeDefined()
+    expect(atlas.rowsBuffer).toBeDefined()
+    expect(atlas.covers('face\u0000A')).toBe(true)
+    expect(atlas.covers('face\u0000Z')).toBe(false)
+    expect(atlas.byteLength).toBe(atlas.curves.byteLength + atlas.rows.byteLength)
+
+    const glyphs = packSlugGlyphInstances(snap, atlas)
+    expect(glyphs.count).toBe(2)
+    expect(glyphs.drawableCount).toBe(2)
+    expect(glyphs.bounds).not.toBeNull()
+    expect(glyphs.glyphRects).toHaveLength(8)
+    expect(glyphs.glyphBounds).toHaveLength(8)
+    expect(glyphs.bands).toHaveLength(8)
+
+    const reflowed = reflowSnapshot(snap, 80)
+    expect(updateSlugGlyphInstances(glyphs, reflowed, atlas)).toBeGreaterThanOrEqual(0)
+
+    const rects = packRectInstances(snap, false)
+    expect(rects?.count).toBe(1)
+    const decos = packDecorationInstances(
+      snap,
+      glyphs.glyphRects,
+      (key) => (atlas.glyphs.get(key)?.monotonePieceCount ?? 0) > 0,
+    )
+    expect(decos?.count).toBe(1)
+
+    const gpuGlyphs = uploadSlugGlyphBuffers(device, glyphs)
+    expect(gpuGlyphs.count).toBe(2)
+
+    const pipeline = createVanillaSlugPipeline(device, { format: 'bgra8unorm' })
+    const bindGroup = pipeline.createBindGroup(atlas)
+    expect(shaders).toHaveLength(1)
+    expect(bindGroups).toHaveLength(1)
+
+    // Uniform write with identity 4x4 MVP
+    const mvp = new Float32Array(16)
+    mvp[0] = 1
+    mvp[5] = 1
+    mvp[10] = 1
+    mvp[15] = 1
+    pipeline.writeUniforms({ mvp, viewportWidth: 800, viewportHeight: 600, opacity: 0.9 })
+
+    const calls: string[] = []
+    const pass: VanillaSlugGpuRenderPass = {
+      setPipeline() {
+        calls.push('setPipeline')
+      },
+      setBindGroup(index) {
+        calls.push(`setBindGroup:${String(index)}`)
+      },
+      setVertexBuffer(slot) {
+        calls.push(`setVertexBuffer:${String(slot)}`)
+      },
+      draw(vertexCount, instanceCount) {
+        calls.push(`draw:${String(vertexCount)}:${String(instanceCount)}`)
+      },
+    }
+    pipeline.draw(pass, bindGroup, gpuGlyphs)
+    expect(calls).toEqual([
+      'setPipeline',
+      'setBindGroup:0',
+      'setVertexBuffer:0',
+      'setVertexBuffer:1',
+      'setVertexBuffer:2',
+      'setVertexBuffer:3',
+      'setVertexBuffer:4',
+      'setVertexBuffer:5',
+      'draw:6:2',
+    ])
+
+    gpuGlyphs.dispose()
+    pipeline.dispose()
+    atlas.dispose()
+    expect(buffers.every((b) => b.destroyed)).toBe(true)
+  })
+})
+
+describe('VanillaDomSlug and VanillaSlugText lifecycle', () => {
+  const latinBytes = readFileSync(resolve('tests/fixtures/fonts/latin.ttf'))
+  const latinBuffer = latinBytes.buffer.slice(
+    latinBytes.byteOffset,
+    latinBytes.byteOffset + latinBytes.byteLength,
+  )
+
+  beforeEach(() => {
+    domMocks.snapshot.mockReset()
+    installFakeFonts()
+  })
+
+  afterEach(() => {
+    vi.restoreAllMocks()
+    document.body.innerHTML = ''
+  })
+
+  it('manages retained VanillaDomSlug updates, sharedAtlas ownership, reflow, and disposal', async () => {
+    const { device } = makeFakeDevice()
+    const root = document.createElement('div')
+    document.body.append(root)
+    const initialSnap = makeSnapshot(['A', 'B'])
+    domMocks.snapshot.mockImplementation(() => initialSnap)
+
+    const shared = await buildVanillaSlugAtlas(device, initialSnap.requests, {
+      outlineProvider: createTrueTypeOutlineProvider(latinBuffer),
+    })
+
+    const events: string[] = []
+    const instance = await DomText.create(
+      root,
+      { device },
+      {
+        observe: false,
+        reflowable: true,
+        sharedAtlas: shared,
+        onChange(_inst, reason) {
+          events.push(reason)
+        },
+      },
+    )
+
+    expect(events).toEqual(['create'])
+    expect(instance.atlas).toBe(shared)
+    expect(instance.glyphs.count).toBe(2)
+    expect(instance.stats.textBackend).toBe('slug')
+
+    instance.reflow(100)
+    expect(events).toEqual(['create', 'reflow'])
+    expect(instance.width).toBe(100)
+
+    instance.dispose()
+    // sharedAtlas belongs to caller and must NOT be destroyed by consumer dispose()
+    expect((shared.curvesBuffer as VanillaGpuBuffer & { destroyed: boolean }).destroyed).toBe(false)
+    shared.dispose()
+    expect((shared.curvesBuffer as VanillaGpuBuffer & { destroyed: boolean }).destroyed).toBe(true)
+  })
+
+  it('supports zero-config traced outlines and VanillaSlugText string mutations', async () => {
+    installFakeGlyphCanvas({
+      A: { boxes: [[0.08, 0, 0.56, 0.72]], advance: 0.64 },
+      B: { boxes: [[0.08, 0, 0.58, 0.72]], advance: 0.66 },
+    })
+    const { device } = makeFakeDevice()
+    let step = 0
+    domMocks.snapshot.mockImplementation(() => makeSnapshot(step++ === 0 ? ['A'] : ['A', 'B']))
+
+    const text = new Text('A', {
+      device,
+      observe: false,
+      css: { fontSize: 32, color: '#ffffff' },
+    })
+    await text.ready
+    expect(text.glyphs.count).toBe(1)
+
+    text.text = 'AB'
+    await text.rebuild()
+    expect(text.glyphs.count).toBe(2)
+
+    text.dispose()
+    expect(text.source.isConnected).toBe(false)
+  })
+})

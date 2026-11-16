@@ -210,10 +210,14 @@ export function installFakeGlyphCanvas(
     }
     return context as unknown as CanvasRenderingContext2D
   }
+  // A canvas hands out one context, however often it is asked: what was drawn stays readable.
+  const contexts = new WeakMap<HTMLCanvasElement, CanvasRenderingContext2D>()
   vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation(function (
     this: HTMLCanvasElement,
   ) {
-    return contextOf(this)
+    let context = contexts.get(this)
+    if (!context) contexts.set(this, (context = contextOf(this)))
+    return context
   } as never)
   return log
 }

@@ -52,14 +52,17 @@ export function windfoilGlyphRect(
   return fillWindfoilGlyphRect(glyph, header, bbox, [0, 0, 0, 0])
 }
 
-/** Shared by text and shape geometry; one layer adds only one vertex attribute. */
-export function writeLayerInstance(
+function writeInstance(
   glyph: GlyphLayout,
   header: WindfoilGlyphHeader,
   layer: WindfoilGlyphHeader | WindfoilLayerHeader,
   index: number,
   ordinal: number,
   attributes: MutableWindfoilAttributes,
+  c0: number,
+  c1: number,
+  c2: number,
+  c3: number,
   glyphRect?: readonly [number, number, number, number],
 ): void {
   const offset = index * 4
@@ -82,13 +85,11 @@ export function writeLayerInstance(
   clips[offset + 1] = clip[1]
   clips[offset + 2] = clip[2]
   clips[offset + 3] = clip[3]
-  const paint = 'paintKind' in layer ? layer : null
-  const rgb = paint?.paintKind === 1 ? paint.rgba : glyph.color
   const colors = attributes.colors
-  colors[offset] = byte(rgb[0])
-  colors[offset + 1] = byte(rgb[1])
-  colors[offset + 2] = byte(rgb[2])
-  colors[offset + 3] = byte(glyph.color[3] * (paint ? paint.rgba[3] : 1))
+  colors[offset] = c0
+  colors[offset + 1] = c1
+  colors[offset + 2] = c2
+  colors[offset + 3] = c3
   writeMeta(attributes.metadata, index, attributes.metaSize ?? 2, glyph)
   const bounds = attributes.bounds
   bounds[offset] = b0
@@ -102,6 +103,7 @@ export function writeLayerInstance(
   bands[offset + 3] = layer.invH
   const layers = attributes.layers
   if (layers) {
+    const paint = 'paintKind' in layer ? layer : null
     const rect = glyphRect ?? fillWindfoilGlyphRect(glyph, header, header.bbox, scratchRect)
     const mo = glyph.motionOrigin
     layers[offset] = mo ? mo[0] : (rect[0] + rect[2]) / 2
@@ -110,6 +112,33 @@ export function writeLayerInstance(
     layers[offset + 3] =
       paint?.paintKind === 2 ? 2 + (paint.paintIndex ?? 0) : (paint?.paintKind ?? 0)
   }
+}
+
+/** Shared by text and shape geometry; one layer adds only one vertex attribute. */
+export function writeLayerInstance(
+  glyph: GlyphLayout,
+  header: WindfoilGlyphHeader,
+  layer: WindfoilGlyphHeader | WindfoilLayerHeader,
+  index: number,
+  ordinal: number,
+  attributes: MutableWindfoilAttributes,
+  glyphRect?: readonly [number, number, number, number],
+): void {
+  const paint = 'paintKind' in layer ? layer : null
+  const rgb = paint?.paintKind === 1 ? paint.rgba : glyph.color
+  writeInstance(
+    glyph,
+    header,
+    layer,
+    index,
+    ordinal,
+    attributes,
+    byte(rgb[0]),
+    byte(rgb[1]),
+    byte(rgb[2]),
+    byte(glyph.color[3] * (paint ? paint.rgba[3] : 1)),
+    glyphRect,
+  )
 }
 
 function countLayout(
@@ -134,16 +163,24 @@ function writeGeometry(
   glyphs: ReadonlyMap<string, WindfoilGlyphHeader>,
   attributes: MutableWindfoilAttributes,
   ordinals?: Float32Array,
-): { maxSequence: number; minZ: number; maxZ: number } {
+): { instances: number; maxSequence: number; minZ: number; maxZ: number } {
   let instance = 0,
     drawable = 0,
     maxSequence = 0,
     minZ = 0,
     maxZ = 0
+  let prevKey: string | undefined
+  let prevHeader: WindfoilGlyphHeader | undefined
+  let prevColor: GlyphLayout['color'] | undefined
+  let pc0 = 0
+  let pc1 = 0
+  let pc2 = 0
+  let pc3 = 0
   const glyphList = snapshot.glyphs
   for (let i = 0; i < glyphList.length; i++) {
     const glyph = glyphList[i]!
-    const header = glyphs.get(glyph.glyphKey)
+    const key = glyph.glyphKey
+    const header = key === prevKey ? prevHeader : ((prevKey = key), (prevHeader = glyphs.get(key)))
     if (!header?.monotonePieceCount) continue
     const ordinal = ordinals?.[i] ?? glyph.motionOrigin?.[2] ?? drawable
     const rect =
@@ -162,22 +199,53 @@ function writeGeometry(
         writeLayerInstance(glyph, header, layer, instance++, ordinal, attributes, rect)
       }
     } else {
-      writeLayerInstance(
-        glyph,
-        header,
-        header.layers?.[0] ?? header,
-        instance++,
-        ordinal,
-        attributes,
-        rect,
-      )
+      const layer = header.layers?.[0] ?? header
+      const paint = 'paintKind' in layer ? layer : null
+      if (paint) {
+        const rgb = paint.paintKind === 1 ? paint.rgba : glyph.color
+        writeInstance(
+          glyph,
+          header,
+          layer,
+          instance++,
+          ordinal,
+          attributes,
+          byte(rgb[0]),
+          byte(rgb[1]),
+          byte(rgb[2]),
+          byte(glyph.color[3] * paint.rgba[3]),
+          rect,
+        )
+      } else {
+        const color = glyph.color
+        if (color !== prevColor) {
+          prevColor = color
+          pc0 = byte(color[0])
+          pc1 = byte(color[1])
+          pc2 = byte(color[2])
+          pc3 = byte(color[3])
+        }
+        writeInstance(
+          glyph,
+          header,
+          layer,
+          instance++,
+          ordinal,
+          attributes,
+          pc0,
+          pc1,
+          pc2,
+          pc3,
+          rect,
+        )
+      }
     }
     drawable++
     if (glyph.sequence > maxSequence) maxSequence = glyph.sequence
     if (glyph.z < minZ) minZ = glyph.z
     if (glyph.z > maxZ) maxZ = glyph.z
   }
-  return { maxSequence, minZ, maxZ }
+  return { instances: instance, maxSequence, minZ, maxZ }
 }
 
 /** Ordinary outlines retain the original six instance attributes. */
@@ -189,40 +257,77 @@ export function createWindfoilGlyphGeometry(
   ordinals?: Float32Array,
 ): { geometry: InstancedBufferGeometry; maxSequence: number } {
   layered ||= !!ordinals || snapshot.glyphs.some((glyph) => !!glyph.motionOrigin)
-  const { instances: count, drawable } = countLayout(snapshot, glyphs, layered)
   const meta = metaSize(snapshot)
-  const mutable: MutableWindfoilAttributes = {
-    rects: new Float32Array(count * 4),
-    clips: new Float32Array(count * 4),
-    colors: new Uint8Array(count * 4),
-    metadata: new Float32Array(count * meta),
-    metaSize: meta,
-    bounds: new Float32Array(count * 4),
-    bands: new Float32Array(count * 4),
-    ...(layered
-      ? {
-          layers: new Float32Array(count * 4),
-          glyphRects: new Float32Array(drawable * 4),
-        }
-      : {}),
+  let count: number
+  let rects: Float32Array
+  let clips: Float32Array
+  let colors: Uint8Array
+  let metadata: Float32Array
+  let bounds: Float32Array
+  let bands: Float32Array
+  let layers: Float32Array | undefined
+  let glyphRects: Float32Array | undefined
+  if (layered) {
+    const counted = countLayout(snapshot, glyphs, true)
+    count = counted.instances
+    rects = new Float32Array(count * 4)
+    clips = new Float32Array(count * 4)
+    colors = new Uint8Array(count * 4)
+    metadata = new Float32Array(count * meta)
+    bounds = new Float32Array(count * 4)
+    bands = new Float32Array(count * 4)
+    layers = new Float32Array(count * 4)
+    glyphRects = new Float32Array(counted.drawable * 4)
+  } else {
+    const total = snapshot.glyphs.length
+    count = total
+    rects = new Float32Array(total * 4)
+    clips = new Float32Array(total * 4)
+    colors = new Uint8Array(total * 4)
+    metadata = new Float32Array(total * meta)
+    bounds = new Float32Array(total * 4)
+    bands = new Float32Array(total * 4)
   }
-  const result = writeGeometry(snapshot, glyphs, mutable, ordinals)
+  const result = writeGeometry(
+    snapshot,
+    glyphs,
+    {
+      rects,
+      clips,
+      colors,
+      metadata,
+      metaSize: meta,
+      bounds,
+      bands,
+      ...(layers && glyphRects ? { layers, glyphRects } : {}),
+    },
+    ordinals,
+  )
+  if (!layered && result.instances < count) {
+    count = result.instances
+    rects = rects.subarray(0, count * 4)
+    clips = clips.subarray(0, count * 4)
+    colors = colors.subarray(0, count * 4)
+    metadata = metadata.subarray(0, count * meta)
+    bounds = bounds.subarray(0, count * 4)
+    bands = bands.subarray(0, count * 4)
+  }
   const geometry = new InstancedBufferGeometry()
   geometry.name = 'ultra-text instanced Windfoil glyph quads'
   setUnitQuad(geometry)
   for (const [name, data, size, normalized] of [
-    ['sdfRect', mutable.rects, 4, false],
-    ['sdfClip', mutable.clips, 4, false],
-    ['sdfColor', mutable.colors, 4, true],
-    ['sdfMeta', mutable.metadata, meta, false],
-    ['windfoilBounds', mutable.bounds, 4, false],
-    ['windfoilBand', mutable.bands, 4, false],
+    ['sdfRect', rects, 4, false],
+    ['sdfClip', clips, 4, false],
+    ['sdfColor', colors, 4, true],
+    ['sdfMeta', metadata, meta, false],
+    ['windfoilBounds', bounds, 4, false],
+    ['windfoilBand', bands, 4, false],
   ] as const)
     geometry.setAttribute(name, new InstancedBufferAttribute(data, size, normalized))
-  if (mutable.layers) {
-    geometry.setAttribute('windfoilLayer', new InstancedBufferAttribute(mutable.layers, 4))
-    geometry.userData[GLYPH_RECTS_KEY] = mutable.glyphRects
-    geometry.userData['ultraOwnGlyphRects'] = mutable.glyphRects
+  if (layers) {
+    geometry.setAttribute('windfoilLayer', new InstancedBufferAttribute(layers, 4))
+    geometry.userData[GLYPH_RECTS_KEY] = glyphRects
+    geometry.userData['ultraOwnGlyphRects'] = glyphRects
   }
   geometry.instanceCount = count
   setBounds(geometry, snapshot.width, snapshot.height, motionPadding, result.minZ, result.maxZ)

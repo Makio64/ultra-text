@@ -55,6 +55,12 @@ async function withColorLayer(
 
 let warnedGpuFallback = false
 
+/** @internal Hook for overlapping GPU SDF validation with downstream geometry creation. */
+export interface ProvisionalAtlasHook {
+  stage(atlas: SdfAtlas): void
+  rollback(): void
+}
+
 /**
  * Builds the retained single-channel SDF atlas from a packed glyph mask.
  *
@@ -67,10 +73,23 @@ let warnedGpuFallback = false
  * An aborted `signal` rejects with the abort reason and disposes any atlas
  * that was already produced. The caller owns the returned atlas.
  */
+export function buildSdfAtlas(
+  renderer: WebGPURenderer,
+  raster: RasterAtlas,
+  options?: BuildSdfAtlasOptions,
+): Promise<SdfAtlas>
+/** @internal */
+export function buildSdfAtlas(
+  renderer: WebGPURenderer,
+  raster: RasterAtlas,
+  options: BuildSdfAtlasOptions | undefined,
+  provisional: ProvisionalAtlasHook | undefined,
+): Promise<SdfAtlas>
 export async function buildSdfAtlas(
   renderer: WebGPURenderer,
   raster: RasterAtlas,
   options: BuildSdfAtlasOptions = {},
+  provisional?: ProvisionalAtlasHook,
 ): Promise<SdfAtlas> {
   const mode = options.mode
   options.signal?.throwIfAborted()
@@ -84,8 +103,15 @@ export async function buildSdfAtlas(
   if (mode === 'cpu') atlas = await buildCpu()
   else {
     try {
-      atlas = retainAtlas(await buildGpuSdfAtlas(renderer, raster, options), options.signal)
+      const built =
+        provisional && !raster.colorBand && !options.mipmaps
+          ? await buildGpuSdfAtlas(renderer, raster, options, (candidate) =>
+              provisional.stage(candidate),
+            )
+          : await buildGpuSdfAtlas(renderer, raster, options)
+      atlas = retainAtlas(built, options.signal)
     } catch (error) {
+      provisional?.rollback()
       if (mode === 'gpu') throw error
       options.signal?.throwIfAborted()
       if (!warnedGpuFallback) {

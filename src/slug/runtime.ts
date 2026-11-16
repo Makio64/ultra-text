@@ -97,7 +97,11 @@ export async function buildSlugBackend(
   }
   throwIfAborted(signal)
   const missing = resolved.filter((item) => item.outline === null)
-  if (missing.length) {
+  const skippedKeys =
+    missing.length && !companionBuilder && options.missingGlyphs === 'skip'
+      ? new Set(missing.map((item) => item.request.key))
+      : null
+  if (missing.length && !skippedKeys) {
     if (
       options.fallback === 'sdf' ||
       (options.fallback === 'sdf-glyphs' && missing.length === resolved.length)
@@ -149,7 +153,8 @@ export async function buildSlugBackend(
         prepared.glyphs.get(i.request.key)?.monotonePieceCount ? [i.request] : [],
       )
     : switchable
-  const layered = prepared.layered || missing.length > 0 || companionReqs.length > 0
+  const layered =
+    prepared.layered || (missing.length > 0 && !skippedKeys) || companionReqs.length > 0
   if (layered && limit < 8) {
     if (fallback) return null
     throw new Error('DomSdf: layered Slug requires eight vertex buffers')
@@ -248,7 +253,11 @@ export async function buildSlugBackend(
       motionOrdinals,
       glyphs: prepared.glyphs,
       covers(key) {
-        return prepared.glyphs.has(key) || !!companion?.glyphs.has(key)
+        return (
+          prepared.glyphs.has(key) ||
+          !!companion?.glyphs.has(key) ||
+          (skippedKeys?.has(key) ?? false)
+        )
       },
       primaryCovers(key) {
         return !!plainGlyphs.get(key)?.monotonePieceCount

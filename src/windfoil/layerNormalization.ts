@@ -6,7 +6,7 @@ import {
   readFiniteFloat32,
   WINDFOIL_MAX_LAYERS,
   type NormalizedLayer,
-} from './preprocessCore.js'
+} from './outlineValidation.js'
 function layerHull(curves: ArrayLike<number>): WindfoilBoundingBox {
   const n = curves.length
   if (!n) return [0, 0, 0, 0]

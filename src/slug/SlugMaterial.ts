@@ -1,4 +1,4 @@
-import type { Node, UniformNode } from 'three/webgpu'
+import { Node, type UniformNode } from 'three/webgpu'
 import {
   Fn,
   If,
@@ -29,9 +29,41 @@ import { createSlugCoverage, slugPixelMetrics, slugVertexExtension } from './cov
 
 export type SlugMaterialOptions = WindfoilMaterialOptions
 
+class LazyFloatNode extends Node {
+  static readonly type = 'UltraTextLazyFloatNode'
+  readonly #m: () => Node<'float'>
+  #b: Node<'float'> | null = null
+
+  constructor(make: () => Node<'float'>) {
+    super()
+    this.#m = make
+  }
+
+  override generateNodeType(): string {
+    return 'float'
+  }
+
+  override setup(): Node<'float'> {
+    return (this.#b ??= this.#m())
+  }
+
+  override getChildren(): Node[] {
+    return this.#b ? [this.#b] : []
+  }
+}
+
 /** Analytic, atlas-free quadratic-outline text using the dual-ray Slug coverage evaluator. */
 export class SlugMaterial extends GlyphTextMaterial {
-  readonly shadowCutoff: UniformNode<'float', number> = uniform(0.5)
+  readonly #sc: UniformNode<'float', number> = uniform(0.5)
+
+  get shadowCutoff(): UniformNode<'float', number> {
+    return this.#sc
+  }
+
+  /** @internal */
+  protected override copySubclassUniforms(target: this): void {
+    target.shadowCutoff.value = this.#sc.value
+  }
 
   constructor(options: SlugMaterialOptions) {
     const bounds = attribute<'vec4'>('windfoilBounds', 'vec4')
@@ -94,7 +126,9 @@ export class SlugMaterial extends GlyphTextMaterial {
     }
     let plainCoverage: Node<'float'> | undefined
     const getPlainCoverage = (): Node<'float'> => (plainCoverage ??= coverageOf(null))
-    const shadowCoverage = evaluateShadow(band, bandOrigin, glyphPosition).toConst()
+    const shadowCoverage = new LazyFloatNode(() =>
+      evaluateShadow(band, bandOrigin, glyphPosition).toConst(),
+    ) as unknown as Node<'float'>
     const tone = this.tone
     const exact = tone ? (dilation ? coverageOf(dilation) : getPlainCoverage()) : getPlainCoverage()
     const gate = dilation ? step(0, dilation) : undefined

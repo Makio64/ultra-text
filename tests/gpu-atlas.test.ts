@@ -231,11 +231,11 @@ describe('buildGpuSdfAtlas', () => {
       'destroy buffer',
     ])
     expect(h.device.queue.submit).toHaveBeenCalledOnce()
-    // The raster words, two vec2<f32> seed buffers and the parameters.
+    // The raster words, two packed u32 seed buffers and the parameters.
     expect(h.buffers.map((buffer) => [buffer.size, buffer.usage])).toEqual([
       [256 * 33, BUFFER_USAGE.STORAGE | BUFFER_USAGE.COPY_DST],
-      [17 * 33 * 8, BUFFER_USAGE.STORAGE],
-      [17 * 33 * 8, BUFFER_USAGE.STORAGE],
+      [17 * 33 * 4, BUFFER_USAGE.STORAGE],
+      [17 * 33 * 4, BUFFER_USAGE.STORAGE],
       [2 * 256 + 16, BUFFER_USAGE.UNIFORM | BUFFER_USAGE.COPY_DST],
     ])
     expect(output(h).destroy).not.toHaveBeenCalled()
@@ -405,11 +405,43 @@ describe('buildGpuSdfAtlas', () => {
     atlas.dispose()
   })
 
+  it('upgrades to 16x16 workgroups and direct r8unorm compute store when supported by the device', async () => {
+    vi.stubGlobal('GPUTextureUsage', { ...TEXTURE_USAGE, STORAGE_BINDING: 8 })
+    const h = rendererHarness()
+    h.device.limits = {
+      ...compatLimits,
+      maxComputeInvocationsPerWorkgroup: 256,
+      maxStorageBuffersInFragmentStage: 0,
+    }
+    Object.assign(h.device, {
+      features: { has: (name: string) => name === 'texture-formats-tier1' },
+    })
+    const atlas = await buildGpuSdfAtlas(h.renderer, raster(17, 33, 12))
+    expect(h.dispatches).toEqual([
+      [2, 3],
+      [2, 3],
+      [2, 3],
+      [2, 3],
+    ])
+    expect(h.device.createComputePipeline).toHaveBeenCalledTimes(3)
+    expect(h.device.createRenderPipeline).not.toHaveBeenCalled()
+    expect(h.events).toContain('jumpStoreMain')
+    expect(h.events).not.toContain('render pass')
+    expect(output(h).usage).toBe(
+      TEXTURE_USAGE.RENDER_ATTACHMENT |
+        TEXTURE_USAGE.TEXTURE_BINDING |
+        TEXTURE_USAGE.COPY_SRC |
+        TEXTURE_USAGE.COPY_DST |
+        8,
+    )
+    atlas.dispose()
+  })
+
   it.each([
     ['maxComputeInvocationsPerWorkgroup', { maxComputeInvocationsPerWorkgroup: 32 }, 64, 64],
     ['maxStorageBuffersInFragmentStage', { maxStorageBuffersInFragmentStage: 0 }, 64, 64],
     ['maxTextureDimension2D', { maxTextureDimension2D: 1024 }, 1100, 64],
-    ['storage-buffer', { maxStorageBufferBindingSize: 1 << 20 }, 512, 512],
+    ['storage-buffer', { maxStorageBufferBindingSize: 1 << 20 }, 1024, 512],
   ])('rejects before any GPU work past the %s limit', async (name, limits, width, height) => {
     const h = rendererHarness()
     h.device.limits = { ...compatLimits, ...limits }
@@ -517,6 +549,39 @@ describe('prepareAtlasPasses', () => {
     expect(() => {
       prepareAtlasPasses({ backend: {} } as unknown as WebGPURenderer)
     }).not.toThrow()
+  })
+
+  it('compiles all atlas passes concurrently off the main thread when *PipelineAsync exists', async () => {
+    const h = rendererHarness()
+    let inFlight = 0
+    let maxInFlight = 0
+    const asyncDevice = Object.assign(h.device, {
+      createComputePipelineAsync: vi.fn(
+        async (descriptor: Parameters<typeof h.device.createComputePipeline>[0]) => {
+          inFlight++
+          maxInFlight = Math.max(maxInFlight, inFlight)
+          await Promise.resolve()
+          inFlight--
+          return h.device.createComputePipeline(descriptor)
+        },
+      ),
+      createRenderPipelineAsync: vi.fn(
+        async (descriptor: Parameters<typeof h.device.createRenderPipeline>[0]) => {
+          inFlight++
+          maxInFlight = Math.max(maxInFlight, inFlight)
+          await Promise.resolve()
+          inFlight--
+          return h.device.createRenderPipeline(descriptor)
+        },
+      ),
+    })
+    prepareAtlasPasses(h.renderer)
+    expect(asyncDevice.createComputePipelineAsync).toHaveBeenCalledTimes(2)
+    expect(asyncDevice.createRenderPipelineAsync).toHaveBeenCalledTimes(1)
+    expect(maxInFlight).toBe(3)
+    const atlas = await buildGpuSdfAtlas(h.renderer, raster(17, 33))
+    expect(h.device.createShaderModule).toHaveBeenCalledOnce()
+    atlas.dispose()
   })
 })
 

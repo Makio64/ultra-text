@@ -1,4 +1,10 @@
-import { createCanvas, isColorCandidate, setFontContext, waitForFonts } from '../atlas/rasterize.js'
+import {
+  allFontsLoaded,
+  createCanvas,
+  isColorCandidate,
+  setFontContext,
+  waitForFonts,
+} from '../dom/fontCanvas.js'
 import type {
   ColorGlyphMode,
   FontStyleSnapshot,
@@ -8,7 +14,7 @@ import type {
 } from '../types.js'
 import { createTraceScratch, traceCoverage } from './trace/outline.js'
 
-/** @internal Options of the built-in outline tracer. */
+/** Options of the built-in Canvas 2D outline tracer. */
 export interface TracedOutlineOptions {
   /** Trace resolution in pixels per em, also each outline's `unitsPerEm`. Defaults to `256`. */
   readonly size?: number
@@ -18,7 +24,7 @@ export interface TracedOutlineOptions {
   readonly colorGlyphs?: ColorGlyphMode
 }
 
-/** @internal A `WindfoilOutlineProvider` that traces the browser's own glyphs, and its cache. */
+/** A `WindfoilOutlineProvider` that traces the browser's own glyphs, and its cache. */
 export interface TracedOutlines {
   readonly provider: WindfoilOutlineProvider
   /** Forgets every traced outline, as after a webfont load; work in flight is not kept. */
@@ -91,18 +97,33 @@ function boxOf(
 }
 
 /** Whether any texel on the edge of a `width` x `height` RGBA read holds ink. */
-function touchesEdge(rgba: Uint8ClampedArray, width: number, height: number): boolean {
+function touchesEdge(
+  rgba: Uint8ClampedArray,
+  width: number,
+  height: number,
+  rowStride = width * 4,
+  baseOffset = 0,
+): boolean {
   for (let x = 0; x < width; x++) {
-    if (rgba[x * 4 + 3]! > 0 || rgba[((height - 1) * width + x) * 4 + 3]! > 0) return true
+    if (
+      rgba[baseOffset + x * 4 + 3]! > 0 ||
+      rgba[baseOffset + (height - 1) * rowStride + x * 4 + 3]! > 0
+    ) {
+      return true
+    }
   }
   for (let y = 0; y < height; y++) {
-    if (rgba[y * width * 4 + 3]! > 0 || rgba[((y + 1) * width - 1) * 4 + 3]! > 0) return true
+    const row = baseOffset + y * rowStride
+    if (rgba[row + 3]! > 0 || rgba[row + (width - 1) * 4 + 3]! > 0) return true
   }
   return false
 }
 
+const MAX_SHEET = 2048
+const SHEET_GAP = 1
+
 /**
- * @internal The outline provider `DomSdf` uses for Windfoil and Slug text when the caller gives
+ * The outline provider `DomSdf` and `DomSlug` use for Windfoil and Slug text when the caller gives
  * none. Each glyph is drawn as the SDF rasterizer draws it (the captured canvas font with its
  * stretch and kerning, an in-document canvas without font smoothing, exact geometry, a neutral
  * grey), at `size` pixels per em, then traced at half coverage and fitted with quadratics. The
@@ -167,14 +188,17 @@ export function createTracedOutlineProvider(
     )
     throwIfAborted(signal)
 
+    const preloaded = allFontsLoaded(document)
     const fonts = document.fonts as FontFaceSet | undefined
     const keep = (request: GlyphRequest, outline: WindfoilGlyphOutline | null): void => {
       results.set(request.key, outline)
       let ready = epoch === started
-      try {
-        ready &&= fonts?.check(traced(request).font.canvasFont, request.character) ?? true
-      } catch {
-        ready = false
+      if (ready && !preloaded) {
+        try {
+          ready = fonts?.check(traced(request).font.canvasFont, request.character) ?? true
+        } catch {
+          ready = false
+        }
       }
       if (ready) cache.set(request.key, outline)
     }
@@ -278,56 +302,49 @@ export function createTracedOutlineProvider(
       // em) and released with the batch, so an idle tracer holds none.
       const scratch = createTraceScratch()
       let sliceStart = performance.now()
-      for (const glyph of measured) {
-        throwIfAborted(signal)
-        let box = boxOf(glyph.reach, margin)
-        const [, , width, height] = box
-        // A candidate the font draws in the fill colour alone is text, as in the SDF bake: only
-        // ink that ignores the fill goes to the companion.
-        const colored =
-          colorModule !== null &&
-          isColorCandidate(glyph.request, colorGlyphs) &&
-          colorModule.encodeColorBand(
-            draw(glyph, box, '#fff', 'auto'),
-            draw(glyph, box, '#000', 'auto'),
-            width,
-            height,
-            0,
-            [{ x: 0, y: 0, width, height }],
-          ).colored[0] === true
+      const view = document.defaultView
+      const getContextFn = view
+        ? (Object.getOwnPropertyDescriptor(view.HTMLCanvasElement.prototype, 'getContext')
+            ?.value as object | undefined)
+        : undefined
+      const mockedCanvas = !getContextFn || 'mock' in getContextFn
+      const finishGlyph = async (
+        glyph: Measured,
+        box: ReturnType<typeof boxOf>,
+        retried: boolean,
+      ): Promise<void> => {
+        // The SDF bake's text rendering: exact geometry, the neutral middle of a contrast table.
+        let currentBox = box
+        let rgba = draw(glyph, currentBox, '#606060', 'geometricPrecision')
+        let clipped = touchesEdge(rgba, currentBox[2], currentBox[3])
+        if (clipped && !retried) {
+          // The metrics missed some ink: once more with half an em of room all round.
+          currentBox = boxOf(glyph.reach, margin + size / 2)
+          rgba = draw(glyph, currentBox, '#606060', 'geometricPrecision')
+          clipped = touchesEdge(rgba, currentBox[2], currentBox[3])
+        }
+        // Ink past even that room would trace clipped: the SDF companion draws the glyph.
         let outline: WindfoilGlyphOutline | null = null
-        if (!colored) {
-          // The SDF bake's text rendering: exact geometry, the neutral middle of a contrast table.
-          let rgba = draw(glyph, box, '#606060', 'geometricPrecision')
-          let clipped = touchesEdge(rgba, box[2], box[3])
-          if (clipped) {
-            // The metrics missed some ink: once more with half an em of room all round.
-            box = boxOf(glyph.reach, margin + size / 2)
-            rgba = draw(glyph, box, '#606060', 'geometricPrecision')
-            clipped = touchesEdge(rgba, box[2], box[3])
-          }
-          // Ink past even that room would trace clipped: the SDF companion draws the glyph.
-          if (!clipped) {
-            const { quadratics, bbox } = traceCoverage(
-              {
-                alpha: rgba,
-                width: box[2],
-                height: box[3],
-                stride: 4,
-                offset: 3,
-                originX: box[0],
-                baselineY: box[1],
-              },
-              tolerance,
-              scratch,
-            )
-            outline = {
-              unitsPerEm: size,
-              ascent: glyph.ascent,
-              descent: -glyph.descent,
-              bbox,
-              quadratics,
-            }
+        if (!clipped) {
+          const { quadratics, bbox } = traceCoverage(
+            {
+              alpha: rgba,
+              width: currentBox[2],
+              height: currentBox[3],
+              stride: 4,
+              offset: 3,
+              originX: currentBox[0],
+              baselineY: currentBox[1],
+            },
+            tolerance,
+            scratch,
+          )
+          outline = {
+            unitsPerEm: size,
+            ascent: glyph.ascent,
+            descent: -glyph.descent,
+            bbox,
+            quadratics,
           }
         }
         keep(requests.get(glyph.request.key)!, outline)
@@ -335,6 +352,168 @@ export function createTracedOutlineProvider(
           await nextTask()
           throwIfAborted(signal)
           sliceStart = performance.now()
+        }
+      }
+
+      if (mockedCanvas || measured.length < 2) {
+        for (const glyph of measured) {
+          throwIfAborted(signal)
+          const box = boxOf(glyph.reach, margin)
+          const [, , width, height] = box
+          // A candidate the font draws in the fill colour alone is text, as in the SDF bake:
+          // only ink that ignores the fill goes to the companion.
+          const colored =
+            colorModule !== null &&
+            isColorCandidate(glyph.request, colorGlyphs) &&
+            colorModule.encodeColorBand(
+              draw(glyph, box, '#fff', 'auto'),
+              draw(glyph, box, '#000', 'auto'),
+              width,
+              height,
+              0,
+              [{ x: 0, y: 0, width, height }],
+            ).colored[0] === true
+          if (colored) {
+            keep(requests.get(glyph.request.key)!, null)
+            if (performance.now() - sliceStart > SLICE_MS) {
+              await nextTask()
+              throwIfAborted(signal)
+              sliceStart = performance.now()
+            }
+            continue
+          }
+          await finishGlyph(glyph, box, false)
+        }
+      } else {
+        interface Tile {
+          readonly glyph: Measured
+          readonly box: ReturnType<typeof boxOf>
+          readonly x: number
+          readonly y: number
+        }
+        const plain: { readonly glyph: Measured; readonly box: ReturnType<typeof boxOf> }[] = []
+        const oversized: { readonly glyph: Measured; readonly box: ReturnType<typeof boxOf> }[] = []
+        const retries: Measured[] = []
+        for (const glyph of measured) {
+          throwIfAborted(signal)
+          const box = boxOf(glyph.reach, margin)
+          const [, , width, height] = box
+          const colored =
+            colorModule !== null &&
+            isColorCandidate(glyph.request, colorGlyphs) &&
+            colorModule.encodeColorBand(
+              draw(glyph, box, '#fff', 'auto'),
+              draw(glyph, box, '#000', 'auto'),
+              width,
+              height,
+              0,
+              [{ x: 0, y: 0, width, height }],
+            ).colored[0] === true
+          if (colored) {
+            keep(requests.get(glyph.request.key)!, null)
+            continue
+          }
+          if (width > MAX_SHEET || height > MAX_SHEET) oversized.push({ glyph, box })
+          else plain.push({ glyph, box })
+        }
+
+        const flushSheet = async (sheet: Tile[], sheetW: number, sheetH: number): Promise<void> => {
+          resize(sheetW, sheetH)
+          context.clearRect(0, 0, sheetW, sheetH)
+          context.fillStyle = '#606060'
+          if (exact) context.textRendering = 'geometricPrecision'
+          for (const item of sheet) {
+            throwIfAborted(signal)
+            use(item.glyph.request)
+            context.fillText(
+              item.glyph.request.character,
+              item.x + item.box[0],
+              item.y + item.box[1],
+            )
+          }
+          const rgba = context.getImageData(0, 0, sheetW, sheetH).data
+          const rowStride = sheetW * 4
+          for (const item of sheet) {
+            throwIfAborted(signal)
+            const [originX, baselineY, width, height] = item.box
+            const tileOffset = (item.y * sheetW + item.x) * 4
+            if (touchesEdge(rgba, width, height, rowStride, tileOffset)) {
+              retries.push(item.glyph)
+              continue
+            }
+            const { quadratics, bbox } = traceCoverage(
+              {
+                alpha: rgba,
+                width,
+                height,
+                stride: 4,
+                offset: tileOffset + 3,
+                rowStride,
+                originX,
+                baselineY,
+              },
+              tolerance,
+              scratch,
+            )
+            keep(requests.get(item.glyph.request.key)!, {
+              unitsPerEm: size,
+              ascent: item.glyph.ascent,
+              descent: -item.glyph.descent,
+              bbox,
+              quadratics,
+            })
+            if (performance.now() - sliceStart > SLICE_MS) {
+              await nextTask()
+              throwIfAborted(signal)
+              sliceStart = performance.now()
+            }
+          }
+        }
+
+        if (plain.length < 2) {
+          for (const item of plain) {
+            throwIfAborted(signal)
+            await finishGlyph(item.glyph, item.box, false)
+          }
+        } else {
+          let sheet: Tile[] = []
+          let packX = 0
+          let packY = 0
+          let rowH = 0
+          let sheetW = 0
+          let sheetH = 0
+          for (const { glyph, box } of plain) {
+            const width = box[2]
+            const height = box[3]
+            if (packX > 0 && packX + width > MAX_SHEET) {
+              packX = 0
+              packY += rowH + SHEET_GAP
+              rowH = 0
+            }
+            if (packY + height > MAX_SHEET) {
+              await flushSheet(sheet, sheetW, sheetH)
+              sheet = []
+              packX = 0
+              packY = 0
+              rowH = 0
+              sheetW = 0
+              sheetH = 0
+            }
+            sheet.push({ glyph, box, x: packX, y: packY })
+            sheetW = Math.max(sheetW, packX + width)
+            sheetH = Math.max(sheetH, packY + height)
+            packX += width + SHEET_GAP
+            rowH = Math.max(rowH, height)
+          }
+          if (sheet.length > 0) await flushSheet(sheet, sheetW, sheetH)
+        }
+        for (const item of oversized) {
+          throwIfAborted(signal)
+          await finishGlyph(item.glyph, item.box, false)
+        }
+        for (const glyph of retries) {
+          throwIfAborted(signal)
+          await finishGlyph(glyph, boxOf(glyph.reach, margin + size / 2), true)
         }
       }
       return results

@@ -4,7 +4,7 @@ import type {
   WindfoilGlyphOutline,
   WindfoilOutlineLayer,
 } from '../types.js'
-import { abortable, throwIfAborted } from './storage.js'
+import { abortable, throwIfAborted } from './abortable.js'
 
 /** Lazily loaded only after an app resolves an emoji SVG. */
 export function createEmojiConverter() {

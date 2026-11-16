@@ -91,9 +91,10 @@ export interface WindfoilBackend {
   dispose(): void
 }
 
-/** Windfoil or Slug options once `DomSdf` has chosen the outline provider. */
+/** Windfoil or Slug options once `DomSdf` or `DomSlug` has chosen the outline provider. */
 export type WindfoilBuildOptions = WindfoilOptions & {
   readonly outlineProvider: WindfoilOutlineProvider
+  readonly missingGlyphs?: 'skip' | 'error'
 }
 
 /** All asynchronous resolution completes before retaining GPU storage. */

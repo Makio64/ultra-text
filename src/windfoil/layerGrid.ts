@@ -1,7 +1,7 @@
 import type { WindfoilCompositeHeader } from './compositeGeometry.js'
 import { windfoilCompositeBox } from './compositeGeometry.js'
 import { floatBits, type NormalizedPaint } from './paint.js'
-import { throwIfAborted } from './storage.js'
+import { throwIfAborted } from './abortable.js'
 
 /** Shader descent bound: the builder never splits a cell deeper than this. */
 export const WINDFOIL_TREE_DEPTH = 12
@@ -120,6 +120,7 @@ let gridCurves: Float32Array = EMPTY_F32,
 let scratchBandLow = new Float64Array(64),
   scratchBandHeight = new Float64Array(64),
   poolPieceC = new Int32Array(0),
+  poolPieceMid = new Int32Array(0),
   poolPieceBounds = new Float64Array(0),
   poolPieceLow = new Float64Array(0),
   poolBandPrepared = new Int32Array(0),
@@ -266,15 +267,18 @@ function prepareBand(
   const lowScratch = scratchBandLow,
     heightScratch = scratchBandHeight,
     cArr = poolPieceC,
+    midArr = poolPieceMid,
     boundsArr = poolPieceBounds,
-    shortLow = poolPieceLow
+    shortLow = poolPieceLow,
+    bandFloatBase = start * 6,
+    q2FloatBase = bandFloatBase + pieceCount * 4
   let bottom = Infinity,
     top = -Infinity,
     activeCount = 0
   for (let k = 0; k < pieceCount; k++) {
-    const c = (start + k) * 6,
-      y0 = curves[c + 1]!,
-      y1 = curves[c + 5]!,
+    const pair = bandFloatBase + k * 4,
+      y0 = curves[pair + 1]!,
+      y1 = curves[pair + 3]!,
       lo = y0 < y1 ? y0 : y1,
       hi = y0 < y1 ? y1 : y0,
       h = hi - lo
@@ -324,16 +328,18 @@ function prepareBand(
   }
   for (let i = start; i < activeEnd; i++) {
     const k = cArr[i]!,
-      c = (start + k) * 6,
-      px0 = curves[c]!,
-      py0 = curves[c + 1]!,
-      px1 = curves[c + 2]!,
-      px2 = curves[c + 4]!,
-      py2 = curves[c + 5]!,
+      pair = bandFloatBase + k * 4,
+      mid = q2FloatBase + k * 2,
+      px0 = curves[pair]!,
+      py0 = curves[pair + 1]!,
+      px1 = curves[mid]!,
+      px2 = curves[pair + 2]!,
+      py2 = curves[pair + 3]!,
       up = py2 > py0,
       lo = up ? py0 : py2,
       i4 = i * 4
-    cArr[i] = up ? c : ~c
+    cArr[i] = up ? pair : ~pair
+    midArr[i] = mid
     shortLow[i] = lo
     boundsArr[i4] = lo
     boundsArr[i4 + 1] = up ? py2 : py0
@@ -379,6 +385,7 @@ function classifyLayer(
         : 0,
     insideBox = bx0 < ex0Tol && bx1 > ex1Tol && by0 < ey0Tol && by1Cap > ey1Tol
   const cArr = poolPieceC,
+    midArr = poolPieceMid,
     boundsArr = poolPieceBounds,
     shortLow = poolPieceLow,
     bandPrepared = poolBandPrepared,
@@ -439,18 +446,19 @@ function classifyLayer(
           let xh = boundsArr[k4 + 3]!
           if (xh >= ex0Tol) {
             if (yl >= s0 && yh <= s1) return 1
-            const c = cs < 0 ? ~cs : cs,
-              px0 = curves[c]!,
-              px2 = curves[c + 4]!
+            const pair = cs < 0 ? ~cs : cs,
+              mid = midArr[k]!,
+              px0 = curves[pair]!,
+              px2 = curves[pair + 2]!
             let a: number
             if (yl >= s0) {
               a = sign > 0 ? px0 : px2
               if (a >= ex0Tol && a <= ex1Tol) return 1
               const b = at(
                 px0,
-                curves[c + 2]!,
+                curves[mid]!,
                 px2,
-                solve(curves[c + 1]!, curves[c + 3]!, curves[c + 5]!, s1),
+                solve(curves[pair + 1]!, curves[mid + 1]!, curves[pair + 3]!, s1),
               )
               xl = a < b ? a : b
               xh = a < b ? b : a
@@ -460,18 +468,18 @@ function classifyLayer(
               if (b >= ex0Tol && b <= ex1Tol) return 1
               a = at(
                 px0,
-                curves[c + 2]!,
+                curves[mid]!,
                 px2,
-                solve(curves[c + 1]!, curves[c + 3]!, curves[c + 5]!, s0),
+                solve(curves[pair + 1]!, curves[mid + 1]!, curves[pair + 3]!, s0),
               )
               xl = a < b ? a : b
               xh = a < b ? b : a
               if (xh >= ex0Tol && xl <= ex1Tol) return 1
             } else {
-              const px1 = curves[c + 2]!,
-                py0 = curves[c + 1]!,
-                py1 = curves[c + 3]!,
-                py2 = curves[c + 5]!
+              const px1 = curves[mid]!,
+                py0 = curves[pair + 1]!,
+                py1 = curves[mid + 1]!,
+                py2 = curves[pair + 3]!
               a = at(px0, px1, px2, solve(py0, py1, py2, s0))
               if (a >= ex0Tol && a <= ex1Tol) return 1
               const b = at(px0, px1, px2, solve(py0, py1, py2, s1))
@@ -698,6 +706,7 @@ export function appendWindfoilLayerGrids(
   if (poolPieceC.length < totalPieces) {
     const cap = Math.max(poolPieceC.length * 2, totalPieces)
     poolPieceC = new Int32Array(cap)
+    poolPieceMid = new Int32Array(cap)
     poolPieceBounds = new Float64Array(cap * 4)
     poolPieceLow = new Float64Array(cap)
   }
@@ -942,6 +951,7 @@ export function appendWindfoilLayerGrids(
   result.set(poolOut.subarray(0, used), table.length)
   if (poolPieceC.length > 262144) {
     poolPieceC = new Int32Array(0)
+    poolPieceMid = new Int32Array(0)
     poolPieceBounds = new Float64Array(0)
     poolPieceLow = new Float64Array(0)
   }

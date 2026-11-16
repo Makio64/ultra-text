@@ -208,7 +208,7 @@ describe('Windfoil shader graphs', () => {
       createHash('sha256')
         .update(shader.vertex + '\0' + shader.fragment)
         .digest('hex'),
-    ).toBe('30e774c6551e5a10086ac3449224bed208a581e9c8773d2975f31a0acbda3eb4')
+    ).toBe('75b9a2b82d8c5e54372d08846d155d4ecfbd4c76fcfa4a5d044f8932d50f9ac1')
   })
   it('adds just one layer attribute and evaluates gradients with integer storage indices', async () => {
     const shader = await generate(true)
@@ -355,7 +355,7 @@ describe('Windfoil shader graphs', () => {
       createHash('sha256')
         .update(shader.vertex + '\0' + shader.fragment)
         .digest('hex'),
-    ).toBe('6cb8c805984e34c0af9c9f05e026fc73f311c47f2fc84a502d66893391601709')
+    ).toBe('b729281b3e08553218ffd4da75e247a103a62a14f4e86c0cae943c19987c6bbd')
     expect(shader.vertex + shader.fragment).not.toContain('vUltraTextTone')
   })
   it('tones text ink by default and never in a shadow mask', async () => {
@@ -525,6 +525,6 @@ describe('Windfoil shader graphs', () => {
       createHash('sha256')
         .update(shadow.vertex + '\0' + shadow.fragment)
         .digest('hex'),
-    ).toBe('942a15fd958f15b023ee4705f819c3014dee635ac0a524eddccda880d7a2e573')
+    ).toBe('5467c433d0adb032a8409cfae6cf6a344768ca9bc54acb88aa691c4a8429fcc8')
   })
 })

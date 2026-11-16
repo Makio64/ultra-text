@@ -7,14 +7,9 @@ import type { CoverageMask, Polyline, TraceScratch } from './types.js'
 
 /** Fresh working memory for `traceCoverage`; reuse it across the glyphs of one tracer. */
 export function createTraceScratch(): TraceScratch {
-  return {
-    value: new Float32Array(0),
-    next: new Int32Array(0),
-    matrix: new Float64Array(0),
-    rhsX: new Float64Array(0),
-    rhsY: new Float64Array(0),
-    ratio: new Float64Array(0),
-  }
+  const i = new Int32Array()
+  const f = new Float64Array()
+  return { next: i, active: i, matrix: f, rhs: f, ratio: f, work: f }
 }
 
 function polylineArea(points: Polyline): number {
@@ -43,12 +38,11 @@ function quadraticsArea(q: ArrayLike<number>): number {
 }
 
 /** At least two pieces, every value finite and no piece of zero length. */
-function sound(q: ArrayLike<number>): boolean {
+function sound(q: Float64Array): boolean {
   if (q.length < 12) return false
-  for (let o = 0; o < q.length; o += 6) {
-    for (let k = 0; k < 6; k++) if (!Number.isFinite(q[o + k])) return false
+  for (const v of q) if (!Number.isFinite(v)) return false
+  for (let o = 0; o < q.length; o += 6)
     if (Math.abs(q[o]! - q[o + 4]!) + Math.abs(q[o + 1]! - q[o + 5]!) < 1e-6) return false
-  }
   return true
 }
 
@@ -81,11 +75,11 @@ export function traceCoverage(
   tolerance: number,
   scratch: TraceScratch = createTraceScratch(),
 ): { readonly quadratics: Float32Array; readonly bbox: WindfoilBoundingBox } {
-  const pieces: ArrayLike<number>[] = []
+  const pieces: Float64Array[] = []
   let total = 0
   for (const points of marchingSquares(mask, scratch)) {
     const area = polylineArea(points)
-    let q: ArrayLike<number> | undefined = fitClosedPolyline(points, tolerance, scratch)?.quadratics
+    let q: Float64Array | undefined = fitClosedPolyline(points, tolerance, scratch)?.quadratics
     if (q) {
       const fitted = quadraticsArea(q)
       if (!sound(q) || !(fitted * area > 0) || Math.abs(fitted) < 0.25 * Math.abs(area))

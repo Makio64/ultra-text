@@ -48,7 +48,16 @@ export interface WindfoilMaterialOptions extends WindfoilStorage, GlyphTextMater
 
 /** Analytic, atlas-free quadratic-outline text using the Windfoil coverage integral. */
 export class WindfoilMaterial extends GlyphTextMaterial {
-  readonly shadowCutoff: UniformNode<'float', number> = uniform(0.5)
+  readonly #sc: UniformNode<'float', number> = uniform(0.5)
+
+  get shadowCutoff(): UniformNode<'float', number> {
+    return this.#sc
+  }
+
+  /** @internal */
+  protected override copySubclassUniforms(target: this): void {
+    target.shadowCutoff.value = this.#sc.value
+  }
 
   constructor(options: WindfoilMaterialOptions) {
     const bounds = attribute<'vec4'>('windfoilBounds', 'vec4')

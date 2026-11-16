@@ -33,7 +33,10 @@ import type {
   SdfMotionOptions,
 } from '../types.js'
 import type { createExtraTextParts } from '../windfoil/mixed.js'
+import type * as SlugRuntime from '../slug/runtime.js'
+import type * as WindfoilRuntime from '../windfoil/runtime.js'
 import type { WindfoilBackend, WindfoilBuildOptions } from '../windfoil/runtime.js'
+import type * as TracedOutlinesModule from '../windfoil/tracedOutlines.js'
 import type { TracedOutlines } from '../windfoil/tracedOutlines.js'
 import { DEFAULT_RECT_SELECTOR } from './markup.js'
 import { collectDomSnapshot } from './snapshot.js'
@@ -703,6 +706,11 @@ export class DomSdf extends Group {
     let ownsNextRetained = false
     let appended = false
     let nextContent: ContentBundle | null = null
+    const staged: { content: ContentBundle | null; atlas: SdfAtlas | null; ms: number } = {
+      content: null,
+      atlas: null,
+      ms: 0,
+    }
     try {
       await Promise.resolve()
       throwIfAborted(controller.signal)
@@ -718,6 +726,18 @@ export class DomSdf extends Group {
       const backendKind = opts.textBackend
       const isAnalyticOption = backendKind === 'windfoil' || backendKind === 'slug'
       if (gpuUpload && !isAnalyticOption && !this.#r) prepareAtlasPasses(this.renderer)
+      let preloadBackend: Promise<typeof SlugRuntime | typeof WindfoilRuntime | null> | null = null
+      let preloadTraced: Promise<typeof TracedOutlinesModule | null> | null = null
+      if (isAnalyticOption && opts.textShaping !== 'browser') {
+        preloadBackend = (
+          backendKind === 'slug' ? import('../slug/runtime.js') : import('../windfoil/runtime.js')
+        ).catch(() => null)
+        const analytic =
+          (backendKind === 'slug' ? (opts.slug ?? opts.windfoil) : opts.windfoil) ?? {}
+        if (!analytic.outlineProvider && !this.#to) {
+          preloadTraced = import('../windfoil/tracedOutlines.js').catch(() => null)
+        }
+      }
 
       const layoutStarted = now()
       const snapshot = await collectDomSnapshot(this.source, opts)
@@ -754,7 +774,10 @@ export class DomSdf extends Group {
           (isWindfoilBackend(retained)
             ? snapshot.requests.every((request) => retained.covers(request.key))
             : atlasCovers(retained)))
-      const signature = layoutSignatureOf(snapshot)
+      let signature =
+        canReuseRetainedText && this.#c !== null && this.#cm
+          ? layoutSignatureOf(snapshot)
+          : undefined
       if (
         canReuseRetainedText &&
         this.#c !== null &&
@@ -816,6 +839,7 @@ export class DomSdf extends Group {
           requests: DomLayoutSnapshot['requests'],
           signal: AbortSignal,
           appendable?: RasterizeOptions['appendable'],
+          allowProvisional = false,
         ): Promise<SdfAtlas> => {
           const def = <K extends keyof DomSdfOptions>(...ks: K[]) =>
             Object.fromEntries(ks.flatMap((k) => (opts[k] === undefined ? [] : [[k, opts[k]]])))
@@ -826,13 +850,38 @@ export class DomSdf extends Group {
             ...(gpuUpload ? { gpuUpload } : {}),
             ...def('colorGlyphs', 'bakeSize', 'padding', 'maxAtlasSize', 'adaptiveBakeSize'),
           })
-          return buildSdfAtlas(this.renderer, raster, {
+          const atlasOptions = {
             signal,
             mipmaps: opts.quality === 'high',
             anisotropy: opts.quality === 'high' ? 4 : 1,
             ...(opts.atlasMode === undefined ? {} : { mode: opts.atlasMode }),
             ...def('cpuWorker'),
-          })
+          }
+          if (allowProvisional && gpuUpload && opts.quality !== 'high') {
+            return buildSdfAtlas(this.renderer, raster, atlasOptions, {
+              stage: (provisionalAtlas) => {
+                if (signal.aborted || generation !== this.#g || staged.content) return
+                const geometryT0 = now()
+                try {
+                  signature ??= layoutSignatureOf(snapshot)
+                  staged.content = createContent(snapshot, provisionalAtlas, opts, this.#m, tone)
+                  staged.atlas = provisionalAtlas
+                  staged.ms = now() - geometryT0
+                } catch {
+                  staged.content = null
+                  staged.atlas = null
+                  staged.ms = 0
+                }
+              },
+              rollback: () => {
+                staged.content?.d()
+                staged.content = null
+                staged.atlas = null
+                staged.ms = 0
+              },
+            })
+          }
+          return buildSdfAtlas(this.renderer, raster, atlasOptions)
         }
         if (!appended && isAnalyticOption && opts.textShaping !== 'browser') {
           const analytic =
@@ -848,7 +897,8 @@ export class DomSdf extends Group {
             resolved = { ...analytic, outlineProvider: analytic.outlineProvider }
           } else {
             if (!this.#to) {
-              const { createTracedOutlineProvider } = await import('../windfoil/tracedOutlines.js')
+              const { createTracedOutlineProvider } =
+                (await preloadTraced) ?? (await import('../windfoil/tracedOutlines.js'))
               throwIfAborted(controller.signal)
               this.#to ??= createTracedOutlineProvider(
                 this.source.ownerDocument,
@@ -865,8 +915,14 @@ export class DomSdf extends Group {
           }
           const build =
             backendKind === 'slug'
-              ? (await import('../slug/runtime.js')).buildSlugBackend
-              : (await import('../windfoil/runtime.js')).buildWindfoilBackend
+              ? (
+                  ((await preloadBackend) as typeof SlugRuntime | null) ??
+                  (await import('../slug/runtime.js'))
+                ).buildSlugBackend
+              : (
+                  ((await preloadBackend) as typeof WindfoilRuntime | null) ??
+                  (await import('../windfoil/runtime.js'))
+                ).buildWindfoilBackend
           nextRetained = await build(
             this.renderer,
             snapshot.requests,
@@ -880,38 +936,59 @@ export class DomSdf extends Group {
             snapshot.requests,
             controller.signal,
             this.#ga ? 'headroom' : true,
+            true,
           )
           ownsNextRetained = true
         }
-        atlasBuildMs = now() - atlasStarted
+        atlasBuildMs = Math.max(0, now() - atlasStarted - staged.ms)
       }
       throwIfAborted(controller.signal)
       if (generation !== this.#g || !nextRetained) {
         throw abortError('Superseded by a newer DOM SDF build')
       }
 
-      const geometryStarted = now()
-      if (isWindfoilBackend(nextRetained)) nextRetained.setGlyphEm(!!tone?.dilationPx)
-      const updatedInPlace =
-        (canReuseRetainedText || appended) &&
-        (this.#c?.u(snapshot, nextRetained, this.#m, tone) ?? false)
-      if (!updatedInPlace) {
-        const extra =
-          isWindfoilBackend(nextRetained) && (nextRetained.companion || nextRetained.color)
-            ? await import('../windfoil/mixed.js')
-            : undefined
-        throwIfAborted(controller.signal)
-        nextContent = createContent(
-          snapshot,
-          nextRetained,
-          opts,
-          this.#m,
-          tone,
-          extra?.createExtraTextParts,
-        )
+      let geometryBuildMs = 0
+      if (
+        staged.content !== null &&
+        staged.atlas === nextRetained &&
+        !isWindfoilBackend(nextRetained)
+      ) {
+        nextContent = staged.content
+        staged.content = null
+        staged.atlas = null
+        geometryBuildMs = staged.ms
+      } else {
+        if (staged.content) {
+          staged.content.d()
+          staged.content = null
+          staged.atlas = null
+          staged.ms = 0
+        }
+        const geometryStarted = now()
+        if (isWindfoilBackend(nextRetained)) nextRetained.setGlyphEm(!!tone?.dilationPx)
+        const updatedInPlace =
+          (canReuseRetainedText || appended) &&
+          (this.#c?.u(snapshot, nextRetained, this.#m, tone) ?? false)
+        if (!updatedInPlace) {
+          const extra =
+            isWindfoilBackend(nextRetained) && (nextRetained.companion || nextRetained.color)
+              ? await import('../windfoil/mixed.js')
+              : undefined
+          throwIfAborted(controller.signal)
+          nextContent = createContent(
+            snapshot,
+            nextRetained,
+            opts,
+            this.#m,
+            tone,
+            extra?.createExtraTextParts,
+          )
+        }
+        geometryBuildMs = now() - geometryStarted
       }
-      const geometryBuildMs = now() - geometryStarted
       throwIfAborted(controller.signal)
+
+      signature ??= layoutSignatureOf(snapshot)
 
       const oldContent = this.#c
       const oldRetained = this.#r
@@ -984,6 +1061,7 @@ export class DomSdf extends Group {
         oldRetained.dispose()
       }
     } catch (error) {
+      staged.content?.d()
       nextContent?.d()
       if (ownsNextRetained) nextRetained?.dispose()
       throw error

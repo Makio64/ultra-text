@@ -357,6 +357,16 @@ describe('buildVanillaCpuSdfAtlas, buildVanillaGpuSdfAtlas, and buildVanillaSdfA
     atlas.dispose()
     atlas.dispose()
     expect(textures.every((t) => t.destroyed)).toBe(true)
+
+    const tier1 = makeMockGpuDevice({ limits: { maxComputeInvocationsPerWorkgroup: 256 } })
+    Object.assign(tier1.device, {
+      features: { has: (name: string) => name === 'texture-formats-tier1' },
+    })
+    const tier1Atlas = await buildVanillaGpuSdfAtlas(tier1.device, raster, { mipmaps: true })
+    expect(tier1Atlas.mode).toBe('gpu')
+    expect(tier1.buffers.every((b) => b.destroyed)).toBe(true)
+    tier1Atlas.dispose()
+    expect(tier1.textures.every((t) => t.destroyed)).toBe(true)
   })
 
   it('rejects oversized GPU atlases and device error scope failures, and falls back in auto mode', async () => {

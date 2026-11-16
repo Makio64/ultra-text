@@ -5,7 +5,7 @@ import type {
   WindfoilGlyphOutline,
   WindfoilOutlineProvider,
 } from '../types.js'
-import { abortable, throwIfAborted } from './storage.js'
+import { abortable, throwIfAborted } from './abortable.js'
 
 function emojiKey(cluster: string): string {
   // Twemoji filenames intentionally encode Unicode code points, including joiners.

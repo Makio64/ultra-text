@@ -1,5 +1,5 @@
 import { alphaOfRgba, encodeSdfFromAlpha } from './atlas/cpuSdf.js'
-import { JFA_WGSL, MIP_WGSL } from './atlas/jfaWgsl.js'
+import { buildJfaWgsl, MIP_WGSL } from './atlas/jfaWgsl.js'
 import {
   isColorCandidate,
   rasterizeGlyphAtlas,
@@ -187,6 +187,7 @@ export interface VanillaGpuTexture {
 
 /** Structural WebGPU device interface so callers need neither Three.js nor `@webgpu/types`. */
 export interface VanillaGpuDevice {
+  readonly features?: { has(name: string): boolean }
   readonly limits?: {
     readonly maxStorageBufferBindingSize: number
     readonly maxBufferSize: number
@@ -344,24 +345,59 @@ function jfaSteps(pxRange: number): number[] {
   return steps
 }
 
-const COMPUTE_WORKGROUP_DIMENSION = 8
+const MIN_WORKGROUP_DIMENSION = 8
+const CORE_WORKGROUP_DIMENSION = 16
+const SEED_BYTES_PER_TEXEL = 4
 const ERROR_FILTERS = ['validation', 'out-of-memory', 'internal'] as const
 
+function selectVanillaWorkgroupDimension(limits?: VanillaGpuDevice['limits']): 8 | 16 {
+  const inv = limits?.maxComputeInvocationsPerWorkgroup ?? 256
+  const wx = limits?.maxComputeWorkgroupSizeX ?? 256
+  const wy = limits?.maxComputeWorkgroupSizeY ?? 256
+  return inv >= CORE_WORKGROUP_DIMENSION ** 2 &&
+    wx >= CORE_WORKGROUP_DIMENSION &&
+    wy >= CORE_WORKGROUP_DIMENSION
+    ? CORE_WORKGROUP_DIMENSION
+    : MIN_WORKGROUP_DIMENSION
+}
+
+function supportsVanillaDirectStore(device: VanillaGpuDevice): boolean {
+  const textures = texUsageOf()
+  return (
+    typeof textures.STORAGE_BINDING === 'number' &&
+    textures.STORAGE_BINDING > 0 &&
+    Boolean(device.features?.has('texture-formats-tier1'))
+  )
+}
+
 function checkVanillaAtlasLimits(
-  limits: NonNullable<VanillaGpuDevice['limits']>,
+  limits: VanillaGpuDevice['limits'],
   width: number,
   height: number,
+  maxStep: number,
+  directStore: boolean,
 ): void {
+  if (maxStep > 64) {
+    throw new RangeError('buildVanillaGpuSdfAtlas: pxRange exceeds fixed-point jump range')
+  }
+  if (!limits) return
   for (const [name, need] of [
-    ['maxComputeInvocationsPerWorkgroup', COMPUTE_WORKGROUP_DIMENSION ** 2],
-    ['maxComputeWorkgroupSizeX', COMPUTE_WORKGROUP_DIMENSION],
-    ['maxComputeWorkgroupSizeY', COMPUTE_WORKGROUP_DIMENSION],
+    ['maxComputeInvocationsPerWorkgroup', MIN_WORKGROUP_DIMENSION ** 2],
+    ['maxComputeWorkgroupSizeX', MIN_WORKGROUP_DIMENSION],
+    ['maxComputeWorkgroupSizeY', MIN_WORKGROUP_DIMENSION],
     ['maxStorageBuffersPerShaderStage', 2],
-    ['maxStorageBuffersInFragmentStage', 1],
   ] as const) {
     const value = limits[name]
     if (typeof value === 'number' && value < need) {
       throw new RangeError(`buildVanillaGpuSdfAtlas: ${name}=${value}, needs ${need}`)
+    }
+  }
+  if (!directStore) {
+    const fragBuffers = limits.maxStorageBuffersInFragmentStage
+    if (typeof fragBuffers === 'number' && fragBuffers < 1) {
+      throw new RangeError(
+        `buildVanillaGpuSdfAtlas: maxStorageBuffersInFragmentStage=${fragBuffers}, needs 1`,
+      )
     }
   }
   const largest = limits.maxTextureDimension2D
@@ -370,7 +406,7 @@ function checkVanillaAtlasLimits(
       `buildVanillaGpuSdfAtlas: ${width}×${height} exceeds maxTextureDimension2D=${largest}`,
     )
   }
-  const bytes = Math.max(width * height * 8, rasterRowBytes(width) * height)
+  const bytes = Math.max(width * height * SEED_BYTES_PER_TEXEL, rasterRowBytes(width) * height)
   if (bytes > limits.maxStorageBufferBindingSize || bytes > limits.maxBufferSize) {
     throw new RangeError(
       `buildVanillaGpuSdfAtlas: ${width}×${height} exceeds storage-buffer limits`,
@@ -397,21 +433,30 @@ function openVanillaErrorScopes(device: VanillaGpuDevice): { close(): Promise<st
   }
 }
 
-type CachedDevicePipelines = readonly [
-  ReturnType<VanillaGpuDevice['createComputePipeline']>,
-  ReturnType<VanillaGpuDevice['createComputePipeline']>,
-  ReturnType<VanillaGpuDevice['createRenderPipeline']>,
-  ReturnType<VanillaGpuDevice['createRenderPipeline']>,
-  ReturnType<VanillaGpuDevice['createRenderPipeline']>,
-  unknown,
-]
+interface CachedDevicePipelines {
+  readonly workgroupDim: 8 | 16
+  readonly directStore: boolean
+  readonly seed: ReturnType<VanillaGpuDevice['createComputePipeline']>
+  readonly jump: ReturnType<VanillaGpuDevice['createComputePipeline']>
+  readonly jumpStore: ReturnType<VanillaGpuDevice['createComputePipeline']> | null
+  readonly resolve: ReturnType<VanillaGpuDevice['createRenderPipeline']> | null
+  readonly mipR8: ReturnType<VanillaGpuDevice['createRenderPipeline']>
+  readonly mipRgba: ReturnType<VanillaGpuDevice['createRenderPipeline']>
+  readonly sampler: unknown
+}
 
 const devicePipelines = new WeakMap<VanillaGpuDevice, CachedDevicePipelines>()
 
 function getDevicePipelines(device: VanillaGpuDevice): CachedDevicePipelines {
-  let cached = devicePipelines.get(device)
-  if (cached) return cached
-  const module = device.createShaderModule({ code: JFA_WGSL + MIP_WGSL })
+  const directStore = supportsVanillaDirectStore(device)
+  const workgroupDim = selectVanillaWorkgroupDimension(device.limits)
+  const cached = devicePipelines.get(device)
+  if (cached?.directStore === directStore && cached.workgroupDim === workgroupDim) {
+    return cached
+  }
+  const module = device.createShaderModule({
+    code: buildJfaWgsl(workgroupDim, directStore) + MIP_WGSL,
+  })
   const compute = (entryPoint: string) =>
     device.createComputePipeline({ layout: 'auto', compute: { module, entryPoint } })
   const render = (vertex: string, fragment: string, format: string) =>
@@ -420,16 +465,19 @@ function getDevicePipelines(device: VanillaGpuDevice): CachedDevicePipelines {
       vertex: { module, entryPoint: vertex },
       fragment: { module, entryPoint: fragment, targets: [{ format }] },
     })
-  cached = [
-    compute('seedMain'),
-    compute('jumpMain'),
-    render('fullscreenVert', 'resolveFrag', 'r8unorm'),
-    render('mipVert', 'mipFrag', 'r8unorm'),
-    render('mipVert', 'mipFrag', 'rgba8unorm-srgb'),
-    device.createSampler({ minFilter: 'linear', magFilter: 'linear' }),
-  ]
-  devicePipelines.set(device, cached)
-  return cached
+  const next: CachedDevicePipelines = {
+    workgroupDim,
+    directStore,
+    seed: compute('seedMain'),
+    jump: compute('jumpMain'),
+    jumpStore: directStore ? compute('jumpStoreMain') : null,
+    resolve: directStore ? null : render('fullscreenVert', 'resolveFrag', 'r8unorm'),
+    mipR8: render('mipVert', 'mipFrag', 'r8unorm'),
+    mipRgba: render('mipVert', 'mipFrag', 'rgba8unorm-srgb'),
+    sampler: device.createSampler({ minFilter: 'linear', magFilter: 'linear' }),
+  }
+  devicePipelines.set(device, next)
+  return next
 }
 
 function encodeMipmapChain(
@@ -462,7 +510,13 @@ function encodeMipmapChain(
 }
 
 const DEFAULT_BUF_USAGE = { COPY_SRC: 4, COPY_DST: 8, UNIFORM: 64, STORAGE: 128 }
-const DEFAULT_TEX_USAGE = { COPY_SRC: 1, COPY_DST: 2, TEXTURE_BINDING: 4, RENDER_ATTACHMENT: 16 }
+const DEFAULT_TEX_USAGE: {
+  COPY_SRC: number
+  COPY_DST: number
+  TEXTURE_BINDING: number
+  STORAGE_BINDING?: number
+  RENDER_ATTACHMENT: number
+} = { COPY_SRC: 1, COPY_DST: 2, TEXTURE_BINDING: 4, STORAGE_BINDING: 8, RENDER_ATTACHMENT: 16 }
 interface UsageGlobals {
   GPUBufferUsage?: typeof DEFAULT_BUF_USAGE
   GPUTextureUsage?: typeof DEFAULT_TEX_USAGE
@@ -499,7 +553,14 @@ function createGpuColorLayer(
   if (mipLevelCount > 1) {
     const pipelines = getDevicePipelines(device)
     const encoder = device.createCommandEncoder()
-    encodeMipmapChain(device, encoder, gpuTexture, mipLevelCount, pipelines[4], pipelines[5])
+    encodeMipmapChain(
+      device,
+      encoder,
+      gpuTexture,
+      mipLevelCount,
+      pipelines.mipRgba,
+      pipelines.sampler,
+    )
     device.queue.submit([encoder.finish()])
   }
   return {
@@ -518,13 +579,14 @@ export async function buildVanillaGpuSdfAtlas(
 ): Promise<VanillaSdfAtlas> {
   options.signal?.throwIfAborted()
   const { width, height } = raster
-  if (device.limits) checkVanillaAtlasLimits(device.limits, width, height)
+  const steps = jfaSteps(raster.pxRange)
+  const directStore = supportsVanillaDirectStore(device)
+  checkVanillaAtlasLimits(device.limits, width, height, steps[0]!, directStore)
 
   const bufUsage = bufUsageOf()
   const texUsage = texUsageOf()
   const scopes = openVanillaErrorScopes(device)
   const bytesPerRow = rasterRowBytes(width)
-  const steps = jfaSteps(raster.pxRange)
   const mipmaps = options.mipmaps === true
   const mipLevelCount = mipCount(width, height, mipmaps)
 
@@ -546,15 +608,20 @@ export async function buildVanillaGpuSdfAtlas(
       usage: texUsage.COPY_SRC | texUsage.COPY_DST | texUsage.RENDER_ATTACHMENT,
     })
     const rasterBuffer = makeBuf(bytesPerRow * height, bufUsage.STORAGE | bufUsage.COPY_DST)
-    const seedBytes = width * height * 8
+    const seedBytes = width * height * SEED_BYTES_PER_TEXEL
     const seedA = makeBuf(seedBytes, bufUsage.STORAGE)
     const seedB = makeBuf(seedBytes, bufUsage.STORAGE)
     const paramsByteLength = steps.length * 256 + 16
     const paramsBuffer = makeBuf(paramsByteLength, bufUsage.UNIFORM | bufUsage.COPY_DST)
     const paramsInts = new Int32Array(steps.length * 64 + 4)
+    const invPxRange = 1 / raster.pxRange
     paramsInts.set([width, height, bytesPerRow / 4])
-    new Float32Array(paramsInts.buffer, 12, 1)[0] = 1 / raster.pxRange
-    steps.forEach((step, i) => paramsInts.set([width, height, step], (i + 1) * 64))
+    new Float32Array(paramsInts.buffer, 12, 1)[0] = invPxRange
+    steps.forEach((step, i) => {
+      const base = (i + 1) * 64
+      paramsInts.set([width, height, step], base)
+      new Float32Array(paramsInts.buffer, base * 4 + 12, 1)[0] = invPxRange
+    })
     device.queue.writeBuffer(paramsBuffer, 0, paramsInts)
 
     device.queue.copyExternalImageToTexture(
@@ -567,7 +634,11 @@ export async function buildVanillaGpuSdfAtlas(
       size: [width, height],
       mipLevelCount,
       format: 'r8unorm',
-      usage: texUsage.RENDER_ATTACHMENT | texUsage.TEXTURE_BINDING | texUsage.COPY_SRC,
+      usage:
+        texUsage.RENDER_ATTACHMENT |
+        texUsage.TEXTURE_BINDING |
+        texUsage.COPY_SRC |
+        (pipelines.directStore ? (texUsage.STORAGE_BINDING ?? 0) : 0),
     })
 
     const encoder = device.createCommandEncoder()
@@ -577,8 +648,8 @@ export async function buildVanillaGpuSdfAtlas(
       [width, height],
     )
 
-    const groupsX = Math.ceil(width / COMPUTE_WORKGROUP_DIMENSION)
-    const groupsY = Math.ceil(height / COMPUTE_WORKGROUP_DIMENSION)
+    const groupsX = Math.ceil(width / pipelines.workgroupDim)
+    const groupsY = Math.ceil(height / pipelines.workgroupDim)
     const bind = (
       pipeline: { getBindGroupLayout(index: number): unknown },
       offset: number,
@@ -593,38 +664,77 @@ export async function buildVanillaGpuSdfAtlas(
       })
 
     const computePass = encoder.beginComputePass()
-    computePass.setPipeline(pipelines[0])
-    computePass.setBindGroup(0, bind(pipelines[0], 0, rasterBuffer, seedA))
+    computePass.setPipeline(pipelines.seed)
+    computePass.setBindGroup(0, bind(pipelines.seed, 0, rasterBuffer, seedA))
     computePass.dispatchWorkgroups(groupsX, groupsY)
 
     let currentIn = seedA
     let currentOut = seedB
-    computePass.setPipeline(pipelines[1])
-    for (let i = 0; i < steps.length; i++) {
-      computePass.setBindGroup(0, bind(pipelines[1], (i + 1) * 256, currentIn, currentOut))
+    if (pipelines.directStore && pipelines.jumpStore) {
+      const midSteps = steps.length - 1
+      if (midSteps > 0) {
+        computePass.setPipeline(pipelines.jump)
+        for (let i = 0; i < midSteps; i++) {
+          computePass.setBindGroup(0, bind(pipelines.jump, (i + 1) * 256, currentIn, currentOut))
+          computePass.dispatchWorkgroups(groupsX, groupsY)
+          const prev = currentIn
+          currentIn = currentOut
+          currentOut = prev
+        }
+      }
+      const level0View = outputTexture.createView({ baseMipLevel: 0, mipLevelCount: 1 })
+      computePass.setPipeline(pipelines.jumpStore)
+      computePass.setBindGroup(
+        0,
+        device.createBindGroup({
+          layout: pipelines.jumpStore.getBindGroupLayout(0),
+          entries: [
+            {
+              binding: 0,
+              resource: { buffer: paramsBuffer, offset: steps.length * 256, size: 16 },
+            },
+            { binding: 1, resource: { buffer: currentIn } },
+            { binding: 2, resource: level0View },
+          ],
+        }),
+      )
       computePass.dispatchWorkgroups(groupsX, groupsY)
-      const prev = currentIn
-      currentIn = currentOut
-      currentOut = prev
-    }
-    computePass.end()
+      computePass.end()
+    } else {
+      computePass.setPipeline(pipelines.jump)
+      for (let i = 0; i < steps.length; i++) {
+        computePass.setBindGroup(0, bind(pipelines.jump, (i + 1) * 256, currentIn, currentOut))
+        computePass.dispatchWorkgroups(groupsX, groupsY)
+        const prev = currentIn
+        currentIn = currentOut
+        currentOut = prev
+      }
+      computePass.end()
 
-    const resolvePass = encoder.beginRenderPass({
-      colorAttachments: [
-        {
-          view: outputTexture.createView({ baseMipLevel: 0, mipLevelCount: 1 }),
-          loadOp: 'clear',
-          storeOp: 'store',
-        },
-      ],
-    })
-    resolvePass.setPipeline(pipelines[2])
-    resolvePass.setBindGroup(0, bind(pipelines[2], 0, currentIn))
-    resolvePass.draw(3)
-    resolvePass.end()
+      const resolvePass = encoder.beginRenderPass({
+        colorAttachments: [
+          {
+            view: outputTexture.createView({ baseMipLevel: 0, mipLevelCount: 1 }),
+            loadOp: 'clear',
+            storeOp: 'store',
+          },
+        ],
+      })
+      resolvePass.setPipeline(pipelines.resolve!)
+      resolvePass.setBindGroup(0, bind(pipelines.resolve!, 0, currentIn))
+      resolvePass.draw(3)
+      resolvePass.end()
+    }
 
     if (mipLevelCount > 1) {
-      encodeMipmapChain(device, encoder, outputTexture, mipLevelCount, pipelines[3], pipelines[5])
+      encodeMipmapChain(
+        device,
+        encoder,
+        outputTexture,
+        mipLevelCount,
+        pipelines.mipR8,
+        pipelines.sampler,
+      )
     }
 
     device.queue.submit([encoder.finish()])
@@ -641,6 +751,7 @@ export async function buildVanillaGpuSdfAtlas(
   for (const b of transient) b.destroy()
 
   if (rejection !== null) {
+    devicePipelines.delete(device)
     outputTexture.destroy()
     throw new Error(`buildVanillaGpuSdfAtlas: the device rejected the atlas passes: ${rejection}`)
   }
@@ -735,7 +846,14 @@ export async function buildVanillaCpuSdfAtlas(
     if (mipLevelCount > 1) {
       const pipelines = getDevicePipelines(device)
       const encoder = device.createCommandEncoder()
-      encodeMipmapChain(device, encoder, gpuTexture, mipLevelCount, pipelines[3], pipelines[5])
+      encodeMipmapChain(
+        device,
+        encoder,
+        gpuTexture,
+        mipLevelCount,
+        pipelines.mipR8,
+        pipelines.sampler,
+      )
       device.queue.submit([encoder.finish()])
     }
     if (raster.colorBand) {

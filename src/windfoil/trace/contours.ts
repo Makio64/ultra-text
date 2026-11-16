@@ -1,55 +1,12 @@
 // Outline tracer: marching-squares contours of a box-filtered coverage mask at 0.5, with the
 // area-exact crossing rule.
-//
-// Conventions
-// - Sample (x, y) of the mask sits at the texel centre (x + 0.5, y + 0.5); it is inside when its
-//   coverage is at least 0.5.
-// - The mask is surrounded by one implicit ring of empty samples (at -0.5 and size + 0.5), so
-//   every contour closes even when ink touches the mask's edge.
-// - Contours are closed polylines `[x0, y0, x1, y1, ...]` in mask coordinates (y down); the last
-//   point joins the first. Inside is kept on the right of the direction of travel, so outer
-//   boundaries have POSITIVE signed area `sum(x[i]*y[i+1] - x[i+1]*y[i]) / 2` and holes NEGATIVE:
-//   once Y points up, outer contours run clockwise and holes counter-clockwise, as in TrueType.
-// - Ambiguous cells use the bilinear saddle rule, so a hairline diagonal one texel wide stays one
-//   stroke instead of breaking at every step; exact ties leave the two inside samples separate.
 import type { CoverageMask, Polyline, TraceScratch } from './types.js'
 
-/** A coverage within this much of 0 or 1 is pure (after subtracting the 0.5 iso level). */
 const PURE = 0.499
+const SINGLE_EDGE = new Int8Array([-1, 3, 4, 7, 9, -1, 8, 11, 14, 2, -1, 6, 13, 1, 12, -1])
 
-// Directed edges keep inside samples on the right in y-down coordinates.
-const CONNECTIONS: readonly (readonly number[])[] = [
-  [],
-  [0, 3],
-  [1, 0],
-  [1, 3],
-  [2, 1],
-  [],
-  [2, 0],
-  [2, 3],
-  [3, 2],
-  [0, 2],
-  [],
-  [1, 2],
-  [3, 1],
-  [0, 1],
-  [3, 0],
-  [],
-]
-const JOIN_5: readonly number[] = [0, 1, 2, 3]
-const SPLIT_5: readonly number[] = [0, 3, 2, 1]
-const JOIN_10: readonly number[] = [3, 0, 1, 2]
-const SPLIT_10: readonly number[] = [1, 0, 3, 2]
-
-function edgeAt(vertex: number, columns: number, side: number): number {
-  return side === 0
-    ? 2 * vertex
-    : side === 1
-      ? 2 * (vertex + 1) + 1
-      : side === 2
-        ? 2 * (vertex + columns)
-        : 2 * vertex + 1
-}
+const edgeAt = (v: number, cols: number, s: number): number =>
+  s === 2 ? 2 * (v + cols) : 2 * v + (s ? 4 - s : 0)
 
 function collinear(points: readonly number[], a: number, b: number, c: number): boolean {
   const dx = points[b]! - points[a]!
@@ -59,109 +16,110 @@ function collinear(points: readonly number[], a: number, b: number, c: number): 
   return dx * ey === dy * ex && dx * ex + dy * ey >= 0
 }
 
-/** Appends a point, dropping exact straight continuations; no geometric tolerance. */
 function appendPoint(points: Polyline, x: number, y: number): void {
   points.push(x, y)
   while (
     points.length >= 6 &&
     collinear(points, points.length - 6, points.length - 4, points.length - 2)
-  ) {
-    points[points.length - 4] = points[points.length - 2]!
-    points[points.length - 3] = points[points.length - 1]!
-    points.length -= 2
-  }
+  )
+    points.splice(-4, 2)
 }
 
 function closeContour(points: Polyline): void {
   while (points.length >= 6 && collinear(points, points.length - 4, points.length - 2, 0))
     points.length -= 2
-  while (points.length >= 6 && collinear(points, points.length - 2, 0, 2)) {
-    points.copyWithin(0, 2)
-    points.length -= 2
-  }
+  while (points.length >= 6 && collinear(points, points.length - 2, 0, 2)) points.splice(0, 2)
 }
 
-/**
- * Closed 0.5 contours of the coverage `mask`, in mask pixel coordinates (y down): outer
- * boundaries have positive signed area, holes negative. Empty without ink. `scratch` is grown
- * as needed and every edge mark it holds is cleared again before this returns.
- */
 export function marchingSquares(mask: CoverageMask, scratch: TraceScratch): Polyline[] {
   const { alpha, width, height } = mask
+  if (width <= 0 || height <= 0) return []
   const stride = mask.stride ?? 1
   const offset = mask.offset ?? 0
-  const scale = alpha instanceof Float32Array ? 1 : 1 / 255
+  const rowStride = mask.rowStride ?? width * stride
+  const isFloat = alpha instanceof Float32Array
+  const scale = isFloat ? 1 : 1 / 255
+  const thresh = isFloat ? 0.5 : 128
   const columns = width + 2
   const vertices = columns * (height + 2)
-  if (scratch.value.length < vertices) scratch.value = new Float32Array(vertices)
-  const value = scratch.value
-  value.fill(-0.5, 0, columns)
-  value.fill(-0.5, vertices - columns, vertices)
-  let inkLeft = width
-  let inkTop = height
-  let inkRight = -1
-  let inkBottom = -1
-  for (let y = 0; y < height; y++) {
-    const target = (y + 1) * columns + 1
-    value[target - 1] = -0.5
-    value[target + width] = -0.5
-    let source = y * width * stride + offset
-    let first = -1
-    let last = -1
-    for (let x = 0; x < width; x++, source += stride) {
-      const v = alpha[source]! * scale - 0.5
-      value[target + x] = v
-      if (v >= 0) {
-        if (first < 0) first = x
-        last = x
-      }
-    }
-    if (first >= 0) {
-      if (first < inkLeft) inkLeft = first
-      if (last > inkRight) inkRight = last
-      if (y < inkTop) inkTop = y
-      inkBottom = y
-    }
-  }
-  if (inkRight < 0) return []
   if (scratch.next.length < 2 * vertices) scratch.next = new Int32Array(2 * vertices)
   const next = scratch.next
-  const active: number[] = []
-  for (let y = inkTop; y <= inkBottom + 1; y++) {
-    let vertex = y * columns + inkLeft
-    let a = value[vertex]!
-    let d = value[vertex + columns]!
-    let maskAD = (a >= 0 ? 1 : 0) | (d >= 0 ? 8 : 0)
-    for (let x = inkLeft; x <= inkRight + 1; x++, vertex++) {
-      const b = value[vertex + 1]!
-      const c = value[vertex + columns + 1]!
-      const maskBC = (b >= 0 ? 2 : 0) | (c >= 0 ? 4 : 0)
-      const cell = maskAD | maskBC
-      if (cell !== 0 && cell !== 15) {
-        const saddle = a * c - b * d
-        const connections =
-          cell === 5
-            ? saddle > 0
-              ? JOIN_5
-              : SPLIT_5
-            : cell === 10
-              ? saddle < 0
-                ? JOIN_10
-                : SPLIT_10
-              : CONNECTIONS[cell]!
-        for (let i = 0; i < connections.length; i += 2) {
-          const from = edgeAt(vertex, columns, connections[i]!)
-          next[from] = edgeAt(vertex, columns, connections[i + 1]!) + 1
-          active.push(from)
+  let active = scratch.active
+  let activeLen = 0
+  const pushPair = (vertex: number, pair: number): void => {
+    const from = edgeAt(vertex, columns, pair >>> 2)
+    next[from] = edgeAt(vertex, columns, pair & 3) + 1
+    if (activeLen === active.length) {
+      const grown = new Int32Array(Math.max(active.length * 2, 1024))
+      grown.set(active)
+      active = scratch.active = grown
+    }
+    active[activeLen++] = from
+  }
+
+  const sample = (gx: number, gy: number): number =>
+    gx <= 0 || gy <= 0 || gx > width || gy > height
+      ? -0.5
+      : Math.fround(alpha[(gy - 1) * rowStride + (gx - 1) * stride + offset]! * scale - 0.5)
+
+  const words = ((columns + 31) >>> 5) + 1
+  let prevBits = new Uint32Array(words)
+  let currBits = new Uint32Array(words)
+  let prevOr = 0
+
+  for (let gy = 0; gy <= height; gy++) {
+    currBits.fill(0)
+    let currOr = 0
+    if (gy < height) {
+      for (let gx = 1, src = gy * rowStride + offset; gx <= width; gx++, src += stride) {
+        if (alpha[src]! >= thresh) {
+          const bit = 1 << (gx & 31)
+          currBits[gx >>> 5]! |= bit
+          currOr |= bit
         }
       }
-      a = b
-      d = c
-      maskAD = ((maskBC >>> 1) & 1) | ((maskBC << 1) & 8)
     }
+    if ((prevOr | currOr) !== 0) {
+      const rowBase = gy * columns
+      for (let w = 0; w < words - 1; w++) {
+        const top0 = prevBits[w]!
+        const bot0 = currBits[w]!
+        const top1 = (top0 >>> 1) | (prevBits[w + 1]! << 31)
+        const bot1 = (bot0 >>> 1) | (currBits[w + 1]! << 31)
+        let activeWords = (top0 ^ top1) | (bot0 ^ bot1) | (top0 ^ bot0)
+        while (activeWords !== 0) {
+          const lsb = activeWords & -activeWords
+          const bit = 31 - Math.clz32(lsb)
+          activeWords ^= lsb
+          const gx = (w << 5) + bit
+          const vertex = rowBase + gx
+          const cell =
+            ((top0 >>> bit) & 1) |
+            (((top1 >>> bit) & 1) << 1) |
+            (((bot1 >>> bit) & 1) << 2) |
+            (((bot0 >>> bit) & 1) << 3)
+          const pair = SINGLE_EDGE[cell]!
+          if (pair >= 0) {
+            pushPair(vertex, pair)
+          } else {
+            const saddle =
+              sample(gx, gy) * sample(gx + 1, gy + 1) - sample(gx + 1, gy) * sample(gx, gy + 1)
+            const p = cell === 5 ? (saddle > 0 ? 1 : 3) : saddle < 0 ? 12 : 4
+            pushPair(vertex, p)
+            pushPair(vertex, p ^ 10)
+          }
+        }
+      }
+    }
+    const swap = prevBits
+    prevBits = currBits
+    currBits = swap
+    prevOr = currOr
   }
+
   const contours: Polyline[] = []
-  for (const start of active) {
+  for (let idx = 0; idx < activeLen; idx++) {
+    const start = active[idx]!
     if (next[start] === 0) continue
     const points: Polyline = []
     let edge = start
@@ -170,12 +128,9 @@ export function marchingSquares(mask: CoverageMask, scratch: TraceScratch): Poly
       const vertical = edge & 1
       const y = (vertex / columns) | 0
       const x = vertex - y * columns
-      const a = value[vertex]!
-      const b = value[vertex + (vertical ? columns : 1)]!
+      const a = sample(x, y)
+      const b = vertical ? sample(x, y + 1) : sample(x + 1, y)
       let t = -a / (b - a)
-      // Box-filtered coverage: when one of the two samples is pure (fully in or out), the edge
-      // crosses this grid line inside the other one, and the two coverages add up to its
-      // position. Linear interpolation is off by up to 0.09 texel there.
       const high = a >= 0 ? a : b
       const low = a >= 0 ? b : a
       if (high >= PURE || low <= -PURE) {

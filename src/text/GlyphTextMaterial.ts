@@ -155,20 +155,37 @@ export function outsideShadowPass<T extends Node>(beauty: T, shadow: T): T {
   return new PassNode(beauty, shadow) as Node as T
 }
 
-class WireframeNode extends PassNode {
-  static override readonly type = 'UltraTextWireframeNode'
+class WireframeNode extends Node {
+  static readonly type = 'UltraTextWireframeNode'
+  readonly #s: Node
+  readonly #ml: () => Node
+  #l: Node | null = null
+
+  constructor(solid: Node, makeLines: () => Node) {
+    super()
+    this.#s = solid
+    this.#ml = makeLines
+  }
+
+  override generateNodeType(builder: NodeBuilder): string {
+    return this.#s.getNodeType(builder)
+  }
 
   override setup(builder: NodeBuilder): Node {
     const m = builder.material as { wireframe?: boolean; isShadowPassMaterial?: boolean }
-    return m.wireframe === true && !m.isShadowPassMaterial ? this.shadowNode : this.beautyNode
+    return m.wireframe === true && !m.isShadowPassMaterial ? (this.#l ??= this.#ml()) : this.#s
+  }
+
+  override getChildren(): Node[] {
+    return this.#l ? [this.#s, this.#l] : [this.#s]
   }
 }
 
 const WIREFRAME_LINE_LUMINANCE = 0.4
 
 /** `solid`, giving way to `lines` when the material draws wireframe. */
-function outsideWireframe<T extends Node>(solid: T, lines: T): T {
-  return new WireframeNode(solid, lines) as Node as T
+function outsideWireframe<T extends Node>(solid: T, makeLines: () => T): T {
+  return new WireframeNode(solid, makeLines) as unknown as T
 }
 
 /**
@@ -179,12 +196,6 @@ function outsideWireframe<T extends Node>(solid: T, lines: T): T {
  * semantics, and avoids shipping the motion graph twice.
  */
 export class GlyphTextMaterial extends MeshBasicNodeMaterial {
-  readonly motionEnabled: UniformNode<'float', number> = uniform(1)
-  readonly motionMode: UniformNode<'int', number> = uniform(MODE_CODES['slide-up'], 'int')
-  readonly motionStrength: UniformNode<'float', number> = uniform(18)
-  readonly motionSpeed: UniformNode<'float', number> = uniform(1.35)
-  readonly motionStagger: UniformNode<'float', number> = uniform(0.045)
-  readonly maxSequence: UniformNode<'float', number> = uniform(0)
   /** Uniforms of the tone conversion; null when the material was built with `tone: false`. */
   readonly tone: TextTone | null
   /**
@@ -193,15 +204,54 @@ export class GlyphTextMaterial extends MeshBasicNodeMaterial {
    */
   readonly animated: boolean
 
-  protected readonly colorVarying = varyingProperty('vec4', 'vUltraTextColor')
-  protected readonly insideClip: Node<'bool'>
-  protected readonly fillNode: Node<'vec4'> | null
-  protected readonly baseColor: Node<'vec3'>
-  protected readonly colorWeight: Node<'float'>
-
+  #me: UniformNode<'float', number> | null
+  #mm: UniformNode<'int', number> | null
+  #mstr: UniformNode<'float', number> | null
+  #mspd: UniformNode<'float', number> | null
+  #mstg: UniformNode<'float', number> | null
+  readonly #maxSeq: UniformNode<'float', number> = uniform(0)
+  readonly #cv = varyingProperty('vec4', 'vUltraTextColor')
+  readonly #ic: Node<'bool'>
+  readonly #fn: Node<'vec4'> | null
+  readonly #bc: Node<'vec3'>
+  readonly #cw: Node<'float'>
   #av = varyingProperty('float', 'vUltraTextMotionAlpha')
   #gt: Node<'vec3'> | null
   #rm: (motion?: SdfMotionOptions) => this
+
+  get motionEnabled(): UniformNode<'float', number> {
+    return (this.#me ??= uniform(0))
+  }
+  get motionMode(): UniformNode<'int', number> {
+    return (this.#mm ??= uniform(MODE_CODES.none, 'int'))
+  }
+  get motionStrength(): UniformNode<'float', number> {
+    return (this.#mstr ??= uniform(18))
+  }
+  get motionSpeed(): UniformNode<'float', number> {
+    return (this.#mspd ??= uniform(1.35))
+  }
+  get motionStagger(): UniformNode<'float', number> {
+    return (this.#mstg ??= uniform(0.045))
+  }
+  get maxSequence(): UniformNode<'float', number> {
+    return this.#maxSeq
+  }
+  protected get colorVarying() {
+    return this.#cv
+  }
+  protected get insideClip(): Node<'bool'> {
+    return this.#ic
+  }
+  protected get fillNode(): Node<'vec4'> | null {
+    return this.#fn
+  }
+  protected get baseColor(): Node<'vec3'> {
+    return this.#bc
+  }
+  protected get colorWeight(): Node<'float'> {
+    return this.#cw
+  }
 
   constructor(
     options: GlyphTextMaterialOptions,
@@ -220,6 +270,15 @@ export class GlyphTextMaterial extends MeshBasicNodeMaterial {
         ) => this
       )(motion ? { ...options, motion } : options, extendVertex, motionIndex, paint)
     const animated = (this.animated = options.motion !== false)
+    if (animated) {
+      this.#me = uniform(1)
+      this.#mm = uniform(MODE_CODES['slide-up'], 'int')
+      this.#mstr = uniform(18)
+      this.#mspd = uniform(1.35)
+      this.#mstg = uniform(0.045)
+    } else {
+      this.#me = this.#mm = this.#mstr = this.#mspd = this.#mstg = null
+    }
     this.lights = false
     this.transparent = true
     this.depthWrite = false
@@ -427,9 +486,9 @@ export class GlyphTextMaterial extends MeshBasicNodeMaterial {
     this.positionNode = positionNode
     this.castShadowPositionNode = positionNode
     const painted = paint?.(this.colorVarying.rgb)
-    this.baseColor = painted?.rgb ?? this.colorVarying.rgb
-    this.colorWeight = painted?.weight ?? float(0)
-    this.fillNode =
+    this.#bc = painted?.rgb ?? this.colorVarying.rgb
+    this.#cw = painted?.weight ?? float(0)
+    this.#fn =
       options.fill && fillUv && fillIndex
         ? options.fill({
             uv: fillUv,
@@ -441,20 +500,15 @@ export class GlyphTextMaterial extends MeshBasicNodeMaterial {
         : null
 
     // A quad's padding reaches past its block, so the clip would cut its wireframe's edges.
-    this.insideClip = outsideWireframe(
+    this.#ic = outsideWireframe(
       localVarying.x
         .greaterThanEqual(clipVarying.x)
         .and(localVarying.y.greaterThanEqual(clipVarying.y))
         .and(localVarying.x.lessThanEqual(clipVarying.z))
         .and(localVarying.y.lessThanEqual(clipVarying.w)),
-      bool(true),
+      () => bool(true),
     )
     if (options.motion !== false) this.setMotion(options.motion ?? {})
-    else {
-      // What a caller reads off a static material: motion disabled, mode none.
-      this.motionEnabled.value = 0
-      this.motionMode.value = MODE_CODES.none
-    }
   }
 
   /** @internal The ink's alpha: the CSS colour's, times the motion's for animated text. */
@@ -489,22 +543,34 @@ export class GlyphTextMaterial extends MeshBasicNodeMaterial {
     ).toConst()
     // Wireframe lines take the ink with none of the coverage, which is zero along a quad's
     // edges. A paint's colour means nothing outside its shape, so lines keep the CSS colour,
-    // lifted toward white until it reaches the line floor.
-    const lineAlpha = this.inkAlpha().toConst()
-    const lineInk = vec3(fill?.rgb ?? this.baseColor).toConst()
-    const lineInkLuminance = luminance(lineInk).toConst()
-    const lineLift = clamp(
-      float(WIREFRAME_LINE_LUMINANCE)
-        .sub(lineInkLuminance)
-        .div(max(float(1).sub(lineInkLuminance), 1e-4)),
-      0,
-      1,
-    )
+    // lifted toward white until it reaches the line floor. Built lazily on first wireframe use.
+    let wire: { readonly color: Node<'vec4'>; readonly alpha: Node<'float'> } | null = null
+    const getWire = () => {
+      if (!wire) {
+        const lineAlpha = this.inkAlpha().toConst()
+        const lineInk = vec3(fill?.rgb ?? this.baseColor).toConst()
+        const lineInkLuminance = luminance(lineInk).toConst()
+        const lineLift = clamp(
+          float(WIREFRAME_LINE_LUMINANCE)
+            .sub(lineInkLuminance)
+            .div(max(float(1).sub(lineInkLuminance), 1e-4)),
+          0,
+          1,
+        )
+        wire = {
+          color: vec4(mix(lineInk, vec3(1), lineLift), lineAlpha),
+          alpha: lineAlpha,
+        }
+      }
+      return wire
+    }
     this.colorNode = outsideWireframe(
       vec4(outsideShadowPass(paint?.rgb ?? fill?.rgb ?? this.baseColor, vec3(0)), alpha),
-      vec4(mix(lineInk, vec3(1), lineLift), lineAlpha),
+      () => getWire().color,
     )
-    this.maskNode = this.insideClip.and(outsideWireframe(alpha, lineAlpha).greaterThan(0.001))
+    this.maskNode = this.insideClip.and(
+      outsideWireframe(alpha, () => getWire().alpha).greaterThan(0.001),
+    )
     this.maskShadowNode = this.insideClip
       .and(castCoverage.greaterThan(shadowCutoff))
       .and(this.inkAlpha().greaterThan(shadowCutoff))
@@ -574,6 +640,9 @@ export class GlyphTextMaterial extends MeshBasicNodeMaterial {
     return this.withMotion()
   }
 
+  /** @internal */
+  protected copySubclassUniforms?(target: this): void
+
   /**
    * @internal The animated twin of a static material: rebuilt like `clone()` with the
    * motion graph and `motion`, carrying every other state. Motion knobs `motion` leaves out
@@ -586,6 +655,15 @@ export class GlyphTextMaterial extends MeshBasicNodeMaterial {
     // into the source's nodes. Wireframe sits above the base list, so it rides separately.
     Material.prototype.copy.call(twin, this)
     twin.wireframe = this.wireframe
+    twin.maxSequence.value = this.#maxSeq.value
+    if (!motion) {
+      if (this.#me !== null) twin.motionEnabled.value = this.#me.value
+      if (this.#mm !== null) twin.motionMode.value = this.#mm.value
+      if (this.#mstr !== null) twin.motionStrength.value = this.#mstr.value
+      if (this.#mspd !== null) twin.motionSpeed.value = this.#mspd.value
+      if (this.#mstg !== null) twin.motionStagger.value = this.#mstg.value
+    }
+    this.copySubclassUniforms?.(twin)
     for (const key in twin) {
       const target = twin[key as keyof this] as { isUniformNode?: boolean; value: unknown } | null
       if (

@@ -49,3 +49,6 @@ These files are used only by tests and are not part of the npm package:
 - `tests/fixtures/svg/social/`: the X, GitHub and LinkedIn marks from
   [Simple Icons](https://github.com/simple-icons/simple-icons), CC0-1.0. Their owners retain
   all trademark rights.
+- `tests/fixtures/fonts/latin.ttf`: Noto Sans Regular by the Noto Project Authors,
+  [SIL Open Font License 1.1](https://openfontlicense.org/); the license is in `latin-OFL.txt`
+  beside it.
