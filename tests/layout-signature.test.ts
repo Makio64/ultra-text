@@ -126,4 +126,54 @@ describe('layoutSignatureOf', () => {
     ].map(layoutSignatureOf)
     expect(new Set(signatures).size).toBe(signatures.length)
   })
+
+  it('matches hashes when clip and color tuples are shared vs cloned, and distinguishes blocks/rects', () => {
+    const baseGlyph = snapshot.glyphs[0]!
+    const sharedClip: readonly [number, number, number, number] = [0, 0, 240, 120]
+    const sharedColor: readonly [number, number, number, number] = [0.25, 0.5, 0.75, 1]
+    const shared: DomLayoutSnapshot = {
+      ...snapshot,
+      glyphs: [
+        { ...baseGlyph, glyphKey: 'f\u0000A', clip: sharedClip, color: sharedColor, sequence: 0 },
+        {
+          ...baseGlyph,
+          glyphKey: 'f\u0000B',
+          originX: 20,
+          clip: sharedClip,
+          color: sharedColor,
+          sequence: 0,
+        },
+        {
+          ...baseGlyph,
+          glyphKey: 'f\u0000C',
+          originX: 28,
+          clip: [0, 0, 120, 60],
+          color: [1, 0, 0, 1],
+          sequence: 1,
+        },
+      ],
+      blocks: [
+        ...snapshot.blocks,
+        { left: 10, firstBaseline: 40, linePitch: 18, width: 100, clip: [0, 0, 120, 60] },
+      ],
+      rects: [
+        ...snapshot.rects,
+        { rect: [0, 0, 100, 50], color: [0, 0, 0, 1], radius: 4, z: 0, receiveShadow: false },
+      ],
+    }
+    const baseHash = layoutSignatureOf(shared)
+    expect(layoutSignatureOf(structuredClone(shared))).toBe(baseHash)
+
+    const diffBlock: DomLayoutSnapshot = {
+      ...shared,
+      blocks: [{ ...shared.blocks[0]!, width: 200 }, shared.blocks[1]!],
+    }
+    expect(layoutSignatureOf(diffBlock)).not.toBe(baseHash)
+
+    const diffRect: DomLayoutSnapshot = {
+      ...shared,
+      rects: [shared.rects[0]!, { ...shared.rects[1]!, radius: 5 }],
+    }
+    expect(layoutSignatureOf(diffRect)).not.toBe(baseHash)
+  })
 })

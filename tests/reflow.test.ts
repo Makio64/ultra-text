@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { reflowSnapshot } from '../src/text/reflow.js'
+import { createReflowState, reflowSnapshot, reflowSnapshotWithState } from '../src/text/reflow.js'
 import type { DomLayoutSnapshot, GlyphLayout } from '../src/types.js'
 
 const ADVANCE = 10
@@ -786,5 +786,42 @@ describe('reflowSnapshot alignment', () => {
     expect(reflowSnapshot(justified, 120).glyphs.map((g) => g.originX)).toEqual(
       reflowSnapshot(plain, 120).glyphs.map((g) => g.originX),
     )
+  })
+
+  it('reflowSnapshotWithState matches reflowSnapshot across consecutive width changes without mutating input', () => {
+    const base = capture(['alpha', 'beta', 'gamma', 'delta'], 200)
+    const withMotionAndSnap: DomLayoutSnapshot = {
+      ...base,
+      snapGrid: [2, 2],
+      glyphs: base.glyphs.map((g, i) => ({
+        ...g,
+        snap: [0.25, -0.25] as const,
+        motionOrigin: [g.originX + 5, g.lineBottom + 5, i] as const,
+        ...(i === 0 ? { shapeGroup: 1 } : {}),
+      })),
+    }
+    const frozenOrigins = withMotionAndSnap.glyphs.map((g) => g.originX)
+    const state = createReflowState(withMotionAndSnap)
+
+    for (const width of [95, 160, 75, 200]) {
+      const expected = reflowSnapshot(withMotionAndSnap, width)
+      const actual = reflowSnapshotWithState(withMotionAndSnap, width, state)
+      expect(actual.width).toBe(expected.width)
+      expect(actual.height).toBeCloseTo(expected.height, 9)
+      expect(actual.lineCount).toBe(expected.lineCount)
+      expect(actual.glyphs.map((g) => g.originX)).toEqual(expected.glyphs.map((g) => g.originX))
+      expect(actual.glyphs.map((g) => g.lineBottom)).toEqual(
+        expected.glyphs.map((g) => g.lineBottom),
+      )
+      expect(actual.glyphs.map((g) => g.sequence)).toEqual(expected.glyphs.map((g) => g.sequence))
+      expect(actual.glyphs.map((g) => [...g.clip])).toEqual(expected.glyphs.map((g) => [...g.clip]))
+      expect(actual.glyphs.map((g) => [...(g.motionOrigin ?? [])])).toEqual(
+        expected.glyphs.map((g) => [...(g.motionOrigin ?? [])]),
+      )
+      expect(actual.glyphs.map((g) => [...(g.snap ?? [])])).toEqual(
+        expected.glyphs.map((g) => [...(g.snap ?? [])]),
+      )
+    }
+    expect(withMotionAndSnap.glyphs.map((g) => g.originX)).toEqual(frozenOrigins)
   })
 })

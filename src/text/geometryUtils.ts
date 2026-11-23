@@ -1,12 +1,52 @@
 import {
   Box3,
   Float32BufferAttribute,
+  type InstancedBufferAttribute,
   type InstancedBufferGeometry,
   Sphere,
   Uint16BufferAttribute,
 } from 'three/webgpu'
 
 import type { DomLayoutSnapshot, GlyphLayout } from '../types.js'
+
+/** Four element stores: V8 inlines this, where `TypedArray.set` from a tuple is ~2x slower per item. */
+export function put4(target: Float32Array, offset: number, source: readonly number[]): void {
+  target[offset] = source[0]!
+  target[offset + 1] = source[1]!
+  target[offset + 2] = source[2]!
+  target[offset + 3] = source[3]!
+}
+
+export const attrOf = <T extends Float32Array | Uint16Array | Uint8Array>(
+  geometry: InstancedBufferGeometry,
+  name: string,
+): (InstancedBufferAttribute & { array: T }) | undefined =>
+  geometry.getAttribute(name) as (InstancedBufferAttribute & { array: T }) | undefined
+
+export function instanceAttribute(
+  geometry: InstancedBufferGeometry,
+  name: string,
+  itemSize: number,
+): boolean {
+  const attribute = attrOf(geometry, name)
+  return attribute?.itemSize === itemSize && attribute.count === geometry.instanceCount
+}
+
+/** Whether a snapshot needs shared animation centres and drawable ordinals. */
+export function needsRunMotion(snapshot: DomLayoutSnapshot): boolean {
+  return (
+    snapshot.textShaping === 'browser' ||
+    snapshot.glyphs.some((glyph) => glyph.motionOrigin !== undefined)
+  )
+}
+
+/** Whether any glyph in a snapshot carries inline text decorations. */
+export function hasDecorations(snapshot: DomLayoutSnapshot): boolean {
+  for (const glyph of snapshot.glyphs) {
+    if (glyph.decorations && glyph.decorations.length > 0) return true
+  }
+  return false
+}
 
 const UNIT_QUAD_POSITIONS = new Float32Array([0, 0, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0])
 const UNIT_QUAD_NORMALS = new Float32Array([0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1])

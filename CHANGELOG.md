@@ -6,6 +6,34 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.0.2] - 2026-11-23
+
+### Changed
+
+- GPU SDF baking: single-pass tiled jump-flood compute (`tiledStoreMain`) writes directly to the
+  `r8unorm` storage texture on `texture-formats-tier1` adapters for `padding <= 12`, compiling
+  1 compute pipeline lazily instead of 4 (multi-pass `seed`/`jump`/`resolve` pipelines compile
+  lazily only when larger padding or non-tier1 fallback is required) and cutting peak GPU bake
+  memory by ~30% (`5.3 MiB` on a 1,000-glyph paragraph).
+- CPU SDF baking: persistent warm worker pool, faster EDT encoding, and direct
+  `queue.writeTexture` patch uploads.
+- Analytic Slug and Windfoil backends: allocate tight storage on initial `create()` (`0.17 MiB`
+  paragraph) and add headroom on the first unseen glyph so subsequent unseen glyphs append in
+  place without recreating storage or pipelines (`2.89 ms` TTF / `4.14 ms` traced); resolve
+  missing `outlineProvider` requests concurrently via `Promise.all`; faster monotone curve
+  preprocessing and zero-allocation Canvas 2D outline tracing (~21% fewer quads and ~22% smaller
+  traced storage).
+- Faster `SlugMaterial` (vertex clip-space reuse, horizontal early-out) and `SLUG_WGSL`
+  (no-discard structured fragment shader when `depthWriteEnabled` is false).
+- Faster DOM capture, glyph/rect geometry construction, layout signature hashing, and `reflow()`;
+  smaller tree-shaken bundles across all four entries via lazy internal module splits.
+- Updated Agent Skill references (`skills/ultra-text/references/three-tsl.md`,
+  `vanilla-webgpu.md`) and condensed `README.md` with current measurements.
+
+### Fixed
+
+- Fixed a `SLUG_WGSL` `discard;` fallthrough bug in `ultra-text/slug-vanilla`.
+
 ## [1.0.1] - 2026-11-16
 
 ### Added
@@ -73,5 +101,7 @@ First public release, for Three.js r187 (`>=0.187.0 <0.188.0`).
   with typed-array instance packs.
 - Enforced size budgets for the public entry and each optional chunk.
 
-[Unreleased]: https://github.com/Makio64/ultra-text/compare/v1.0.0...HEAD
+[Unreleased]: https://github.com/Makio64/ultra-text/compare/v1.0.2...HEAD
+[1.0.2]: https://github.com/Makio64/ultra-text/compare/v1.0.1...v1.0.2
+[1.0.1]: https://github.com/Makio64/ultra-text/compare/v1.0.0...v1.0.1
 [1.0.0]: https://github.com/Makio64/ultra-text/releases/tag/v1.0.0

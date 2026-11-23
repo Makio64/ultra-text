@@ -240,41 +240,58 @@ function over(below: Rgb, [red, green, blue, alpha]: Rgba): Rgb {
  * sRGB-encoded channels per colour string, null where the string could not be read. Any
  * syntax other than `rgb()` costs a canvas readback, so each string is resolved once.
  */
-const parsedColors = new Map<string, Rgba | null>()
+const parsedColors = new Map<string, [number, number, number, number]>()
 let colorProbe: CanvasRenderingContext2D | null | undefined
 
-function parseColor(document: Document, value: string): Rgba | null {
+/**
+ * Resolve a CSS colour to sRGB-encoded `[r, g, b, a]` channels, or `null` for transparent /
+ * unavailable probe. When `required` is true, failure to obtain a 2D probe throws instead of
+ * returning `null`.
+ * @internal
+ */
+export function parseCssColor(
+  document: Document,
+  value: string,
+  required = false,
+): [number, number, number, number] | null {
   if (!value || value === 'transparent' || value === 'rgba(0, 0, 0, 0)') return null
   let rgba = parsedColors.get(value)
-  if (rgba !== undefined) return rgba
-  const channels = splitFn(/^rgba?\(([^)]+)\)$/i, value)
+  if (rgba) return rgba
+  const channels = splitFn(/^\s*rgba?\(([^)]+)\)\s*$/i, value)
   if (channels) {
     const read = (index: number, max: number): number => {
       const channel = channels[index]
-      return channel === undefined ? 1 : parseFloat(channel) / (channel.endsWith('%') ? 100 : max)
+      return channel === undefined
+        ? max === 1
+          ? 1
+          : 0
+        : parseFloat(channel) / (channel.includes('%') ? 100 : max)
     }
     rgba = [read(0, 255), read(1, 255), read(2, 255), read(3, 1)]
   } else {
-    rgba = null
     try {
-      if (colorProbe === undefined) {
+      if (colorProbe === undefined || (required && !colorProbe)) {
         const canvas = document.createElement('canvas')
         canvas.width = canvas.height = 1
         colorProbe = canvas.getContext('2d', { willReadFrequently: true }) ?? null
       }
-      if (colorProbe) {
-        colorProbe.fillStyle = '#0000'
-        colorProbe.fillStyle = value
-        colorProbe.clearRect(0, 0, 1, 1)
-        colorProbe.fillRect(0, 0, 1, 1)
-        const pixel = colorProbe.getImageData(0, 0, 1, 1).data
-        rgba = [pixel[0]! / 255, pixel[1]! / 255, pixel[2]! / 255, pixel[3]! / 255]
+      if (!colorProbe) {
+        if (required) throw new Error('collectDomSnapshot: Canvas 2D is unavailable')
+        return null
       }
-    } catch {
+      colorProbe.fillStyle = '#0000'
+      colorProbe.fillStyle = value
+      colorProbe.clearRect(0, 0, 1, 1)
+      colorProbe.fillRect(0, 0, 1, 1)
+      const pixel = colorProbe.getImageData(0, 0, 1, 1).data
+      rgba = [pixel[0]! / 255, pixel[1]! / 255, pixel[2]! / 255, pixel[3]! / 255]
+    } catch (error) {
       colorProbe = null
+      if (required) throw error
+      return null
     }
   }
-  if (parsedColors.size >= 256) parsedColors.clear()
+  if (parsedColors.size >= 1024) parsedColors.clear()
   parsedColors.set(value, rgba)
   return rgba
 }
@@ -282,7 +299,8 @@ function parseColor(document: Document, value: string): Rgba | null {
 const prop = (s: CSSStyleDeclaration, k: string): string => s.getPropertyValue(k).trim()
 
 function domBackdrop(root: Element, above: boolean): readonly [Rgb, boolean] | null {
-  const layers: Rgba[] = []
+  let layer0: Rgba | undefined
+  let layers: Rgba[] | undefined
   let known = false
   let image = false
   try {
@@ -308,9 +326,13 @@ function domBackdrop(root: Element, above: boolean): readonly [Rgb, boolean] | n
         continue
       image ||= !/^(none)?$/.test(prop(style, 'background-image'))
       if (above && element === root) continue
-      const layer = parseColor(document, style.backgroundColor)
+      const layer = parseCssColor(document, style.backgroundColor)
       if (!layer || !(layer[3] > 0)) continue
-      layers.push(layer)
+      if (layer0 === undefined) layer0 = layer
+      else {
+        layers ??= [layer0]
+        layers.push(layer)
+      }
       if (layer[3] >= 1) {
         known = !image
         break
@@ -319,6 +341,8 @@ function domBackdrop(root: Element, above: boolean): readonly [Rgb, boolean] | n
   } catch {
     return null
   }
+  if (layer0 === undefined) return [[1, 1, 1], known]
+  if (!layers) return [over([1, 1, 1], layer0), known]
   return [layers.reduceRight<Rgb>(over, [1, 1, 1]), known]
 }
 
@@ -326,13 +350,24 @@ function captureBackdrop(
   base: Rgb | null,
   { glyphs, rects }: TextToneCapture,
 ): readonly [number | undefined, boolean, boolean] {
+  const baseLightness = base ? lightnessOf(base) : undefined
+  if (!rects.length || !glyphs.length) return [baseLightness, false, true]
+  let sorted = true
+  for (let i = 1; i < rects.length; i++) {
+    if (rects[i]!.z < rects[i - 1]!.z) {
+      sorted = false
+      break
+    }
+  }
+  const painted = sorted ? rects : [...rects].sort((first, second) => first.z - second.z)
   const samples = Math.min(glyphs.length, 512)
-  const painted = rects.length > 1 ? [...rects].sort((first, second) => first.z - second.z) : rects
   const stacks = new Map<string, [number | undefined, boolean, number, number]>()
   let half = 0
+  let prevColor: readonly [number, number, number, number] | undefined
+  let prevLift = 0
   for (let sample = 0; sample < samples; sample++) {
     const glyph = glyphs[Math.floor((sample * glyphs.length) / samples)]!
-    if (!rects.length || glyph.shapeGroup !== undefined) continue
+    if (glyph.shapeGroup !== undefined) continue
     const x = glyph.originX + glyph.advance / 2
     const y = glyph.lineBottom + glyph.fontSize / 2
     let key = ''
@@ -354,8 +389,12 @@ function captureBackdrop(
     }
     stack[2] += glyph.fontSize
     half += glyph.fontSize / 2
-    stack[3] +=
-      glyph.fontSize * Math.min(Math.floor(4 * lightnessOf(glyph.color as unknown as Rgb)), 3)
+    const gColor = glyph.color
+    if (gColor !== prevColor) {
+      prevColor = gColor
+      prevLift = Math.min(Math.floor(4 * lightnessOf(gColor as unknown as Rgb)), 3)
+    }
+    stack[3] += glyph.fontSize * prevLift
   }
   for (const stack of [...stacks.values()].sort((a, b) => (a[0] ?? 1) - (b[0] ?? 1)))
     if ((half -= stack[2]) <= 0) {
@@ -367,7 +406,7 @@ function captureBackdrop(
       }
       return [stack[0], stack[1], here * 2 >= lift]
     }
-  return [base ? lightnessOf(base) : undefined, false, true]
+  return [baseLightness, false, true]
 }
 
 function domModel(root: Element): Exclude<TextToneModel, 'auto'> {

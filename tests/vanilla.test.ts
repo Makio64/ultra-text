@@ -294,9 +294,22 @@ function makeMockGpuDevice(
 
 describe('ultra-text/vanilla module boundary', () => {
   it('has zero runtime imports from three, three/webgpu, or three/tsl', () => {
-    const source = readFileSync('src/vanilla.ts', 'utf8')
-    expect(source).not.toMatch(/from\s+['"]three(?:\/[^'"]*)?['"]/)
-    expect(source).not.toMatch(/import\s*\(\s*['"]three(?:\/[^'"]*)?['"]\s*\)/)
+    for (const file of [
+      'src/vanilla.ts',
+      'src/atlas/vanillaCore.ts',
+      'src/atlas/vanillaCpuAtlas.ts',
+      'src/atlas/vanillaExtras.ts',
+      'src/atlas/vanillaBounds.ts',
+      'src/atlas/vanillaGpuHelpers.ts',
+      'src/atlas/gpuCommon.ts',
+    ]) {
+      const source = readFileSync(file, 'utf8')
+      expect(source).not.toMatch(/from\s+['"]three(?:\/[^'"]*)?['"]/)
+      expect(source).not.toMatch(/import\s*\(\s*['"]three(?:\/[^'"]*)?['"]\s*\)/)
+    }
+    const core = readFileSync('src/atlas/vanillaCore.ts', 'utf8')
+    expect(core).not.toMatch(/from\s+['"]\.\/cpuSdf\.js['"]/)
+    expect(core).not.toMatch(/^\s*import\s*\{[^}]*\}\s*from\s+['"]\.\.\/text\/reflow\.js['"]/m)
   })
 
   it('exports the complete engine-agnostic API and aliases', () => {
@@ -524,5 +537,41 @@ describe('VanillaDomText and VanillaText lifecycle', () => {
 
     text.dispose()
     expect(text.element.isConnected).toBe(false)
+  })
+
+  it('compiles mip render pipelines lazily only for required mip formats and avoids JFA compute on CPU mipmaps', async () => {
+    const plainRaster = makeRaster(false)
+    const mipFormats = (dev: ReturnType<typeof makeMockGpuDevice>['device']): string[] =>
+      (
+        dev.createRenderPipeline as unknown as {
+          mock: {
+            calls: [{ fragment: { entryPoint: string; targets: [{ format: string }] } }][]
+          }
+        }
+      ).mock.calls
+        .filter(([desc]) => desc.fragment.entryPoint === 'mipFrag')
+        .map(([desc]) => desc.fragment.targets[0].format)
+
+    const noMip = makeMockGpuDevice({ limits: { maxStorageBuffersPerShaderStage: 4 } })
+    const noMipAtlas = await buildVanillaGpuSdfAtlas(noMip.device, plainRaster, { mipmaps: false })
+    expect(mipFormats(noMip.device)).toEqual([])
+    noMipAtlas.dispose()
+
+    const r8Mip = makeMockGpuDevice({ limits: { maxStorageBuffersPerShaderStage: 4 } })
+    const r8MipAtlas = await buildVanillaGpuSdfAtlas(r8Mip.device, plainRaster, { mipmaps: true })
+    expect(mipFormats(r8Mip.device)).toEqual(['r8unorm'])
+    r8MipAtlas.dispose()
+
+    const cpuMip = makeMockGpuDevice()
+    const cpuAtlas = await buildVanillaCpuSdfAtlas(plainRaster, {
+      cpuWorker: false,
+      device: { device: cpuMip.device },
+      mipmaps: true,
+    })
+    expect(
+      (cpuMip.device.createComputePipeline as unknown as { mock: { calls: unknown[] } }).mock.calls,
+    ).toHaveLength(0)
+    expect(mipFormats(cpuMip.device)).toEqual(['r8unorm'])
+    cpuAtlas.dispose()
   })
 })

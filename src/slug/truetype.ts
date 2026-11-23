@@ -15,12 +15,6 @@ export interface TrueTypeFont {
   outlineForCodePoint(codePoint: number): WindfoilGlyphOutline | null
 }
 
-interface ContourPoint {
-  readonly x: number
-  readonly y: number
-  readonly on: boolean
-}
-
 function isArrayBufferLike(value: unknown): value is ArrayBuffer {
   return (
     value instanceof ArrayBuffer || Object.prototype.toString.call(value) === '[object ArrayBuffer]'
@@ -46,6 +40,11 @@ let ttExX = new Float64Array(512)
 let ttExY = new Float64Array(512)
 let ttExOn = new Uint8Array(512)
 let ttQuads = new Float32Array(1024)
+let compX = new Float64Array(256)
+let compY = new Float64Array(256)
+let compOn = new Uint8Array(256)
+let compStarts = new Uint32Array(32)
+let compLens = new Uint32Array(32)
 
 function ensurePointScratch(count: number): void {
   if (count <= ttFlags.length) return
@@ -54,6 +53,37 @@ function ensurePointScratch(count: number): void {
   ttFlags = new Uint8Array(size)
   ttXs = new Int32Array(size)
   ttYs = new Int32Array(size)
+}
+
+function ensureCompositePoints(required: number, currentLen: number): void {
+  if (required <= compX.length) return
+  let size = compX.length
+  while (size < required) size *= 2
+  const nx = new Float64Array(size)
+  const ny = new Float64Array(size)
+  const no = new Uint8Array(size)
+  if (currentLen > 0) {
+    nx.set(compX.subarray(0, currentLen))
+    ny.set(compY.subarray(0, currentLen))
+    no.set(compOn.subarray(0, currentLen))
+  }
+  compX = nx
+  compY = ny
+  compOn = no
+}
+
+function ensureCompositeContours(required: number, currentLen: number): void {
+  if (required <= compStarts.length) return
+  let size = compStarts.length
+  while (size < required) size *= 2
+  const ns = new Uint32Array(size)
+  const nl = new Uint32Array(size)
+  if (currentLen > 0) {
+    ns.set(compStarts.subarray(0, currentLen))
+    nl.set(compLens.subarray(0, currentLen))
+  }
+  compStarts = ns
+  compLens = nl
 }
 
 function ensureExpandedScratch(count: number): void {
@@ -72,6 +102,76 @@ function ensureQuadScratch(required: number, currentLen: number): void {
   const next = new Float32Array(size)
   if (currentLen > 0) next.set(ttQuads.subarray(0, currentLen))
   ttQuads = next
+}
+
+function emitContourRange(
+  xs: ArrayLike<number>,
+  ys: ArrayLike<number>,
+  onMask: ArrayLike<number>,
+  first: number,
+  len: number,
+  quadLen: number,
+): number {
+  if (len < 2) return quadLen
+  ensureExpandedScratch(len * 2)
+  let exLen = 0
+  let firstOn = -1
+  for (let i = 0; i < len; i++) {
+    const p0 = first + i
+    const p1 = first + (i + 1 === len ? 0 : i + 1)
+    const x0 = xs[p0]!
+    const y0 = ys[p0]!
+    const on0 = onMask[p0]! & 1
+    if (on0 && firstOn < 0) firstOn = exLen
+    ttExX[exLen] = x0
+    ttExY[exLen] = y0
+    ttExOn[exLen] = on0
+    exLen++
+    if (!on0 && !(onMask[p1]! & 1)) {
+      if (firstOn < 0) firstOn = exLen
+      ttExX[exLen] = (x0 + xs[p1]!) * 0.5
+      ttExY[exLen] = (y0 + ys[p1]!) * 0.5
+      ttExOn[exLen] = 1
+      exLen++
+    }
+  }
+  if (firstOn < 0) return quadLen
+  ensureQuadScratch(quadLen + exLen * 6, quadLen)
+  let curX = ttExX[firstOn]!
+  let curY = ttExY[firstOn]!
+  let step = 1
+  while (step <= exLen) {
+    const rawIdx = firstOn + step
+    const idx = rawIdx >= exLen ? rawIdx - exLen : rawIdx
+    if (ttExOn[idx]!) {
+      const px = ttExX[idx]!
+      const py = ttExY[idx]!
+      ttQuads[quadLen++] = curX
+      ttQuads[quadLen++] = curY
+      ttQuads[quadLen++] = (curX + px) * 0.5
+      ttQuads[quadLen++] = (curY + py) * 0.5
+      ttQuads[quadLen++] = px
+      ttQuads[quadLen++] = py
+      curX = px
+      curY = py
+      step++
+    } else {
+      const rawEnd = firstOn + step + 1
+      const endIdx = rawEnd >= exLen ? rawEnd - exLen : rawEnd
+      const endX = ttExX[endIdx]!
+      const endY = ttExY[endIdx]!
+      ttQuads[quadLen++] = curX
+      ttQuads[quadLen++] = curY
+      ttQuads[quadLen++] = ttExX[idx]!
+      ttQuads[quadLen++] = ttExY[idx]!
+      ttQuads[quadLen++] = endX
+      ttQuads[quadLen++] = endY
+      curX = endX
+      curY = endY
+      step += 2
+    }
+  }
+  return quadLen
 }
 
 /**
@@ -182,20 +282,8 @@ export function parseTrueTypeFont(source: ArrayBuffer | ArrayBufferView): TrueTy
     }
   }
 
-  function decodeSimpleGlyph(
-    at: number,
-    contourCount: number,
-    bbox: WindfoilBoundingBox,
-  ): WindfoilGlyphOutline {
-    if (contourCount === 0) {
-      return Object.freeze({
-        unitsPerEm,
-        ascent,
-        descent,
-        bbox,
-        quadratics: EMPTY_QUADRATICS,
-      })
-    }
+  function readSimplePoints(at: number, contourCount: number): number {
+    if (contourCount === 0) return 0
     if (contourCount > ttEnds.length) {
       let size = ttEnds.length
       while (size < contourCount) size *= 2
@@ -242,74 +330,30 @@ export function parseTrueTypeFont(source: ArrayBuffer | ArrayBufferView): TrueTy
       }
       ttYs[i] = vy
     }
+    return pointCount
+  }
+
+  function decodeSimpleGlyph(
+    at: number,
+    contourCount: number,
+    bbox: WindfoilBoundingBox,
+  ): WindfoilGlyphOutline {
+    if (contourCount === 0) {
+      return Object.freeze({
+        unitsPerEm,
+        ascent,
+        descent,
+        bbox,
+        quadratics: EMPTY_QUADRATICS,
+      })
+    }
+    readSimplePoints(at, contourCount)
     let quadLen = 0
     let first = 0
     for (let c = 0; c < contourCount; c++) {
       const last = ttEnds[c]!
-      const len = last - first + 1
-      if (len < 2) {
-        first = last + 1
-        continue
-      }
-      ensureExpandedScratch(len * 2)
-      let exLen = 0
-      let firstOn = -1
-      for (let i = 0; i < len; i++) {
-        const p0 = first + i
-        const p1 = first + (i + 1 === len ? 0 : i + 1)
-        const x0 = ttXs[p0]!
-        const y0 = ttYs[p0]!
-        const on0 = ttFlags[p0]! & 1
-        if (on0 && firstOn < 0) firstOn = exLen
-        ttExX[exLen] = x0
-        ttExY[exLen] = y0
-        ttExOn[exLen] = on0
-        exLen++
-        if (!on0 && !(ttFlags[p1]! & 1)) {
-          if (firstOn < 0) firstOn = exLen
-          ttExX[exLen] = (x0 + ttXs[p1]!) * 0.5
-          ttExY[exLen] = (y0 + ttYs[p1]!) * 0.5
-          ttExOn[exLen] = 1
-          exLen++
-        }
-      }
+      quadLen = emitContourRange(ttXs, ttYs, ttFlags, first, last - first + 1, quadLen)
       first = last + 1
-      if (firstOn < 0) continue
-      ensureQuadScratch(quadLen + exLen * 6, quadLen)
-      let curX = ttExX[firstOn]!
-      let curY = ttExY[firstOn]!
-      let step = 1
-      while (step <= exLen) {
-        const rawIdx = firstOn + step
-        const idx = rawIdx >= exLen ? rawIdx - exLen : rawIdx
-        if (ttExOn[idx]!) {
-          const px = ttExX[idx]!
-          const py = ttExY[idx]!
-          ttQuads[quadLen++] = curX
-          ttQuads[quadLen++] = curY
-          ttQuads[quadLen++] = (curX + px) * 0.5
-          ttQuads[quadLen++] = (curY + py) * 0.5
-          ttQuads[quadLen++] = px
-          ttQuads[quadLen++] = py
-          curX = px
-          curY = py
-          step++
-        } else {
-          const rawEnd = firstOn + step + 1
-          const endIdx = rawEnd >= exLen ? rawEnd - exLen : rawEnd
-          const endX = ttExX[endIdx]!
-          const endY = ttExY[endIdx]!
-          ttQuads[quadLen++] = curX
-          ttQuads[quadLen++] = curY
-          ttQuads[quadLen++] = ttExX[idx]!
-          ttQuads[quadLen++] = ttExY[idx]!
-          ttQuads[quadLen++] = endX
-          ttQuads[quadLen++] = endY
-          curX = endX
-          curY = endY
-          step += 2
-        }
-      }
     }
     return Object.freeze({
       unitsPerEm,
@@ -320,67 +364,45 @@ export function parseTrueTypeFont(source: ArrayBuffer | ArrayBufferView): TrueTy
     })
   }
 
-  function readContours(
+  function appendGlyphContours(
     index: number,
-    depth = 0,
-  ): { contours: ContourPoint[][]; bbox: WindfoilBoundingBox } | null {
-    if (index < 0 || index >= glyphCount || depth > 8) return null
+    a: number,
+    b: number,
+    c: number,
+    d: number,
+    dx: number,
+    dy: number,
+    depth: number,
+    state: { pointLen: number; contourLen: number },
+  ): boolean {
+    if (index < 0 || index >= glyphCount || depth > 8) return false
     const start = glyphOffset(index)
-    if (glyphOffset(index + 1) <= start) {
-      return { contours: [], bbox: [0, 0, 0, 0] }
-    }
+    if (glyphOffset(index + 1) <= start) return true
     const at = glyf + start
     const contourCount = view.getInt16(at)
-    const bbox: WindfoilBoundingBox = [
-      view.getInt16(at + 2),
-      view.getInt16(at + 4),
-      view.getInt16(at + 6),
-      view.getInt16(at + 8),
-    ]
-    const contours: ContourPoint[][] = []
     if (contourCount >= 0) {
-      const ends: number[] = []
-      for (let c = 0; c < contourCount; c++) {
-        ends.push(view.getUint16(at + 10 + c * 2))
+      const pointCount = readSimplePoints(at, contourCount)
+      if (pointCount === 0) return true
+      ensureCompositePoints(state.pointLen + pointCount, state.pointLen)
+      ensureCompositeContours(state.contourLen + contourCount, state.contourLen)
+      const ptBase = state.pointLen
+      for (let p = 0; p < pointCount; p++) {
+        const x = ttXs[p]!
+        const y = ttYs[p]!
+        compX[ptBase + p] = a * x + c * y + dx
+        compY[ptBase + p] = b * x + d * y + dy
+        compOn[ptBase + p] = ttFlags[p]! & 1
       }
-      const pointCount = contourCount > 0 ? ends[contourCount - 1]! + 1 : 0
-      let cursor = at + 10 + contourCount * 2
-      cursor += 2 + view.getUint16(cursor)
-      const flags: number[] = []
-      while (flags.length < pointCount) {
-        const flag = view.getUint8(cursor++)
-        flags.push(flag)
-        if (flag & 8) {
-          for (let repeat = view.getUint8(cursor++); repeat > 0; repeat--) flags.push(flag)
-        }
-      }
-      const readAxis = (shortBit: number, sameBit: number): number[] => {
-        const values: number[] = []
-        let value = 0
-        for (const flag of flags) {
-          if (flag & shortBit) {
-            const delta = view.getUint8(cursor++)
-            value += flag & sameBit ? delta : -delta
-          } else if (!(flag & sameBit)) {
-            value += view.getInt16(cursor)
-            cursor += 2
-          }
-          values.push(value)
-        }
-        return values
-      }
-      const xs = readAxis(2, 16)
-      const ys = readAxis(4, 32)
       let first = 0
-      for (const last of ends) {
-        const contour: ContourPoint[] = []
-        for (let p = first; p <= last; p++) {
-          contour.push({ x: xs[p]!, y: ys[p]!, on: (flags[p]! & 1) === 1 })
-        }
-        contours.push(contour)
+      for (let k = 0; k < contourCount; k++) {
+        const last = ttEnds[k]!
+        compStarts[state.contourLen] = ptBase + first
+        compLens[state.contourLen] = last - first + 1
+        state.contourLen++
         first = last + 1
       }
-      return { contours, bbox }
+      state.pointLen = ptBase + pointCount
+      return true
     }
 
     let cursor = at + 10
@@ -388,78 +410,64 @@ export function parseTrueTypeFont(source: ArrayBuffer | ArrayBufferView): TrueTy
       const flags = view.getUint16(cursor)
       const component = view.getUint16(cursor + 2)
       cursor += 4
-      if (!(flags & 2)) return null
-      const dx = flags & 1 ? view.getInt16(cursor) : view.getInt8(cursor)
-      const dy = flags & 1 ? view.getInt16(cursor + 2) : view.getInt8(cursor + 1)
+      if (!(flags & 2)) return false
+      const cdx = flags & 1 ? view.getInt16(cursor) : view.getInt8(cursor)
+      const cdy = flags & 1 ? view.getInt16(cursor + 2) : view.getInt8(cursor + 1)
       cursor += flags & 1 ? 4 : 2
-      const f2dot14 = (offset: number): number => view.getInt16(offset) / 16384
-      let a = 1,
-        b = 0,
-        c = 0,
-        d = 1
+      let ca = 1,
+        cb = 0,
+        cc = 0,
+        cd = 1
       if (flags & 8) {
-        a = d = f2dot14(cursor)
+        ca = cd = view.getInt16(cursor) / 16384
         cursor += 2
       } else if (flags & 0x40) {
-        a = f2dot14(cursor)
-        d = f2dot14(cursor + 2)
+        ca = view.getInt16(cursor) / 16384
+        cd = view.getInt16(cursor + 2) / 16384
         cursor += 4
       } else if (flags & 0x80) {
-        a = f2dot14(cursor)
-        b = f2dot14(cursor + 2)
-        c = f2dot14(cursor + 4)
-        d = f2dot14(cursor + 6)
+        ca = view.getInt16(cursor) / 16384
+        cb = view.getInt16(cursor + 2) / 16384
+        cc = view.getInt16(cursor + 4) / 16384
+        cd = view.getInt16(cursor + 6) / 16384
         cursor += 8
       }
-      const child = readContours(component, depth + 1)
-      if (!child) return null
-      for (const contour of child.contours) {
-        contours.push(
-          contour.map(({ x, y, on }) => ({ x: a * x + c * y + dx, y: b * x + d * y + dy, on })),
-        )
-      }
-      if (!(flags & 0x20)) return { contours, bbox }
+      const ok = appendGlyphContours(
+        component,
+        a * ca + c * cb,
+        b * ca + d * cb,
+        a * cc + c * cd,
+        b * cc + d * cd,
+        a * cdx + c * cdy + dx,
+        b * cdx + d * cdy + dy,
+        depth + 1,
+        state,
+      )
+      if (!ok) return false
+      if (!(flags & 0x20)) return true
     }
   }
 
-  function toQuadratics(contours: readonly ContourPoint[][]): Float32Array {
-    const out: number[] = []
-    for (const contour of contours) {
-      if (contour.length < 2) continue
-      const expanded: ContourPoint[] = []
-      for (let i = 0; i < contour.length; i++) {
-        const pt = contour[i]!
-        const next = contour[(i + 1) % contour.length]!
-        expanded.push(pt)
-        if (!pt.on && !next.on) {
-          expanded.push({ x: (pt.x + next.x) * 0.5, y: (pt.y + next.y) * 0.5, on: true })
-        }
-      }
-      const firstOn = expanded.findIndex((pt) => pt.on)
-      if (firstOn < 0) continue
-      const points =
-        firstOn === 0 ? expanded : expanded.slice(firstOn).concat(expanded.slice(0, firstOn))
-      let current = points[0]!
-      for (let i = 1; i <= points.length; i++) {
-        const pt = points[i % points.length]!
-        if (pt.on) {
-          out.push(
-            current.x,
-            current.y,
-            (current.x + pt.x) * 0.5,
-            (current.y + pt.y) * 0.5,
-            pt.x,
-            pt.y,
-          )
-          current = pt
-        } else {
-          const end = points[++i % points.length]!
-          out.push(current.x, current.y, pt.x, pt.y, end.x, end.y)
-          current = end
-        }
-      }
+  function decodeCompositeGlyph(at: number, index: number): WindfoilGlyphOutline | null {
+    const bbox: WindfoilBoundingBox = Object.freeze([
+      view.getInt16(at + 2),
+      view.getInt16(at + 4),
+      view.getInt16(at + 6),
+      view.getInt16(at + 8),
+    ])
+    const state = { pointLen: 0, contourLen: 0 }
+    if (!appendGlyphContours(index, 1, 0, 0, 1, 0, 0, 0, state)) return null
+    let quadLen = 0
+    for (let k = 0; k < state.contourLen; k++) {
+      quadLen = emitContourRange(compX, compY, compOn, compStarts[k]!, compLens[k]!, quadLen)
     }
-    return new Float32Array(out)
+    return Object.freeze({
+      unitsPerEm,
+      ascent,
+      descent,
+      bbox,
+      quadratics: ttQuads.slice(0, quadLen),
+    })
   }
 
   const cache = new Map<number, WindfoilGlyphOutline | null>()
@@ -492,16 +500,7 @@ export function parseTrueTypeFont(source: ArrayBuffer | ArrayBufferView): TrueTy
             ])
             entry = decodeSimpleGlyph(at, contourCount, bbox)
           } else {
-            const decoded = readContours(index)
-            entry = decoded
-              ? Object.freeze({
-                  unitsPerEm,
-                  ascent,
-                  descent,
-                  bbox: Object.freeze(decoded.bbox),
-                  quadratics: toQuadratics(decoded.contours),
-                })
-              : null
+            entry = decodeCompositeGlyph(at, index)
           }
         }
       }

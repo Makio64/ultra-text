@@ -2,7 +2,13 @@ import { Mesh, type InstancedBufferGeometry } from 'three/webgpu'
 import type { DomLayoutSnapshot, DomSdfOptions, SdfAtlas, SdfMotionOptions } from '../types.js'
 import type { WindfoilBackend } from './runtime.js'
 import type { GlyphTextMaterial, GlyphKeepHook } from '../text/GlyphTextMaterial.js'
-import { createGlyphGeometry, glyphContentFits, updateGlyphContent } from '../text/geometry.js'
+import { isAnimatedMotion } from '../text/GlyphTextMaterial.js'
+import {
+  createGlyphGeometry,
+  glyphContentFits,
+  needsRunMotion,
+  updateGlyphContent,
+} from '../text/geometry.js'
 import { setBounds } from '../text/geometryUtils.js'
 import { GLYPH_RECTS_KEY, glyphRectTable } from '../text/decorations.js'
 import { SdfTextMaterial } from '../text/SdfTextMaterial.js'
@@ -14,6 +20,7 @@ interface Part {
   readonly covers: (key: string) => boolean
   readonly build: (snapshot: DomLayoutSnapshot, strength: number) => InstancedBufferGeometry
   readonly fits: (snapshot: DomLayoutSnapshot) => boolean
+  readonly fitsMotion: (snapshot: DomLayoutSnapshot) => boolean
   readonly update: (snapshot: DomLayoutSnapshot, strength: number) => void
 }
 /**
@@ -28,6 +35,8 @@ export function createExtraTextParts(
   strength = (motion === false ? undefined : motion.strength) ?? 18,
 ) {
   const parts: Part[] = []
+  const hasMotion = isAnimatedMotion(motion)
+  const resolvedMotion = hasMotion ? motion : false
   const sequence = snapshot.glyphs.reduce((max, glyph) => Math.max(max, glyph.sequence), 0)
   const add = (
     build: Part['build'],
@@ -42,6 +51,7 @@ export function createExtraTextParts(
     name: string,
     order: number,
     cast = true,
+    fitsMotion: Part['fitsMotion'] = () => true,
   ): void => {
     const geometry = build(snapshot, strength)
     let mesh: TextMesh
@@ -62,6 +72,7 @@ export function createExtraTextParts(
       covers,
       build,
       fits: (layout) => fits(mesh.geometry, layout),
+      fitsMotion,
       update: (layout, padding) => {
         update(mesh.geometry, layout, padding)
       },
@@ -73,7 +84,7 @@ export function createExtraTextParts(
       add(
         (layout, padding) =>
           color.createGeometry(layout, padding, backend.motionOrdinals(layout)).geometry,
-        () => color.createMaterial({ ...options, motion, maxSequence: sequence }),
+        () => color.createMaterial({ ...options, motion: resolvedMotion, maxSequence: sequence }),
         (key) => !!color.glyphs.get(key)?.monotonePieceCount,
         (geometry, layout) => color.contentFits(geometry, layout),
         (geometry, layout, padding) =>
@@ -100,14 +111,15 @@ export function createExtraTextParts(
           layout: DomLayoutSnapshot,
           padding: number,
         ) => void,
-      ) =>
+      ) => {
+        const partRunMotion = hasMotion || needsRunMotion(layoutOf(snapshot))
         add(
           (layout, padding) => {
             const geometry = createGlyphGeometry(
               layoutOf(layout),
               subAtlas,
               padding,
-              backend.motionOrdinals(layout),
+              partRunMotion ? backend.motionOrdinals(layout) : undefined,
             ).geometry
             bounds?.(geometry, layout, padding)
             return geometry
@@ -121,8 +133,8 @@ export function createExtraTextParts(
               pxRange: subAtlas.pxRange,
               bakeSize: subAtlas.bakeSize,
               shapeTop: subAtlas.shapeTop,
-              motion,
-              runMotion: true,
+              motion: resolvedMotion,
+              runMotion: partRunMotion,
               maxSequence: sequence,
               ...(keepGlyph ? { keepGlyph } : {}),
               ...(subAtlas.colorLayer &&
@@ -132,22 +144,34 @@ export function createExtraTextParts(
                 : {}),
             }),
           (key) => subAtlas.glyphs.has(key),
-          (geometry, layout) =>
-            glyphContentFits(geometry, layoutOf(layout), subAtlas, backend.motionOrdinals(layout)),
+          (geometry, layout) => {
+            const partLayout = layoutOf(layout)
+            return (
+              (partRunMotion || !needsRunMotion(partLayout)) &&
+              glyphContentFits(
+                geometry,
+                partLayout,
+                subAtlas,
+                partRunMotion ? backend.motionOrdinals(layout) : undefined,
+              )
+            )
+          },
           (geometry, layout, padding) => {
             updateGlyphContent(
               geometry,
               layoutOf(layout),
               subAtlas,
               padding,
-              backend.motionOrdinals(layout),
+              partRunMotion ? backend.motionOrdinals(layout) : undefined,
             )
             bounds?.(geometry, layout, padding)
           },
           name,
           order,
           cast,
+          (layout) => partRunMotion || !needsRunMotion(layoutOf(layout)),
         )
+      }
       const effects = backend.effects
       if (effects) {
         // The underlay moves with the glyph it outlines: it scales about the primary's or the
@@ -252,6 +276,9 @@ export function createExtraTextParts(
     setMotion(value: SdfMotionOptions) {
       for (const part of parts) part.mesh.material.setMotion(value)
     },
+    fitsMotion(layout: DomLayoutSnapshot): boolean {
+      return parts.every((part) => part.fitsMotion(layout))
+    },
     prepare(
       layout: DomLayoutSnapshot,
       padding: number,
@@ -283,6 +310,12 @@ export function createExtraTextParts(
       })
     },
     mergeRects(layout: DomLayoutSnapshot, primary: InstancedBufferGeometry) {
+      if (parts.length === 0) {
+        const own = primary.userData['ultraOwnGlyphRects'] as Float32Array | undefined
+        if (own) primary.userData[GLYPH_RECTS_KEY] = own
+        else Reflect.deleteProperty(primary.userData, GLYPH_RECTS_KEY)
+        return
+      }
       const sources = [
         (primary.userData['ultraOwnGlyphRects'] as Float32Array | undefined) ??
           glyphRectTable(primary),

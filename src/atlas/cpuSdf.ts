@@ -10,6 +10,8 @@ const FAR_DISTANCE_SQUARED = 1e20
 
 type AlphaPixels = Uint8Array | Uint8ClampedArray
 
+const LITTLE_ENDIAN = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1
+
 /** The alpha byte of each RGBA pixel, as the encoder reads coverage. */
 export function alphaOfRgba(rgba: Uint8ClampedArray, pixelCount: number): Uint8Array {
   const alpha = new Uint8Array(pixelCount)
@@ -19,28 +21,35 @@ export function alphaOfRgba(rgba: Uint8ClampedArray, pixelCount: number): Uint8A
   return alpha
 }
 
-function assertInputs(alpha: AlphaPixels, width: number, height: number, pxRange: number): number {
-  if (!(alpha instanceof Uint8Array) && !(alpha instanceof Uint8ClampedArray)) {
-    throw new TypeError('encodeSdfFromAlpha: alpha must be a Uint8Array or Uint8ClampedArray')
+function assertInputs(
+  pixels: AlphaPixels,
+  width: number,
+  height: number,
+  pxRange: number,
+  stride: 1 | 4,
+  name: string,
+): number {
+  if (!(pixels instanceof Uint8Array) && !(pixels instanceof Uint8ClampedArray)) {
+    throw new TypeError(`${name}: alpha must be a Uint8Array or Uint8ClampedArray`)
   }
   if (!Number.isInteger(width) || width <= 0) {
-    throw new RangeError('encodeSdfFromAlpha: width must be a positive integer')
+    throw new RangeError(`${name}: width must be a positive integer`)
   }
   if (!Number.isInteger(height) || height <= 0) {
-    throw new RangeError('encodeSdfFromAlpha: height must be a positive integer')
+    throw new RangeError(`${name}: height must be a positive integer`)
   }
 
   const pixelCount = width * height
   if (!Number.isSafeInteger(pixelCount)) {
-    throw new RangeError('encodeSdfFromAlpha: width * height exceeds the safe integer range')
+    throw new RangeError(`${name}: width * height exceeds the safe integer range`)
   }
-  if (alpha.length !== pixelCount) {
+  if (pixels.length !== pixelCount * stride) {
     throw new RangeError(
-      `encodeSdfFromAlpha: alpha length ${alpha.length} does not match width * height (${pixelCount})`,
+      `${name}: alpha length ${pixels.length} does not match ${stride === 1 ? 'width * height' : 'width * height * 4'} (${pixelCount * stride})`,
     )
   }
   if (!Number.isFinite(pxRange) || pxRange <= 0) {
-    throw new RangeError('encodeSdfFromAlpha: pxRange must be a positive finite number')
+    throw new RangeError(`${name}: pxRange must be a positive finite number`)
   }
 
   return pixelCount
@@ -212,7 +221,12 @@ function horizontalRowDistances(
         distances[distRow + p] = sign * (d * d + lCost)
       }
       if (lEnd + 1 < rStart) {
-        distances.fill(sign * FAR_DISTANCE_SQUARED, distRow + lEnd + 1, distRow + rStart)
+        const far = sign * FAR_DISTANCE_SQUARED
+        if (rStart - lEnd <= 17) {
+          for (let p = lEnd + 1; p < rStart; p++) distances[distRow + p] = far
+        } else {
+          distances.fill(far, distRow + lEnd + 1, distRow + rStart)
+        }
       }
       for (let p = rStart, d = x + 1 - rStart; p <= x; p++, d--) {
         distances[distRow + p] = sign * (d * d + rCost)
@@ -224,27 +238,120 @@ function horizontalRowDistances(
   return lastNonZero
 }
 
-/**
- * Encode an alpha coverage mask as a single-channel signed distance field.
- *
- * The returned byte uses the conventional SDF encoding:
- *
- * - the edge is 0.5 (the nearest byte representation is 128),
- * - inside pixels are greater than 0.5,
- * - outside pixels are less than 0.5,
- * - `pxRange` pixels of signed distance span one encoded unit.
- *
- * Fractional source alpha is retained as a sub-pixel seed cost rather than
- * thresholded away. The two exact Euclidean distance transforms are O(width *
- * height); temporary storage is one grid plus O(height) scratch.
- */
-export function encodeSdfFromAlpha(
-  alpha: AlphaPixels,
+function horizontalRgbaRowDistancesU32(
+  u32: Uint32Array,
+  pixelRow: number,
+  distances: Float32Array,
+  distRow: number,
+  width: number,
+  firstNonZero: number,
+  maxRadius: number,
+): number {
+  let lastNonZero = width - 1
+  for (let x = 0; x < width; x++) {
+    const coverage = u32[pixelRow + x]! >>> 24
+    if (coverage === 0 || coverage === 255) {
+      const a = x
+      if (x === 0 && firstNonZero > 0) x = firstNonZero - 1
+      else while (x + 1 < width && u32[pixelRow + x + 1]! >>> 24 === coverage) x++
+      const isZero = coverage === 0
+      if (isZero && x === width - 1) lastNonZero = a - 1
+      const sign = isZero ? 1 : -1
+      const lCov = a > 0 ? u32[pixelRow + a - 1]! >>> 24 : -1
+      const rCov = x + 1 < width ? u32[pixelRow + x + 1]! >>> 24 : -1
+      const lSc = lCov < 0 ? FAR_DISTANCE_SQUARED : sign * SEED_COST[lCov]!
+      const rSc = rCov < 0 ? FAR_DISTANCE_SQUARED : sign * SEED_COST[rCov]!
+      const lCost = lSc > 0 ? lSc : 0
+      const rCost = rSc > 0 ? rSc : 0
+      const mid = rCov < 0 ? x : lCov < 0 ? a - 1 : (a + x - (rCost < lCost ? 1 : 0)) >> 1
+      const lEnd = lCov < 0 ? a - 1 : mid < a + maxRadius - 1 ? mid : a + maxRadius - 1
+      const rStart = rCov < 0 ? x + 1 : mid + 1 > x - maxRadius + 1 ? mid + 1 : x - maxRadius + 1
+      for (let p = a, d = 1; p <= lEnd; p++, d++) {
+        distances[distRow + p] = sign * (d * d + lCost)
+      }
+      if (lEnd + 1 < rStart) {
+        const far = sign * FAR_DISTANCE_SQUARED
+        if (rStart - lEnd <= 17) {
+          for (let p = lEnd + 1; p < rStart; p++) distances[distRow + p] = far
+        } else {
+          distances.fill(far, distRow + lEnd + 1, distRow + rStart)
+        }
+      }
+      for (let p = rStart, d = x + 1 - rStart; p <= x; p++, d--) {
+        distances[distRow + p] = sign * (d * d + rCost)
+      }
+    } else {
+      distances[distRow + x] = SEED_COST[coverage]!
+    }
+  }
+  return lastNonZero
+}
+
+function horizontalRgbaRowDistances(
+  rgba: AlphaPixels,
+  rgbaRowBase: number,
+  distances: Float32Array,
+  distRow: number,
+  width: number,
+  firstNonZero: number,
+  maxRadius: number,
+): number {
+  let lastNonZero = width - 1
+  for (let x = 0; x < width; x++) {
+    const coverage = rgba[rgbaRowBase + (x << 2) + 3]!
+    if (coverage === 0 || coverage === 255) {
+      const a = x
+      if (x === 0 && firstNonZero > 0) x = firstNonZero - 1
+      else while (x + 1 < width && rgba[rgbaRowBase + ((x + 1) << 2) + 3] === coverage) x++
+      const isZero = coverage === 0
+      if (isZero && x === width - 1) lastNonZero = a - 1
+      const sign = isZero ? 1 : -1
+      const lCov = a > 0 ? rgba[rgbaRowBase + ((a - 1) << 2) + 3]! : -1
+      const rCov = x + 1 < width ? rgba[rgbaRowBase + ((x + 1) << 2) + 3]! : -1
+      const lSc = lCov < 0 ? FAR_DISTANCE_SQUARED : sign * SEED_COST[lCov]!
+      const rSc = rCov < 0 ? FAR_DISTANCE_SQUARED : sign * SEED_COST[rCov]!
+      const lCost = lSc > 0 ? lSc : 0
+      const rCost = rSc > 0 ? rSc : 0
+      const mid = rCov < 0 ? x : lCov < 0 ? a - 1 : (a + x - (rCost < lCost ? 1 : 0)) >> 1
+      const lEnd = lCov < 0 ? a - 1 : mid < a + maxRadius - 1 ? mid : a + maxRadius - 1
+      const rStart = rCov < 0 ? x + 1 : mid + 1 > x - maxRadius + 1 ? mid + 1 : x - maxRadius + 1
+      for (let p = a, d = 1; p <= lEnd; p++, d++) {
+        distances[distRow + p] = sign * (d * d + lCost)
+      }
+      if (lEnd + 1 < rStart) {
+        const far = sign * FAR_DISTANCE_SQUARED
+        if (rStart - lEnd <= 17) {
+          for (let p = lEnd + 1; p < rStart; p++) distances[distRow + p] = far
+        } else {
+          distances.fill(far, distRow + lEnd + 1, distRow + rStart)
+        }
+      }
+      for (let p = rStart, d = x + 1 - rStart; p <= x; p++, d--) {
+        distances[distRow + p] = sign * (d * d + rCost)
+      }
+    } else {
+      distances[distRow + x] = SEED_COST[coverage]!
+    }
+  }
+  return lastNonZero
+}
+
+function encodeSdf(
+  pixels: AlphaPixels,
   width: number,
   height: number,
   pxRange: number,
+  stride: 1 | 4,
 ): Uint8Array {
-  const pixelCount = assertInputs(alpha, width, height, pxRange)
+  const pixelCount = assertInputs(
+    pixels,
+    width,
+    height,
+    pxRange,
+    stride,
+    stride === 1 ? 'encodeSdfFromAlpha' : 'encodeSdfFromRgba',
+  )
+  const isRgba = stride === 4
   const encoded = new Uint8Array(pixelCount)
   const scale255 = 255 / pxRange
   const clampSqDist = 0.25 * pxRange * pxRange * (1 + 1e-6)
@@ -275,8 +382,8 @@ export function encodeSdfFromAlpha(
   outside.fill(0, 0, height)
   const lastRow = height - 1
   const u32 =
-    (alpha.byteOffset & 3) === 0
-      ? new Uint32Array(alpha.buffer, alpha.byteOffset, alpha.byteLength >>> 2)
+    (!isRgba || LITTLE_ENDIAN) && (pixels.byteOffset & 3) === 0
+      ? new Uint32Array(pixels.buffer, pixels.byteOffset, pixels.byteLength >>> 2)
       : null
 
   let anyNonZero = false
@@ -287,16 +394,66 @@ export function encodeSdfFromAlpha(
     let bandMaxX = -1
     let lastActiveY = -1
     for (; scanY < height; scanY++) {
-      const alphaRow = scanY * width
+      const pixelRow = scanY * width
       let firstNonZero = 0
-      if (u32 !== null && (alphaRow & 3) === 0) {
-        const wStart = alphaRow >>> 2
-        const wEnd = wStart + (width >>> 2)
-        let w = wStart
-        while (w < wEnd && u32[w] === 0) w++
-        firstNonZero = (w - wStart) << 2
+      let lastNonZero = -1
+      if (!isRgba) {
+        if (u32 !== null && (pixelRow & 3) === 0) {
+          const wStart = pixelRow >>> 2
+          const wEnd = wStart + (width >>> 2)
+          let w = wStart
+          while (w < wEnd && u32[w] === 0) w++
+          firstNonZero = (w - wStart) << 2
+        }
+        while (firstNonZero < width && pixels[pixelRow + firstNonZero] === 0) firstNonZero++
+        if (firstNonZero < width) {
+          anyNonZero = true
+          lastNonZero = horizontalRowDistances(
+            pixels,
+            pixelRow,
+            distances,
+            bandCount * distStride,
+            width,
+            firstNonZero,
+            maxRadius,
+          )
+        }
+      } else {
+        const rgbaRowBase = pixelRow << 2
+        if (u32 !== null) {
+          const pEnd = pixelRow + width
+          let p = pixelRow
+          while (p < pEnd && u32[p]! >>> 24 === 0) p++
+          firstNonZero = p - pixelRow
+        } else {
+          while (firstNonZero < width && pixels[rgbaRowBase + (firstNonZero << 2) + 3] === 0) {
+            firstNonZero++
+          }
+        }
+        if (firstNonZero < width) {
+          anyNonZero = true
+          lastNonZero =
+            u32 !== null
+              ? horizontalRgbaRowDistancesU32(
+                  u32,
+                  pixelRow,
+                  distances,
+                  bandCount * distStride,
+                  width,
+                  firstNonZero,
+                  maxRadius,
+                )
+              : horizontalRgbaRowDistances(
+                  pixels,
+                  rgbaRowBase,
+                  distances,
+                  bandCount * distStride,
+                  width,
+                  firstNonZero,
+                  maxRadius,
+                )
+        }
       }
-      while (firstNonZero < width && alpha[alphaRow + firstNonZero] === 0) firstNonZero++
       if (firstNonZero === width) {
         if (!skipEmptyRows) {
           const distRow = bandCount * distStride
@@ -309,17 +466,6 @@ export function encodeSdfFromAlpha(
         }
         continue
       }
-      anyNonZero = true
-      const distRow = bandCount * distStride
-      const lastNonZero = horizontalRowDistances(
-        alpha,
-        alphaRow,
-        distances,
-        distRow,
-        width,
-        firstNonZero,
-        maxRadius,
-      )
       activeRows[bandCount++] = scanY
       lastActiveY = scanY
       if (firstNonZero < bandMinX) bandMinX = firstNonZero
@@ -336,6 +482,7 @@ export function encodeSdfFromAlpha(
     }
 
     const firstActiveY = activeRows[0]!
+    const contiguousBand = lastActiveY - firstActiveY === bandCount - 1
     const bandMinY = skipEmptyRows ? (firstActiveY > maxRadius ? firstActiveY - maxRadius : 0) : 0
     const bandMaxY = skipEmptyRows
       ? lastActiveY + maxRadius < lastRow
@@ -358,24 +505,43 @@ export function encodeSdfFromAlpha(
         offset += distStride
       }
       if (r === bandCount) continue
-      const firstInSeed = activeRows[r]!
+      const firstInSeed = contiguousBand ? firstActiveY + r : activeRows[r]!
       let lastInSeed = firstInSeed
       let firstNeg = -1
       let lastNeg = -1
       let negCount = 0
-      for (; r < bandCount; r++, offset += distStride) {
-        const distance = distances[offset]!
-        if (distance >= clampSqDist) continue
-        const y = activeRows[r]!
-        lastInSeed = y
-        if (distance >= 0) {
-          inside[y] = distance
-        } else {
-          inside[y] = 0
-          outside[y] = -distance
-          if (firstNeg < 0) firstNeg = y
-          lastNeg = y
-          negCount++
+      // Avoid activeRows[r] indirection when the vertical band has no skipped empty rows.
+      if (contiguousBand) {
+        for (; r < bandCount; r++, offset += distStride) {
+          const distance = distances[offset]!
+          if (distance >= clampSqDist) continue
+          const y = firstActiveY + r
+          lastInSeed = y
+          if (distance >= 0) {
+            inside[y] = distance
+          } else {
+            inside[y] = 0
+            outside[y] = -distance
+            if (firstNeg < 0) firstNeg = y
+            lastNeg = y
+            negCount++
+          }
+        }
+      } else {
+        for (; r < bandCount; r++, offset += distStride) {
+          const distance = distances[offset]!
+          if (distance >= clampSqDist) continue
+          const y = activeRows[r]!
+          lastInSeed = y
+          if (distance >= 0) {
+            inside[y] = distance
+          } else {
+            inside[y] = 0
+            outside[y] = -distance
+            if (firstNeg < 0) firstNeg = y
+            lastNeg = y
+            negCount++
+          }
         }
       }
       let yStart = bandMinY
@@ -415,12 +581,56 @@ export function encodeSdfFromAlpha(
           const inSq = inside[y]!
           if (inSq < clampSqDist) encoded[idx] = (128 - Math.sqrt(inSq) * scale255) | 0
         }
-        outside.fill(0, firstNeg, lastNeg + 1)
+        if (lastNeg - firstNeg < 16) {
+          for (let c = firstNeg; c <= lastNeg; c++) outside[c] = 0
+        } else {
+          outside.fill(0, firstNeg, lastNeg + 1)
+        }
       }
-      inside.fill(sentinel, yStart, yEnd + 1)
+      if (yEnd - yStart < 16) {
+        for (let c = yStart; c <= yEnd; c++) inside[c] = sentinel
+      } else {
+        inside.fill(sentinel, yStart, yEnd + 1)
+      }
     }
   }
 
   if (scratchDistances.length > 4_500_000) scratchDistances = new Float32Array(0)
   return encoded
+}
+
+/**
+ * Encode an alpha coverage mask as a single-channel signed distance field.
+ *
+ * The returned byte uses the conventional SDF encoding:
+ *
+ * - the edge is 0.5 (the nearest byte representation is 128),
+ * - inside pixels are greater than 0.5,
+ * - outside pixels are less than 0.5,
+ * - `pxRange` pixels of signed distance span one encoded unit.
+ *
+ * Fractional source alpha is retained as a sub-pixel seed cost rather than
+ * thresholded away. The two exact Euclidean distance transforms are O(width *
+ * height); temporary storage is one grid plus O(height) scratch.
+ */
+export function encodeSdfFromAlpha(
+  alpha: AlphaPixels,
+  width: number,
+  height: number,
+  pxRange: number,
+): Uint8Array {
+  return encodeSdf(alpha, width, height, pxRange, 1)
+}
+
+/**
+ * @internal Equivalent to `encodeSdfFromAlpha(alphaOfRgba(rgba, width * height), ...)`,
+ * reading the alpha channel directly from packed RGBA bytes without an intermediate buffer.
+ */
+export function encodeSdfFromRgba(
+  rgba: AlphaPixels,
+  width: number,
+  height: number,
+  pxRange: number,
+): Uint8Array {
+  return encodeSdf(rgba, width, height, pxRange, 4)
 }

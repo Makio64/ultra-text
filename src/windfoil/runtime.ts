@@ -25,15 +25,18 @@ import {
 } from './geometry.js'
 import { WindfoilMaterial } from './WindfoilMaterial.js'
 import {
-  preprocessWindfoilGlyphs,
+  preprocessWindfoilGlyphsBatch,
   type WindfoilGlyphHeader,
   type WindfoilPreprocessStats,
 } from './preprocessCore.js'
 import type { WindfoilSizeSwitch } from './sizeSwitch.js'
 import {
   abortable,
-  createWindfoilStorage,
+  collectMissingRequests,
+  createRetainedWindfoilStorage,
   drawnEffects,
+  mergePreprocessStats,
+  resolveOutlineRequests,
   throwIfAborted,
   type TextEffects,
 } from './storage.js'
@@ -73,7 +76,9 @@ export interface WindfoilBackend {
     snapshot: DomLayoutSnapshot,
     motionPadding: number,
     ordinals?: Float32Array,
+    checked?: boolean,
   ): number | null
+  append?(requests: readonly GlyphRequest[], signal: AbortSignal): Promise<boolean>
   /** Whether geometry carries each glyph's font size, which a tone that dilates reads. */
   setGlyphEm(value: boolean): void
   createMaterial(options: {
@@ -107,8 +112,10 @@ export async function buildWindfoilBackend(
     build(requests: readonly GlyphRequest[], signal: AbortSignal): Promise<SdfAtlas>
     /** The caller's outline and drop shadow, which the companion then bakes every glyph for. */
     readonly effects?: TextEffects
+    readonly headroom?: boolean
   },
 ): Promise<WindfoilBackend | null> {
+  const headroom = companionBuilder?.headroom === true
   const sdfBelow = options.sdfBelowPx
   const switchModule =
     sdfBelow === undefined ? null : await abortable(import('./sizeSwitch.js'), signal)
@@ -138,36 +145,7 @@ export async function buildWindfoilBackend(
     options.compositing === 'shader' ||
     sdfBelow !== undefined
   let extensions = extended ? await abortable(import('./requests.js'), signal) : null
-  let resolved: {
-    request: GlyphRequest
-    outline: Awaited<ReturnType<typeof options.outlineProvider>>
-  }[]
-  if (extensions) {
-    resolved = await abortable(
-      Promise.all(
-        requests.map(async (request) => ({
-          request,
-          outline: await extensions!.resolveShapeRequest(request, options, signal),
-        })),
-      ),
-      signal,
-    )
-  } else {
-    const syncResolved: typeof resolved = []
-    let pending: Promise<(typeof resolved)[number]>[] | null = null
-    for (const request of requests) {
-      const out = options.outlineProvider(request, signal)
-      if (out instanceof Promise) {
-        pending ??= syncResolved.map((item) => Promise.resolve(item))
-        pending.push(out.then((outline) => ({ request, outline })))
-      } else if (pending) {
-        pending.push(Promise.resolve({ request, outline: out }))
-      } else {
-        syncResolved.push({ request, outline: out })
-      }
-    }
-    resolved = pending ? await abortable(Promise.all(pending), signal) : syncResolved
-  }
+  const resolved = await resolveOutlineRequests(requests, options, signal, extensions)
   throwIfAborted(signal)
   const missing = resolved.filter((item) => item.outline === null)
   if (missing.length) {
@@ -185,7 +163,7 @@ export async function buildWindfoilBackend(
   const needsLayerNormalization = resolved.some(
     (item) => item.outline?.layers !== undefined || item.outline?.clipBox !== undefined,
   )
-  const [lateExtensions, layerModule] =
+  const [lateExtensions, initialLayerModule] =
     needsRequests || needsLayerNormalization
       ? await abortable(
           Promise.all([
@@ -196,7 +174,8 @@ export async function buildWindfoilBackend(
         )
       : [null, null]
   extensions ??= lateExtensions
-  const prepared = preprocessWindfoilGlyphs(
+  let layerModule = initialLayerModule
+  const prepared = preprocessWindfoilGlyphsBatch(
     resolved.filter(
       (item): item is typeof item & { outline: NonNullable<typeof item.outline> } =>
         item.outline !== null,
@@ -252,22 +231,33 @@ export async function buildWindfoilBackend(
     companion = view.atlas
     if (!companion) companionResource!.dispose()
   }
-  let coverage: ReturnType<typeof createWindfoilStorage> | undefined,
+  let coverage: ReturnType<typeof createRetainedWindfoilStorage> | undefined,
     colorResources: WindfoilColorResources | null = null
   try {
     const colorModule = colorPromise ? await abortable(colorPromise, signal) : null
     throwIfAborted(signal)
-    coverage = createWindfoilStorage(renderer, prepared)
+    coverage = createRetainedWindfoilStorage(
+      renderer,
+      prepared,
+      headroom ? { minCurveFloats: 4096, minRowUints: 1536, rowAlign: 6 } : false,
+    )
     colorResources =
       colorModule?.buildWindfoilColorResources(renderer, prepared, options, coverage, signal) ??
       null
-    const plainGlyphs = colorResources?.plainGlyphs ?? prepared.glyphs
+    const glyphs = prepared.glyphs as Map<string, WindfoilGlyphHeader>
+    const plainGlyphs = (colorResources?.plainGlyphs ?? prepared.glyphs) as Map<
+      string,
+      WindfoilGlyphHeader
+    >
+    let usedCurves = prepared.curves.length
+    let usedRows = prepared.rows.length
+    let stats = prepared.stats
     const ordinalsCache = new WeakMap<DomLayoutSnapshot, Float32Array>()
     const motionOrdinals = (snapshot: DomLayoutSnapshot): Float32Array => {
       let cached = ordinalsCache.get(snapshot)
       if (!cached) {
         if (extensions) {
-          cached = extensions.motionOrdinals(snapshot, prepared.glyphs, companion)
+          cached = extensions.motionOrdinals(snapshot, glyphs, companion)
         } else {
           const count = snapshot.glyphs.length
           cached = new Float32Array(count)
@@ -278,7 +268,7 @@ export async function buildWindfoilBackend(
       return cached
     }
     const sizeSwitch = view?.keys.size
-      ? switchModule!.createSizeSwitch(sdfBelow!, view.keys, prepared.glyphs, motionOrdinals)
+      ? switchModule!.createSizeSwitch(sdfBelow!, view.keys, glyphs, motionOrdinals)
       : null
     // A tone that dilates the outline reads each glyph's font size from `sdfMeta.z`: zero or
     // below never switches, so the size switch keeps its own meaning of the sign. An SVG
@@ -315,9 +305,9 @@ export async function buildWindfoilBackend(
       color: colorResources?.composite ?? null,
       sizeSwitch,
       motionOrdinals,
-      glyphs: prepared.glyphs,
+      glyphs,
       covers(key) {
-        return prepared.glyphs.has(key) || !!companion?.glyphs.has(key)
+        return glyphs.has(key) || !!companion?.glyphs.has(key)
       },
       primaryCovers(key) {
         return !!plainGlyphs.get(key)?.monotonePieceCount
@@ -329,7 +319,9 @@ export async function buildWindfoilBackend(
         )
       },
       storageBytes: coverage.storageBytes + (colorResources?.storageBytes ?? 0),
-      preprocessStats: prepared.stats,
+      get preprocessStats() {
+        return stats
+      },
       contentFits(geometry, snapshot) {
         return windfoilContentFits(geometry, switched(snapshot), plainGlyphs)
       },
@@ -348,17 +340,103 @@ export async function buildWindfoilBackend(
           ordinals,
         )
       },
-      updateGeometry(geometry, snapshot, padding, ordinals) {
+      updateGeometry(geometry, snapshot, padding, ordinals, checked = false) {
         snapshot = switched(snapshot)
         ordinals ??= companion || colorResources?.composite ? motionOrdinals(snapshot) : undefined
-        return updateWindfoilGlyphGeometry(geometry, snapshot, plainGlyphs, padding, ordinals)
+        return updateWindfoilGlyphGeometry(
+          geometry,
+          snapshot,
+          plainGlyphs,
+          padding,
+          ordinals,
+          checked,
+        )
+      },
+      async append(nextRequests, appendSignal) {
+        if (disposed || effects) return false
+        const missingReqs = collectMissingRequests(
+          nextRequests,
+          (key) => glyphs.has(key) || !!companion?.glyphs.has(key),
+        )
+        if (missingReqs.length === 0) return true
+        if (!extensions && missingReqs.some((req) => req.shape !== undefined)) {
+          extensions = await abortable(import('./requests.js'), appendSignal)
+        }
+        const deltaResolved = await resolveOutlineRequests(
+          missingReqs,
+          options,
+          appendSignal,
+          extensions,
+        )
+        throwIfAborted(appendSignal)
+        if (deltaResolved.some((item) => item.outline === null)) return false
+        const nonNull = deltaResolved as {
+          request: GlyphRequest
+          outline: NonNullable<(typeof deltaResolved)[number]['outline']>
+        }[]
+        if (
+          !layerModule &&
+          nonNull.some(
+            (item) => item.outline.layers !== undefined || item.outline.clipBox !== undefined,
+          )
+        ) {
+          layerModule = await abortable(import('./layerNormalization.js'), appendSignal)
+          throwIfAborted(appendSignal)
+        }
+        const delta = preprocessWindfoilGlyphsBatch(
+          nonNull,
+          {
+            signal: appendSignal,
+            orientLayers: (outline) => options.compositing === 'shader' || !!outline.clipBox,
+            ...(layerModule ? { normalizeLayers: layerModule.normalizeLayers } : {}),
+            ...(options.targetPiecesPerBand === undefined
+              ? {}
+              : { targetPiecesPerBand: options.targetPiecesPerBand }),
+          },
+          usedCurves,
+          usedRows,
+        )
+        if (delta.layered && !layered) return false
+        if (
+          companionBuilder &&
+          switchModule &&
+          switchModule.switchableRequests(deltaResolved, delta.glyphs).length > 0
+        ) {
+          return false
+        }
+        for (const header of delta.glyphs.values()) {
+          if (
+            (header.layers?.some((layer) => layer.paintKind === 2) ?? false) ||
+            (header.layers && (options.compositing === 'shader' || !!header.clipBox))
+          ) {
+            return false
+          }
+        }
+        if (
+          usedCurves + delta.curves.length > retained.curveCapacityFloats ||
+          usedRows + delta.rows.length > retained.rowCapacityUints
+        ) {
+          return false
+        }
+        throwIfAborted(appendSignal)
+        retained.writeCurves(usedCurves, delta.curves)
+        retained.writeRows(usedRows, delta.rows)
+        usedCurves += delta.curves.length
+        usedRows += delta.rows.length
+        for (const [key, header] of delta.glyphs) {
+          glyphs.set(key, header)
+          if (plainGlyphs !== glyphs) plainGlyphs.set(key, header)
+        }
+        stats = mergePreprocessStats(stats, delta.stats, glyphs.size)
+        return true
       },
       setGlyphEm(value) {
         glyphEm = value
       },
       createMaterial(materialOptions) {
         return new WindfoilMaterial({
-          ...retained,
+          curves: retained.curves,
+          rows: retained.rows,
           layered: geometryLayered,
           ...(colorResources ? { paintFunctions: colorResources.paintFunctions } : {}),
           ...materialOptions,

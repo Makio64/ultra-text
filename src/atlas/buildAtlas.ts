@@ -1,6 +1,7 @@
 import type { WebGPURenderer } from 'three/webgpu'
 
 import type { BuildSdfAtlasOptions, RasterAtlas, SdfAtlas } from '../types.js'
+import type { PreparedCpuWorker } from './cpuWorker.js'
 import { buildGpuSdfAtlas } from './gpuAtlas.js'
 
 function retainAtlas(atlas: SdfAtlas, signal?: AbortSignal): SdfAtlas {
@@ -84,20 +85,28 @@ export function buildSdfAtlas(
   raster: RasterAtlas,
   options: BuildSdfAtlasOptions | undefined,
   provisional: ProvisionalAtlasHook | undefined,
+  preparedWorker?: PreparedCpuWorker | Promise<PreparedCpuWorker | null> | null,
 ): Promise<SdfAtlas>
 export async function buildSdfAtlas(
   renderer: WebGPURenderer,
   raster: RasterAtlas,
   options: BuildSdfAtlasOptions = {},
   provisional?: ProvisionalAtlasHook,
+  preparedWorker?: PreparedCpuWorker | Promise<PreparedCpuWorker | null> | null,
 ): Promise<SdfAtlas> {
   const mode = options.mode
   options.signal?.throwIfAborted()
 
   const buildCpu = async (): Promise<SdfAtlas> => {
     const { buildCpuSdfAtlas } = await import('./cpuAtlas.js')
+    const worker = preparedWorker ? await preparedWorker : undefined
     options.signal?.throwIfAborted()
-    return retainAtlas(await buildCpuSdfAtlas(raster, options), options.signal)
+    return retainAtlas(
+      await (worker
+        ? buildCpuSdfAtlas(raster, options, worker)
+        : buildCpuSdfAtlas(raster, options)),
+      options.signal,
+    )
   }
   let atlas: SdfAtlas
   if (mode === 'cpu') atlas = await buildCpu()

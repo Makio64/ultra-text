@@ -501,4 +501,55 @@ describe('DomSlug and SlugText lifecycle', () => {
     expect(instance.stats.glyphs).toBe(3)
     instance.dispose()
   })
+
+  it('starts tight on initial create, allocates headroom on first unseen glyph, and appends subsequent glyphs in place', async () => {
+    const baseProvider = createTrueTypeOutlineProvider(latinBuffer)
+    const outlineProvider = vi.fn((req: GlyphRequest, signal: AbortSignal) =>
+      baseProvider(req, signal),
+    )
+    const root = document.createElement('div')
+    document.body.append(root)
+    let step = 0
+    domMocks.snapshot.mockImplementation(() => {
+      if (step === 0) return makeSnapshot(['A', 'B'])
+      if (step === 1) return makeSnapshot(['A', 'B', 'C'])
+      return makeSnapshot(['A', 'B', 'C', 'D'])
+    })
+    const renderer = makeRenderer()
+    const instance = await DomSlug.create(renderer, root, {
+      observe: false,
+      outlineProvider,
+    })
+    expect(outlineProvider).toHaveBeenCalledTimes(2)
+    const tightStorage = instance.stats.textStorageBytes
+
+    step = 1
+    await instance.rebuild()
+    expect(instance.stats.glyphs).toBe(3)
+    const headroomStorage = instance.stats.textStorageBytes
+    expect(headroomStorage).toBeGreaterThan(tightStorage)
+    let headroomMaterial: SlugMaterial | undefined
+    instance.traverse((child) => {
+      if (child instanceof Mesh && child.material instanceof SlugMaterial) {
+        headroomMaterial = child.material
+      }
+    })
+    expect(headroomMaterial).toBeDefined()
+    const callsAfterFirstAppend = outlineProvider.mock.calls.length
+
+    step = 2
+    await instance.rebuild()
+    expect(outlineProvider).toHaveBeenCalledTimes(callsAfterFirstAppend + 1)
+    expect(outlineProvider.mock.calls.at(-1)![0].character).toBe('D')
+    expect(instance.stats.glyphs).toBe(4)
+    expect(instance.stats.textStorageBytes).toBe(headroomStorage)
+    let updatedMaterial: SlugMaterial | undefined
+    instance.traverse((child) => {
+      if (child instanceof Mesh && child.material instanceof SlugMaterial) {
+        updatedMaterial = child.material
+      }
+    })
+    expect(updatedMaterial).toBe(headroomMaterial)
+    instance.dispose()
+  })
 })

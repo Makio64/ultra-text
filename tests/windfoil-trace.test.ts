@@ -1,5 +1,8 @@
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { describe, expect, it } from 'vitest'
 
+import { parseTrueTypeFont } from '../src/slug/truetype.js'
 import { marchingSquares } from '../src/windfoil/trace/contours.js'
 import { createTraceScratch, traceCoverage } from '../src/windfoil/trace/outline.js'
 
@@ -69,8 +72,12 @@ function areaOf(q: ArrayLike<number>): number {
 function distanceTo(q: Float32Array, px: number, py: number): number {
   let best = Infinity
   for (let o = 0; o < q.length; o += 6) {
-    for (let k = 0; k <= 64; k++) {
-      const t = k / 64
+    const len =
+      Math.hypot(q[o + 2]! - q[o]!, q[o + 3]! - q[o + 1]!) +
+      Math.hypot(q[o + 4]! - q[o + 2]!, q[o + 5]! - q[o + 3]!)
+    const steps = Math.max(64, Math.ceil(len * 16))
+    for (let k = 0; k <= steps; k++) {
+      const t = k / steps
       const u = 1 - t
       const x = u * u * q[o]! + 2 * u * t * q[o + 2]! + t * t * q[o + 4]!
       const y = u * u * q[o + 1]! + 2 * u * t * q[o + 3]! + t * t * q[o + 5]!
@@ -235,5 +242,169 @@ describe('outline tracer core', () => {
     )
     expect(embedded.bbox).toEqual(standalone.bbox)
     expect(embedded.quadratics).toEqual(standalone.quadratics)
+  })
+
+  it('emits one quadratic per straight side even on long subpixel-angled stems', () => {
+    const width = 256
+    const height = 256
+    const angle = 0.05
+    const cos = Math.cos(angle)
+    const sin = Math.sin(angle)
+    const alpha = sampledMask(
+      width,
+      height,
+      (x, y) => {
+        const dx = x - 128
+        const dy = y - 128
+        const rx = dx * cos + dy * sin
+        const ry = -dx * sin + dy * cos
+        return Math.abs(rx) <= 15 && Math.abs(ry) <= 100
+      },
+      16,
+    )
+    const { quadratics } = traceCoverage({ alpha, width, height, originX: 0, baselineY: 256 }, 0.25)
+    expect(contoursOf(quadratics)).toHaveLength(1)
+    expect(quadratics.length / 6).toBe(4)
+    expect(Math.abs(Math.abs(areaOf(quadratics)) - 30 * 200) / (30 * 200)).toBeLessThan(0.01)
+  })
+
+  it('closes cornerless oval loops cleanly across the periodic seam with accurate area', () => {
+    const width = 256
+    const height = 256
+    const alpha = new Uint8ClampedArray(width * height)
+    for (let y = 0; y < height; y++) {
+      for (let x = 0; x < width; x++) {
+        const dx = (x + 0.5 - 128) / 50
+        const dy = (y + 0.5 - 128) / 95
+        const d = (Math.hypot(dx, dy) - 1) * 50
+        alpha[y * width + x] = Math.round(Math.max(0, Math.min(1, 0.5 - d)) * 255)
+      }
+    }
+    const { quadratics } = traceCoverage({ alpha, width, height, originX: 0, baselineY: 256 }, 0.25)
+    const contours = contoursOf(quadratics)
+    expect(contours).toHaveLength(1)
+    const q = contours[0]!
+    expect(q.length / 6).toBeGreaterThanOrEqual(4)
+    expect(q.length / 6).toBeLessThanOrEqual(10)
+    expect(q[0]).toBeCloseTo(q[q.length - 2]!, 4)
+    expect(q[1]).toBeCloseTo(q[q.length - 1]!, 4)
+    const exactArea = Math.PI * 50 * 95
+    expect(Math.abs(-areaOf(q) - exactArea) / exactArea).toBeLessThan(0.01)
+  })
+
+  it('keeps straight and obtuse-corner glyphs compact (H, X, N) and curved glyphs smooth (O, S, g)', () => {
+    const ttfPath = resolve(process.cwd(), 'tests/fixtures/fonts/latin.ttf')
+    const bytes = readFileSync(ttfPath)
+    const font = parseTrueTypeFont(
+      bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength),
+    )
+
+    const rasterizeOutline = (character: string, size = 256, margin = 8) => {
+      const outline = font.outline(character)!
+      const scale = size / outline.unitsPerEm
+      const [bx0, by0, bx1, by1] = outline.bbox
+      const x0 = Math.floor(bx0 * scale) - margin
+      const y0 = Math.floor(by0 * scale) - margin
+      const x1 = Math.ceil(bx1 * scale) + margin
+      const y1 = Math.ceil(by1 * scale) + margin
+      const width = x1 - x0
+      const height = y1 - y0
+      const rgba = new Uint8ClampedArray(width * height * 4)
+      const q = outline.quadratics
+      const segs: number[] = []
+      const originX = -x0
+      const baselineY = y1
+      for (let i = 0; i < q.length; i += 6) {
+        const p0x = originX + q[i]! * scale
+        const p0y = baselineY - q[i + 1]! * scale
+        const cx = originX + q[i + 2]! * scale
+        const cy = baselineY - q[i + 3]! * scale
+        const p1x = originX + q[i + 4]! * scale
+        const p1y = baselineY - q[i + 5]! * scale
+        let px = p0x
+        let py = p0y
+        for (let s = 1; s <= 8; s++) {
+          const t = s / 8
+          const u = 1 - t
+          const nx = u * u * p0x + 2 * u * t * cx + t * t * p1x
+          const ny = u * u * p0y + 2 * u * t * cy + t * t * p1y
+          if (py !== ny) segs.push(px, py, nx, ny)
+          px = nx
+          py = ny
+        }
+      }
+      for (let py = 0; py < height; py++) {
+        const counts = new Uint8Array(width)
+        for (let sy = 0; sy < 4; sy++) {
+          const y = py + (sy + 0.5) / 4
+          const xs: number[] = []
+          for (let k = 0; k < segs.length; k += 4) {
+            const y0s = segs[k + 1]!
+            const y1s = segs[k + 3]!
+            if ((y0s <= y && y1s > y) || (y1s <= y && y0s > y)) {
+              xs.push(
+                segs[k]! + ((y - y0s) * (segs[k + 2]! - segs[k]!)) / (y1s - y0s),
+                y1s > y0s ? 1 : -1,
+              )
+            }
+          }
+          const n = xs.length / 2
+          for (let a = 0; a < n; a++) {
+            for (let b = a + 1; b < n; b++) {
+              if (xs[b * 2]! < xs[a * 2]!) {
+                const tx = xs[a * 2]!
+                const tw = xs[a * 2 + 1]!
+                xs[a * 2] = xs[b * 2]!
+                xs[a * 2 + 1] = xs[b * 2 + 1]!
+                xs[b * 2] = tx
+                xs[b * 2 + 1] = tw
+              }
+            }
+          }
+          let wind = 0
+          let idx = 0
+          for (let px = 0; px < width; px++) {
+            for (let sx = 0; sx < 4; sx++) {
+              const x = px + (sx + 0.5) / 4
+              while (idx < n && xs[idx * 2]! <= x) {
+                wind += xs[idx * 2 + 1]!
+                idx++
+              }
+              if (wind !== 0) counts[px]!++
+            }
+          }
+        }
+        for (let px = 0; px < width; px++) {
+          rgba[(py * width + px) * 4 + 3] = Math.round((counts[px]! / 16) * 255)
+        }
+      }
+      return {
+        mask: { alpha: rgba, width, height, stride: 4, offset: 3, originX, baselineY },
+        gtArea: areaOf(q) * scale * scale,
+      }
+    }
+
+    const scratch = createTraceScratch()
+    const expectations: readonly [string, number, number][] = [
+      ['H', 1, 12],
+      ['X', 1, 12],
+      ['N', 1, 18],
+      ['O', 2, 22],
+      ['S', 1, 30],
+      ['g', 2, 32],
+    ]
+    for (const [ch, expectedContours, maxQuads] of expectations) {
+      const { mask, gtArea } = rasterizeOutline(ch)
+      const { quadratics } = traceCoverage(mask, 0.25, scratch)
+      const contours = contoursOf(quadratics)
+      expect(contours, `${ch} contours`).toHaveLength(expectedContours)
+      expect(quadratics.length / 6, `${ch} quadratic count`).toBeLessThanOrEqual(maxQuads)
+      const tracedArea = areaOf(quadratics)
+      expect(Math.abs(tracedArea - gtArea) / Math.abs(gtArea), `${ch} area`).toBeLessThan(0.005)
+      for (const contour of contours) {
+        expect(contour[0]).toBeCloseTo(contour[contour.length - 2]!, 4)
+        expect(contour[1]).toBeCloseTo(contour[contour.length - 1]!, 4)
+      }
+    }
   })
 })

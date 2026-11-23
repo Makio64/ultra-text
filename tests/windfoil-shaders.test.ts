@@ -208,7 +208,7 @@ describe('Windfoil shader graphs', () => {
       createHash('sha256')
         .update(shader.vertex + '\0' + shader.fragment)
         .digest('hex'),
-    ).toBe('75b9a2b82d8c5e54372d08846d155d4ecfbd4c76fcfa4a5d044f8932d50f9ac1')
+    ).toBe('96b031d498eabdf42c669753e165166b69b69744ab3d487d1d58bd9a1a3772a3')
   })
   it('adds just one layer attribute and evaluates gradients with integer storage indices', async () => {
     const shader = await generate(true)
@@ -355,7 +355,7 @@ describe('Windfoil shader graphs', () => {
       createHash('sha256')
         .update(shader.vertex + '\0' + shader.fragment)
         .digest('hex'),
-    ).toBe('b729281b3e08553218ffd4da75e247a103a62a14f4e86c0cae943c19987c6bbd')
+    ).toBe('c735a2258676632dad71dce2d2f12092ec509877d34690ca4680ad01d58ef5eb')
     expect(shader.vertex + shader.fragment).not.toContain('vUltraTextTone')
   })
   it('tones text ink by default and never in a shadow mask', async () => {
@@ -366,12 +366,15 @@ describe('Windfoil shader graphs', () => {
     const toned = await generate(false)
     expect(exact.vertex + exact.fragment).not.toContain(luminance)
     expect(exact.fragment).not.toContain(cubic)
-    // The per-glyph terms come from the instance colour in the vertex stage, through one
-    // flat varying; the fragment only evaluates the cubic.
-    const linear = new RegExp(
-      String.raw`dot\( vec4<f32>\( ${srgbToLinear(toned.vertex)}\( (\w+(?:\.\w+)?) \)`,
-    )
-    expect(bound(toned.vertex, linear.exec(toned.vertex)?.[1] ?? '')).toBe('sdfColor.xyz')
+    // The per-glyph terms share the instance colour's single linear conversion in the vertex
+    // stage, through one flat varying; the fragment only evaluates the cubic.
+    const eotf = srgbToLinear(toned.vertex)
+    expect(toned.vertex.split(`${eotf}(`).length - 1).toBe(1)
+    const dotArg =
+      new RegExp(String.raw`dot\( (\w+), vec3<f32>\( 0\.2126`).exec(toned.vertex)?.[1] ?? ''
+    const argExpr = bound(toned.vertex, dotArg)
+    const innerArg = new RegExp(String.raw`${eotf}\( (\w+(?:\.\w+)?) \)`).exec(argExpr)?.[1] ?? ''
+    expect(bound(toned.vertex, innerArg)).toBe('sdfColor.xyz')
     expect(toned.vertex.split(luminance).length - 1).toBe(1)
     expect(toned.fragment).toContain('@interpolate( flat, either ) vUltraTextTone : vec3<f32>')
     expect(toned.fragment).not.toContain(luminance)
@@ -525,6 +528,6 @@ describe('Windfoil shader graphs', () => {
       createHash('sha256')
         .update(shadow.vertex + '\0' + shadow.fragment)
         .digest('hex'),
-    ).toBe('5467c433d0adb032a8409cfae6cf6a344768ca9bc54acb88aa691c4a8429fcc8')
+    ).toBe('347a72de3296465194c995f5c0010551f714345f76dafebb88021b86a0ccc88b')
   })
 })

@@ -1139,6 +1139,125 @@ describe('rasterizeGlyphAtlas', () => {
     expect(warm.glyphs.get('icon')!.color).toBe(false)
   })
 
+  it('probes non-emoji candidates like © on a dedicated zeroed CPU scratch canvas when gpuUpload is true', async () => {
+    const sign = { ...request, key: 'sign', character: '©' }
+    const created: {
+      canvas: HTMLCanvasElement
+      willReadFrequently: boolean
+      getImageData: ReturnType<typeof vi.fn>
+    }[] = []
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation(function (
+      this: HTMLCanvasElement,
+      _type: string,
+      options?: CanvasRenderingContext2DSettings,
+    ) {
+      let currentFill = ''
+      const getImageData = vi.fn((_x: number, _y: number, width: number, height: number) => {
+        const data = new Uint8ClampedArray(width * height * 4)
+        const ink = currentFill === '#000' ? 0 : 255
+        data.set([ink, ink, ink, 255], (2 * width + 2) * 4)
+        return { data }
+      })
+      const ctx = {
+        font: context.font,
+        fontKerning: context.fontKerning,
+        fontStretch: context.fontStretch,
+        fontVariantCaps: context.fontVariantCaps,
+        textAlign: context.textAlign,
+        textBaseline: context.textBaseline,
+        clearRect: vi.fn(),
+        fillText,
+        measureText,
+        get fillStyle() {
+          return currentFill
+        },
+        set fillStyle(value: string) {
+          currentFill = value
+        },
+        getImageData,
+      } as unknown as CanvasRenderingContext2D
+      created.push({
+        canvas: this,
+        willReadFrequently: options?.willReadFrequently === true,
+        getImageData,
+      })
+      return ctx
+    } as never)
+
+    const atlas = await rasterizeGlyphAtlas(document, [glyph('A'), sign], {
+      padding: 4,
+      gpuUpload: true,
+    })
+    expect(created).toHaveLength(2)
+    const [main, scratch] = created
+    expect(main!.willReadFrequently).toBe(false)
+    expect(main!.getImageData).not.toHaveBeenCalled()
+    expect(scratch!.willReadFrequently).toBe(true)
+    expect(scratch!.getImageData).toHaveBeenCalledTimes(2)
+    expect(scratch!.canvas.width).toBe(0)
+    expect(scratch!.canvas.height).toBe(0)
+    expect(scratch!.canvas.isConnected).toBe(false)
+    expect(atlas.canvas).toBe(main!.canvas)
+    expect(atlas.glyphs.get('sign')!.color).toBe(false)
+    expect(atlas.colorBand).toBeUndefined()
+  })
+
+  it('groups measured glyph draws by font key to avoid redundant context.font switches', async () => {
+    const fontA = request.font
+    const fontB = { ...request.font, key: 'face-bold', canvasFont: '700 32px serif', weight: '700' }
+    const req = (font: typeof fontA, character: string): GlyphRequest => ({
+      ...request,
+      key: `${font.key}\u0000${character}`,
+      character,
+      font,
+    })
+    const requests = [
+      req(fontA, 'A'), // tallest
+      req(fontB, 'B'), // 2nd tallest
+      req(fontA, 'a'), // 3rd
+      req(fontB, 'b'), // shortest -> size-sorted measured interleaves A, B, a, b!
+    ]
+    const heights = new Map([
+      ['A', 40],
+      ['B', 32],
+      ['a', 24],
+      ['b', 16],
+    ])
+    measureText.mockImplementation((character: string) => {
+      const h = heights.get(character) ?? 20
+      return {
+        width: 10,
+        actualBoundingBoxLeft: 0,
+        actualBoundingBoxRight: 10,
+        actualBoundingBoxAscent: h - 4,
+        actualBoundingBoxDescent: 4,
+        fontBoundingBoxAscent: h - 4,
+        fontBoundingBoxDescent: 4,
+      }
+    })
+    let fontValue = ''
+    const fontOrder: string[] = []
+    fillText.mockImplementation((text: string) => {
+      fontOrder.push(`${text}:${fontValue}`)
+    })
+    // Track all font writes across measure + draw (2 distinct fonts: measure receives interleaved
+    // requests so writes 4 times, then draw grouped by font key writes only 2 times = 6 total
+    // instead of 8 if draw remained interleaved).
+    const allFontWrites: string[] = []
+    Object.defineProperty(context, 'font', {
+      configurable: true,
+      get: () => fontValue,
+      set: (value: string) => {
+        fontValue = value
+        allFontWrites.push(value)
+      },
+    })
+    const atlas = await rasterizeGlyphAtlas(document, requests, { padding: 4 })
+    expect(fontOrder.map((entry) => entry.split(':')[0])).toEqual(['A', 'a', 'B', 'b'])
+    expect(allFontWrites).toHaveLength(6)
+    expect(atlas.glyphs.size).toBe(4)
+  })
+
   it('records an append cursor on request, with headroom above the shapes and colour band', async () => {
     vi.stubGlobal(
       'Path2D',
@@ -1622,5 +1741,85 @@ describe('rasterizeGlyphAtlas', () => {
     const gpu = { ...base, texture: new Texture() }
     appendCursors.set(gpu.glyphs, appendCursors.get(base.glyphs)!)
     expect(await appendGlyphs(stale, document, gpu, requests, {}, signal)).toBeNull()
+
+    // Direct WebGPU queue.writeTexture fast path avoids DataTexture copy roundtrips when available.
+    bytes.fill(0)
+    const copyDirect = vi.fn()
+    const writeTexture = vi.fn()
+    const generateMipmaps = vi.fn()
+    const gpuTexture = {}
+    const directRenderer = {
+      copyTextureToTexture: copyDirect,
+      backend: {
+        get: (tex: unknown) => (tex === target ? { texture: gpuTexture } : undefined),
+        generateMipmaps: (tex: Texture) => {
+          generateMipmaps(tex)
+        },
+        device: { queue: { writeTexture } },
+      },
+    } as unknown as WebGPURenderer
+    const directPatched = await appendGlyphs(directRenderer, document, base, requests, {}, signal)
+    expect(directPatched).not.toBeNull()
+    expect(copyDirect).not.toHaveBeenCalled()
+    expect(writeTexture).toHaveBeenCalledTimes(2)
+    expect(generateMipmaps).toHaveBeenCalledExactlyOnceWith(target)
+    expect(bytes.every((byte, index) => byte === (patchedTexel(index) ? 255 : 0))).toBe(true)
+  })
+
+  it('zeroes temporary raster canvas backing stores right after CPU readback and on error', async () => {
+    Object.assign(context, {
+      getImageData: vi.fn((_x: number, _y: number, width: number, height: number) => ({
+        data: new Uint8ClampedArray(width * height * 4).fill(255),
+      })),
+    })
+    const { requests } = mockSlotSizes([
+      ['A', [40, 40]],
+      ['D', [40, 20]],
+      ['E', [40, 20]],
+    ])
+    const base = cpuAtlas(
+      await rasterizeGlyphAtlas(document, requests.slice(0, 1), {
+        padding: 2,
+        appendable: 'headroom',
+      }),
+    )
+
+    const created: HTMLCanvasElement[] = []
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation(function (
+      this: HTMLCanvasElement,
+    ) {
+      created.push(this)
+      return context
+    } as never)
+
+    const [renderer, copy] = copyingRenderer()
+    let canvasSizeDuringCopy: [number, number] | null = null
+    copy.mockImplementation(() => {
+      const tempCanvas = created.at(-1)!
+      canvasSizeDuringCopy = [tempCanvas.width, tempCanvas.height]
+    })
+
+    const signal = new AbortController().signal
+    const patched = await appendGlyphs(renderer, document, base, requests.slice(0, 2), {}, signal)
+    expect(patched).not.toBeNull()
+    expect(created).toHaveLength(1)
+    // Zeroed right after CPU readback, before texture copy finishes.
+    expect(canvasSizeDuringCopy).toEqual([0, 0])
+    expect(created[0]!.width).toBe(0)
+    expect(created[0]!.height).toBe(0)
+    expect(created[0]!.isConnected).toBe(false)
+
+    // Aborting mid-draw also zeroes the temporary canvas in finally.
+    const controller = new AbortController()
+    fillText.mockImplementationOnce(() => {
+      controller.abort(new DOMException('aborted patch', 'AbortError'))
+    })
+    await expect(
+      appendGlyphs(renderer, document, base, requests, {}, controller.signal),
+    ).rejects.toThrow('aborted patch')
+    expect(created).toHaveLength(2)
+    expect(created[1]!.width).toBe(0)
+    expect(created[1]!.height).toBe(0)
+    expect(created[1]!.isConnected).toBe(false)
   })
 })

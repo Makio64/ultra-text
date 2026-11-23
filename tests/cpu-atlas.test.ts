@@ -9,6 +9,8 @@ import {
 import { describe, expect, it, vi } from 'vitest'
 
 import { buildCpuSdfAtlas } from '../src/atlas/cpuAtlas.js'
+import { alphaOfRgba, encodeSdfFromAlpha } from '../src/atlas/cpuSdf.js'
+import { disposeCpuWorkerPool } from '../src/atlas/cpuWorker.js'
 import type { RasterAtlas } from '../src/types.js'
 
 function rasterWithAlpha(alpha: readonly number[], contextAvailable = true): RasterAtlas {
@@ -86,5 +88,52 @@ describe('buildCpuSdfAtlas', () => {
     expect(texture.magFilter).toBe(LinearFilter)
     expect(texture.anisotropy).toBe(4)
     atlas.dispose()
+  })
+
+  it('preserves caller-owned raster canvas dimensions and reuses one pooled worker across sequential bakes', async () => {
+    let constructions = 0
+    class InlineFakeWorker {
+      onmessage: ((event: MessageEvent<unknown>) => void) | null = null
+      onerror: ((event: ErrorEvent) => void) | null = null
+      onmessageerror: (() => void) | null = null
+      terminate = vi.fn()
+      postMessage = vi.fn(
+        (payload: { rgba: Uint8ClampedArray; width: number; height: number; pxRange: number }) => {
+          const sdf = encodeSdfFromAlpha(
+            alphaOfRgba(payload.rgba, payload.width * payload.height),
+            payload.width,
+            payload.height,
+            payload.pxRange,
+          )
+          queueMicrotask(() => {
+            this.onmessage?.(new MessageEvent('message', { data: sdf }))
+          })
+        },
+      )
+      constructor() {
+        constructions++
+      }
+    }
+    vi.stubGlobal('Worker', InlineFakeWorker)
+
+    try {
+      const firstRaster = rasterWithAlpha([0, 255, 0])
+      const secondRaster = rasterWithAlpha([255, 0, 255])
+
+      const firstAtlas = await buildCpuSdfAtlas(firstRaster)
+      const secondAtlas = await buildCpuSdfAtlas(secondRaster)
+
+      expect(constructions).toBe(1)
+      expect(firstRaster.canvas.width).toBe(3)
+      expect(firstRaster.canvas.height).toBe(1)
+      expect(secondRaster.canvas.width).toBe(3)
+      expect(secondRaster.canvas.height).toBe(1)
+
+      firstAtlas.dispose()
+      secondAtlas.dispose()
+    } finally {
+      disposeCpuWorkerPool()
+      vi.unstubAllGlobals()
+    }
   })
 })

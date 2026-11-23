@@ -121,4 +121,17 @@ describe('Pretext capture of kerned pairs', () => {
     expect(rounded(glyphs, 'originX')).toEqual([0, 150.3, 333.6])
     expect(rounded(glyphs, 'advance')).toEqual([150.3, 183.3, 300])
   })
+
+  it('omits willReadFrequently on the measurement context and preserves ASCII-to-cluster boundaries', async () => {
+    const spy = vi.spyOn(HTMLCanvasElement.prototype, 'getContext')
+    kerning = { LT: -27.6 }
+    const glyphs = await capture(title('ULT😀RA', 1750, 0))
+    expect(spy).toHaveBeenCalledWith('2d')
+    expect(spy).not.toHaveBeenCalledWith(
+      '2d',
+      expect.objectContaining({ willReadFrequently: true }),
+    )
+    expect(glyphs).toHaveLength(6)
+    expect(rounded(glyphs, 'originX')).toEqual([0, 222.3, 372.6, 555.9, 855.9, 1072.5])
+  })
 })

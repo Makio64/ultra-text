@@ -98,7 +98,8 @@ function evaluator(material: SdfTextMaterial, atlas: Texture, probe: Probe) {
       if (!probe.terms) throw new TypeError('the probe has no tone terms')
       return probe.terms
     }
-    if (node.isPropertyNode && node.name === 'vUltraTextColor') return [0, 0, 0, probe.opacity ?? 1]
+    if ((node.isPropertyNode || node.isVaryingNode) && node.name === 'vUltraTextColor')
+      return [0, 0, 0, probe.opacity ?? 1]
     if (node.isPropertyNode && node.name === 'vUltraTextMotionAlpha') return probe.motion ?? 1
     if (node.isVarNode) return evaluate(node.node)
     // What a beauty pass shows; a shadow pass takes the node's other side.

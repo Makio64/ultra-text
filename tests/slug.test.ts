@@ -5,6 +5,7 @@ import {
   MeshBasicNodeMaterial,
   OrthographicCamera,
   Scene,
+  StorageBufferAttribute,
   Texture,
   WebGPUBackend,
   WebGPURenderer,
@@ -21,9 +22,18 @@ import type {
   WindfoilBoundingBox,
   WindfoilGlyphOutline,
 } from '../src/types.js'
-import { preprocessSlugGlyphs, SLUG_ROW_STRIDE } from '../src/slug/preprocessCore.js'
+import {
+  preprocessSlugGlyphs,
+  preprocessSlugGlyphsBatch,
+  SLUG_ROW_STRIDE,
+} from '../src/slug/preprocessCore.js'
 import { SlugMaterial } from '../src/slug/SlugMaterial.js'
 import { buildSlugBackend } from '../src/slug/runtime.js'
+import {
+  createWindfoilGlyphGeometry,
+  updateWindfoilGlyphGeometry,
+} from '../src/windfoil/geometry.js'
+import { createSlugStorage, createWindfoilStorage } from '../src/windfoil/storage.js'
 import { createTracedOutlineProvider } from '../src/windfoil/tracedOutlines.js'
 import { installFakeFonts, installFakeGlyphCanvas } from './helpers/fake-glyph-canvas.js'
 import { readyForShaderGeneration } from './helpers/shader-renderer.js'
@@ -139,28 +149,30 @@ describe('Ultra-Slug preprocessing and runtime', () => {
     // A 4-edge axis-aligned rectangle has 2 horizontal edges and 2 vertical edges:
     // - Horizontal band culls the 2 horizontal edges -> only 2 vertical edges remain!
     // - Vertical band culls the 2 vertical edges -> only 2 horizontal edges remain!
+    // - Both bands are pure-linear (allLinear bit 14 = 1), so zero c2 vec4s are emitted.
     const hPacked = prepared.rows[0]!
-    const hCurveStart = hPacked >>> 12
-    const hCurveCount = hPacked & 0xfff
+    const hCurveStart = hPacked >>> 15
+    const hAllLinear = (hPacked >>> 14) & 1
+    const hCurveCount = hPacked & 0x3f
     expect(hCurveStart).toBe(0)
+    expect(hAllLinear).toBe(1)
     expect(hCurveCount).toBe(2)
 
     const vPacked = prepared.rows[SLUG_ROW_STRIDE]!
-    const vCurveStart = vPacked >>> 12
-    const vCurveCount = vPacked & 0xfff
-    expect(vCurveStart).toBe(6)
+    const vCurveStart = vPacked >>> 15
+    const vAllLinear = (vPacked >>> 14) & 1
+    const vCurveCount = vPacked & 0x3f
+    expect(vCurveStart).toBe(2)
+    expect(vAllLinear).toBe(1)
     expect(vCurveCount).toBe(2)
 
-    // Horizontal band SoA layout: [p1_0, p3_0, p1_1, p3_1, p2_0, p2_1]
-    expect(Array.from(prepared.curves.slice(0, 12))).toEqual([
-      10, 0, 10, 10, 0, 10, 0, 0, 10, 5, 0, 5,
-    ])
-    // Vertical band in rotated frame (x', y') = (y, -x), SoA layout: [p1_0, p3_0, p1_1, p3_1, p2_0, p2_1]
-    expect(Array.from(prepared.curves.slice(12, 24))).toEqual([
-      10, -10, 10, -0, 0, -0, 0, -10, 10, -5, 0, -5,
-    ])
+    // Horizontal band vec4f [c1, c3] layout (8 floats = 2 vec4f, zero c2 entries)
+    expect(Array.from(prepared.curves.slice(0, 8))).toEqual([10, 0, 10, 10, 0, 10, 0, 0])
+    // Vertical band in rotated frame (x', y') = (y, -x), vec4f [c1, c3] layout
+    expect(Array.from(prepared.curves.slice(8, 16))).toEqual([10, -10, 10, -0, 0, -0, 0, -10])
+    expect(prepared.curves.length).toBe(16)
 
-    // Indented band [6, 0, 7, 10] inside bbox [0, 0, 10, 10] packs non-zero qMin (bits 6..9) and qMax (bits 10..11).
+    // Indented band [6, 0, 7, 10] inside bbox [0, 0, 10, 10] packs non-zero qMin (bits 6..9) and qMax (bits 10..13).
     const indented = [
       ...line(6, 0, 7, 0),
       ...line(7, 0, 7, 10),
@@ -174,7 +186,7 @@ describe('Ultra-Slug preprocessing and runtime', () => {
     const indentedHRow = indentedPrepared.rows[0]!
     expect(indentedHRow & 0x3f).toBe(2)
     expect((indentedHRow >>> 6) & 0xf).toBeGreaterThan(0)
-    expect((indentedHRow >>> 10) & 0x3).toBeGreaterThan(0)
+    expect((indentedHRow >>> 10) & 0xf).toBeGreaterThan(3)
   })
 
   it('builds a retained Slug backend, creates SlugMaterial & geometry, and disposes cleanly', async () => {
@@ -270,30 +282,32 @@ describe('Ultra-Slug preprocessing and runtime', () => {
     expect(vBandCount).toBe(2)
 
     // In horizontal band 0, uMin = 50 (50% of 100) and uMax = 75 (75% of 100, margin 25%).
-    // Conservative full-span quantization (-1e-4 margin): qMin = floor((0.5 - 1e-4) * 16) = 7 (not saturated at 15!),
-    // qMax = floor((0.25 - 1e-4) * 4) = 0 (or 1 when > 25%, not saturated at 3!).
+    // Conservative full-span quantization (-1e-3 margin): qMin = floor((0.5 * 16) - 1e-3) = 7 (not saturated at 15!),
+    // qMax = floor((0.25 * 16) - 1e-3) = 3 (not saturated at 15!).
     const hRow0 = prepared.rows[0]!
     const qMin = (hRow0 >>> 6) & 0xf
-    const qMax = (hRow0 >>> 10) & 0x3
+    const qMax = (hRow0 >>> 10) & 0xf
     expect(qMin).toBe(7)
-    expect(qMax).toBeLessThan(3)
+    expect(qMax).toBe(3)
 
-    // Verify all emitted SoA [c1, c3] | [c2] control points satisfy min(c1, c3) <= c2 <= max(c1, c3) in Float32.
+    // Verify all emitted vec4f [c1, c3] + packed [c2] control points satisfy min(c1, c3) <= c2 <= max(c1, c3) in Float32.
+    expect(prepared.curves.length % 4).toBe(0)
     const totalBands = hBandCount + vBandCount
     for (let r = 0; r < totalBands; r++) {
       const packed = prepared.rows[r * SLUG_ROW_STRIDE]!
       const count = packed & 0x3f
-      const curveStart = (packed >>> 12) * 2
+      const allLinear = ((packed >>> 14) & 1) !== 0
+      const curveStart = (packed >>> 15) * 4
       const c2Base = curveStart + count * 4
       for (let i = 0; i < count; i++) {
         const pairIdx = curveStart + i * 4
-        const c2Idx = c2Base + i * 2
         const c1x = prepared.curves[pairIdx]!
         const c1y = prepared.curves[pairIdx + 1]!
         const c3x = prepared.curves[pairIdx + 2]!
         const c3y = prepared.curves[pairIdx + 3]!
-        const c2x = prepared.curves[c2Idx]!
-        const c2y = prepared.curves[c2Idx + 1]!
+        const c2Idx = c2Base + (i >> 1) * 4 + (i & 1) * 2
+        const c2x = allLinear ? (c1x + c3x) * 0.5 : prepared.curves[c2Idx]!
+        const c2y = allLinear ? (c1y + c3y) * 0.5 : prepared.curves[c2Idx + 1]!
         expect(c2x).toBeGreaterThanOrEqual(Math.min(c1x, c3x))
         expect(c2x).toBeLessThanOrEqual(Math.max(c1x, c3x))
         expect(c2y).toBeGreaterThanOrEqual(Math.min(c1y, c3y))
@@ -358,6 +372,7 @@ describe('Ultra-Slug preprocessing and runtime', () => {
           material: Material
           context: { material: Material }
           build(): void
+          vertexShader: string
           fragmentShader: string
         }
         builder.scene = scene
@@ -369,27 +384,70 @@ describe('Ultra-Slug preprocessing and runtime', () => {
         // Cached function code must still register the buffers with each new builder.
         expect(builder.fragmentShader).toMatch(/var<storage, read> ultraWindfoilRows\b/)
         expect(builder.fragmentShader).toMatch(/var<storage, read> ultraWindfoilCurves\b/)
-        return builder.fragmentShader
+        return {
+          vertexShader: builder.vertexShader,
+          fragmentShader: builder.fragmentShader,
+        }
       }
 
-      const beautyFragment = buildWgsl(material)
+      const beauty = buildWgsl(material)
       buildWgsl(material)
+      const beautyFragment = beauty.fragmentShader
+      expect(beauty.vertexShader).toContain('16.0')
+      expect(beautyFragment).toContain('vec4<f32>')
       expect(beautyFragment).toContain('slug_solve_straddle')
+      expect(beautyFragment).toContain('slug_solve_linear_straddle')
+      expect(beautyFragment).toContain('slug_h_early_out')
       expect(beautyFragment).toContain('slug_combine_rays')
       expect(beautyFragment).toContain('let a = (c3 - c2) + b;')
       expect(beautyFragment).toContain('return vec2f(s * u, fma(-u, u, u));')
       expect(beautyFragment).toContain('let wx = xc.y * xc.y;')
+      expect(beautyFragment).not.toContain('16.0 /')
+      expect(beautyFragment).not.toContain('* 4.0')
       expect(beautyFragment).not.toContain('slug_solve_shadow_straddle')
 
       const shadowMaterial = new MeshBasicNodeMaterial()
       shadowMaterial.positionNode = material.castShadowPositionNode
       shadowMaterial.maskNode = material.maskShadowNode
       shadowMaterial.colorNode = vec4(1)
-      const shadowFragment = buildWgsl(shadowMaterial)
+      const shadow = buildWgsl(shadowMaterial)
       buildWgsl(shadowMaterial)
+      const shadowFragment = shadow.fragmentShader
+      expect(shadow.vertexShader).toContain('16.0')
       expect(shadowFragment).toContain('slug_solve_shadow_straddle')
+      expect(shadowFragment).toContain('slug_solve_linear_shadow_straddle')
       expect(shadowFragment).toContain('let a = (c3 - c2) + b;')
       expect(shadowFragment).not.toContain('slug_combine_rays')
+
+      const wireStorage = createSlugStorage(
+        renderer,
+        preprocessSlugGlyphs([{ request: req, outline: outline(rectangle()) }]),
+      )
+      const wireframeMaterial = new SlugMaterial({
+        curves: wireStorage.curves,
+        rows: wireStorage.rows,
+      })
+      wireframeMaterial.wireframe = true
+      const wireframeMesh = new Mesh(geometry, wireframeMaterial)
+      const wireframeScene = new Scene()
+      wireframeScene.add(wireframeMesh)
+      const wireframeBuilder = new WGSLNodeBuilder(wireframeMesh, renderer) as unknown as {
+        scene: Scene
+        camera: OrthographicCamera
+        material: Material
+        context: { material: Material }
+        build(): void
+        fragmentShader: string
+      }
+      wireframeBuilder.scene = wireframeScene
+      wireframeBuilder.camera = new OrthographicCamera(0, 100, 40, 0, 0.1, 10)
+      wireframeBuilder.material = wireframeMaterial
+      wireframeBuilder.context.material = wireframeMaterial
+      wireframeBuilder.build()
+      expect(wireframeBuilder.fragmentShader).toContain('discard;')
+      expect(wireframeBuilder.fragmentShader).not.toContain('slug_solve_straddle')
+      wireframeMaterial.dispose()
+      wireStorage.dispose()
 
       shadowMaterial.dispose()
       material.dispose()
@@ -446,5 +504,197 @@ describe('Ultra-Slug preprocessing and runtime', () => {
     } finally {
       fonts.restore()
     }
+  })
+
+  it('guards 18-bit curveStart limit and supports incremental headroom buffer appending', async () => {
+    const reqA: GlyphRequest = { key: 'test-font\u0000A', character: 'A', font }
+    const reqB: GlyphRequest = { key: 'test-font\u0000B', character: 'B', font }
+    expect(() =>
+      preprocessSlugGlyphsBatch([{ request: reqA, outline: outline(rectangle()) }], {}, 1 << 19, 0),
+    ).toThrow(RangeError)
+
+    const renderer = rendererHarness(true)
+    const provider = vi.fn(() => outline(rectangle()))
+    const backend = await buildSlugBackend(
+      renderer,
+      [reqA],
+      { outlineProvider: provider },
+      new AbortController().signal,
+      { build: () => Promise.reject(new Error('unused')), headroom: true },
+    )
+    expect(backend).not.toBeNull()
+    expect(provider).toHaveBeenCalledTimes(1)
+
+    const addRangeSpy = vi.spyOn(StorageBufferAttribute.prototype, 'addUpdateRange')
+    const ok = await backend!.append!([reqA, reqB], new AbortController().signal)
+    expect(ok).toBe(true)
+    expect(provider).toHaveBeenCalledTimes(2)
+    expect(provider).toHaveBeenLastCalledWith(reqB, expect.any(AbortSignal))
+    expect(backend!.primaryCovers(reqB.key)).toBe(true)
+    expect(addRangeSpy).toHaveBeenCalledTimes(2)
+    addRangeSpy.mockRestore()
+    backend!.dispose()
+  })
+
+  it('pads odd curved vec4f bands, compiles vec2 composite fallback, and tracks per-attribute dirty updateRanges', () => {
+    // Odd curved count (3 curved segments + 1 horizontal segment dropped from H-band):
+    // 3 * [c1, c3] vec4fs (12 floats) + ceil(3 / 2) = 2 vec4fs of packed c2 pairs (8 floats) -> 20 floats.
+    const curvedTriangle: readonly number[] = [
+      0, 0, 1, 5, 3, 10, 3, 10, 4, 8, 7, 3, 7, 3, 9, 2, 10, 0, 10, 0, 5, 0, 0, 0,
+    ]
+    const req: GlyphRequest = { key: 'test-font\u0000T', character: 'T', font }
+    const oddPrepared = preprocessSlugGlyphs([{ request: req, outline: outline(curvedTriangle) }], {
+      targetPiecesPerBand: 4,
+    })
+    expect(oddPrepared.curves.length % 4).toBe(0)
+    const hPacked = oddPrepared.rows[0]!
+    expect((hPacked >>> 14) & 1).toBe(0)
+    expect(hPacked & 0x3f).toBe(3)
+    const hStart = (hPacked >>> 15) * 4
+    const c2Base = hStart + 3 * 4
+    // Trailing padded half-vec4 at c2Base + 6..8 must be zeroed.
+    expect(oddPrepared.curves[c2Base + 6]).toBe(0)
+    expect(oddPrepared.curves[c2Base + 7]).toBe(0)
+
+    // vec4Curves: false emits Windfoil-compatible vec2f curves and bit-14 curveStart for composite paths.
+    const vec2Prepared = preprocessSlugGlyphs([{ request: req, outline: outline(rectangle()) }], {
+      targetPiecesPerBand: 2,
+      vec4Curves: false,
+    })
+    expect(vec2Prepared.curves.length).toBe(24)
+    expect(vec2Prepared.rows[SLUG_ROW_STRIDE]! >>> 14).toBe(6)
+    const vec2Storage = createWindfoilStorage(rendererHarness(true), vec2Prepared)
+    expect(() => {
+      const mat = new SlugMaterial({ curves: vec2Storage.curves, rows: vec2Storage.rows })
+      mat.dispose()
+    }).not.toThrow()
+    vec2Storage.dispose()
+
+    // Element-level dirty tracking in updateWindfoilGlyphGeometry after version > 0:
+    const makeTestSnapshot = (x1: number, alpha0: number): DomLayoutSnapshot => ({
+      width: 100,
+      height: 40,
+      glyphs: [
+        {
+          glyphKey: req.key,
+          fontSize: 16,
+          originX: 0,
+          lineBottom: 0,
+          advance: 10,
+          block: 0,
+          breakBefore: 'none',
+          color: [1, 1, 1, alpha0],
+          clip: [0, 0, 100, 40],
+          z: 0,
+          sequence: 0,
+        },
+        {
+          glyphKey: req.key,
+          fontSize: 16,
+          originX: x1,
+          lineBottom: 0,
+          advance: 10,
+          block: 0,
+          breakBefore: 'none',
+          color: [1, 1, 1, 1],
+          clip: [0, 0, 100, 40],
+          z: 0,
+          sequence: 1,
+        },
+      ],
+      rects: [],
+      blocks: [{ left: 0, firstBaseline: 16, linePitch: 20, width: 100, clip: [0, 0, 100, 40] }],
+      requests: [req],
+      atlasSignature: req.key,
+      lineCount: 1,
+    })
+
+    const initialSnap = makeTestSnapshot(12.345, 1)
+    const { geometry } = createWindfoilGlyphGeometry(initialSnap, oddPrepared.glyphs, 0)
+    const attrNames = [
+      'sdfRect',
+      'sdfClip',
+      'sdfColor',
+      'sdfMeta',
+      'windfoilBounds',
+      'windfoilBand',
+    ]
+    for (const name of attrNames) {
+      const attr = geometry.getAttribute(name) as BufferAttribute
+      attr.needsUpdate = true // increments version from 0 -> 1 cleanly
+      attr.clearUpdateRanges()
+    }
+
+    // Identical rewrite after version === 1 should leave versions & updateRanges untouched.
+    updateWindfoilGlyphGeometry(geometry, makeTestSnapshot(12.345, 1), oddPrepared.glyphs, 0)
+    for (const name of attrNames) {
+      const attr = geometry.getAttribute(name) as BufferAttribute
+      expect(attr.version).toBe(1)
+      expect(attr.updateRanges).toEqual([])
+    }
+
+    // Mutate only glyph 0 alpha (sdfColor[0..4)) and glyph 1 originX (sdfRect[4..8)).
+    updateWindfoilGlyphGeometry(geometry, makeTestSnapshot(25, 0.5), oddPrepared.glyphs, 0)
+    expect((geometry.getAttribute('sdfRect') as BufferAttribute).version).toBe(2)
+    expect((geometry.getAttribute('sdfRect') as BufferAttribute).updateRanges).toEqual([
+      { start: 4, count: 4 },
+    ])
+    expect((geometry.getAttribute('sdfColor') as BufferAttribute).version).toBe(2)
+    expect((geometry.getAttribute('sdfColor') as BufferAttribute).updateRanges).toEqual([
+      { start: 0, count: 4 },
+    ])
+    for (const unchanged of ['sdfClip', 'sdfMeta', 'windfoilBounds', 'windfoilBand']) {
+      const attr = geometry.getAttribute(unchanged) as BufferAttribute
+      expect(attr.version).toBe(1)
+      expect(attr.updateRanges).toEqual([])
+    }
+    geometry.dispose()
+  })
+
+  it('matches vec4/vec2 band outputs across Float64Array, collinear bands, and odd curve counts while rejecting overflow', () => {
+    const collinearTri: readonly number[] = [
+      ...line(0, 0, 5, 10),
+      ...line(5, 10, 10, 0),
+      ...line(10, 0, 0, 0),
+    ]
+    const twoQuads: readonly number[] = [0, 0, 2, 8, 10, 0, 10, 0, 8, -4, 0, 0]
+    const f64Mixed: readonly number[] = [...line(0, 0, 4, 8), 4, 8, 7, 4, 10, 0, 10, 0, 5, -3, 0, 0]
+    const req1: GlyphRequest = { key: 'test-font\u00001', character: '1', font }
+    const req2: GlyphRequest = { key: 'test-font\u00002', character: '2', font }
+    const req3: GlyphRequest = { key: 'test-font\u00003', character: '3', font }
+
+    for (const vec4Curves of [true, false]) {
+      const f64Out = preprocessSlugGlyphsBatch(
+        [
+          { request: req1, outline: outline(new Float64Array(collinearTri)) },
+          { request: req2, outline: outline(new Float64Array(twoQuads), [0, -4, 10, 8]) },
+          { request: req3, outline: outline(new Float64Array(f64Mixed), [0, -3, 10, 8]) },
+        ],
+        { targetPiecesPerBand: 1, vec4Curves },
+      )
+      const arrOut = preprocessSlugGlyphsBatch(
+        [
+          { request: req1, outline: outline(collinearTri) },
+          { request: req2, outline: outline(twoQuads, [0, -4, 10, 8]) },
+          { request: req3, outline: outline(f64Mixed, [0, -3, 10, 8]) },
+        ],
+        { targetPiecesPerBand: 1, vec4Curves },
+      )
+      expect(f64Out.curves).toEqual(arrOut.curves)
+      expect(f64Out.rows).toEqual(arrOut.rows)
+      expect(f64Out.stats).toEqual(arrOut.stats)
+      if (vec4Curves) {
+        // Collinear-only H bands carry SLUG_ALL_LINEAR_BIT (0x4000).
+        const h1 = f64Out.rows[f64Out.glyphs.get(req1.key)!.rowBase]!
+        expect((h1 >>> 14) & 1).toBe(1)
+        expect(f64Out.curves.length % 4).toBe(0)
+      }
+    }
+
+    expect(() =>
+      preprocessSlugGlyphsBatch([
+        { request: req1, outline: outline(new Float64Array([0, 0, 1e39, 5, 10, 10])) },
+      ]),
+    ).toThrow(RangeError)
   })
 })

@@ -41,7 +41,10 @@ function sameDecoration(a: TextDecorationLayout, b: TextDecorationLayout): boole
 }
 
 type DecorationRecord = readonly [
-  stroke: readonly [number, number, number, number],
+  s0: number,
+  s1: number,
+  s2: number,
+  s3: number,
   rectIndex: number,
   motionIndex: number,
   color: readonly [number, number, number, number],
@@ -86,7 +89,10 @@ function decorationRecords(
           }
           const y = glyph.lineBottom + decoration.offset
           records.push([
-            [glyph.originX, y - decoration.thickness / 2, right, y + decoration.thickness / 2],
+            glyph.originX,
+            y - decoration.thickness / 2,
+            right,
+            y + decoration.thickness / 2,
             glyphIndex,
             glyph.motionOrigin?.[2] ?? motionIndex,
             decoration.color,
@@ -127,7 +133,7 @@ function decorationAttributesMatch(
   )
     return false
   const run = geometry.getAttribute('sdfRunMotion') as { count: number } | undefined
-  return records.some((r) => r[7]) ? run?.count === count : !run
+  return records.some((r) => r[10]) ? run?.count === count : !run
 }
 
 function writeDecorationBatch(
@@ -144,19 +150,38 @@ function writeDecorationBatch(
   let minZ = 0
   let maxZ = 0
   for (let index = 0; index < records.length; index++) {
-    const [stroke, rectIndex, motionIndex, color, clip, sequence, z, motionOrigin] = records[index]!
+    const rec = records[index]!
     const offset = index * 4
-    const srcOffset = rectIndex * 4
-    for (let i = 0; i < 4; i++) {
-      rects[offset + i] = sourceRects[srcOffset + i] ?? 0
-      colors[offset + i] = byte(color[i]!)
-    }
-    strokes.set(stroke, offset)
-    clips.set(clip, offset)
-    indices[index] = motionIndex
-    metadata[index * 2] = sequence
+    const srcOffset = rec[4] * 4
+    rects[offset] = sourceRects[srcOffset] ?? 0
+    rects[offset + 1] = sourceRects[srcOffset + 1] ?? 0
+    rects[offset + 2] = sourceRects[srcOffset + 2] ?? 0
+    rects[offset + 3] = sourceRects[srcOffset + 3] ?? 0
+    const color = rec[6]
+    colors[offset] = byte(color[0])
+    colors[offset + 1] = byte(color[1])
+    colors[offset + 2] = byte(color[2])
+    colors[offset + 3] = byte(color[3])
+    strokes[offset] = rec[0]
+    strokes[offset + 1] = rec[1]
+    strokes[offset + 2] = rec[2]
+    strokes[offset + 3] = rec[3]
+    const clip = rec[7]
+    clips[offset] = clip[0]
+    clips[offset + 1] = clip[1]
+    clips[offset + 2] = clip[2]
+    clips[offset + 3] = clip[3]
+    indices[index] = rec[5]
+    metadata[index * 2] = rec[8]
+    const z = rec[9]
     metadata[index * 2 + 1] = z
-    if (runMotion && motionOrigin) runMotion.set(motionOrigin, index * 3)
+    const motionOrigin = rec[10]
+    if (runMotion && motionOrigin) {
+      const mOffset = index * 3
+      runMotion[mOffset] = motionOrigin[0]
+      runMotion[mOffset + 1] = motionOrigin[1]
+      runMotion[mOffset + 2] = motionOrigin[2]
+    }
     if (z < minZ) minZ = z
     if (z > maxZ) maxZ = z
   }
@@ -223,7 +248,7 @@ export function createDecorationGeometry(
   const colors = new Uint8Array(count * 4)
   const clips = new Float32Array(count * 4)
   const metadata = new Float32Array(count * 2)
-  const runMotion = records.some((record) => record[7] !== null)
+  const runMotion = records.some((record) => record[10] !== null)
     ? new Float32Array(count * 3)
     : null
   const [minZ, maxZ] = writeDecorationBatch(

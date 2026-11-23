@@ -73,6 +73,6 @@ const copy = await DomSlug.create(renderer, source, { outlineProvider })
 ## Runtime updates & shared atlases
 
 - Motion uniforms update without rebuilding shaders or DOM: `copy.setMotion({ mode: 'offset', speed: 0.8 })`.
-- Width-only re-wrap: create with `{ reflowable: true }`, then call `copy.reflow(widthPx)` (`1.51 ms` median on 1,000 glyphs vs full DOM `rebuild()`).
-- Force rebuild: `await copy.rebuild()` (re-reads DOM, reuses retained atlas if glyph signature matches) or `await copy.rebuild({ atlas: true })`.
+- Width-only re-wrap: create with `{ reflowable: true }`, then call `copy.reflow(widthPx)` (`0.041 ms` standalone CPU median in `benchmarks/reflow.js`, `1.46 ms` end-to-end with GPU completion on 1,000 glyphs vs full DOM `rebuild()`).
+- Force rebuild: `await copy.rebuild()` (re-reads DOM, reuses retained atlas if glyph signature matches) or `await copy.rebuild({ atlas: true })`. Both SDF (`DomSdf`/`DomText`) and analytic (`DomSlug`, `DomSdf` with `textBackend: 'slug' | 'windfoil'`) allocate tight storage on `create()` and switch to headroom on the first unseen glyph so subsequent unseen glyphs append in place without recreating materials or pipelines.
 - Lower-level SDF stages (`collectDomSnapshot`, `rasterizeGlyphAtlas`, `buildSdfAtlas`, `createGlyphGeometry`, `SdfTextMaterial`, `createRectGeometry`, `createRectMaterial`, `reflowSnapshot`) let multiple meshes share one `SdfAtlas`; pass `sharedAtlas` (matching `quality` and `colorGlyphs` mode) and dispose `sharedAtlas` only after every consumer has been disposed.

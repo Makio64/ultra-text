@@ -1,6 +1,6 @@
 {
   "name": "ultra-text",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "DOM to WebGPU/TSL: real HTML, laid out by the browser, rendered as live 3D text (Three.js, R3F, TresJS, Mini3, and vanilla JS).",
   "keywords": [
     "three",
@@ -134,7 +134,7 @@
     {
       "name": "public entry",
       "path": "dist/index.js",
-      "limit": "38.5 kB",
+      "limit": "46 kB",
       "ignore": [
         "three",
         "@chenglou/pretext",
@@ -163,7 +163,7 @@
     {
       "name": "vanilla entry (Three-free)",
       "path": "dist/vanilla.js",
-      "limit": "31 kB",
+      "limit": "37 kB",
       "ignore": [
         "@chenglou/pretext",
         "./dist/dom/browserShaping.js",
@@ -178,7 +178,7 @@
     {
       "name": "slug entry (Three.js)",
       "path": "dist/slug.js",
-      "limit": "44 kB",
+      "limit": "52.5 kB",
       "ignore": [
         "three",
         "@chenglou/pretext",
@@ -198,7 +198,7 @@
     {
       "name": "slug-vanilla entry (Three-free)",
       "path": "dist/slug-vanilla.js",
-      "limit": "38 kB",
+      "limit": "45 kB",
       "ignore": [
         "@chenglou/pretext",
         "./dist/dom/browserShaping.js",
@@ -216,7 +216,7 @@
     {
       "name": "optional Pretext layout",
       "path": "dist/dom/pretextLayout.js",
-      "limit": "2.7 kB",
+      "limit": "4 kB",
       "ignore": [
         "@chenglou/pretext",
         "./dist/dom/clusters.js",
@@ -231,7 +231,7 @@
     {
       "name": "optional Windfoil backend",
       "path": "dist/windfoil/runtime.js",
-      "limit": "16.5 kB",
+      "limit": "19 kB",
       "ignore": [
         "three",
         "@chenglou/pretext",
@@ -246,7 +246,7 @@
     {
       "name": "optional Slug backend",
       "path": "dist/slug/runtime.js",
-      "limit": "16 kB",
+      "limit": "19.5 kB",
       "ignore": [
         "three",
         "@chenglou/pretext",
@@ -261,7 +261,7 @@
     {
       "name": "optional CPU fallback",
       "path": "dist/atlas/cpuAtlas.js",
-      "limit": "3 kB",
+      "limit": "4.5 kB",
       "ignore": [
         "three"
       ]
@@ -403,7 +403,7 @@
     {
       "name": "optional atlas append",
       "path": "dist/atlas/appendAtlas.js",
-      "limit": "4.5 kB",
+      "limit": "5.5 kB",
       "ignore": [
         "three",
         "./dist/atlas/rasterize.js",
@@ -415,7 +415,7 @@
     {
       "name": "optional traced outlines",
       "path": "dist/windfoil/tracedOutlines.js",
-      "limit": "8.5 kB",
+      "limit": "12 kB",
       "ignore": [
         "three",
         "./dist/atlas/rasterize.js",

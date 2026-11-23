@@ -77,10 +77,11 @@ vi.mock('../src/atlas/gpuAtlas.js', () => ({
   prepareAtlasPasses: domMocks.prepare,
 }))
 
+import { disposeCpuWorkerPool } from '../src/atlas/cpuWorker.js'
 import { DomSdf } from '../src/dom/DomSdf.js'
 import { GlyphTextMaterial } from '../src/text/GlyphTextMaterial.js'
 import { SdfTextMaterial } from '../src/text/SdfTextMaterial.js'
-import * as geometryBuilders from '../src/text/geometry.js'
+import * as geometryBuilders from '../src/text/rectGeometry.js'
 import * as decorations from '../src/text/decorations.js'
 
 const renderer = {} as WebGPURenderer
@@ -2063,5 +2064,129 @@ describe('DomSdf atlas appends', () => {
     // Re-evaluated for both animated twins when upgrading from static 'none' to 'offset'.
     expect(vertex).toHaveBeenCalledTimes(4)
     domSdf.dispose()
+  })
+
+  it('prewarms companion SDF atlas passes and CPU worker only when companion SDF may run', async () => {
+    domMocks.prepare.mockClear()
+    domMocks.snapshot.mockReturnValue(snapshot())
+    const retained = windfoilBackend()
+    domMocks.buildWindfoil.mockResolvedValue(retained)
+    const source = document.body.appendChild(document.createElement('article'))
+    const gpu = {
+      initialized: true,
+      backend: { isWebGPUBackend: true },
+    } as unknown as WebGPURenderer
+
+    let workerConstructions = 0
+    class StubWorker {
+      onmessage: ((event: MessageEvent<unknown>) => void) | null = null
+      onerror: ((event: ErrorEvent) => void) | null = null
+      onmessageerror: (() => void) | null = null
+      terminate = vi.fn()
+      postMessage = vi.fn()
+      constructor() {
+        workerConstructions++
+      }
+    }
+    vi.stubGlobal('Worker', StubWorker)
+
+    try {
+      // Windfoil with fallback: 'sdf-glyphs' may build companion SDFs, so prewarm GPU passes and CPU worker.
+      const gpuCompanion = await DomSdf.create(gpu, source, {
+        textBackend: 'windfoil',
+        windfoil: { fallback: 'sdf-glyphs', outlineProvider: () => null },
+        observe: false,
+      })
+      expect(domMocks.prepare).toHaveBeenCalledTimes(1)
+      gpuCompanion.dispose()
+
+      const cpuCompanion = await DomSdf.create(renderer, source, {
+        textBackend: 'windfoil',
+        atlasMode: 'cpu',
+        windfoil: { fallback: 'sdf-glyphs', outlineProvider: () => null },
+        observe: false,
+      })
+      expect(workerConstructions).toBe(1)
+      cpuCompanion.dispose()
+
+      // Clear any warm worker before checking non-companion and sdfBelowPx paths.
+      disposeCpuWorkerPool()
+      domMocks.prepare.mockClear()
+      workerConstructions = 0
+
+      // Pure analytic Windfoil with fallback: 'error', outlineProvider, and no SDF effects/threshold skips prewarm.
+      const pureGpu = await DomSdf.create(gpu, source, {
+        textBackend: 'windfoil',
+        windfoil: { fallback: 'error', outlineProvider: () => null },
+        observe: false,
+      })
+      expect(domMocks.prepare).not.toHaveBeenCalled()
+      pureGpu.dispose()
+
+      const pureCpu = await DomSdf.create(renderer, source, {
+        textBackend: 'windfoil',
+        atlasMode: 'cpu',
+        windfoil: { fallback: 'error', outlineProvider: () => null },
+        observe: false,
+      })
+      expect(workerConstructions).toBe(0)
+      pureCpu.dispose()
+
+      // Even with fallback: 'error', setting sdfBelowPx enables companion SDF prewarm.
+      const belowPxGpu = await DomSdf.create(gpu, source, {
+        textBackend: 'windfoil',
+        windfoil: { fallback: 'error', sdfBelowPx: 24, outlineProvider: () => null },
+        observe: false,
+      })
+      expect(domMocks.prepare).toHaveBeenCalledTimes(1)
+      belowPxGpu.dispose()
+    } finally {
+      disposeCpuWorkerPool()
+    }
+  })
+
+  it('zeroes internal temporary raster canvas backing stores after building or failing an atlas', async () => {
+    domMocks.snapshot.mockReturnValue(snapshot())
+    const tempRaster = raster()
+    expect(tempRaster.canvas.width).toBe(4)
+    expect(tempRaster.canvas.height).toBe(4)
+    domMocks.rasterize.mockResolvedValue(tempRaster)
+    domMocks.buildAtlas.mockResolvedValue(atlas())
+    const source = document.body.appendChild(document.createElement('article'))
+
+    const domSdf = await DomSdf.create(renderer, source, { observe: false })
+    expect(tempRaster.canvas.width).toBe(0)
+    expect(tempRaster.canvas.height).toBe(0)
+    domSdf.dispose()
+
+    const failedRaster = raster()
+    domMocks.rasterize.mockResolvedValue(failedRaster)
+    domMocks.buildAtlas.mockRejectedValueOnce(new Error('gpu build failed'))
+    await expect(DomSdf.create(renderer, source, { observe: false })).rejects.toThrow(
+      'gpu build failed',
+    )
+    expect(failedRaster.canvas.width).toBe(0)
+    expect(failedRaster.canvas.height).toBe(0)
+  })
+
+  it('defers layoutSignatureOf while preserving immediate manual rebuild short-circuits and safe disposal', async () => {
+    domMocks.snapshot.mockReturnValue(snapshot())
+    domMocks.rasterize.mockResolvedValue(raster())
+    domMocks.buildAtlas.mockResolvedValue(atlas())
+    const source = document.body.appendChild(document.createElement('article'))
+
+    // Immediate manual rebuild before a MessageChannel turn must still compute and match signature.
+    const domSdf = await DomSdf.create(renderer, source, { observe: false })
+    const initialGroup = domSdf.children[0]
+    await domSdf.rebuild()
+    expect(domMocks.snapshot).toHaveBeenCalledTimes(2)
+    expect(domSdf.children[0]).toBe(initialGroup)
+    expect(domSdf.stats.geometryBuildMs).toBe(0)
+    domSdf.dispose()
+
+    // Disposing right after create cancels any pending deferred signature turn cleanly.
+    const disposedEarly = await DomSdf.create(renderer, source, { observe: false })
+    disposedEarly.dispose()
+    await new Promise((resolve) => setTimeout(resolve, 10))
   })
 })

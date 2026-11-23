@@ -1,10 +1,52 @@
-import { StorageBufferAttribute, type BufferAttribute, type WebGPURenderer } from 'three/webgpu'
+import {
+  StorageBufferAttribute,
+  type BufferAttribute,
+  type StorageBufferNode,
+  type WebGPURenderer,
+} from 'three/webgpu'
 import { storage } from 'three/tsl'
-import type { DomSdfOptions } from '../types.js'
+import type {
+  DomSdfOptions,
+  GlyphRequest,
+  WindfoilOptions,
+  WindfoilOutlineProvider,
+} from '../types.js'
 import { abortable, throwIfAborted } from './abortable.js'
+import type * as WindfoilRequests from './requests.js'
 import type { WindfoilStorage } from './WindfoilMaterial.js'
 
 export { abortable, throwIfAborted }
+
+export interface WindfoilStorageHeadroom {
+  readonly minCurveFloats?: number
+  readonly minRowUints?: number
+  readonly rowAlign?: number
+  readonly maxCurveFloats?: number
+}
+
+export interface RetainedWindfoilStorage extends WindfoilStorage {
+  readonly storageBytes: number
+  readonly curveCapacityFloats: number
+  readonly rowCapacityUints: number
+  writeCurves(offsetFloats: number, source: Float32Array): void
+  writeRows(offsetUints: number, source: Uint32Array): void
+  dispose(): void
+}
+
+/** Storage buffers retained by one vec4-packed Slug outline atlas. */
+export interface SlugStorage {
+  readonly curves: StorageBufferNode<'vec4'>
+  readonly rows: StorageBufferNode<'uint'>
+}
+
+export interface RetainedSlugStorage extends SlugStorage {
+  readonly storageBytes: number
+  readonly curveCapacityFloats: number
+  readonly rowCapacityUints: number
+  writeCurves(offsetFloats: number, source: Float32Array): void
+  writeRows(offsetUints: number, source: Uint32Array): void
+  dispose(): void
+}
 
 /** The text effects of `DomSdfOptions` that an SDF underlay draws for analytic text. */
 export type TextEffects = Pick<DomSdfOptions, 'outline' | 'dropShadow'>
@@ -30,10 +72,46 @@ export function disposeWindfoilStorage(renderer: WebGPURenderer, attribute: Buff
     renderer.info.destroyAttribute(attribute)
   }
 }
-export function createWindfoilStorage(
+function backendHas(renderer: WebGPURenderer, attribute: BufferAttribute): boolean {
+  return (
+    (renderer.backend as unknown as { has?(object: object): boolean }).has?.(attribute) === true
+  )
+}
+
+function alignUp(value: number, align: number): number {
+  const rem = value % align
+  return rem === 0 ? value : value + align - rem
+}
+
+function headroomCapacity(
+  used: number,
+  minExtra: number,
+  align: number,
+  maxAllowed: number,
+  minNonEmpty: number,
+): number {
+  const alignedMax = Math.max(align, Math.floor(maxAllowed / align) * align)
+  if (used >= alignedMax) return Math.max(used, minNonEmpty)
+  const target = alignUp(Math.max(Math.ceil(used * 1.5), used + minExtra, minNonEmpty), align)
+  return Math.max(used, minNonEmpty, Math.min(target, alignedMax))
+}
+
+function createRetainedCurveStorage<T extends 'vec2' | 'vec4'>(
   renderer: WebGPURenderer,
   data: { curves: Float32Array; rows: Uint32Array },
-): WindfoilStorage & { storageBytes: number; dispose(): void } {
+  curveType: T,
+  curveComponents: 2 | 4,
+  headroom?: WindfoilStorageHeadroom | false,
+): {
+  readonly storageBytes: number
+  readonly curveCapacityFloats: number
+  readonly rowCapacityUints: number
+  readonly curves: StorageBufferNode<T>
+  readonly rows: StorageBufferNode<'uint'>
+  writeCurves(offsetFloats: number, source: Float32Array): void
+  writeRows(offsetUints: number, source: Uint32Array): void
+  dispose(): void
+} {
   const attributes: StorageBufferAttribute[] = []
   let disposed = false
   const dispose = (): void => {
@@ -42,28 +120,216 @@ export function createWindfoilStorage(
     for (const attribute of attributes) disposeWindfoilStorage(renderer, attribute)
   }
   try {
-    const curveAttribute = new StorageBufferAttribute(
-      data.curves.length ? data.curves : new Float32Array(2),
-      2,
-    )
+    let curvesData: Float32Array
+    let rowsData: Uint32Array
+    if (headroom) {
+      const limits = (
+        renderer.backend as unknown as {
+          device?: { limits?: { maxStorageBufferBindingSize?: number; maxBufferSize?: number } }
+        }
+      ).device?.limits
+      const maxBindingBytes = Math.min(
+        limits?.maxStorageBufferBindingSize ?? 128 * 1024 * 1024,
+        limits?.maxBufferSize ?? 256 * 1024 * 1024,
+      )
+      const curveBytesPerItem = curveComponents * 4
+      const maxCurveFloats = Math.min(
+        Math.floor(maxBindingBytes / curveBytesPerItem) * curveComponents,
+        headroom.maxCurveFloats ?? Number.POSITIVE_INFINITY,
+      )
+      const rowAlign = headroom.rowAlign ?? 1
+      const maxRowUints = Math.floor(maxBindingBytes / (4 * rowAlign)) * rowAlign
+      const capCurves = headroomCapacity(
+        data.curves.length,
+        headroom.minCurveFloats ?? 4096,
+        curveComponents,
+        maxCurveFloats,
+        curveComponents,
+      )
+      const capRows = headroomCapacity(
+        data.rows.length,
+        headroom.minRowUints ?? 512,
+        rowAlign,
+        maxRowUints,
+        1,
+      )
+      if (capCurves === data.curves.length && data.curves.length > 0) {
+        curvesData = data.curves
+      } else {
+        curvesData = new Float32Array(capCurves)
+        if (data.curves.length > 0) curvesData.set(data.curves)
+      }
+      if (capRows === data.rows.length && data.rows.length > 0) {
+        rowsData = data.rows
+      } else {
+        rowsData = new Uint32Array(capRows)
+        if (data.rows.length > 0) rowsData.set(data.rows)
+      }
+    } else {
+      if (data.curves.length === 0) {
+        curvesData = new Float32Array(curveComponents)
+      } else if (data.curves.length % curveComponents !== 0) {
+        curvesData = new Float32Array(alignUp(data.curves.length, curveComponents))
+        curvesData.set(data.curves)
+      } else {
+        curvesData = data.curves
+      }
+      rowsData = data.rows.length ? data.rows : new Uint32Array(1)
+    }
+    const curveAttribute = new StorageBufferAttribute(curvesData, curveComponents)
     attributes.push(curveAttribute)
-    const rowAttribute = new StorageBufferAttribute(
-      data.rows.length ? data.rows : new Uint32Array(1),
-      1,
-    )
+    const rowAttribute = new StorageBufferAttribute(rowsData, 1)
     attributes.push(rowAttribute)
     return {
-      storageBytes: data.curves.byteLength + data.rows.byteLength,
-      curves: storage(curveAttribute, 'vec2', curveAttribute.count)
+      storageBytes: headroom
+        ? curvesData.byteLength + rowsData.byteLength
+        : data.curves.byteLength + data.rows.byteLength,
+      curveCapacityFloats: curvesData.length,
+      rowCapacityUints: rowsData.length,
+      curves: storage(curveAttribute, curveType, curveAttribute.count)
         .toReadOnly()
         .setName('ultraWindfoilCurves'),
       rows: storage(rowAttribute, 'uint', rowAttribute.count)
         .toReadOnly()
         .setName('ultraWindfoilRows'),
+      writeCurves(offsetFloats, source) {
+        if (source.length === 0) return
+        curvesData.set(source, offsetFloats)
+        if (backendHas(renderer, curveAttribute)) {
+          curveAttribute.addUpdateRange(offsetFloats, source.length)
+          curveAttribute.needsUpdate = true
+        }
+      },
+      writeRows(offsetUints, source) {
+        if (source.length === 0) return
+        rowsData.set(source, offsetUints)
+        if (backendHas(renderer, rowAttribute)) {
+          rowAttribute.addUpdateRange(offsetUints, source.length)
+          rowAttribute.needsUpdate = true
+        }
+      },
       dispose,
     }
   } catch (error) {
     dispose()
     throw error
   }
+}
+
+export function createRetainedWindfoilStorage(
+  renderer: WebGPURenderer,
+  data: { curves: Float32Array; rows: Uint32Array },
+  headroom?: WindfoilStorageHeadroom | false,
+): RetainedWindfoilStorage {
+  return createRetainedCurveStorage(renderer, data, 'vec2', 2, headroom)
+}
+
+export function createRetainedSlugStorage(
+  renderer: WebGPURenderer,
+  data: { curves: Float32Array; rows: Uint32Array },
+  headroom?: WindfoilStorageHeadroom | false,
+): RetainedSlugStorage {
+  return createRetainedCurveStorage(renderer, data, 'vec4', 4, headroom)
+}
+
+export function createWindfoilStorage(
+  renderer: WebGPURenderer,
+  data: { curves: Float32Array; rows: Uint32Array },
+): WindfoilStorage & { storageBytes: number; dispose(): void } {
+  const retained = createRetainedWindfoilStorage(renderer, data)
+  return {
+    storageBytes: retained.storageBytes,
+    curves: retained.curves,
+    rows: retained.rows,
+    dispose: (): void => {
+      retained.dispose()
+    },
+  }
+}
+
+export function createSlugStorage(
+  renderer: WebGPURenderer,
+  data: { curves: Float32Array; rows: Uint32Array },
+): SlugStorage & { storageBytes: number; dispose(): void } {
+  const retained = createRetainedSlugStorage(renderer, data)
+  return {
+    storageBytes: retained.storageBytes,
+    curves: retained.curves,
+    rows: retained.rows,
+    dispose: (): void => {
+      retained.dispose()
+    },
+  }
+}
+
+export async function resolveOutlineRequests(
+  requests: readonly GlyphRequest[],
+  options: WindfoilOptions & { readonly outlineProvider: WindfoilOutlineProvider },
+  signal: AbortSignal,
+  extensions: typeof WindfoilRequests | null,
+): Promise<{ request: GlyphRequest; outline: Awaited<ReturnType<WindfoilOutlineProvider>> }[]> {
+  if (extensions) {
+    return abortable(
+      Promise.all(
+        requests.map(async (request) => ({
+          request,
+          outline: await extensions.resolveShapeRequest(request, options, signal),
+        })),
+      ),
+      signal,
+    )
+  }
+  const syncResolved: {
+    request: GlyphRequest
+    outline: Awaited<ReturnType<WindfoilOutlineProvider>>
+  }[] = []
+  let pending: Promise<(typeof syncResolved)[number]>[] | null = null
+  for (const request of requests) {
+    const out = options.outlineProvider(request, signal)
+    if (out instanceof Promise) {
+      pending ??= syncResolved.map((item) => Promise.resolve(item))
+      pending.push(out.then((outline) => ({ request, outline })))
+    } else if (pending) {
+      pending.push(Promise.resolve({ request, outline: out }))
+    } else {
+      syncResolved.push({ request, outline: out })
+    }
+  }
+  return pending ? abortable(Promise.all(pending), signal) : syncResolved
+}
+
+export function collectMissingRequests(
+  requests: readonly GlyphRequest[],
+  covered: (key: string) => boolean,
+): GlyphRequest[] {
+  const missing: GlyphRequest[] = []
+  const seen = new Set<string>()
+  for (const req of requests) {
+    if (seen.has(req.key) || covered(req.key)) continue
+    seen.add(req.key)
+    missing.push(req)
+  }
+  return missing
+}
+
+export function mergePreprocessStats<
+  T extends {
+    readonly paintLayers: number
+    readonly uniqueGlyphs: number
+    readonly monotonePieces: number
+    readonly bandCount: number
+    readonly bandedPieces: number
+    readonly duplication: number
+  },
+>(current: T, delta: T, uniqueGlyphs: number): T {
+  const monotonePieces = current.monotonePieces + delta.monotonePieces
+  const bandedPieces = current.bandedPieces + delta.bandedPieces
+  return {
+    paintLayers: current.paintLayers + delta.paintLayers,
+    uniqueGlyphs,
+    monotonePieces,
+    bandCount: current.bandCount + delta.bandCount,
+    bandedPieces,
+    duplication: monotonePieces > 0 ? bandedPieces / monotonePieces : current.duplication,
+  } as T
 }

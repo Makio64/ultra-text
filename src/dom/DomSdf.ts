@@ -2,28 +2,20 @@ import { Group, Mesh, type InstancedBufferGeometry, type WebGPURenderer } from '
 
 import type * as AppendAtlas from '../atlas/appendAtlas.js'
 import { buildSdfAtlas } from '../atlas/buildAtlas.js'
+import type { PreparedCpuWorker } from '../atlas/cpuWorker.js'
 import { prepareAtlasPasses } from '../atlas/gpuAtlas.js'
 import { isColorCandidate, rasterizeGlyphAtlas, type RasterizeOptions } from '../atlas/rasterize.js'
-import { createRectMaterial } from '../text/RectMaterial.js'
 import { isAnimatedMotion, type GlyphTextMaterial } from '../text/GlyphTextMaterial.js'
 import { SdfTextMaterial } from '../text/SdfTextMaterial.js'
 import {
   createGlyphGeometry,
-  createRectGeometry,
   glyphContentFits,
-  needsRunMotion,
-  rectContentFits,
   updateGlyphContent,
   updateGlyphGeometry,
-  updateRectGeometry,
-} from '../text/geometry.js'
-import { reflowSnapshot } from '../text/reflow.js'
-import {
-  canUpdateDecorationGeometry,
-  createDecorationGeometry,
-  TextDecorationMaterial,
-  updateDecorationGeometry,
-} from '../text/decorations.js'
+} from '../text/glyphGeometry.js'
+import { hasDecorations, needsRunMotion } from '../text/geometryUtils.js'
+import type * as ReflowModule from '../text/reflow.js'
+import type { ReflowState } from '../text/reflow.js'
 import type { ResolvedTextTone } from '../text/tone.js'
 import type {
   DomLayoutSnapshot,
@@ -32,12 +24,16 @@ import type {
   SdfAtlas,
   SdfMotionOptions,
 } from '../types.js'
-import type { createExtraTextParts } from '../windfoil/mixed.js'
 import type * as SlugRuntime from '../slug/runtime.js'
 import type * as WindfoilRuntime from '../windfoil/runtime.js'
-import type { WindfoilBackend, WindfoilBuildOptions } from '../windfoil/runtime.js'
+import type { WindfoilBackend } from '../windfoil/runtime.js'
 import type * as TracedOutlinesModule from '../windfoil/tracedOutlines.js'
 import type { TracedOutlines } from '../windfoil/tracedOutlines.js'
+import type { AnalyticContentBundle } from './domAnalytic.js'
+import type * as DomAnalyticModule from './domAnalytic.js'
+import type { ContentExtrasController, StagedExtras } from './domExtras.js'
+import type * as DomExtrasModule from './domExtras.js'
+import type * as SvgCaptureModule from './svgCapture.js'
 import { DEFAULT_RECT_SELECTOR } from './markup.js'
 import { collectDomSnapshot } from './snapshot.js'
 import { layoutSignatureOf } from './layoutSignature.js'
@@ -68,16 +64,6 @@ function isWindfoilBackend(backend: RetainedTextBackend): backend is WindfoilBac
   return 'kind' in backend
 }
 
-function buildGlyphGeometry(
-  snapshot: DomLayoutSnapshot,
-  backend: RetainedTextBackend,
-  motionPadding: number,
-): { geometry: InstancedBufferGeometry; maxSequence: number } {
-  return isWindfoilBackend(backend)
-    ? backend.createGeometry(snapshot, motionPadding)
-    : createGlyphGeometry(snapshot, backend, motionPadding)
-}
-
 function sdfStorageBytes(atlas: SdfAtlas, mipmaps: boolean): number {
   const count = (w: number, h: number, bpp: number): number =>
     w * h * bpp + (mipmaps && (w > 1 || h > 1) ? count(w >> 1 || 1, h >> 1 || 1, bpp) : 0)
@@ -94,11 +80,11 @@ interface ContentBundle {
   readonly a: boolean
   sm(change: SdfMotionOptions, live: SdfMotionOptions): void
   st(tone: ResolvedTextTone | null): boolean
-  ud(snapshot: DomLayoutSnapshot, backend: RetainedTextBackend, motion: SdfMotionOptions): void
+  ud(snapshot: DomLayoutSnapshot, backend: SdfAtlas, motion: SdfMotionOptions): void
   rg(geometry: InstancedBufferGeometry): void
   u(
     snapshot: DomLayoutSnapshot,
-    backend: RetainedTextBackend,
+    backend: SdfAtlas,
     motion: SdfMotionOptions,
     tone?: ResolvedTextTone | null,
   ): boolean
@@ -122,6 +108,15 @@ function now(): number {
   return performance.now()
 }
 
+function copyDefined(
+  target: Record<string, unknown>,
+  source: object,
+  keys: readonly string[],
+): void {
+  const src = source as Record<string, unknown>
+  for (const key of keys) if (src[key] !== undefined) target[key] = src[key]
+}
+
 function abortError(message = 'The DOM SDF build was aborted'): DOMException {
   return new DOMException(message, 'AbortError')
 }
@@ -132,11 +127,11 @@ function throwIfAborted(signal: AbortSignal): void {
 
 function createContent(
   snapshot: DomLayoutSnapshot,
-  backend: RetainedTextBackend,
+  backend: SdfAtlas,
   options: DomSdfOptions,
   motion: SdfMotionOptions,
   tone: ResolvedTextTone | null,
-  makeExtraParts?: typeof createExtraTextParts,
+  extrasMod?: typeof DomExtrasModule | null,
 ): ContentBundle {
   // Every text material shows the tone this capture resolved, not the caller's option.
   const materialOptions = { ...options, tone: tone ?? (false as const) }
@@ -145,60 +140,33 @@ function createContent(
   group.matrixAutoUpdate = false
   group.updateMatrix()
 
-  // Live motion, not the frozen construction options: setMotion() can raise the
-  // strength after the fact.
   const strength = motion.strength ?? 18
-  // The live mode 'none' builds static materials, without the motion graph; the first
-  // setMotion() to another mode swaps in animated ones (see `setMotion` below).
   let animated = isAnimatedMotion(motion)
   const materialMotion = (live: SdfMotionOptions): SdfMotionOptions | false =>
     animated ? live : false
-  const { geometry: glyphGeometry, maxSequence } = buildGlyphGeometry(snapshot, backend, strength)
-  const hasExtras = isWindfoilBackend(backend) && !!(backend.companion ?? backend.color)
+  const { geometry: glyphGeometry, maxSequence } = createGlyphGeometry(snapshot, backend, strength)
   const usesColor = (layout: DomLayoutSnapshot): boolean =>
-    !!(isWindfoilBackend(backend) ? backend.companion?.colorLayer : backend.colorLayer) &&
+    !!backend.colorLayer &&
     (options.colorGlyphs !== 'none' || layout.requests.some((request) => request.shape?.bitmap))
   const colorEnabled = usesColor(snapshot)
-  const runMotion = needsRunMotion(snapshot) || hasExtras
-  const maxSeq = (s: DomLayoutSnapshot): number =>
-    s.glyphs.reduce((max, glyph) => Math.max(max, glyph.sequence), 0)
-  const globalSequence = hasExtras ? maxSeq(snapshot) : maxSequence
+  const runMotion = needsRunMotion(snapshot)
   let textMaterial: GlyphTextMaterial
   try {
-    textMaterial = isWindfoilBackend(backend)
-      ? backend.createMaterial({
-          ...materialOptions,
-          maxSequence: hasExtras ? globalSequence : maxSequence,
-          motion: materialMotion(motion),
-        })
-      : new SdfTextMaterial({
-          ...materialOptions,
-          runMotion,
-          ...(colorEnabled ? { colorLayer: backend.colorLayer! } : {}),
-          atlas: backend.texture,
-          atlasWidth: backend.width,
-          atlasHeight: backend.height,
-          pxRange: backend.pxRange,
-          // The size the atlas was really baked at, which an adaptive bake may have lowered.
-          bakeSize: backend.bakeSize,
-          shapeTop: backend.shapeTop,
-          maxSequence,
-          motion: materialMotion(motion),
-        })
+    textMaterial = new SdfTextMaterial({
+      ...materialOptions,
+      runMotion,
+      ...(colorEnabled ? { colorLayer: backend.colorLayer! } : {}),
+      atlas: backend.texture,
+      atlasWidth: backend.width,
+      atlasHeight: backend.height,
+      pxRange: backend.pxRange,
+      bakeSize: backend.bakeSize,
+      shapeTop: backend.shapeTop,
+      maxSequence,
+      motion: materialMotion(motion),
+    })
   } catch (error) {
     glyphGeometry.dispose()
-    throw error
-  }
-  // Made before the text mesh. The parts of one text share its depth, where three draws in
-  // creation order: an effects underlay at the text's render order goes under it, while
-  // separate texts still sort by depth.
-  let extras: ReturnType<typeof createExtraTextParts> | undefined
-  try {
-    if (hasExtras && isWindfoilBackend(backend))
-      extras = makeExtraParts!(snapshot, backend, materialOptions, materialMotion(motion), strength)
-  } catch (error) {
-    glyphGeometry.dispose()
-    textMaterial.dispose()
     throw error
   }
   const text = new Mesh(glyphGeometry, textMaterial)
@@ -220,154 +188,22 @@ function createContent(
     ownedMeshes.length = 0
     group.clear()
   }
+  const glyphDrawable = (retained: SdfAtlas, key: string): boolean => retained.glyphs.has(key)
+  let ce: ContentExtrasController | null = null
   try {
-    if (extras) {
-      for (const mesh of extras.meshes) {
-        group.add(mesh)
-        ownedMeshes.push(mesh)
-      }
-      extras.mergeRects(snapshot, text.geometry)
-    }
-  } catch (error) {
-    disposeMeshes()
-    throw error
-  }
-  let decorations: Mesh<InstancedBufferGeometry, TextDecorationMaterial> | null = null
-  const glyphDrawable = (retained: RetainedTextBackend, key: string): boolean => {
-    if (isWindfoilBackend(retained))
-      return (
-        (retained.glyphs.get(key)?.monotonePieceCount ?? 0) > 0 ||
-        !!retained.companion?.glyphs.has(key)
-      )
-    return retained.glyphs.has(key)
-  }
-  const prepareDecorations = (
-    layout: DomLayoutSnapshot,
-    retained: RetainedTextBackend,
-    liveMotion: SdfMotionOptions,
-    nextTextGeometry: InstancedBufferGeometry,
-    nextSequence: number,
-    drawable: (key: string) => boolean = (key) => glyphDrawable(retained, key),
-  ): readonly [InstancedBufferGeometry | null, TextDecorationMaterial | null] => {
-    const geometry = createDecorationGeometry(
-      layout,
-      nextTextGeometry,
-      drawable,
-      liveMotion.strength ?? 18,
-    )
-    try {
-      return [
-        geometry,
-        geometry && !decorations
-          ? new TextDecorationMaterial({
-              textShaping: options.textShaping ?? 'none',
-              side: options.side,
-              vertex: options.vertex,
-              motion: materialMotion(liveMotion),
-              maxSequence: nextSequence,
-            })
-          : null,
-      ]
-    } catch (error) {
-      geometry?.dispose()
-      throw error
-    }
-  }
-  const commitDecorations = (
-    [geometry, material]: ReturnType<typeof prepareDecorations>,
-    liveMotion: SdfMotionOptions,
-  ): void => {
-    if (!geometry) {
-      if (decorations) {
-        group.remove(decorations)
-        ownedMeshes.splice(ownedMeshes.indexOf(decorations), 1)
-        decorations.geometry.dispose()
-        decorations.material.dispose()
-        decorations = null
-      }
-      return
-    }
-    if (decorations) {
-      const previous = decorations.geometry
-      decorations.geometry = geometry
-      previous.dispose()
-      if (animated) decorations.material.setMotion(liveMotion)
-      decorations.material.maxSequence.value = textMaterial.maxSequence.value
-    } else {
-      decorations = new Mesh(geometry, material!)
-      decorations.name = 'ultra-text text decorations'
-      decorations.castShadow = options.castShadow !== false
-      decorations.renderOrder = 3
-      decorations.frustumCulled = false
-      group.add(decorations)
-      ownedMeshes.push(decorations)
-    }
-  }
-  const updateDecorations = (
-    layout: DomLayoutSnapshot,
-    retained: RetainedTextBackend,
-    liveMotion: SdfMotionOptions,
-    drawable: (key: string) => boolean = (key) => glyphDrawable(retained, key),
-  ): void => {
-    if (!decorations) return
-    if (
-      updateDecorationGeometry(
-        decorations.geometry,
-        layout,
+    if (extrasMod) {
+      ce = extrasMod.createContentExtras(
+        snapshot,
         text.geometry,
-        drawable,
-        liveMotion.strength ?? 18,
-      )
-    ) {
-      if (animated) decorations.material.setMotion(liveMotion)
-      decorations.material.maxSequence.value = textMaterial.maxSequence.value
-      return
-    }
-    commitDecorations(
-      prepareDecorations(
-        layout,
-        retained,
-        liveMotion,
-        text.geometry,
+        group,
+        ownedMeshes,
+        options,
+        () => animated,
+        motion,
         textMaterial.maxSequence.value,
-        drawable,
-      ),
-      liveMotion,
-    )
-  }
-  const addRects = (receiver: boolean, name: string): Mesh | null => {
-    const geometry = createRectGeometry(snapshot, receiver)
-    if (!geometry) return null
-    let mesh: Mesh
-    try {
-      mesh = new Mesh(geometry, createRectMaterial(receiver, options.shadowFloor))
-    } catch (error) {
-      geometry.dispose()
-      throw error
+        (key) => glyphDrawable(backend, key),
+      )
     }
-    mesh.name = name
-    mesh.receiveShadow = receiver
-    mesh.frustumCulled = true
-    mesh.renderOrder = 0
-    mesh.matrixAutoUpdate = false
-    mesh.updateMatrix()
-    group.add(mesh)
-    ownedMeshes.push(mesh)
-    return mesh
-  }
-  let plainRects: Mesh | null = null
-  let receivers: Mesh | null = null
-  try {
-    const initialDecorations = prepareDecorations(
-      snapshot,
-      backend,
-      motion,
-      text.geometry,
-      textMaterial.maxSequence.value,
-    )
-    if (initialDecorations[0]) commitDecorations(initialDecorations, motion)
-    plainRects = addRects(false, 'ultra-text DOM rectangles')
-    receivers = addRects(true, 'ultra-text shadow receivers')
   } catch (error) {
     disposeMeshes()
     throw error
@@ -378,14 +214,7 @@ function createContent(
     mesh.geometry = geometry
     previous.dispose()
   }
-
-  // The bundle's text materials were built from one tone, so they accept or refuse together.
-  const setTone = (next: ResolvedTextTone | null): boolean => {
-    if (!textMaterial.setTone(next)) return false
-    for (const mesh of extras?.meshes ?? []) mesh.material.setTone(next)
-    return true
-  }
-  /** Whether `setTone` would accept this tone, without writing it. */
+  const setTone = (next: ResolvedTextTone | null): boolean => textMaterial.setTone(next)
   const toneFits = (next: ResolvedTextTone | null): boolean => {
     const current = textMaterial.tone
     return current && next ? current.fits(next) : !current && !next
@@ -403,15 +232,14 @@ function createContent(
     sm(change, live) {
       if (animated) {
         textMaterial.setMotion(change)
-        extras?.setMotion(change)
-        decorations?.material.setMotion(change)
+        ce?.setMotion(change)
         return
       }
       if (!isAnimatedMotion(live)) return
+      const decMesh = ce?.decMesh()
       const meshes: Mesh<InstancedBufferGeometry, GlyphTextMaterial>[] = [
         text,
-        ...(extras?.meshes ?? []),
-        ...(decorations ? [decorations] : []),
+        ...(decMesh ? [decMesh] : []),
       ]
       const twins: GlyphTextMaterial[] = []
       try {
@@ -429,7 +257,16 @@ function createContent(
       animated = true
     },
     st: setTone,
-    ud: updateDecorations,
+    ud(layout, retained, liveMotion) {
+      ce?.updateDec(
+        layout,
+        text.geometry,
+        animated,
+        liveMotion,
+        textMaterial.maxSequence.value,
+        (key) => glyphDrawable(retained, key),
+      )
+    },
     get tg(): InstancedBufferGeometry {
       return text.geometry
     },
@@ -438,7 +275,7 @@ function createContent(
     },
     u(
       nextSnapshot: DomLayoutSnapshot,
-      nextBackend: RetainedTextBackend,
+      nextBackend: SdfAtlas,
       liveMotion: SdfMotionOptions,
       nextTone?: ResolvedTextTone | null,
     ) {
@@ -447,58 +284,35 @@ function createContent(
         (!toneFits(nextTone) || animated !== isAnimatedMotion(liveMotion))
       )
         return false
-      if (runMotion !== (needsRunMotion(nextSnapshot) || hasExtras)) return false
+      if (runMotion !== needsRunMotion(nextSnapshot)) return false
       if (colorEnabled !== usesColor(nextSnapshot)) return false
-      const wantsPlain = nextSnapshot.rects.some((rect) => !rect.receiveShadow)
-      const wantsReceivers = nextSnapshot.rects.some((rect) => rect.receiveShadow)
-      if (wantsPlain !== (plainRects !== null) || wantsReceivers !== (receivers !== null)) {
+      if (
+        ce
+          ? !ce.fitsLayout(nextSnapshot)
+          : nextSnapshot.rects.length > 0 || hasDecorations(nextSnapshot)
+      ) {
         return false
       }
       const strength = liveMotion.strength ?? 18
       const drawable = (key: string): boolean => glyphDrawable(nextBackend, key)
-      const decorationsFit = canUpdateDecorationGeometry(
-        decorations?.geometry ?? null,
-        nextSnapshot,
-        drawable,
-      )
-      if (hasExtras && !decorationsFit) return false
-      const glyphsFit =
-        decorationsFit &&
-        (isWindfoilBackend(nextBackend)
-          ? nextBackend.contentFits(text.geometry, nextSnapshot)
-          : glyphContentFits(text.geometry, nextSnapshot, nextBackend))
-      const plainFit =
-        !plainRects ||
-        rectContentFits(plainRects.geometry as InstancedBufferGeometry, nextSnapshot, false)
-      const receiverFit =
-        !receivers ||
-        rectContentFits(receivers.geometry as InstancedBufferGeometry, nextSnapshot, true)
+      const decorationsFit = ce ? ce.decorationsFit(nextSnapshot, drawable) : true
+      const glyphsFit = decorationsFit && glyphContentFits(text.geometry, nextSnapshot, nextBackend)
       let built: { geometry: InstancedBufferGeometry; maxSequence: number } | null = null
-      let nextParts: readonly (InstancedBufferGeometry | null)[] = []
-      let nextPlain: InstancedBufferGeometry | null = null
-      let nextReceivers: InstancedBufferGeometry | null = null
-      let nextDecorations: ReturnType<typeof prepareDecorations> | null = null
+      let stagedExtras: StagedExtras | null = null
       const releaseStaged = (): void => {
         built?.geometry.dispose()
-        for (const geometry of nextParts) geometry?.dispose()
-        nextPlain?.dispose()
-        nextReceivers?.dispose()
-        nextDecorations?.[0]?.dispose()
-        nextDecorations?.[1]?.dispose()
+        stagedExtras?.dispose()
       }
       try {
-        nextParts = extras?.prepare(nextSnapshot, strength) ?? []
-        if (!glyphsFit) built = buildGlyphGeometry(nextSnapshot, nextBackend, strength)
-        if (plainRects && !plainFit) nextPlain = createRectGeometry(nextSnapshot, false)
-        if (receivers && !receiverFit) nextReceivers = createRectGeometry(nextSnapshot, true)
-        if (!decorationsFit) {
-          const source = built?.geometry ?? text.geometry
-          nextDecorations = prepareDecorations(
+        if (!glyphsFit) built = createGlyphGeometry(nextSnapshot, nextBackend, strength)
+        if (ce) {
+          stagedExtras = ce.prepare(
             nextSnapshot,
-            nextBackend,
+            built?.geometry ?? text.geometry,
+            animated,
             liveMotion,
-            source,
             built?.maxSequence ?? textMaterial.maxSequence.value,
+            decorationsFit,
             drawable,
           )
         }
@@ -510,28 +324,30 @@ function createContent(
         swapGeometry(text, built.geometry)
         textMaterial.maxSequence.value = built.maxSequence
       } else {
-        const maxSequence = isWindfoilBackend(nextBackend)
-          ? nextBackend.updateGeometry(text.geometry, nextSnapshot, strength)
-          : updateGlyphContent(text.geometry, nextSnapshot, nextBackend, strength, undefined, true)
+        const maxSequence = updateGlyphContent(
+          text.geometry,
+          nextSnapshot,
+          nextBackend,
+          strength,
+          undefined,
+          true,
+        )
         if (maxSequence === null) {
           releaseStaged()
           throw new Error('DomSdf: glyph buffers changed during the update')
         }
         textMaterial.maxSequence.value = maxSequence
       }
-      if (extras) {
-        extras.commit(nextParts, nextSnapshot, strength)
-        textMaterial.maxSequence.value = maxSeq(nextSnapshot)
-        extras.mergeRects(nextSnapshot, text.geometry)
-      }
-      if (nextDecorations) commitDecorations(nextDecorations, liveMotion)
-      else updateDecorations(nextSnapshot, nextBackend, liveMotion, drawable)
-      if (plainRects && nextPlain) swapGeometry(plainRects, nextPlain)
-      else if (plainRects)
-        updateRectGeometry(plainRects.geometry as InstancedBufferGeometry, nextSnapshot, false)
-      if (receivers && nextReceivers) swapGeometry(receivers, nextReceivers)
-      else if (receivers)
-        updateRectGeometry(receivers.geometry as InstancedBufferGeometry, nextSnapshot, true)
+      ce?.commit(
+        stagedExtras!,
+        nextSnapshot,
+        text.geometry,
+        animated,
+        liveMotion,
+        textMaterial.maxSequence.value,
+        drawable,
+        swapGeometry,
+      )
       if (nextTone !== undefined) setTone(nextTone)
       return true
     },
@@ -551,7 +367,7 @@ export class DomSdf extends Group {
 
   #r: RetainedTextBackend | null = null
   #o = false
-  #c: ContentBundle | null = null
+  #c: ContentBundle | AnalyticContentBundle | null = null
   #a: AbortController | null = null
   #g = 0
   #d = false
@@ -563,10 +379,17 @@ export class DomSdf extends Group {
   #mo: MutationObserver | null = null
   #uf: (() => void) | null = null
   private snapshot: DomLayoutSnapshot | null = null
+  #rf: ReflowState | null = null
+  #rm: typeof ReflowModule | null = null
+  #em: typeof DomExtrasModule | null = null
+  #am: typeof DomAnalyticModule | null = null
+  #sm: typeof SvgCaptureModule | null = null
   #w = 0
   #h = 0
   #as = ''
   #ls = ''
+  #ps: DomLayoutSnapshot | null = null
+  #pc: (() => void) | null = null
   #cm = false
   #ga = false
   #ac: Promise<typeof AppendAtlas | null> | undefined
@@ -647,38 +470,57 @@ export class DomSdf extends Group {
 
   reflow(width: number): this {
     if (this.#d) throw new Error('DomSdf.reflow: this instance is disposed')
-    if (!this.snapshot) {
+    const rm = this.#rm
+    if (!this.snapshot || !rm) {
       throw new Error('DomSdf.reflow: create the instance with reflowable: true first')
     }
     if (!this.#r || !this.#c) return this
     const retained = this.#r
     const content = this.#c
-    if (isWindfoilBackend(retained)) retained.setGlyphEm(!!content.m.tone?.dilates)
-
     const started = now()
-    const reflowed = reflowSnapshot(this.snapshot, width)
-    const strength = this.#m.strength ?? 18
-    if (isWindfoilBackend(retained) && (retained.companion || retained.color)) {
-      if (!content.u(reflowed, retained, this.#m))
-        throw new Error('DomSdf.reflow: incompatible retained content')
+    let reflowedWidth: number
+    let reflowedHeight: number
+    let reflowedLines: number
+    if (isWindfoilBackend(retained)) {
+      const res = this.#am!.reflowAnalytic(
+        this.snapshot,
+        retained,
+        content as AnalyticContentBundle,
+        width,
+        this.#m,
+        rm,
+        this.#rf,
+      )
+      this.#rf = res.state
+      reflowedWidth = res.width
+      reflowedHeight = res.height
+      reflowedLines = res.lines
     } else {
-      let maxSequence = isWindfoilBackend(retained)
-        ? retained.updateGeometry(content.tg, reflowed, strength)
-        : updateGlyphGeometry(content.tg, reflowed, retained, strength)
+      const reflowed = rm.reflowSnapshotWithState(
+        this.snapshot,
+        width,
+        (this.#rf ??= rm.createReflowState(this.snapshot)),
+      )
+      const sdfContent = content as ContentBundle
+      const strength = this.#m.strength ?? 18
+      let maxSequence = updateGlyphGeometry(sdfContent.tg, reflowed, retained, strength)
       if (maxSequence === null) {
-        const built = buildGlyphGeometry(reflowed, retained, strength)
-        content.rg(built.geometry)
+        const built = createGlyphGeometry(reflowed, retained, strength)
+        sdfContent.rg(built.geometry)
         maxSequence = built.maxSequence
       }
-      content.m.maxSequence.value = maxSequence
-      content.ud(reflowed, retained, this.#m)
+      sdfContent.m.maxSequence.value = maxSequence
+      sdfContent.ud(reflowed, retained, this.#m)
+      reflowedWidth = reflowed.width
+      reflowedHeight = reflowed.height
+      reflowedLines = reflowed.lineCount
     }
     this.#cm = false
-    this.#w = reflowed.width
-    this.#h = reflowed.height
+    this.#w = reflowedWidth
+    this.#h = reflowedHeight
     this.#st = Object.freeze({
       ...this.#st,
-      lines: reflowed.lineCount,
+      lines: reflowedLines,
       layoutReadMs: 0,
       atlasBuildMs: 0,
       geometryBuildMs: now() - started,
@@ -705,39 +547,66 @@ export class DomSdf extends Group {
     let nextRetained: RetainedTextBackend | null = null
     let ownsNextRetained = false
     let appended = false
-    let nextContent: ContentBundle | null = null
+    let nextContent: ContentBundle | AnalyticContentBundle | null = null
     const staged: { content: ContentBundle | null; atlas: SdfAtlas | null; ms: number } = {
       content: null,
       atlas: null,
       ms: 0,
     }
+    let preparedWorkerPromise: Promise<PreparedCpuWorker | null> | null = null
+    let reflowPromise: Promise<unknown> | null = null
     try {
+      const opts = this.options
+      const backendKind = opts.textBackend
+      const isAnalyticOption = backendKind === 'windfoil' || backendKind === 'slug'
+      const analytic = (backendKind === 'slug' ? (opts.slug ?? opts.windfoil) : opts.windfoil) ?? {}
+      const fallback = analytic.fallback ?? (analytic.outlineProvider ? 'error' : 'sdf-glyphs')
+      const mayBuildSdf =
+        !isAnalyticOption ||
+        opts.textShaping === 'browser' ||
+        fallback !== 'error' ||
+        analytic.sdfBelowPx !== undefined ||
+        opts.outline !== undefined ||
+        opts.dropShadow !== undefined
+      if (opts.atlasMode === 'cpu' && mayBuildSdf && !this.#r) {
+        void import('../atlas/cpuAtlas.js').catch(() => null)
+        if (opts.cpuWorker !== false && typeof Worker !== 'undefined') {
+          preparedWorkerPromise = import('../atlas/cpuWorker.js')
+            .then(({ prepareCpuWorker }) => prepareCpuWorker())
+            .catch(() => null)
+        }
+      }
+      if (opts.reflowable === true && !this.#rm) {
+        reflowPromise = import('../text/reflow.js').then((mod) => {
+          this.#rm = mod
+        })
+      }
+
       await Promise.resolve()
       throwIfAborted(controller.signal)
       if (generation !== this.#g) {
         throw abortError('Superseded by a newer DOM SDF build')
       }
 
-      const opts = this.options
       const gpuUpload =
         opts.atlasMode !== 'cpu' &&
         this.renderer.initialized &&
         (this.renderer.backend as { isWebGPUBackend?: boolean }).isWebGPUBackend === true
-      const backendKind = opts.textBackend
-      const isAnalyticOption = backendKind === 'windfoil' || backendKind === 'slug'
-      if (gpuUpload && !isAnalyticOption && !this.#r) prepareAtlasPasses(this.renderer)
+      if (gpuUpload && mayBuildSdf && !this.#r) prepareAtlasPasses(this.renderer, opts.padding)
+      let preloadAnalytic: Promise<typeof DomAnalyticModule> | null = null
       let preloadBackend: Promise<typeof SlugRuntime | typeof WindfoilRuntime | null> | null = null
       let preloadTraced: Promise<typeof TracedOutlinesModule | null> | null = null
       if (isAnalyticOption && opts.textShaping !== 'browser') {
+        if (!this.#am) preloadAnalytic = import('./domAnalytic.js').then((m) => (this.#am = m))
         preloadBackend = (
           backendKind === 'slug' ? import('../slug/runtime.js') : import('../windfoil/runtime.js')
         ).catch(() => null)
-        const analytic =
-          (backendKind === 'slug' ? (opts.slug ?? opts.windfoil) : opts.windfoil) ?? {}
         if (!analytic.outlineProvider && !this.#to) {
           preloadTraced = import('../windfoil/tracedOutlines.js').catch(() => null)
         }
       }
+      const svgPromise =
+        opts.svg && !this.#sm ? import('./svgCapture.js').then((m) => (this.#sm = m)) : null
 
       const layoutStarted = now()
       const snapshot = await collectDomSnapshot(this.source, opts)
@@ -751,6 +620,21 @@ export class DomSdf extends Group {
       })
       const layoutReadMs = now() - layoutStarted
       throwIfAborted(controller.signal)
+
+      let extrasPromise: Promise<unknown> | null =
+        !this.#em && (snapshot.rects.length > 0 || hasDecorations(snapshot))
+          ? import('./domExtras.js').then((mod) => {
+              this.#em = mod
+            })
+          : null
+      const ensureLazyMods = async (): Promise<void> => {
+        if (!extrasPromise) return
+        const p = extrasPromise
+        extrasPromise = null
+        await p
+        throwIfAborted(controller.signal)
+        if (generation !== this.#g) throw abortError('Superseded by a newer DOM SDF build')
+      }
 
       let bitmap: boolean | undefined
       const atlasCovers = (atlas: SdfAtlas): boolean => {
@@ -774,7 +658,14 @@ export class DomSdf extends Group {
           (isWindfoilBackend(retained)
             ? snapshot.requests.every((request) => retained.covers(request.key))
             : atlasCovers(retained)))
-      let signature =
+      if (canReuseRetainedText && this.#c !== null && this.#cm && this.#ls === '') {
+        const previousSnapshot = this.#ps ?? this.snapshot
+        if (previousSnapshot) {
+          this.#ls = layoutSignatureOf(previousSnapshot)
+          this.#cs()
+        }
+      }
+      const signature =
         canReuseRetainedText && this.#c !== null && this.#cm
           ? layoutSignatureOf(snapshot)
           : undefined
@@ -792,6 +683,7 @@ export class DomSdf extends Group {
           atlasBuildMs: 0,
           geometryBuildMs: 0,
         })
+        if (svgPromise) await svgPromise
         if (opts.svg) this.#om()
         return
       }
@@ -806,27 +698,40 @@ export class DomSdf extends Group {
         ownsNextRetained = false
       } else {
         const atlasStarted = now()
-        const appendTo =
-          !isAnalyticOption &&
+        if (
+          isAnalyticOption &&
+          opts.textShaping !== 'browser' &&
           rebuildOptions.atlas !== true &&
-          this.#o &&
-          retained &&
-          !isWindfoilBackend(retained)
-            ? retained
-            : null
-        const chunk =
-          appendTo && (await (this.#ac ??= import('../atlas/appendAtlas.js').catch(() => null)))
-        if (appendTo && chunk) {
-          this.#ga = true
-          nextRetained = await chunk.appendGlyphs(
-            this.renderer,
-            this.source.ownerDocument,
-            appendTo,
-            snapshot.requests,
-            opts,
-            controller.signal,
-          )
-          appended = !!nextRetained
+          retained !== null &&
+          isWindfoilBackend(retained) &&
+          retained.append &&
+          (await retained.append(snapshot.requests, controller.signal))
+        ) {
+          appended = true
+          nextRetained = retained
+        } else {
+          const appendTo =
+            !isAnalyticOption &&
+            rebuildOptions.atlas !== true &&
+            this.#o &&
+            retained &&
+            !isWindfoilBackend(retained)
+              ? retained
+              : null
+          const chunk =
+            appendTo && (await (this.#ac ??= import('../atlas/appendAtlas.js').catch(() => null)))
+          if (appendTo && chunk) {
+            this.#ga = true
+            nextRetained = await chunk.appendGlyphs(
+              this.renderer,
+              this.source.ownerDocument,
+              appendTo,
+              snapshot.requests,
+              opts,
+              controller.signal,
+            )
+            appended = !!nextRetained
+          }
         }
         const previousAtlas =
           rebuildOptions.atlas !== true &&
@@ -841,95 +746,103 @@ export class DomSdf extends Group {
           appendable?: RasterizeOptions['appendable'],
           allowProvisional = false,
         ): Promise<SdfAtlas> => {
-          const def = <K extends keyof DomSdfOptions>(...ks: K[]) =>
-            Object.fromEntries(ks.flatMap((k) => (opts[k] === undefined ? [] : [[k, opts[k]]])))
-          const raster = await rasterizeGlyphAtlas(this.source.ownerDocument, requests, {
+          const rasterOptions: RasterizeOptions = {
             signal,
             previousAtlas,
             appendable,
             ...(gpuUpload ? { gpuUpload } : {}),
-            ...def('colorGlyphs', 'bakeSize', 'padding', 'maxAtlasSize', 'adaptiveBakeSize'),
-          })
-          const atlasOptions = {
+          }
+          copyDefined(rasterOptions as Record<string, unknown>, opts, [
+            'colorGlyphs',
+            'bakeSize',
+            'padding',
+            'maxAtlasSize',
+            'adaptiveBakeSize',
+          ])
+          const raster = await rasterizeGlyphAtlas(
+            this.source.ownerDocument,
+            requests,
+            rasterOptions,
+          )
+          const atlasOptions: Parameters<typeof buildSdfAtlas>[2] = {
             signal,
             mipmaps: opts.quality === 'high',
             anisotropy: opts.quality === 'high' ? 4 : 1,
             ...(opts.atlasMode === undefined ? {} : { mode: opts.atlasMode }),
-            ...def('cpuWorker'),
           }
-          if (allowProvisional && gpuUpload && opts.quality !== 'high') {
-            return buildSdfAtlas(this.renderer, raster, atlasOptions, {
-              stage: (provisionalAtlas) => {
-                if (signal.aborted || generation !== this.#g || staged.content) return
-                const geometryT0 = now()
-                try {
-                  signature ??= layoutSignatureOf(snapshot)
-                  staged.content = createContent(snapshot, provisionalAtlas, opts, this.#m, tone)
-                  staged.atlas = provisionalAtlas
-                  staged.ms = now() - geometryT0
-                } catch {
-                  staged.content = null
-                  staged.atlas = null
-                  staged.ms = 0
-                }
-              },
-              rollback: () => {
-                staged.content?.d()
-                staged.content = null
-                staged.atlas = null
-                staged.ms = 0
-              },
-            })
+          copyDefined(atlasOptions as Record<string, unknown>, opts, ['cpuWorker'])
+          await ensureLazyMods()
+          try {
+            if (allowProvisional && gpuUpload && opts.quality !== 'high') {
+              return await buildSdfAtlas(
+                this.renderer,
+                raster,
+                atlasOptions,
+                {
+                  stage: (provisionalAtlas) => {
+                    if (signal.aborted || generation !== this.#g || staged.content) return
+                    const geometryT0 = now()
+                    try {
+                      staged.content = createContent(
+                        snapshot,
+                        provisionalAtlas,
+                        opts,
+                        this.#m,
+                        tone,
+                        this.#em,
+                      )
+                      staged.atlas = provisionalAtlas
+                      staged.ms = now() - geometryT0
+                    } catch {
+                      staged.content = null
+                      staged.atlas = null
+                      staged.ms = 0
+                    }
+                  },
+                  rollback: () => {
+                    staged.content?.d()
+                    staged.content = null
+                    staged.atlas = null
+                    staged.ms = 0
+                  },
+                },
+                preparedWorkerPromise ?? undefined,
+              )
+            }
+            return await (preparedWorkerPromise
+              ? buildSdfAtlas(this.renderer, raster, atlasOptions, undefined, preparedWorkerPromise)
+              : buildSdfAtlas(this.renderer, raster, atlasOptions))
+          } finally {
+            raster.canvas.width = 0
+            raster.canvas.height = 0
           }
-          return buildSdfAtlas(this.renderer, raster, atlasOptions)
         }
         if (!appended && isAnalyticOption && opts.textShaping !== 'browser') {
-          const analytic =
-            (backendKind === 'slug' ? (opts.slug ?? opts.windfoil) : opts.windfoil) ?? {}
-          const outlineProvider: unknown = analytic.outlineProvider
-          if (outlineProvider !== undefined && typeof outlineProvider !== 'function') {
-            throw new TypeError(
-              `DomSdf: textBackend "${backendKind}" requires ${backendKind}.outlineProvider`,
-            )
-          }
-          let resolved: WindfoilBuildOptions
-          if (analytic.outlineProvider) {
-            resolved = { ...analytic, outlineProvider: analytic.outlineProvider }
-          } else {
-            if (!this.#to) {
-              const { createTracedOutlineProvider } =
-                (await preloadTraced) ?? (await import('../windfoil/tracedOutlines.js'))
-              throwIfAborted(controller.signal)
-              this.#to ??= createTracedOutlineProvider(
-                this.source.ownerDocument,
-                opts.colorGlyphs === undefined ? {} : { colorGlyphs: opts.colorGlyphs },
-              )
-            } else if (rebuildOptions.atlas === true) {
-              this.#to.clear()
-            }
-            resolved = {
-              ...analytic,
-              fallback: analytic.fallback ?? 'sdf-glyphs',
-              outlineProvider: this.#to.provider,
-            }
-          }
-          const build =
-            backendKind === 'slug'
-              ? (
-                  ((await preloadBackend) as typeof SlugRuntime | null) ??
-                  (await import('../slug/runtime.js'))
-                ).buildSlugBackend
-              : (
-                  ((await preloadBackend) as typeof WindfoilRuntime | null) ??
-                  (await import('../windfoil/runtime.js'))
-                ).buildWindfoilBackend
-          nextRetained = await build(
+          if (rebuildOptions.atlas === true) this.#ga = false
+          else if (retained !== null) this.#ga = true
+          const am = this.#am ?? (this.#am = await (preloadAnalytic ?? import('./domAnalytic.js')))
+          throwIfAborted(controller.signal)
+          const res = await am.buildDomAnalyticBackend(
             this.renderer,
-            snapshot.requests,
-            resolved,
+            this.source.ownerDocument,
+            snapshot,
+            opts,
+            backendKind,
+            analytic,
+            this.#ga,
+            this.#to,
+            rebuildOptions.atlas === true,
             controller.signal,
-            { build: buildAtlas, effects: opts },
+            throwIfAborted,
+            {
+              preloadBackend,
+              preloadTraced,
+              loadTraced: () => import('../windfoil/tracedOutlines.js'),
+              buildAtlas,
+            },
           )
+          if (res.traced) this.#to = res.traced
+          nextRetained = res.retained
         }
         if (!appended) {
           nextRetained ??= await buildAtlas(
@@ -964,35 +877,48 @@ export class DomSdf extends Group {
           staged.atlas = null
           staged.ms = 0
         }
+        await ensureLazyMods()
         const geometryStarted = now()
-        if (isWindfoilBackend(nextRetained)) nextRetained.setGlyphEm(!!tone?.dilationPx)
-        const updatedInPlace =
-          (canReuseRetainedText || appended) &&
-          (this.#c?.u(snapshot, nextRetained, this.#m, tone) ?? false)
-        if (!updatedInPlace) {
-          const extra =
-            isWindfoilBackend(nextRetained) && (nextRetained.companion || nextRetained.color)
-              ? await import('../windfoil/mixed.js')
-              : undefined
+        if (isWindfoilBackend(nextRetained)) {
+          nextRetained.setGlyphEm(!!tone?.dilationPx)
+          const am = this.#am ?? (this.#am = await (preloadAnalytic ?? import('./domAnalytic.js')))
           throwIfAborted(controller.signal)
-          nextContent = createContent(
-            snapshot,
-            nextRetained,
-            opts,
-            this.#m,
-            tone,
-            extra?.createExtraTextParts,
-          )
+          const analyticBundle = this.#c as AnalyticContentBundle | null
+          const updatedInPlace =
+            (canReuseRetainedText || appended) &&
+            (analyticBundle?.u(snapshot, nextRetained, this.#m, tone) ?? false)
+          if (!updatedInPlace) {
+            const extra =
+              nextRetained.companion || nextRetained.color ? await am.loadMixedExtras() : undefined
+            throwIfAborted(controller.signal)
+            nextContent = am.createAnalyticContent(
+              snapshot,
+              nextRetained,
+              opts,
+              this.#m,
+              tone,
+              extra?.createExtraTextParts,
+              this.#em,
+            )
+          }
+        } else {
+          const sdfBundle = this.#c as ContentBundle | null
+          const updatedInPlace =
+            (canReuseRetainedText || appended) &&
+            (sdfBundle?.u(snapshot, nextRetained, this.#m, tone) ?? false)
+          if (!updatedInPlace) {
+            nextContent = createContent(snapshot, nextRetained, opts, this.#m, tone, this.#em)
+          }
         }
         geometryBuildMs = now() - geometryStarted
       }
+      if (reflowPromise) await reflowPromise
+      if (svgPromise) await svgPromise
       throwIfAborted(controller.signal)
-
-      signature ??= layoutSignatureOf(snapshot)
 
       const oldContent = this.#c
       const oldRetained = this.#r
-      let activeContent: ContentBundle
+      let activeContent: ContentBundle | AnalyticContentBundle
       if (nextContent) {
         if (oldContent) this.remove(oldContent.g)
         this.add(nextContent.g)
@@ -1004,34 +930,40 @@ export class DomSdf extends Group {
       const ownedPrevious = this.#o
       this.#r = nextRetained
       this.#o = canReuseRetainedText || appended ? ownedPrevious : ownsNextRetained
+      this.#cs()
       this.snapshot = opts.reflowable === true ? snapshot : null
+      this.#rf = null
       this.#w = snapshot.width
       this.#h = snapshot.height
       this.#as = snapshot.atlasSignature
-      this.#ls = signature
       this.#cm = true
+      if (signature !== undefined) {
+        this.#ls = signature
+      } else {
+        this.#ls = ''
+        this.#ds(snapshot)
+      }
       if (opts.svg) this.#om()
       this.#to?.retain(snapshot.requests.map((request) => request.key))
       const windfoil = isWindfoilBackend(nextRetained) ? nextRetained : null
       const atlas = windfoil ? windfoil.companion : (nextRetained as SdfAtlas)
-      const glyphs = atlas?.glyphs
-      const switchKeys = windfoil?.sizeSwitch?.keys
       let glyphCount = 0
       let shapeCount = 0
       let colorGlyphCount = 0
       let fallbackGlyphCount = 0
       let switchableGlyphCount = 0
-      for (const glyph of snapshot.glyphs) {
-        if (switchKeys?.has(glyph.glyphKey)) switchableGlyphCount++
-        if (glyph.shapeGroup !== undefined) {
-          shapeCount++
-          continue
-        }
-        glyphCount++
-        const slot = glyphs?.get(glyph.glyphKey)
-        if (slot && !windfoil?.analyticCovers(glyph.glyphKey)) {
-          if (slot.color) colorGlyphCount++
-          if (windfoil) fallbackGlyphCount++
+      if (windfoil && this.#am) {
+        ;[glyphCount, shapeCount, colorGlyphCount, fallbackGlyphCount, switchableGlyphCount] =
+          this.#am.countAnalyticStats(snapshot, windfoil)
+      } else {
+        const glyphs = atlas?.glyphs
+        for (const glyph of snapshot.glyphs) {
+          if (glyph.shapeGroup !== undefined) {
+            shapeCount++
+          } else {
+            glyphCount++
+            if (glyphs?.get(glyph.glyphKey)?.color) colorGlyphCount++
+          }
         }
       }
       this.#st = Object.freeze({
@@ -1066,9 +998,42 @@ export class DomSdf extends Group {
       if (ownsNextRetained) nextRetained?.dispose()
       throw error
     } finally {
+      void preparedWorkerPromise?.then((worker) => worker?.dispose())
       externalSignal?.removeEventListener('abort', forwardAbort)
       if (this.#a === controller) this.#a = null
     }
+  }
+
+  #cs(): void {
+    this.#pc?.()
+    this.#pc = null
+    this.#ps = null
+  }
+
+  #ds(snapshot: DomLayoutSnapshot): void {
+    this.#cs()
+    if (this.snapshot === snapshot) return
+    if (typeof MessageChannel !== 'function') {
+      this.#ls = layoutSignatureOf(snapshot)
+      return
+    }
+    this.#ps = snapshot
+    const { port1, port2 } = new MessageChannel()
+    const cancel = (): void => {
+      port1.onmessage = null
+      port1.close()
+      port2.close()
+    }
+    this.#pc = cancel
+    port1.onmessage = () => {
+      cancel()
+      if (this.#pc === cancel) this.#pc = null
+      if (!this.#d && this.#ps === snapshot) {
+        this.#ps = null
+        this.#ls = layoutSignatureOf(snapshot)
+      }
+    }
+    port2.postMessage(null)
   }
 
   #sr(forceAtlas = false, lazy = false): void {
@@ -1143,23 +1108,7 @@ export class DomSdf extends Group {
     observer.disconnect()
     const options = { attributes: true, characterData: true, childList: true, subtree: true }
     observer.observe(this.source, options)
-    if (!this.options.svg) return
-    const seen = new Set<Element>([this.source])
-    const pending: Element[] = [this.source]
-    while (pending.length) {
-      const source = pending.pop()!
-      const uses = [...source.querySelectorAll('use')]
-      if (source.localName === 'use') uses.unshift(source as SVGUseElement)
-      for (const use of uses) {
-        const href = use.getAttribute('href') ?? use.getAttribute('xlink:href') ?? ''
-        const tree = use.getRootNode() as Document | ShadowRoot
-        const target = href.startsWith('#') ? tree.getElementById(href.slice(1)) : null
-        if (!target || seen.has(target)) continue
-        seen.add(target)
-        if (!this.source.contains(target)) observer.observe(target, options)
-        pending.push(target)
-      }
-    }
+    if (this.options.svg) this.#sm?.observeSvgUses(observer, this.source, options)
   }
 
   override dispose(): void {
@@ -1177,6 +1126,7 @@ export class DomSdf extends Group {
       this.remove(this.#c.g)
       this.#c.d()
     }
+    this.#cs()
     if (this.#o) this.#r?.dispose()
     this.#to?.clear()
     this.#a = this.#ro = this.#mo = this.#uf = this.#c = this.#r = this.#to = this.snapshot = null

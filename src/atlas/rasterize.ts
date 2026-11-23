@@ -35,6 +35,7 @@ export interface MeasuredGlyph {
   readonly ink?: readonly [number, number, number, number]
   x: number
   y: number
+  flags?: number
 }
 
 /**
@@ -148,8 +149,8 @@ export function measureGlyph(
   shaping: ShapingContext | undefined,
   candidate = false,
   lastFont: GlyphRequest['font'] | null = null,
-): [MeasuredGlyph, GlyphRequest['font']] {
-  const nextFont = setFontContext(context, request, shaping, lastFont)
+): MeasuredGlyph {
+  setFontContext(context, request, shaping, lastFont)
   const metrics = context.measureText(request.character)
   const slice = request.shaping?.slice
   const from = slice?.[0] ?? 0
@@ -186,24 +187,22 @@ export function measureGlyph(
           metrics.actualBoundingBoxAscent,
         ]
 
-  return [
-    {
-      request,
-      width: Math.max(2, Math.ceil(planeX1 - planeX0) + 2),
-      height: Math.max(2, Math.ceil(planeY1 - planeY0) + 2),
-      planeX0,
-      planeY0,
-      planeX1,
-      planeY1,
-      descent,
-      advance,
-      drawOffsetX,
-      ...(ink?.every(Number.isFinite) ? { ink } : {}),
-      x: 0,
-      y: 0,
-    },
-    nextFont,
-  ]
+  return {
+    request,
+    width: Math.max(2, Math.ceil(planeX1 - planeX0) + 2),
+    height: Math.max(2, Math.ceil(planeY1 - planeY0) + 2),
+    planeX0,
+    planeY0,
+    planeX1,
+    planeY1,
+    descent,
+    advance,
+    drawOffsetX,
+    ...(ink?.every(Number.isFinite) ? { ink } : {}),
+    x: 0,
+    y: 0,
+    flags: 0,
+  }
 }
 
 /**
@@ -230,31 +229,43 @@ export function slotOf(
   const planeY0 = glyph.planeY0 + 0.5
   const planeX1 = glyph.planeX1 - (slice && slice[1] < 1 ? glyph.planeX1 - glyph.advance : 0.5)
   const planeY1 = glyph.planeY1 - 0.5
-  const uv = (x0: number, y0: number, x1: number, y1: number) => ({
-    u0: (glyph.x + 1 + x0 - glyph.planeX0) / width,
-    v0: (glyph.y + 1 + glyph.planeY1 - y1) / height,
-    u1: (glyph.x + 1 + x1 - glyph.planeX0) / width,
-    v1: (glyph.y + 1 + glyph.planeY1 - y0) / height,
-  })
+  const baseU = glyph.x + 1 - glyph.planeX0
+  const baseV = glyph.y + 1 + glyph.planeY1
+  const invW = 1 / width
+  const invH = 1 / height
   const ink = banded ? undefined : glyph.ink
-  const reach = padding / 2 + 2 + 0.006 * bakeSize
-  const sx0 = ink ? Math.max(planeX0, Math.floor(ink[0] - reach)) : 0
-  const sy0 = ink ? Math.max(planeY0, Math.floor(ink[1] - reach)) : 0
-  const sx1 = ink ? Math.min(planeX1, Math.ceil(ink[2] + reach)) : 0
-  const sy1 = ink ? Math.min(planeY1, Math.ceil(ink[3] + reach)) : 0
+  let support: GlyphSlot['support']
+  if (ink) {
+    const reach = padding / 2 + 2 + 0.006 * bakeSize
+    const sx0 = Math.max(planeX0, Math.floor(ink[0] - reach))
+    const sy0 = Math.max(planeY0, Math.floor(ink[1] - reach))
+    const sx1 = Math.min(planeX1, Math.ceil(ink[2] + reach))
+    const sy1 = Math.min(planeY1, Math.ceil(ink[3] + reach))
+    if (sx1 > sx0 && sy1 > sy0) {
+      support = {
+        u0: (baseU + sx0) * invW,
+        v0: (baseV - sy1) * invH,
+        u1: (baseU + sx1) * invW,
+        v1: (baseV - sy0) * invH,
+      }
+    }
+  }
   return {
     ...(uncoloured ? { color: false } : {}),
     key: glyph.request.key,
     character: glyph.request.character,
     fontKey: glyph.request.font.key,
-    ...uv(planeX0, planeY0, planeX1, planeY1),
+    u0: (baseU + planeX0) * invW,
+    v0: (baseV - planeY1) * invH,
+    u1: (baseU + planeX1) * invW,
+    v1: (baseV - planeY0) * invH,
     planeX0,
     planeY0,
     planeX1,
     planeY1,
     descent: glyph.descent,
     advance: glyph.advance,
-    ...(ink && sx1 > sx0 && sy1 > sy0 ? { support: uv(sx0, sy0, sx1, sy1) } : {}),
+    ...(support ? { support } : {}),
   }
 }
 
@@ -373,6 +384,17 @@ let skylineX = new Int32Array(256)
 let skylineY = new Int32Array(256)
 let skylineW = new Int32Array(256)
 
+function shiftSkyline(to: number, from: number, len: number): void {
+  skylineX.copyWithin(to, from, len)
+  skylineY.copyWithin(to, from, len)
+  skylineW.copyWithin(to, from, len)
+}
+
+function recordSkylineOverflow(width: number, maxSize: number, wasteBudget: number): null {
+  lastOverflowWidth = Math.min(lastOverflowWidth, width + Math.ceil(-wasteBudget / maxSize))
+  return null
+}
+
 /** Bottom-left skyline packing fills the vertical gaps that fixed-height shelves leave behind. */
 function packSkyline(
   glyphs: MeasuredGlyph[],
@@ -394,20 +416,11 @@ function packSkyline(
   let skylineLen = 1
   let usedWidth = 0
   let usedHeight = 0
-  const shift = (to: number, from: number): void => {
-    sx.copyWithin(to, from, skylineLen)
-    sy.copyWithin(to, from, skylineLen)
-    sw.copyWithin(to, from, skylineLen)
-  }
 
   const minH = glyphs[glyphs.length - 1]!.height
   let wasteBudget = width * maxSize
-  const over = (): null => (
-    (lastOverflowWidth = Math.min(lastOverflowWidth, width + Math.ceil(-wasteBudget / maxSize))),
-    null
-  )
   for (const g of glyphs) wasteBudget -= g.width * g.height
-  if (wasteBudget < 0) return over()
+  if (wasteBudget < 0) return recordSkylineOverflow(width, maxSize, wasteBudget)
 
   for (const glyph of glyphs) {
     const gw = glyph.width
@@ -464,7 +477,7 @@ function packSkyline(
       (wasteBudget -= bestWaste + (bestBottom > maxSize - minH ? gw * (maxSize - bestBottom) : 0)) <
         0
     )
-      return bestIndex < 0 ? null : over()
+      return bestIndex < 0 ? null : recordSkylineOverflow(width, maxSize, wasteBudget)
     const gx = sx[bestIndex]!
     const right = gx + gw
     glyph.x = gx
@@ -489,7 +502,7 @@ function packSkyline(
       newCount = 0
     }
     const delta = newCount - (cursor - bestIndex)
-    if (delta !== 0 && cursor < skylineLen) shift(cursor + delta, cursor)
+    if (delta !== 0 && cursor < skylineLen) shiftSkyline(cursor + delta, cursor, skylineLen)
     skylineLen += delta
     if (newCount) {
       sx[bestIndex] = gx
@@ -580,6 +593,7 @@ export async function rasterizeGlyphAtlas(
   throwIfAborted(options.signal)
 
   const canvas = createCanvas(document)
+  let returned = false
   try {
     // A glyph a matching previous atlas has classified keeps its classification. A bitmap
     // shape always keeps its place in the band, as on a cold build: never history-dependent.
@@ -587,24 +601,23 @@ export async function rasterizeGlyphAtlas(
       options.previousAtlas?.bakeSize === bakeSize && options.previousAtlas.pxRange === padding
         ? options.previousAtlas.glyphs
         : undefined
-    const context = canvas.getContext('2d', {
-      willReadFrequently:
-        !options.gpuUpload ||
-        requests.some(
-          (request) =>
-            isColorCandidate(request, options.colorGlyphs) &&
-            (request.shape !== undefined ||
-              ((options.colorGlyphs === 'all' || isEmojiGrapheme(request.character)) &&
-                previous?.get(request.key)?.color !== false)),
-        ),
-    })
+    const willReadFrequently =
+      !options.gpuUpload ||
+      requests.some(
+        (request) =>
+          isColorCandidate(request, options.colorGlyphs) &&
+          (request.shape !== undefined ||
+            ((options.colorGlyphs === 'all' || isEmojiGrapheme(request.character)) &&
+              previous?.get(request.key)?.color !== false)),
+      )
+    const context = canvas.getContext('2d', { willReadFrequently })
     if (!context) throw new Error('rasterizeGlyphAtlas: Canvas 2D is unavailable')
 
     const packingLimit = maxAtlasSize - (maxAtlasSize % 4)
     let lastFont: GlyphRequest['font'] | null = null
     const measured = requests.map((request) => {
       if (request.shape) return shapes!.measureShape(request, bakeSize, padding)
-      const [glyph, nextFont] = measureGlyph(
+      const glyph = measureGlyph(
         context,
         request,
         padding,
@@ -612,7 +625,7 @@ export async function rasterizeGlyphAtlas(
         isColorCandidate(request, options.colorGlyphs),
         lastFont,
       )
-      lastFont = nextFont
+      lastFont = request.font
       return glyph
     })
     measured.sort(
@@ -622,15 +635,15 @@ export async function rasterizeGlyphAtlas(
         (a.request.key < b.request.key ? -1 : a.request.key > b.request.key ? 1 : 0),
     )
 
-    const banded = new Set<MeasuredGlyph>()
-    const uncoloured = new Set<MeasuredGlyph>()
+    let bandedCount = 0
     const tested: MeasuredGlyph[] = []
     for (const glyph of measured) {
       if (!isColorCandidate(glyph.request, options.colorGlyphs)) continue
       const known = glyph.request.shape ? undefined : previous?.get(glyph.request.key)?.color
-      if (known === false) uncoloured.add(glyph)
+      if (known === false) glyph.flags = 2
       else {
-        banded.add(glyph)
+        glyph.flags = 1
+        bandedCount++
         if (!glyph.request.shape && known === undefined) tested.push(glyph)
       }
     }
@@ -638,7 +651,7 @@ export async function rasterizeGlyphAtlas(
       shapes!.drawShapeSlot(context, glyph, bakeSize)
     })
     const drawGlyph = (glyph: MeasuredGlyph, fill?: string): void => {
-      painter.draw(glyph, !glyph.request.shape && !banded.has(glyph), fill)
+      painter.draw(glyph, !glyph.request.shape && (glyph.flags! & 1) === 0, fill)
     }
 
     // A candidate the font draws in the fill colour alone is text, whatever Unicode lists it
@@ -646,32 +659,48 @@ export async function rasterizeGlyphAtlas(
     // its emoji. Each font candidate is drawn in black and in white on a pack of their own,
     // and only one with ink that ignores the fill keeps its place in the band; the others are
     // baked, packed and flagged with the text.
-    const colorGlyphs = banded.size ? await import('./colorGlyphs.js') : undefined
+    const colorGlyphs = bandedCount ? await import('./colorGlyphs.js') : undefined
     throwIfAborted(options.signal)
     const scratch = tested.length ? packShelves(tested, packingLimit, packingLimit) : null
     if (scratch) {
-      canvas.width = scratch.width
-      canvas.height = scratch.height
-      painter.reset()
-      const paint = (fill: string): Uint8ClampedArray => {
-        context.clearRect(0, 0, canvas.width, canvas.height)
-        for (const glyph of tested) drawGlyph(glyph, fill)
-        return context.getImageData(0, 0, canvas.width, canvas.height).data
+      const scratchCanvas = willReadFrequently ? null : createCanvas(document)
+      try {
+        const targetCanvas = scratchCanvas ?? canvas
+        targetCanvas.width = scratch.width
+        targetCanvas.height = scratch.height
+        const targetContext = scratchCanvas
+          ? scratchCanvas.getContext('2d', { willReadFrequently: true })
+          : context
+        if (!targetContext) throw new Error('rasterizeGlyphAtlas: Canvas 2D is unavailable')
+        const targetPainter = scratchCanvas
+          ? glyphPainter(targetContext, shaping, options.signal)
+          : painter
+        targetPainter.reset()
+        const paint = (fill: string): Uint8ClampedArray => {
+          targetContext.clearRect(0, 0, scratch.width, scratch.height)
+          for (const glyph of tested) targetPainter.draw(glyph, false, fill)
+          return targetContext.getImageData(0, 0, scratch.width, scratch.height).data
+        }
+        const dark = paint('#000')
+        const { colored } = colorGlyphs!.encodeColorBand(
+          paint('#fff'),
+          dark,
+          scratch.width,
+          scratch.height,
+          0,
+          tested,
+        )
+        tested.forEach((glyph, index) => {
+          if (colored[index]) return
+          glyph.flags = 2
+        })
+      } finally {
+        if (scratchCanvas) {
+          scratchCanvas.width = 0
+          scratchCanvas.height = 0
+          scratchCanvas.remove()
+        }
       }
-      const dark = paint('#000')
-      const { colored } = colorGlyphs!.encodeColorBand(
-        paint('#fff'),
-        dark,
-        canvas.width,
-        canvas.height,
-        0,
-        tested,
-      )
-      tested.forEach((glyph, index) => {
-        if (colored[index]) return
-        banded.delete(glyph)
-        uncoloured.add(glyph)
-      })
     }
 
     // Three kinds of rows, top to bottom: text, monochrome shapes, colour.
@@ -685,7 +714,7 @@ export async function rasterizeGlyphAtlas(
       totalArea += glyph.width * glyph.height
       if (glyph.width > widestGlyph) widestGlyph = glyph.width
       if (glyph.width > packingLimit || glyph.height > packingLimit) exceedsLimit = true
-      if (banded.has(glyph)) band.push(glyph)
+      if (glyph.flags! & 1) band.push(glyph)
       else if (glyph.request.shape) shapeRows.push(glyph)
       else textRows.push(glyph)
     }
@@ -708,18 +737,16 @@ export async function rasterizeGlyphAtlas(
         packingLimit,
         align4(Math.max(widestGlyph, Math.ceil(totalArea / packingLimit))),
       )
-      // Search at most about 64 aligned widths. Trying both the shelf and skyline
-      // heuristic keeps the old pack as a no-regression candidate while allowing
-      // short glyphs to occupy holes below taller neighbours.
-      const widthStep = align4(Math.max(4, Math.ceil((packingLimit - minimumWidth) / 64)))
+      // Skip skyline when every group has uniform heights so shelf packing is already tight.
+      const packerCount = groups.some((g) => g[0]!.height !== g[g.length - 1]!.height) ? 2 : 1
       const maxHeightFor = (width: number): number =>
         best ? Math.min(packingLimit, Math.floor((best.width * best.height) / width)) : packingLimit
       const nextW = [minimumWidth, minimumWidth]
-      for (let width = minimumWidth; ; width = Math.min(packingLimit, width + widthStep)) {
+      for (let width = minimumWidth; width <= packingLimit; width += 4) {
         throwIfAborted(options.signal)
         if (maxHeightFor(width) < minRequiredLimit) break
         const minH = align4(Math.max(minRequiredLimit, Math.ceil(totalArea / width)))
-        for (let i = 0; i < 2; i++) {
+        for (let i = 0; i < packerCount; i++) {
           if (width < nextW[i]!) continue
           const maxCandidateHeight = maxHeightFor(width)
           if (minH > maxCandidateHeight) break
@@ -730,7 +757,6 @@ export async function rasterizeGlyphAtlas(
             best = rememberPacking(measured, candidate, bestPositions)
           }
         }
-        if (width === packingLimit) break
       }
     }
 
@@ -781,7 +807,7 @@ export async function rasterizeGlyphAtlas(
     canvas.width = best.width
     canvas.height = best.height
     painter.reset()
-    if (scratch) context.clearRect(0, 0, canvas.width, canvas.height)
+    if (scratch && willReadFrequently) context.clearRect(0, 0, canvas.width, canvas.height)
     const bandTop = band.length ? topOf(band) : 0
     const bandHeight = canvas.height - bandTop
     let black: Uint8ClampedArray | undefined
@@ -791,7 +817,18 @@ export async function rasterizeGlyphAtlas(
       context.clearRect(0, bandTop, canvas.width, bandHeight)
     }
     const glyphSlots = new Map<string, GlyphSlot>()
+    const byFont = new Map<string, MeasuredGlyph[]>()
+    const shapeGlyphs: MeasuredGlyph[] = []
     for (const glyph of measured) {
+      if (glyph.request.shape) {
+        shapeGlyphs.push(glyph)
+        continue
+      }
+      let group = byFont.get(glyph.request.font.key)
+      if (!group) byFont.set(glyph.request.font.key, (group = []))
+      group.push(glyph)
+    }
+    const drawAndRecord = (glyph: MeasuredGlyph): void => {
       drawGlyph(glyph)
       glyphSlots.set(
         glyph.request.key,
@@ -801,11 +838,15 @@ export async function rasterizeGlyphAtlas(
           bakeSize,
           canvas.width,
           canvas.height,
-          banded.has(glyph),
-          uncoloured.has(glyph),
+          (glyph.flags! & 1) !== 0,
+          (glyph.flags! & 2) !== 0,
         ),
       )
     }
+    for (const group of byFont.values()) {
+      for (const glyph of group) drawAndRecord(glyph)
+    }
+    for (const glyph of shapeGlyphs) drawAndRecord(glyph)
 
     let colorBand: RasterColorBand | undefined
     if (black) {
@@ -853,6 +894,7 @@ export async function rasterizeGlyphAtlas(
         rowHeight,
       })
     }
+    returned = true
     return {
       ...(colorBand ? { colorBand } : {}),
       ...(shapeTop !== undefined ? { shapeTop } : {}),
@@ -864,6 +906,10 @@ export async function rasterizeGlyphAtlas(
       glyphs: glyphSlots,
     }
   } finally {
+    if (!returned) {
+      canvas.width = 0
+      canvas.height = 0
+    }
     canvas.remove()
   }
 }

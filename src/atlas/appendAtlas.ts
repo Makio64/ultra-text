@@ -9,7 +9,7 @@ import {
 } from 'three/webgpu'
 
 import type { DomSdfOptions, GlyphRequest, SdfAtlas } from '../types.js'
-import { alphaOfRgba, encodeSdfFromAlpha } from './cpuSdf.js'
+import { encodeSdfFromRgba } from './cpuSdf.js'
 import { atlasDevice, encodeGpuSdf, generateAtlasMips, type AtlasGpuTexture } from './gpuAtlas.js'
 import {
   appendCursors,
@@ -96,7 +96,7 @@ export async function appendGlyphs(
     if (!context) return null
     let lastFont: GlyphRequest['font'] | null = null
     const fresh = requests.map((request) => {
-      const [glyph, font] = measureGlyph(
+      const glyph = measureGlyph(
         context,
         request,
         padding,
@@ -104,7 +104,7 @@ export async function appendGlyphs(
         isColorCandidate(request, colorGlyphs),
         lastFont,
       )
-      lastFont = font
+      lastFont = request.font
       return glyph
     })
     fresh.sort(
@@ -131,14 +131,14 @@ export async function appendGlyphs(
       canvas.width = scratch.width
       canvas.height = scratch.height
       painter.reset()
-      const paint = (fill: string): Uint8ClampedArray => {
-        context.clearRect(0, 0, scratch.width, scratch.height)
+      const paint = (fill: string, clear: boolean): Uint8ClampedArray => {
+        if (clear) context.clearRect(0, 0, scratch.width, scratch.height)
         for (const glyph of candidates) painter.draw(glyph, false, fill)
         return context.getImageData(0, 0, scratch.width, scratch.height).data
       }
-      const dark = paint('#000')
+      const dark = paint('#000', false)
       const { colored } = encodeColorBand(
-        paint('#fff'),
+        paint('#fff', true),
         dark,
         scratch.width,
         scratch.height,
@@ -177,13 +177,23 @@ export async function appendGlyphs(
     patchHeight += runs.at(-1)!.height
     if (patchWidth * patchHeight > PATCH_TEXELS) return null
 
+    const samePatchSize = canvas.width === patchWidth && canvas.height === patchHeight
     canvas.width = patchWidth
     canvas.height = patchHeight
     painter.reset()
-    context.clearRect(0, 0, patchWidth, patchHeight)
+    if (candidates.length && samePatchSize) context.clearRect(0, 0, patchWidth, patchHeight)
     for (const run of runs) {
       for (const glyph of run.glyphs) {
-        painter.draw({ ...glyph, x: glyph.x - run.x, y: glyph.y - run.y + run.top }, true)
+        const gx = glyph.x
+        const gy = glyph.y
+        glyph.x = gx - run.x
+        glyph.y = gy - run.y + run.top
+        try {
+          painter.draw(glyph, true)
+        } finally {
+          glyph.x = gx
+          glyph.y = gy
+        }
       }
     }
 
@@ -211,6 +221,8 @@ export async function appendGlyphs(
           }
         },
       ).catch(() => null)
+      canvas.width = 0
+      canvas.height = 0
       if (!field) return null
       field.destroy()
       try {
@@ -228,12 +240,9 @@ export async function appendGlyphs(
           ? image.data
           : undefined
       const pixels = context.getImageData(0, 0, patchWidth, patchHeight).data
-      const field = encodeSdfFromAlpha(
-        alphaOfRgba(pixels, patchWidth * patchHeight),
-        patchWidth,
-        patchHeight,
-        padding,
-      )
+      canvas.width = 0
+      canvas.height = 0
+      const field = encodeSdfFromRgba(pixels, patchWidth, patchHeight, padding)
       signal.throwIfAborted()
 
       // Everything from here on is synchronous, so a newer build cannot interleave its own patch.
@@ -245,27 +254,68 @@ export async function appendGlyphs(
           }
         }
       }
-      const patch = new DataTexture(field, patchWidth, patchHeight, RedFormat, UnsignedByteType)
-      patch.needsUpdate = true
-      const autoMipmaps = target.mipmapsAutoUpdate
-      try {
-        runs.forEach((run, index) => {
-          // Each copy regenerates the whole mip chain: only the last needs to.
-          if (autoMipmaps) target.mipmapsAutoUpdate = index === runs.length - 1
-          renderer.copyTextureToTexture(
-            patch,
-            target,
-            new Box2(new Vector2(0, run.top), new Vector2(run.width, run.top + run.height)),
-            new Vector2(run.x, run.y),
-          )
-        })
-      } catch {
-        // A renderer that cannot copy between textures uploads the atlas's bytes again, whole.
-        if (!bytes) return null
-        target.needsUpdate = true
-      } finally {
-        if (autoMipmaps) target.mipmapsAutoUpdate = true
-        patch.dispose()
+      const backend = (
+        renderer as unknown as {
+          backend?: {
+            get?(texture: Texture): { texture?: unknown } | undefined
+            generateMipmaps?(texture: Texture): void
+            device?: {
+              queue?: {
+                writeTexture?(
+                  destination: {
+                    texture: unknown
+                    mipLevel?: number
+                    origin?: [number, number, number]
+                  },
+                  data: Uint8Array,
+                  dataLayout: { offset?: number; bytesPerRow: number; rowsPerImage?: number },
+                  size: [number, number, number],
+                ): void
+              }
+            }
+          }
+        }
+      ).backend
+      const targetGpu = backend?.get?.(target)?.texture
+      const queue = backend?.device?.queue
+      if (targetGpu && typeof queue?.writeTexture === 'function') {
+        try {
+          for (const run of runs) {
+            queue.writeTexture(
+              { texture: targetGpu, mipLevel: 0, origin: [run.x, run.y, 0] },
+              field,
+              { offset: run.top * patchWidth, bytesPerRow: patchWidth, rowsPerImage: run.height },
+              [run.width, run.height, 1],
+            )
+          }
+          if (target.generateMipmaps) backend.generateMipmaps?.(target)
+        } catch {
+          if (!bytes) return null
+          target.needsUpdate = true
+        }
+      } else {
+        const patch = new DataTexture(field, patchWidth, patchHeight, RedFormat, UnsignedByteType)
+        patch.needsUpdate = true
+        const autoMipmaps = target.mipmapsAutoUpdate
+        try {
+          runs.forEach((run, index) => {
+            // Each copy regenerates the whole mip chain: only the last needs to.
+            if (autoMipmaps) target.mipmapsAutoUpdate = index === runs.length - 1
+            renderer.copyTextureToTexture(
+              patch,
+              target,
+              new Box2(new Vector2(0, run.top), new Vector2(run.width, run.top + run.height)),
+              new Vector2(run.x, run.y),
+            )
+          })
+        } catch {
+          // A renderer that cannot copy between textures uploads the atlas's bytes again, whole.
+          if (!bytes) return null
+          target.needsUpdate = true
+        } finally {
+          if (autoMipmaps) target.mipmapsAutoUpdate = true
+          patch.dispose()
+        }
       }
     }
 
@@ -287,6 +337,8 @@ export async function appendGlyphs(
     appendCursors.set(glyphs, { ...cursor, x, y, rowHeight })
     return { ...atlas, glyphs }
   } finally {
+    canvas.width = 0
+    canvas.height = 0
     canvas.remove()
   }
 }

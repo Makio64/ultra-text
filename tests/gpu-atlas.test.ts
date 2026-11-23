@@ -11,7 +11,7 @@ import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vite
 
 import { buildSdfAtlas } from '../src/atlas/buildAtlas.js'
 import { buildGpuSdfAtlas, encodeGpuSdf, prepareAtlasPasses } from '../src/atlas/gpuAtlas.js'
-import { JFA_WGSL } from '../src/atlas/jfaWgsl.js'
+import { buildJfaWgsl, JFA_WGSL } from '../src/atlas/jfaWgsl.js'
 import type { ShapeRows } from '../src/atlas/rasterize.js'
 import type { RasterAtlas, SdfAtlas } from '../src/types.js'
 
@@ -228,13 +228,11 @@ describe('buildGpuSdfAtlas', () => {
       'destroy buffer',
       'destroy buffer',
       'destroy buffer',
-      'destroy buffer',
     ])
     expect(h.device.queue.submit).toHaveBeenCalledOnce()
-    // The raster words, two packed u32 seed buffers and the parameters.
+    // The raster words (aliased as the second u32 seed buffer), first seed buffer and parameters.
     expect(h.buffers.map((buffer) => [buffer.size, buffer.usage])).toEqual([
       [256 * 33, BUFFER_USAGE.STORAGE | BUFFER_USAGE.COPY_DST],
-      [17 * 33 * 4, BUFFER_USAGE.STORAGE],
       [17 * 33 * 4, BUFFER_USAGE.STORAGE],
       [2 * 256 + 16, BUFFER_USAGE.UNIFORM | BUFFER_USAGE.COPY_DST],
     ])
@@ -266,7 +264,8 @@ describe('buildGpuSdfAtlas', () => {
     steps.forEach((step, index) => {
       expect([...params.subarray((index + 1) * 64, (index + 1) * 64 + 3)]).toEqual([40, 20, step])
     })
-    const [words, seedA, seedB, uniforms] = h.buffers
+    const [words, seedA, uniforms] = h.buffers
+    const seedB = words
     const storage = (group: FakeBindGroup) =>
       group.entries.slice(1).map((entry) => (entry.resource as { buffer: unknown }).buffer)
     const [seed, ...rest] = h.bindGroups
@@ -405,7 +404,7 @@ describe('buildGpuSdfAtlas', () => {
     atlas.dispose()
   })
 
-  it('upgrades to 16x16 workgroups and direct r8unorm compute store when supported by the device', async () => {
+  it('upgrades to 16x16 workgroups and single-dispatch tiledStoreMain when direct store and pxRange <= 12 apply', async () => {
     vi.stubGlobal('GPUTextureUsage', { ...TEXTURE_USAGE, STORAGE_BINDING: 8 })
     const h = rendererHarness()
     h.device.limits = {
@@ -413,19 +412,23 @@ describe('buildGpuSdfAtlas', () => {
       maxComputeInvocationsPerWorkgroup: 256,
       maxStorageBuffersInFragmentStage: 0,
     }
+    const tier1Features = { has: (name: string) => name === 'texture-formats-tier1' }
     Object.assign(h.device, {
-      features: { has: (name: string) => name === 'texture-formats-tier1' },
+      features: tier1Features,
     })
     const atlas = await buildGpuSdfAtlas(h.renderer, raster(17, 33, 12))
-    expect(h.dispatches).toEqual([
-      [2, 3],
-      [2, 3],
-      [2, 3],
-      [2, 3],
+    expect(h.dispatches).toEqual([[2, 3]])
+    expect(h.buffers.map((buffer) => [buffer.size, buffer.usage])).toEqual([
+      [256 * 33, BUFFER_USAGE.STORAGE | BUFFER_USAGE.COPY_DST],
+      [16, BUFFER_USAGE.UNIFORM | BUFFER_USAGE.COPY_DST],
     ])
-    expect(h.device.createComputePipeline).toHaveBeenCalledTimes(3)
+    expect(h.device.createComputePipeline).toHaveBeenCalledTimes(1)
+    expect(
+      h.device.createComputePipeline.mock.calls.map(([desc]) => desc.compute.entryPoint),
+    ).toEqual(['tiledStoreMain'])
     expect(h.device.createRenderPipeline).not.toHaveBeenCalled()
-    expect(h.events).toContain('jumpStoreMain')
+    expect(h.events).toContain('tiledStoreMain')
+    expect(h.events).not.toContain('jumpStoreMain')
     expect(h.events).not.toContain('render pass')
     expect(output(h).usage).toBe(
       TEXTURE_USAGE.RENDER_ATTACHMENT |
@@ -435,6 +438,387 @@ describe('buildGpuSdfAtlas', () => {
         8,
     )
     atlas.dispose()
+
+    // Promoting the same tier-1 device to a wide pxRange compiles multi-pass lazily on the same module.
+    const atlasSameDeviceWide = await buildGpuSdfAtlas(h.renderer, raster(17, 33, 32))
+    expect(h.device.createShaderModule).toHaveBeenCalledOnce()
+    expect(
+      h.device.createComputePipeline.mock.calls.map(([desc]) => desc.compute.entryPoint),
+    ).toEqual(['tiledStoreMain', 'seedMain', 'jumpMain', 'jumpStoreMain'])
+    expect(h.events).toContain('jumpStoreMain')
+    atlasSameDeviceWide.dispose()
+
+    // pxRange = 4 keeps multi-pass jumpStoreMain (3 buffers: words, seedA, params); pxRange > 12 uses full ladder.
+    const hSmall = rendererHarness()
+    hSmall.device.limits = h.device.limits
+    Object.assign(hSmall.device, { features: tier1Features })
+    const atlas4 = await buildGpuSdfAtlas(hSmall.renderer, raster(17, 33, 4))
+    expect(hSmall.dispatches).toEqual([
+      [2, 3],
+      [2, 3],
+      [2, 3],
+    ])
+    expect(hSmall.buffers).toHaveLength(3)
+    expect(
+      hSmall.device.createComputePipeline.mock.calls.map(([desc]) => desc.compute.entryPoint),
+    ).toEqual(['seedMain', 'jumpMain', 'jumpStoreMain'])
+    expect(hSmall.events).toContain('jumpStoreMain')
+    atlas4.dispose()
+
+    const hWide = rendererHarness()
+    hWide.device.limits = h.device.limits
+    Object.assign(hWide.device, { features: tier1Features })
+    const atlas32 = await buildGpuSdfAtlas(hWide.renderer, raster(17, 33, 32))
+    expect(hWide.dispatches).toEqual([
+      [2, 3],
+      [2, 3],
+      [2, 3],
+      [2, 3],
+      [2, 3],
+      [2, 3],
+    ])
+    expect(hWide.buffers).toHaveLength(3)
+    expect(
+      hWide.device.createComputePipeline.mock.calls.map(([desc]) => desc.compute.entryPoint),
+    ).toEqual(['seedMain', 'jumpMain', 'jumpStoreMain'])
+    expect(hWide.events).toContain('jumpStoreMain')
+    atlas32.dispose()
+  })
+
+  it('keeps tiledStoreMain bit-identical to global [4, 2, 1] JFA across partial edge tiles and 8x8/16x16 workgroups', () => {
+    for (const dim of [8, 16] as const) {
+      const wgsl = buildJfaWgsl(dim, true)
+      expect(wgsl).toContain('fn jumpStoreMain(')
+      expect(wgsl).toContain('fn tiledStoreMain(')
+      expect(wgsl).toMatch(/texture_storage_2d<r8unorm, write>/)
+      expect(wgsl).not.toMatch(/texture_2d|textureLoad|textureSample/)
+    }
+
+    const UNSEEDED_OUT = 0x7ffffffe
+    const UNSEEDED_IN = 0x7fffffff
+    const packSeed = (qx: number, qy: number, inside: boolean): number =>
+      (((qy & 0xffff) << 16) | ((qx & 0x7fff) << 1) | (inside ? 1 : 0)) >>> 0
+    const decodeSigned15 = (raw: number): [number, number] => {
+      const rs = raw | 0
+      return [(rs << 16) >> 17, rs >> 16]
+    }
+    const fmaClamp = (dist: number, invPxRange: number, inside: boolean): number => {
+      const scale = invPxRange * (inside ? 0.0078125 : -0.0078125)
+      const encoded = Math.min(1, Math.max(0, dist * scale + 0.5))
+      return Math.round(encoded * 255)
+    }
+
+    const runGlobal = (alpha: Uint8Array, w: number, h: number, pxRange: number): Uint8Array => {
+      const n = w * h
+      let cur = new Uint32Array(n)
+      let nxt = new Uint32Array(n)
+      for (let y = 0; y < h; y++) {
+        for (let x = 0; x < w; x++) {
+          const i = y * w + x
+          const here = alpha[i]!
+          if (here < 128) {
+            cur[i] = UNSEEDED_OUT
+            continue
+          }
+          const excess = here - 127.5
+          let sx = 0
+          let sy = 0
+          let count = 0
+          for (let dy = -1; dy <= 1; dy++) {
+            const ny = y + dy
+            if (ny < 0 || ny >= h) continue
+            for (let dx = -1; dx <= 1; dx++) {
+              const nx = x + dx
+              if ((dx === 0 && dy === 0) || nx < 0 || nx >= w) continue
+              const na = alpha[ny * w + nx]!
+              if (na < 128) {
+                const c = Math.fround(excess / (here - na))
+                sx = Math.fround(sx + Math.fround(c * dx))
+                sy = Math.fround(sy + Math.fround(c * dy))
+                count++
+              }
+            }
+          }
+          if (count > 0) {
+            const scale = Math.fround(128 / count)
+            cur[i] = packSeed(
+              Math.round(Math.fround(sx * scale)),
+              Math.round(Math.fround(sy * scale)),
+              true,
+            )
+          } else {
+            cur[i] = UNSEEDED_IN
+          }
+        }
+      }
+      for (const step of [4, 2]) {
+        const off = step << 7
+        for (let y = 0; y < h; y++) {
+          for (let x = 0; x < w; x++) {
+            const idx = y * w + x
+            const here = cur[idx]!
+            const inside = (here & 1) !== 0
+            let bx = 0
+            let by = 0
+            let bd = 0xffffffff
+            if ((here | 1) !== UNSEEDED_IN) {
+              ;[bx, by] = decodeSigned15(here)
+              bd = (bx * bx + by * by) >>> 0
+            }
+            for (let dy = -1; dy <= 1; dy++) {
+              const ny = y + step * dy
+              if (ny < 0 || ny >= h) continue
+              for (let dx = -1; dx <= 1; dx++) {
+                const nx = x + step * dx
+                if ((dx === 0 && dy === 0) || nx < 0 || nx >= w) continue
+                const raw = cur[ny * w + nx]!
+                if ((raw | 1) !== UNSEEDED_IN) {
+                  const [rx, ry] = decodeSigned15(raw)
+                  const cx = rx + dx * off
+                  const cy = ry + dy * off
+                  const d = (cx * cx + cy * cy) >>> 0
+                  if (d < bd) {
+                    bd = d
+                    bx = cx
+                    by = cy
+                  }
+                }
+              }
+            }
+            nxt[idx] =
+              bd === 0xffffffff ? (inside ? UNSEEDED_IN : UNSEEDED_OUT) : packSeed(bx, by, inside)
+          }
+        }
+        ;[cur, nxt] = [nxt, cur]
+      }
+      const out = new Uint8Array(n)
+      const invPxRange = Math.fround(1 / pxRange)
+      for (let y = 0; y < h; y++) {
+        for (let x = 0; x < w; x++) {
+          const idx = y * w + x
+          const here = cur[idx]!
+          const inside = (here & 1) !== 0
+          let bd = 0xffffffff
+          if ((here | 1) !== UNSEEDED_IN) {
+            const [bx, by] = decodeSigned15(here)
+            bd = (bx * bx + by * by) >>> 0
+          }
+          for (let dy = -1; dy <= 1; dy++) {
+            const ny = y + dy
+            if (ny < 0 || ny >= h) continue
+            for (let dx = -1; dx <= 1; dx++) {
+              const nx = x + dx
+              if ((dx === 0 && dy === 0) || nx < 0 || nx >= w) continue
+              const raw = cur[ny * w + nx]!
+              if ((raw | 1) !== UNSEEDED_IN) {
+                const [rx, ry] = decodeSigned15(raw)
+                const cx = rx + dx * 128
+                const cy = ry + dy * 128
+                const d = (cx * cx + cy * cy) >>> 0
+                if (d < bd) bd = d
+              }
+            }
+          }
+          out[idx] =
+            bd === 0xffffffff ? (inside ? 255 : 0) : fmaClamp(Math.sqrt(bd), invPxRange, inside)
+        }
+      }
+      return out
+    }
+
+    const runTiled = (
+      alpha: Uint8Array,
+      w: number,
+      h: number,
+      pxRange: number,
+      wg: 8 | 16,
+    ): Uint8Array => {
+      const aw = wg + 16
+      const sw = wg + 14
+      const w4 = wg + 6
+      const w2 = wg + 2
+      const wgA = new Uint32Array(aw * aw)
+      const wgB = new Uint32Array(sw * sw)
+      const out = new Uint8Array(w * h)
+      const invPxRange = Math.fround(1 / pxRange)
+      for (let wy = 0; wy * wg < h; wy++) {
+        for (let wx = 0; wx * wg < w; wx++) {
+          const baseX = wx * wg
+          const baseY = wy * wg
+          let flags = 0
+          for (let ly = 0; ly < aw; ly++) {
+            for (let lx = 0; lx < aw; lx++) {
+              const gx = baseX + lx - 8
+              const gy = baseY + ly - 8
+              let val = 0x180
+              if (gx >= 0 && gx < w && gy >= 0 && gy < h) {
+                val = alpha[gy * w + gx]!
+                flags |= val >= 128 ? 1 : 2
+              }
+              wgA[ly * aw + lx] = val
+            }
+          }
+          if (flags !== 3) {
+            const v = flags === 1 ? 255 : 0
+            for (let ly = 0; ly < wg && baseY + ly < h; ly++) {
+              for (let lx = 0; lx < wg && baseX + lx < w; lx++) {
+                out[(baseY + ly) * w + baseX + lx] = v
+              }
+            }
+            continue
+          }
+          for (let sy = 0; sy < sw; sy++) {
+            for (let sx = 0; sx < sw; sx++) {
+              const idx = sy * sw + sx
+              const aIdx = (sy + 1) * aw + sx + 1
+              const here = wgA[aIdx]!
+              if ((here ^ 128) >= 128) {
+                wgB[idx] = UNSEEDED_OUT
+                continue
+              }
+              let sumX = 0
+              let sumY = 0
+              let count = 0
+              for (let dy = -1; dy <= 1; dy++) {
+                for (let dx = -1; dx <= 1; dx++) {
+                  if (dx === 0 && dy === 0) continue
+                  const nw = wgA[aIdx + dy * aw + dx]!
+                  if (nw < 128) {
+                    const c = Math.fround((here - 127.5) / (here - nw))
+                    sumX = Math.fround(sumX + Math.fround(c * dx))
+                    sumY = Math.fround(sumY + Math.fround(c * dy))
+                    count++
+                  }
+                }
+              }
+              if (count > 0) {
+                const scale = Math.fround(128 / count)
+                wgB[idx] = packSeed(
+                  Math.round(Math.fround(sumX * scale)),
+                  Math.round(Math.fround(sumY * scale)),
+                  true,
+                )
+              } else {
+                wgB[idx] = UNSEEDED_IN
+              }
+            }
+          }
+          const runStep = (
+            inArr: Uint32Array,
+            outArr: Uint32Array,
+            inW: number,
+            outW: number,
+            step: number,
+            offQ: number,
+          ) => {
+            const outOff = step - 1
+            for (let sy = 0; sy < outW; sy++) {
+              for (let sx = 0; sx < outW; sx++) {
+                const gx = baseX + sx - outOff
+                const gy = baseY + sy - outOff
+                if (gx < 0 || gx >= w || gy < 0 || gy >= h) {
+                  outArr[sy * outW + sx] = UNSEEDED_OUT
+                  continue
+                }
+                const src = (sy + step) * inW + sx + step
+                const here = inArr[src]!
+                const inside = (here & 1) !== 0
+                let bx = 0
+                let by = 0
+                let bd = 0xffffffff
+                if ((here | 1) !== UNSEEDED_IN) {
+                  ;[bx, by] = decodeSigned15(here)
+                  bd = (bx * bx + by * by) >>> 0
+                }
+                for (let dy = -1; dy <= 1; dy++) {
+                  for (let dx = -1; dx <= 1; dx++) {
+                    if (dx === 0 && dy === 0) continue
+                    const raw = inArr[src + dy * step * inW + dx * step]!
+                    if ((raw | 1) !== UNSEEDED_IN) {
+                      const [rx, ry] = decodeSigned15(raw)
+                      const cx = rx + dx * offQ
+                      const cy = ry + dy * offQ
+                      const d = (cx * cx + cy * cy) >>> 0
+                      if (d < bd) {
+                        bd = d
+                        bx = cx
+                        by = cy
+                      }
+                    }
+                  }
+                }
+                outArr[sy * outW + sx] =
+                  bd === 0xffffffff
+                    ? inside
+                      ? UNSEEDED_IN
+                      : UNSEEDED_OUT
+                    : packSeed(bx, by, inside)
+              }
+            }
+          }
+          runStep(wgB, wgA, sw, w4, 4, 512)
+          runStep(wgA, wgB, w4, w2, 2, 256)
+          for (let ly = 0; ly < wg && baseY + ly < h; ly++) {
+            for (let lx = 0; lx < wg && baseX + lx < w; lx++) {
+              const src = (ly + 1) * w2 + lx + 1
+              const here = wgB[src]!
+              const inside = (here & 1) !== 0
+              let bd = 0xffffffff
+              if ((here | 1) !== UNSEEDED_IN) {
+                const [bx, by] = decodeSigned15(here)
+                bd = (bx * bx + by * by) >>> 0
+              }
+              for (let dy = -1; dy <= 1; dy++) {
+                for (let dx = -1; dx <= 1; dx++) {
+                  if (dx === 0 && dy === 0) continue
+                  const raw = wgB[src + dy * w2 + dx]!
+                  if ((raw | 1) !== UNSEEDED_IN) {
+                    const [rx, ry] = decodeSigned15(raw)
+                    const cx = rx + dx * 128
+                    const cy = ry + dy * 128
+                    const d = (cx * cx + cy * cy) >>> 0
+                    if (d < bd) bd = d
+                  }
+                }
+              }
+              out[(baseY + ly) * w + baseX + lx] =
+                bd === 0xffffffff ? (inside ? 255 : 0) : fmaClamp(Math.sqrt(bd), invPxRange, inside)
+            }
+          }
+        }
+      }
+      return out
+    }
+
+    for (const [w, h, pxRange] of [
+      [1, 1, 12],
+      [7, 9, 12],
+      [16, 16, 12],
+      [17, 33, 12],
+      [31, 19, 8],
+      [33, 65, 12],
+      [48, 35, 12],
+      [41, 29, 5],
+    ] as const) {
+      const mask = new Uint8Array(w * h)
+      for (let y = 0; y < h; y++) {
+        for (let x = 0; x < w; x++) {
+          const distRing = Math.abs(Math.hypot(x - 16.3, y - 16.7) - 6.5) - 1.8
+          const inBar = x >= w - 5 && y >= h - 7 ? -2.0 : 4.0
+          const inSolid = x >= 2 && x <= 14 && y >= 36 && y <= 58 ? -4.0 : 4.0
+          const sdf = Math.min(distRing, inBar, inSolid)
+          mask[y * w + x] = Math.max(0, Math.min(255, Math.round((0.5 - sdf) * 255)))
+        }
+      }
+      const ref = runGlobal(mask, w, h, pxRange)
+      expect(runTiled(mask, w, h, pxRange, 16)).toEqual(ref)
+      expect(runTiled(mask, w, h, pxRange, 8)).toEqual(ref)
+    }
+    // Also verify all-empty and all-solid multi-tile masks exercise both uniform flags fast-outs.
+    const empty = new Uint8Array(33 * 33)
+    expect(runTiled(empty, 33, 33, 12, 16)).toEqual(runGlobal(empty, 33, 33, 12))
+    const solid = new Uint8Array(33 * 33).fill(255)
+    expect(runTiled(solid, 33, 33, 12, 16)).toEqual(runGlobal(solid, 33, 33, 12))
   })
 
   it.each([
@@ -582,6 +966,30 @@ describe('prepareAtlasPasses', () => {
     const atlas = await buildGpuSdfAtlas(h.renderer, raster(17, 33))
     expect(h.device.createShaderModule).toHaveBeenCalledOnce()
     atlas.dispose()
+  })
+
+  it('precompiles only tiledStoreMain for default pxRange on tier-1 devices and lazily compiles multi-pass for wider ranges', () => {
+    vi.stubGlobal('GPUTextureUsage', { ...TEXTURE_USAGE, STORAGE_BINDING: 8 })
+    const h = rendererHarness()
+    h.device.limits = { ...compatLimits, maxComputeInvocationsPerWorkgroup: 256 }
+    Object.assign(h.device, {
+      features: { has: (name: string) => name === 'texture-formats-tier1' },
+    })
+
+    prepareAtlasPasses(h.renderer)
+    prepareAtlasPasses(h.renderer, 12)
+    expect(h.device.createShaderModule).toHaveBeenCalledOnce()
+    expect(
+      h.device.createComputePipeline.mock.calls.map(([desc]) => desc.compute.entryPoint),
+    ).toEqual(['tiledStoreMain'])
+
+    prepareAtlasPasses(h.renderer, 30)
+    prepareAtlasPasses(h.renderer, 30)
+    expect(h.device.createShaderModule).toHaveBeenCalledOnce()
+    expect(
+      h.device.createComputePipeline.mock.calls.map(([desc]) => desc.compute.entryPoint),
+    ).toEqual(['tiledStoreMain', 'seedMain', 'jumpMain', 'jumpStoreMain'])
+    expect(h.device.queue.submit).toHaveBeenCalledTimes(2)
   })
 })
 

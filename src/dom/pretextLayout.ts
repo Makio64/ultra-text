@@ -12,7 +12,38 @@ import type {
   TextDecorationLayout,
 } from '../types.js'
 import { glyphClusters, isEmojiGrapheme } from './clusters.js'
+import { createSharedMeasureContext, isNativeMeasureBrowser } from './fontCanvas.js'
 import { transformText, type TextTransform } from './textTransform.js'
+
+const MAX_FONT_METRICS_CACHE = 64
+const ASCII_CHARS = Array.from({ length: 128 }, (_, i) => String.fromCharCode(i))
+type FontMetricsEntry = readonly [Map<string, number>, Float64Array]
+const sharedFontMetricsCache = new Map<string, FontMetricsEntry>()
+let lastPretextFontSetSize = -1
+
+function acquireFontEntry(
+  cache: Map<string, FontMetricsEntry>,
+  layoutFont: string,
+): FontMetricsEntry {
+  const hit = cache.get(layoutFont)
+  if (hit) {
+    cache.delete(layoutFont)
+    cache.set(layoutFont, hit)
+    return hit
+  }
+  let entry: FontMetricsEntry
+  if (cache.size >= MAX_FONT_METRICS_CACHE) {
+    const oldestKey = cache.keys().next().value!
+    entry = cache.get(oldestKey)!
+    cache.delete(oldestKey)
+    entry[0].clear()
+    entry[1].fill(NaN)
+  } else {
+    entry = [new Map(), new Float64Array(16513).fill(NaN)]
+  }
+  cache.set(layoutFont, entry)
+  return entry
+}
 
 type MutableGlyph = { -readonly [K in keyof GlyphLayout]: GlyphLayout[K] }
 
@@ -62,9 +93,17 @@ export function createPretextCapture(
   resolveLayoutScale: (context: CanvasRenderingContext2D) => number | undefined,
   canBreakCjk: (p: string, c: string) => boolean,
 ) {
-  const context = document.createElement('canvas').getContext('2d', { willReadFrequently: true })
+  const context = createSharedMeasureContext(document)
   if (!context) {
     throw new Error('collectDomSnapshot: Canvas 2D is unavailable')
+  }
+  const nativeMeasure = isNativeMeasureBrowser(document)
+  if (nativeMeasure) {
+    const fontCount = (document.fonts as FontFaceSet | undefined)?.size ?? 0
+    if (fontCount !== lastPretextFontSetSize) {
+      lastPretextFontSetSize = fontCount
+      sharedFontMetricsCache.clear()
+    }
   }
 
   const measureAdvance = (
@@ -108,7 +147,9 @@ export function createPretextCapture(
   const pretextScale = layoutScale ?? 1
 
   const runMetrics = new Map<FontStyleSnapshot, readonly [number, number]>()
-  const fontMetricsCache = new Map<string, readonly [Map<string, number>, Float64Array]>()
+  const fontMetricsCache = nativeMeasure
+    ? sharedFontMetricsCache
+    : new Map<string, FontMetricsEntry>()
   const lineCache = new Map<string, ReturnType<typeof materializeRichInlineLineRange>[]>()
   const blockStyleCache = new Map<
     CSSStyleDeclaration,
@@ -303,16 +344,9 @@ export function createPretextCapture(
             let runWidth = 0
             let renderedCharacters = 0
 
-            const emojiFragment = isEmojiGrapheme(fragment.text)
-            let fontEntry = fontMetricsCache.get(inline.layoutFont)
-            if (!fontEntry) {
-              fontEntry = [new Map(), new Float64Array(16513).fill(NaN)]
-              fontMetricsCache.set(inline.layoutFont, fontEntry)
-            }
-            const [advances, ascii] = fontEntry
-            for (const character of glyphClusters(fragment.text)) {
-              const code = character.length === 1 ? character.charCodeAt(0) : -1
-              const isAscii = code >= 0 && code < 128
+            const [advances, ascii] = acquireFontEntry(fontMetricsCache, inline.layoutFont)
+            let emojiFragment = false
+            const emitCharacter = (character: string, code: number, isAscii: boolean): void => {
               let loneAdvance = isAscii ? ascii[code]! : NaN
               if (Number.isNaN(loneAdvance)) {
                 loneAdvance = measureAdvance(advances, '', character)
@@ -359,7 +393,7 @@ export function createPretextCapture(
                 previousCharacter = character
                 previousCode = code
                 renderedCharacters++
-                continue
+                return
               }
               const key = requestKey(inline.font, inline.keys, character)
               const isCjkSoft =
@@ -407,6 +441,24 @@ export function createPretextCapture(
               previousCharacter = character
               previousCode = code
               renderedCharacters++
+            }
+            const text = fragment.text
+            const textLen = text.length
+            let index = 0
+            while (index < textLen) {
+              const code = text.charCodeAt(index)
+              if (code >= 128) break
+              if (index + 1 < textLen && (text.charCodeAt(index + 1) >= 128 || code === 13)) break
+              emitCharacter(ASCII_CHARS[code]!, code, true)
+              index++
+            }
+            if (index < textLen) {
+              const tail = index === 0 ? text : text.slice(index)
+              emojiFragment = isEmojiGrapheme(tail)
+              for (const character of glyphClusters(tail)) {
+                const code = character.length === 1 ? character.charCodeAt(0) : -1
+                emitCharacter(character, code, code >= 0 && code < 128)
+              }
             }
             penX += fragment.occupiedWidth
           }

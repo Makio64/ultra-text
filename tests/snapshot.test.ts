@@ -2064,4 +2064,503 @@ describe('emoji cluster capture', () => {
     expect(preGlyphs.map((g) => g.glyphKey.slice(-1))).toEqual(['A', 'B', 'C'])
     expect(preGlyphs[2]!.originX - preGlyphs[1]!.originX).toBeGreaterThan(25)
   })
+
+  it('shares computed styles across siblings with normal stylesheet colons and disables sharing for pseudo/sibling/style selectors', () => {
+    const styleEl = document.head.appendChild(document.createElement('style'))
+    styleEl.textContent = 'body { margin: 0; color: #fff } @media all { div { padding: 4px } }'
+    const realGetComputedStyle = window.getComputedStyle.bind(window)
+    let styleCalls = 0
+    Object.defineProperty(window, 'getComputedStyle', {
+      configurable: true,
+      writable: true,
+      value: (elt: Element, pseudoElt?: string | null) => {
+        styleCalls++
+        return realGetComputedStyle(elt, pseudoElt)
+      },
+    })
+    try {
+      const makeSiblings = () => {
+        const root = document.body.appendChild(document.createElement('section'))
+        root.style.cssText = 'font: 16px sans-serif; color: #fff'
+        root.innerHTML =
+          '<div data-sdf-block style="x: 1">A</div>' +
+          '<div data-sdf-block style="x: 1">B</div>' +
+          '<div data-sdf-block style="x: 1">C</div>'
+        setBox(root, { left: 0, top: 0, width: 200, height: 120 })
+        const map = new Map<Text, Box>()
+        Array.from(root.children).forEach((child, index) => {
+          const box = { left: 0, top: index * 30, width: 100, height: 20 }
+          setBox(child, box)
+          map.set(child.firstChild as Text, { left: 4, top: index * 30, width: 12, height: 20 })
+        })
+        installRangeLayout(map)
+        return root
+      }
+
+      const rootShared = makeSiblings()
+      collectDomSnapshot(rootShared, { includeRootBackground: false })
+      const sharedCalls = styleCalls
+      // Root + first <div> block = 2 computed style reads; 2nd and 3rd <div> reuse the shared style.
+      expect(sharedCalls).toBe(2)
+
+      for (const selectorRule of [
+        'div:nth-child(2) { color: red }',
+        'div + div { color: green }',
+        'div[style*="x"] { color: blue }',
+      ]) {
+        document.body.replaceChildren()
+        vi.restoreAllMocks()
+        styleEl.textContent = selectorRule
+        styleCalls = 0
+        const rootUnshared = makeSiblings()
+        collectDomSnapshot(rootUnshared, { includeRootBackground: false })
+        expect(styleCalls).toBeGreaterThanOrEqual(4)
+      }
+    } finally {
+      styleEl.remove()
+      Object.defineProperty(window, 'getComputedStyle', {
+        configurable: true,
+        writable: true,
+        value: realGetComputedStyle,
+      })
+    }
+  })
+
+  it('matches a fresh capture after a partial text-node edit in an LTR non-justified block', () => {
+    const buildRoot = (text: string) => {
+      const root = document.body.appendChild(document.createElement('section'))
+      root.style.cssText = 'font: 16px sans-serif; color: #fff; text-align: left'
+      root.innerHTML = `<p data-sdf-block>${text}</p>`
+      setBox(root, { left: 0, top: 0, width: 300, height: 40 })
+      const block = root.firstElementChild!
+      setBox(block, { left: 0, top: 0, width: 280, height: 24 })
+      return { root, textNode: block.firstChild as Text }
+    }
+
+    const updated = buildRoot('alpha beta gamma')
+    const layoutMap = new Map<Text, Box>([
+      [updated.textNode, { left: 0, top: 0, width: 160, height: 20 }],
+    ])
+    installRangeLayout(layoutMap)
+    collectDomSnapshot(updated.root, { includeRootBackground: false })
+
+    updated.textNode.data = 'alpha BETA gamma'
+    const fresh = buildRoot('alpha BETA gamma')
+    layoutMap.set(updated.textNode, { left: 0, top: 0, width: 164, height: 20 })
+    layoutMap.set(fresh.textNode, { left: 0, top: 0, width: 164, height: 20 })
+    const afterUpdate = collectDomSnapshot(updated.root, { includeRootBackground: false })
+    const cleanFresh = collectDomSnapshot(fresh.root, { includeRootBackground: false })
+    expect(afterUpdate).toEqual(cleanFresh)
+  })
+
+  it('normalizes inset/offset style attributes cleanly regardless of case and preserves non-inset styles', () => {
+    const realGetComputedStyle = window.getComputedStyle.bind(window)
+    const layoutMap = new Map<Text, Box>()
+    installRangeLayout(layoutMap)
+    let styleCalls = 0
+    Object.defineProperty(window, 'getComputedStyle', {
+      configurable: true,
+      writable: true,
+      value: (elt: Element, pseudoElt?: string | null) => {
+        styleCalls++
+        return realGetComputedStyle(elt, pseudoElt)
+      },
+    })
+    try {
+      const runWithStyles = (styles: readonly string[]) => {
+        document.body.replaceChildren()
+        layoutMap.clear()
+        styleCalls = 0
+        const root = document.body.appendChild(document.createElement('section'))
+        root.style.cssText = 'font: 16px sans-serif; color: #fff'
+        root.innerHTML = styles
+          .map((style) => `<div data-sdf-block style="${style}">A</div>`)
+          .join('')
+        setBox(root, { left: 0, top: 0, width: 200, height: 120 })
+        Array.from(root.children).forEach((child, index) => {
+          setBox(child, { left: 0, top: index * 30, width: 100, height: 20 })
+          layoutMap.set(child.firstChild as Text, {
+            left: 4,
+            top: index * 30,
+            width: 12,
+            height: 20,
+          })
+        })
+        collectDomSnapshot(root, { includeRootBackground: false })
+        return styleCalls
+      }
+
+      // Mixed-case left/top/inset differences still share one computed style read across blocks.
+      expect(
+        runWithStyles([
+          'position: absolute; LEFT: 10px; Top: 20px; INSET: 0px; white-space: nowrap',
+          'position: absolute; left: 90px; top: 140px; inset: 4px; white-space: nowrap',
+        ]),
+      ).toBe(2)
+
+      // Plain style without left/top/right/bottom/inset shares across siblings cleanly.
+      expect(runWithStyles(['color: rgb(255, 255, 255)', 'color: rgb(255, 255, 255)'])).toBe(2)
+
+      // Substring property names (margin-left, border-top) must NOT be stripped or falsely shared.
+      expect(
+        runWithStyles([
+          'margin-left: 0px; white-space: nowrap',
+          'margin-left: 24px; white-space: nowrap',
+        ]),
+      ).toBeGreaterThanOrEqual(3)
+      expect(
+        runWithStyles([
+          'border-top: 1px solid rgb(255, 255, 255)',
+          'border-top: 4px solid rgb(255, 255, 255)',
+        ]),
+      ).toBeGreaterThanOrEqual(3)
+    } finally {
+      Object.defineProperty(window, 'getComputedStyle', {
+        configurable: true,
+        writable: true,
+        value: realGetComputedStyle,
+      })
+    }
+  })
+
+  it('throws when Canvas 2D is unavailable for non-rgb CSS colors', async () => {
+    vi.resetModules()
+    const { collectDomSnapshot: collectFresh } = await import('../src/dom/snapshot.js')
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null)
+
+    const root = document.body.appendChild(document.createElement('section'))
+    root.innerHTML = '<p data-sdf-block>Hi</p>'
+    const p = root.firstElementChild!
+    setBox(root, { left: 0, top: 0, width: 200, height: 60 })
+    setBox(p, { left: 0, top: 0, width: 100, height: 24 })
+    installRangeLayout(
+      new Map([[p.firstChild as Text, { left: 0, top: 0, width: 20, height: 20 }]]),
+    )
+
+    const realGetComputedStyle = window.getComputedStyle.bind(window)
+    vi.spyOn(window, 'getComputedStyle').mockImplementation((elt, pseudoElt) => {
+      const style = realGetComputedStyle(elt, pseudoElt)
+      return new Proxy(style, {
+        get(target, prop) {
+          if (prop === 'color') return 'oklch(0.7 0.1 120)'
+          const raw = (target as unknown as Record<PropertyKey, unknown>)[prop]
+          return typeof raw === 'function'
+            ? (raw as (...args: unknown[]) => unknown).bind(target)
+            : raw
+        },
+      })
+    })
+
+    expect(() => collectFresh(root, { includeRootBackground: false })).toThrow(
+      'collectDomSnapshot: Canvas 2D is unavailable',
+    )
+  })
+
+  it('reuses cachedTextRuns across scroll offsets without mutating cached coordinates', () => {
+    const originalFonts = Object.getOwnPropertyDescriptor(document, 'fonts')
+    const originalCanvas2D = Object.getOwnPropertyDescriptor(window, 'CanvasRenderingContext2D')
+    const offscreenContext = {
+      font: '',
+      letterSpacing: '0px',
+      measureText: (text: string) => ({ width: Array.from(text).length * 10 }),
+    }
+    class MockOffscreenCanvas {
+      getContext() {
+        return offscreenContext
+      }
+    }
+    // Native OffscreenCanvas check inspects Function.prototype.toString; a bound function
+    // reports `[native code]` in V8 while constructing MockOffscreenCanvas cleanly.
+    const NativeLikeOffscreen = function () {
+      return new MockOffscreenCanvas()
+    }.bind(null)
+    Object.defineProperty(window, 'CanvasRenderingContext2D', {
+      configurable: true,
+      value: vi.fn(),
+    })
+    Object.defineProperty(window, 'OffscreenCanvas', {
+      configurable: true,
+      value: NativeLikeOffscreen,
+    })
+    Object.defineProperty(document, 'fonts', {
+      configurable: true,
+      value: { status: 'loaded', size: 1 },
+    })
+    try {
+      const root = document.body.appendChild(document.createElement('section'))
+      root.innerHTML = '<p data-sdf-block style="font: 16px Arial">Scrollable</p>'
+      const block = root.firstElementChild!
+      const node = block.firstChild as Text
+
+      let rangeReads = 0
+      let scrollX = 0
+      let scrollY = 0
+      const updateBoxes = () => {
+        setBox(root, { left: 20 - scrollX, top: 100 - scrollY, width: 300, height: 200 })
+        setBox(block, { left: 40 - scrollX, top: 120 - scrollY, width: 200, height: 40 })
+      }
+      updateBoxes()
+      const createRange = document.createRange.bind(document)
+      vi.spyOn(document, 'createRange').mockImplementation(() => {
+        const range = createRange()
+        Object.defineProperty(range, 'getBoundingClientRect', {
+          configurable: true,
+          value: (): DOMRect => {
+            rangeReads++
+            const width = node.data.length * 10
+            const unit = width / Math.max(1, node.data.length)
+            return domRect({
+              left: 44 - scrollX + range.startOffset * unit,
+              top: 124 - scrollY,
+              width: (range.endOffset - range.startOffset) * unit,
+              height: 20,
+            })
+          },
+        })
+        return range
+      })
+
+      const first = collectDomSnapshot(root, { includeRootBackground: false })
+      expect(rangeReads).toBe(10)
+
+      // Scroll down & right: root and block move together, so root-relative coords stay identical.
+      scrollX = 35
+      scrollY = 260
+      updateBoxes()
+      rangeReads = 0
+      const scrolled = collectDomSnapshot(root, { includeRootBackground: false })
+      expect(rangeReads).toBe(0)
+      expect(scrolled).toEqual(first)
+
+      // Scroll a second time in the opposite direction: cached entries were never mutated.
+      scrollX = -15
+      scrollY = -80
+      updateBoxes()
+      rangeReads = 0
+      const scrolledBack = collectDomSnapshot(root, { includeRootBackground: false })
+      expect(rangeReads).toBe(0)
+      expect(scrolledBack).toEqual(first)
+
+      // Shifting the block inside root misses the cache and re-reads the updated layout.
+      setBox(block, { left: 40 - scrollX, top: 140 - scrollY, width: 200, height: 40 })
+      const moved = collectDomSnapshot(root, { includeRootBackground: false })
+      expect(rangeReads).toBe(10)
+      expect(moved.blocks[0]!.clip).not.toEqual(first.blocks[0]!.clip)
+    } finally {
+      Reflect.deleteProperty(window, 'OffscreenCanvas')
+      if (originalCanvas2D)
+        Object.defineProperty(window, 'CanvasRenderingContext2D', originalCanvas2D)
+      else Reflect.deleteProperty(window, 'CanvasRenderingContext2D')
+      if (originalFonts) Object.defineProperty(document, 'fonts', originalFonts)
+      else Reflect.deleteProperty(document, 'fonts')
+    }
+  })
+
+  it('skips nested textSelector subtrees when walking outer blocks', () => {
+    const root = document.body.appendChild(document.createElement('main'))
+    root.innerHTML =
+      '<p id="lead">Hi</p>' +
+      '<pre id="code"><span><span>inner1</span></span><span>inner2</span></pre>' +
+      '<p id="tail">Bye</p>'
+    const pre = root.querySelector('#code')!
+    const innerSpans = Array.from(pre.querySelectorAll('span'))
+    setBox(root, { left: 0, top: 0, width: 400, height: 200 })
+    setBox(pre, { left: 10, top: 40, width: 300, height: 80 })
+    const leadText = root.querySelector('#lead')!.firstChild as Text
+    const inner1Text = innerSpans[1]!.firstChild as Text
+    const inner2Text = innerSpans[2]!.firstChild as Text
+    const tailText = root.querySelector('#tail')!.firstChild as Text
+    installRangeLayout(
+      new Map([
+        [leadText, { left: 10, top: 10, width: 20, height: 20 }],
+        [inner1Text, { left: 20, top: 50, width: 60, height: 20 }],
+        [inner2Text, { left: 80, top: 50, width: 60, height: 20 }],
+        [tailText, { left: 10, top: 140, width: 30, height: 20 }],
+      ]),
+    )
+    const visitedByRoot = new Map<Node, Node[]>()
+    const origCreateTreeWalker = document.createTreeWalker.bind(document)
+    vi.spyOn(document, 'createTreeWalker').mockImplementation(
+      (walkRoot: Node, whatToShow?: number, filter?: NodeFilter | null) => {
+        const list: Node[] = []
+        visitedByRoot.set(walkRoot, list)
+        const walker = origCreateTreeWalker(walkRoot, whatToShow, filter)
+        const origNext = walker.nextNode.bind(walker)
+        walker.nextNode = () => {
+          const next = origNext()
+          if (next) list.push(next)
+          return next
+        }
+        return walker
+      },
+    )
+
+    const snapshot = collectDomSnapshot(root, {
+      textSelector: 'main, pre',
+      includeRootBackground: false,
+    })
+
+    // <pre>'s subtree (innerSpans + inner text nodes) was never visited when walking <main>,
+    // only once when walking <pre> itself.
+    const mainVisited = visitedByRoot.get(root)!
+    const preVisited = visitedByRoot.get(pre)!
+    expect(mainVisited.map((node) => node.nodeName)).toEqual(['P', '#text', 'P', '#text'])
+    for (const span of innerSpans) {
+      expect(mainVisited).not.toContain(span)
+      expect(preVisited.filter((node) => node === span)).toHaveLength(1)
+    }
+    expect(mainVisited).not.toContain(inner1Text)
+    expect(mainVisited).not.toContain(inner2Text)
+    expect(preVisited.filter((node) => node === inner1Text)).toHaveLength(1)
+    expect(preVisited.filter((node) => node === inner2Text)).toHaveLength(1)
+    expect(snapshot.glyphs.map((g) => g.block)).toEqual([
+      0,
+      0, // Hi
+      0,
+      0,
+      0, // Bye
+      1,
+      1,
+      1,
+      1,
+      1,
+      1, // inner1
+      1,
+      1,
+      1,
+      1,
+      1,
+      1, // inner2
+    ])
+  })
+
+  it('reuses cached block templates for unchanged blocks and invalidates on coordinates, style, text, and pixelSnap', () => {
+    const originalFonts = Object.getOwnPropertyDescriptor(document, 'fonts')
+    const originalCanvas2D = Object.getOwnPropertyDescriptor(window, 'CanvasRenderingContext2D')
+    const offscreenContext = {
+      font: '',
+      letterSpacing: '0px',
+      measureText: (text: string) => ({ width: Array.from(text).length * 10 }),
+    }
+    class MockOffscreenCanvas {
+      getContext() {
+        return offscreenContext
+      }
+    }
+    const NativeLikeOffscreen = function () {
+      return new MockOffscreenCanvas()
+    }.bind(null)
+    Object.defineProperty(window, 'CanvasRenderingContext2D', {
+      configurable: true,
+      value: function CanvasRenderingContext2D() {
+        return undefined
+      },
+    })
+    Object.defineProperty(window, 'OffscreenCanvas', {
+      configurable: true,
+      value: NativeLikeOffscreen,
+    })
+    Object.defineProperty(document, 'fonts', {
+      configurable: true,
+      value: { status: 'loaded', size: 1 },
+    })
+    try {
+      const root = document.body.appendChild(document.createElement('section'))
+      root.innerHTML =
+        '<p id="a" data-sdf-block style="font: 16px Arial; color: rgb(255, 0, 0)">Alpha</p>' +
+        '<p id="b" data-sdf-block style="font: 16px Arial; color: rgb(0, 255, 0)">Beta</p>'
+      const blockA = root.querySelector<HTMLElement>('#a')!
+      const blockB = root.querySelector<HTMLElement>('#b')!
+      let rootHeight = 200
+      let aTop = 20
+      const aLeft = 40
+      const updateBoxes = () => {
+        setBox(root, { left: 10, top: 10, width: 300, height: rootHeight })
+        setBox(blockA, { left: aLeft, top: aTop, width: 200, height: 30 })
+        setBox(blockB, { left: 40, top: 80, width: 200, height: 30 })
+      }
+      updateBoxes()
+
+      let rangeReads = 0
+      const createRange = document.createRange.bind(document)
+      vi.spyOn(document, 'createRange').mockImplementation(() => {
+        const range = createRange()
+        Object.defineProperty(range, 'getBoundingClientRect', {
+          configurable: true,
+          value: (): DOMRect => {
+            rangeReads++
+            const container = range.startContainer as Text
+            const box = container.parentElement!.getBoundingClientRect()
+            return domRect({
+              left: box.left + 4 + range.startOffset * 10,
+              top: box.top + 4,
+              width: (range.endOffset - range.startOffset) * 10,
+              height: 20,
+            })
+          },
+        })
+        return range
+      })
+
+      const snap1 = collectDomSnapshot(root, { includeRootBackground: false })
+      expect(rangeReads).toBe(9) // 5 (Alpha) + 4 (Beta)
+
+      // Update only blockB text: blockA uses cached template (0 reads), blockB reads 5 chars.
+      blockB.firstChild!.nodeValue = 'Gamma'
+      rangeReads = 0
+      const snap2 = collectDomSnapshot(root, { includeRootBackground: false })
+      expect(rangeReads).toBe(5)
+      expect(snap2.glyphs.slice(0, 5)).toEqual(snap1.glyphs.slice(0, 5))
+
+      // Mutation of returned snapshot never corrupts cached template.
+      ;(snap2.glyphs[0] as { originX: number }).originX = -999
+      ;(snap2.glyphs[0]!.clip as unknown as number[])[0] = -999
+      rangeReads = 0
+      const snap3 = collectDomSnapshot(root, { includeRootBackground: false })
+      expect(rangeReads).toBe(0)
+      expect(snap3.glyphs[0]!.originX).toBe(snap1.glyphs[0]!.originX)
+      expect(snap3.glyphs[0]!.clip[0]).toBe(snap1.glyphs[0]!.clip[0])
+
+      // 1. Coordinate shift on blockA invalidates blockA.
+      aTop = 36
+      updateBoxes()
+      rangeReads = 0
+      const movedA = collectDomSnapshot(root, { includeRootBackground: false })
+      expect(rangeReads).toBe(5)
+      expect(movedA.glyphs[0]!.lineBottom).not.toBe(snap1.glyphs[0]!.lineBottom)
+
+      // 2. Root height change invalidates block template y-up coordinates and matches fresh capture.
+      rootHeight = 240
+      updateBoxes()
+      const taller = collectDomSnapshot(root, { includeRootBackground: false })
+      expect(taller.glyphs[0]!.lineBottom).toBe(movedA.glyphs[0]!.lineBottom + 40)
+      expect(taller.blocks[0]!.firstBaseline).toBe(movedA.blocks[0]!.firstBaseline + 40)
+      expect(taller.glyphs[0]!.clip[1]).toBe(movedA.glyphs[0]!.clip[1] + 40)
+
+      // 3. Style/color change invalidates blockA color while leaving blockB intact.
+      blockA.style.color = 'rgb(0, 0, 255)'
+      const recolored = collectDomSnapshot(root, { includeRootBackground: false })
+      expect(recolored.glyphs[0]!.color[2]).toBe(1)
+      expect(recolored.glyphs[5]!.color[1]).toBe(1)
+
+      // 4. Text content change invalidates blockA.
+      blockA.firstChild!.nodeValue = 'Alphas'
+      rangeReads = 0
+      const retexted = collectDomSnapshot(root, { includeRootBackground: false })
+      expect(rangeReads).toBe(6)
+      expect(retexted.glyphs.length).toBe(11)
+
+      // 5. pixelSnap toggle invalidates cached non-snapped template and snaps glyphs.
+      const snapped = collectDomSnapshot(root, { includeRootBackground: false, pixelSnap: true })
+      expect(snapped.snapGrid).toBeDefined()
+      expect(snapped.glyphs[0]!.snap).toBeDefined()
+    } finally {
+      Reflect.deleteProperty(window, 'OffscreenCanvas')
+      if (originalCanvas2D)
+        Object.defineProperty(window, 'CanvasRenderingContext2D', originalCanvas2D)
+      else Reflect.deleteProperty(window, 'CanvasRenderingContext2D')
+      if (originalFonts) Object.defineProperty(document, 'fonts', originalFonts)
+      else Reflect.deleteProperty(document, 'fonts')
+    }
+  })
 })

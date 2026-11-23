@@ -10,29 +10,26 @@ import {
 } from 'three/webgpu'
 
 import type { BuildSdfAtlasOptions, RasterAtlas, SdfAtlas } from '../types.js'
+import {
+  checkCommonAtlasLimits,
+  encodeJfaWork,
+  jfaSteps,
+  openErrorScopes,
+  prefersTiledJfa,
+  selectWorkgroupDimension,
+  supportsDirectStore as hasDirectStoreFeature,
+  type AtlasDeviceLimitsLike,
+  type AtlasErrorFilter,
+  type CommonJfaPipelines,
+  type UsageGlobals,
+} from './gpuCommon.js'
 import { buildJfaWgsl } from './jfaWgsl.js'
 import type { ShapeRows } from './rasterize.js'
 
-// Compatibility mode guarantees 128 invocations (8×8 = 64); core WebGPU devices provide >= 256
-// (16×16 = 256). Both visit neighbours in identical order and produce identical SDF bytes.
-const MIN_WORKGROUP_DIMENSION = 8
-const CORE_WORKGROUP_DIMENSION = 16
-const SEED_BYTES_PER_TEXEL = 4
-const COMPUTE_STORAGE_BUFFERS = 2
-const FRAGMENT_STORAGE_BUFFERS = 1
-
-interface AtlasDeviceLimits {
+type AtlasDeviceLimits = AtlasDeviceLimitsLike & {
   readonly maxStorageBufferBindingSize: number
   readonly maxBufferSize: number
-  readonly maxComputeInvocationsPerWorkgroup?: number
-  readonly maxComputeWorkgroupSizeX?: number
-  readonly maxComputeWorkgroupSizeY?: number
-  readonly maxStorageBuffersPerShaderStage?: number
-  readonly maxStorageBuffersInFragmentStage?: number
-  readonly maxTextureDimension2D?: number
 }
-
-type AtlasErrorFilter = 'validation' | 'out-of-memory' | 'internal'
 
 /** @internal The WebGPU texture calls the atlas makes (no `@webgpu/types` needed). */
 export interface AtlasGpuTexture {
@@ -122,144 +119,80 @@ export interface AtlasDevice {
   readonly popErrorScope?: () => Promise<{ readonly message?: string } | null>
 }
 
-interface UsageFlags {
-  GPUBufferUsage?: { STORAGE: number; UNIFORM: number; COPY_DST: number }
-  GPUTextureUsage?: {
-    COPY_SRC: number
-    COPY_DST: number
-    TEXTURE_BINDING: number
-    STORAGE_BINDING?: number
-    RENDER_ATTACHMENT: number
-  }
-}
+type AtlasPipelines = CommonJfaPipelines<AtlasPipeline, AtlasPipeline>
 
-const KERNEL_NEEDS = [
-  ['maxComputeInvocationsPerWorkgroup', MIN_WORKGROUP_DIMENSION ** 2],
-  ['maxComputeWorkgroupSizeX', MIN_WORKGROUP_DIMENSION],
-  ['maxComputeWorkgroupSizeY', MIN_WORKGROUP_DIMENSION],
-  ['maxStorageBuffersPerShaderStage', COMPUTE_STORAGE_BUFFERS],
-] as const satisfies readonly (readonly [keyof AtlasDeviceLimits, number])[]
-
-function selectWorkgroupDimension(limits?: AtlasDeviceLimits): 8 | 16 {
-  const inv = limits?.maxComputeInvocationsPerWorkgroup ?? 256
-  const wx = limits?.maxComputeWorkgroupSizeX ?? 256
-  const wy = limits?.maxComputeWorkgroupSizeY ?? 256
-  return inv >= CORE_WORKGROUP_DIMENSION ** 2 &&
-    wx >= CORE_WORKGROUP_DIMENSION &&
-    wy >= CORE_WORKGROUP_DIMENSION
-    ? CORE_WORKGROUP_DIMENSION
-    : MIN_WORKGROUP_DIMENSION
-}
-
-function supportsDirectStore(device: AtlasDevice): boolean {
-  const textures = (globalThis as UsageFlags).GPUTextureUsage
-  return (
-    typeof textures?.STORAGE_BINDING === 'number' &&
-    textures.STORAGE_BINDING > 0 &&
-    Boolean(device.features?.has('texture-formats-tier1'))
-  )
-}
-
-/** A texture-to-buffer copy aligns each row to 256 bytes; the raster keeps 4 bytes a texel. */
-function rasterRowBytes(width: number): number {
-  return Math.ceil(width / 64) * 256
-}
-
-/**
- * Past a device limit the passes are invalid, which WebGPU reports only asynchronously:
- * checking first lets `auto` fall back without GPU work and `gpu` fail with a reason.
- */
-function checkAtlasLimits(
-  limits: AtlasDeviceLimits | undefined,
-  width: number,
-  height: number,
-  maxStep: number,
-  directStore: boolean,
-): void {
-  if (maxStep > 64) {
-    throw new RangeError(
-      'buildGpuSdfAtlas: pxRange exceeds fixed-point jump range; use atlasMode "cpu"',
-    )
-  }
-  if (!limits) return
-  for (const [name, need] of KERNEL_NEEDS) {
-    const value = limits[name]
-    if (value !== undefined && value < need) {
-      throw new RangeError(`buildGpuSdfAtlas: ${name}=${value}, needs ${need}; use atlasMode "cpu"`)
-    }
-  }
-  if (!directStore) {
-    const fragBuffers = limits.maxStorageBuffersInFragmentStage
-    if (fragBuffers !== undefined && fragBuffers < FRAGMENT_STORAGE_BUFFERS) {
-      throw new RangeError(
-        `buildGpuSdfAtlas: maxStorageBuffersInFragmentStage=${fragBuffers}, needs ${FRAGMENT_STORAGE_BUFFERS}; use atlasMode "cpu"`,
-      )
-    }
-  }
-  const largest = limits.maxTextureDimension2D
-  if (largest !== undefined && Math.max(width, height) > largest) {
-    throw new RangeError(
-      `buildGpuSdfAtlas: ${width}×${height} exceeds maxTextureDimension2D=${largest}; lower maxAtlasSize`,
-    )
-  }
-  // Each ping-pong seed buffer holds one packed u32 fixed-point relative seed (4 bytes) per texel.
-  const bytes = Math.max(width * height * SEED_BYTES_PER_TEXEL, rasterRowBytes(width) * height)
-  if (bytes > limits.maxStorageBufferBindingSize || bytes > limits.maxBufferSize) {
-    throw new RangeError(
-      `buildGpuSdfAtlas: ${width}×${height} exceeds storage-buffer limits; use atlasMode "cpu" or lower maxAtlasSize`,
-    )
-  }
-}
-
-const ERROR_FILTERS: readonly AtlasErrorFilter[] = ['validation', 'out-of-memory', 'internal']
-
-function openErrorScopes(device: AtlasDevice): { close(): Promise<string | null> } {
-  const push = device.pushErrorScope
-  const pop = device.popErrorScope
-  if (!push || !pop) {
-    return { close: () => Promise.resolve(null) }
-  }
-  for (const filter of ERROR_FILTERS) push.call(device, filter)
-  return {
-    close() {
-      return Promise.all(ERROR_FILTERS.map(() => pop.call(device))).then(
-        (errors) => {
-          const error = errors.find(Boolean)
-          return error ? (error.message ?? 'unknown GPU error') : null
-        },
-        (error: unknown) => String(error),
-      )
-    },
-  }
-}
-
-function jfaSteps(pxRange: number): number[] {
-  const radius = Math.ceil(pxRange * 0.5) + 1
-  let step = 1
-  while (step * 2 - 1 < radius) step <<= 1
-  const steps: number[] = []
-  for (; step >= 1; step >>= 1) steps.push(step)
-  return steps
-}
-
-interface AtlasPipelines {
-  readonly workgroupDim: 8 | 16
-  readonly directStore: boolean
+interface MultiPassPipelines {
   readonly seed: AtlasPipeline
   readonly jump: AtlasPipeline
   readonly jumpStore: AtlasPipeline | null
   readonly resolve: AtlasPipeline | null
 }
 
-const devicePipelines = new WeakMap<AtlasDevice, AtlasPipelines>()
-const devicePipelinePromises = new WeakMap<
-  AtlasDevice,
-  {
-    readonly workgroupDim: 8 | 16
-    readonly directStore: boolean
-    readonly promise: Promise<AtlasPipelines>
+interface DevicePipelineCache {
+  readonly workgroupDim: 8 | 16
+  readonly directStore: boolean
+  readonly module: unknown
+  tiledStore?: AtlasPipeline
+  tiledPromise?: Promise<AtlasPipelines> | undefined
+  multi?: MultiPassPipelines
+  multiPromise?: Promise<AtlasPipelines> | undefined
+}
+
+const devicePipelines = new WeakMap<AtlasDevice, DevicePipelineCache>()
+
+function asAtlasPipelines(
+  workgroupDim: 8 | 16,
+  directStore: boolean,
+  tiledStore: AtlasPipeline | null,
+  multi?: MultiPassPipelines,
+): AtlasPipelines {
+  return {
+    workgroupDim,
+    directStore,
+    seed: multi?.seed ?? null,
+    jump: multi?.jump ?? null,
+    jumpStore: multi?.jumpStore ?? null,
+    tiledStore,
+    resolve: multi?.resolve ?? null,
   }
->()
+}
+
+function getDeviceCache(
+  device: AtlasDevice,
+  workgroupDim: 8 | 16,
+  directStore: boolean,
+): DevicePipelineCache {
+  const existing = devicePipelines.get(device)
+  if (existing?.workgroupDim === workgroupDim && existing.directStore === directStore) {
+    return existing
+  }
+  const cache: DevicePipelineCache = {
+    workgroupDim,
+    directStore,
+    module: device.createShaderModule({
+      label: 'ultra-text atlas',
+      code: buildJfaWgsl(workgroupDim, directStore),
+    }),
+  }
+  devicePipelines.set(device, cache)
+  return cache
+}
+
+function cachedAtlasPipelines(
+  device: AtlasDevice,
+  workgroupDim: 8 | 16,
+  directStore: boolean,
+  tiledOnly: boolean,
+): AtlasPipelines | undefined {
+  const cache = devicePipelines.get(device)
+  if (cache?.workgroupDim !== workgroupDim || cache.directStore !== directStore) return undefined
+  if (tiledOnly) {
+    return cache.tiledStore
+      ? asAtlasPipelines(workgroupDim, directStore, cache.tiledStore)
+      : undefined
+  }
+  return cache.multi ? asAtlasPipelines(workgroupDim, directStore, null, cache.multi) : undefined
+}
 
 function supportsAsyncAtlasPipelines(device: AtlasDevice, directStore: boolean): boolean {
   return (
@@ -268,88 +201,99 @@ function supportsAsyncAtlasPipelines(device: AtlasDevice, directStore: boolean):
   )
 }
 
-function atlasPipelinesSync(
+function buildAtlasPipelines(
   device: AtlasDevice,
   workgroupDim: 8 | 16,
   directStore: boolean,
-): AtlasPipelines {
-  const cached = devicePipelines.get(device)
-  if (cached?.directStore === directStore && cached.workgroupDim === workgroupDim) {
-    return cached
-  }
-  const module = device.createShaderModule({
-    label: 'ultra-text atlas',
-    code: buildJfaWgsl(workgroupDim, directStore),
-  })
-  const compute = (entryPoint: string): AtlasPipeline =>
-    device.createComputePipeline({ layout: 'auto', compute: { module, entryPoint } })
-  const pipelines: AtlasPipelines = {
-    workgroupDim,
-    directStore,
-    seed: compute('seedMain'),
-    jump: compute('jumpMain'),
-    jumpStore: directStore ? compute('jumpStoreMain') : null,
-    resolve: directStore
-      ? null
-      : device.createRenderPipeline({
-          layout: 'auto',
-          vertex: { module, entryPoint: 'fullscreenVert' },
-          fragment: { module, entryPoint: 'resolveFrag', targets: [{ format: 'r8unorm' }] },
-        }),
-  }
-  devicePipelines.set(device, pipelines)
-  return pipelines
-}
+  tiledOnly: boolean,
+  async: true,
+): Promise<AtlasPipelines>
+function buildAtlasPipelines(
+  device: AtlasDevice,
+  workgroupDim: 8 | 16,
+  directStore: boolean,
+  tiledOnly: boolean,
+  async: false,
+): AtlasPipelines
+function buildAtlasPipelines(
+  device: AtlasDevice,
+  workgroupDim: 8 | 16,
+  directStore: boolean,
+  tiledOnly: boolean,
+  async: boolean,
+): AtlasPipelines | Promise<AtlasPipelines> {
+  const cached = cachedAtlasPipelines(device, workgroupDim, directStore, tiledOnly)
+  if (cached) return async ? Promise.resolve(cached) : cached
 
-function atlasPipelinesAsync(
-  device: AtlasDevice,
-  workgroupDim: 8 | 16,
-  directStore: boolean,
-): Promise<AtlasPipelines> {
-  const cached = devicePipelines.get(device)
-  if (cached?.directStore === directStore && cached.workgroupDim === workgroupDim) {
-    return Promise.resolve(cached)
+  const existing = devicePipelines.get(device)
+  const sameConfig = existing?.workgroupDim === workgroupDim && existing.directStore === directStore
+  if (async && sameConfig) {
+    const inFlight = tiledOnly ? existing.tiledPromise : existing.multiPromise
+    if (inFlight) return inFlight
   }
-  const inFlight = devicePipelinePromises.get(device)
-  if (inFlight?.directStore === directStore && inFlight.workgroupDim === workgroupDim) {
-    return inFlight.promise
-  }
-  const module = device.createShaderModule({
-    label: 'ultra-text atlas',
-    code: buildJfaWgsl(workgroupDim, directStore),
-  })
-  const computeAsync = (entryPoint: string): Promise<AtlasPipeline> =>
+
+  const cache = getDeviceCache(device, workgroupDim, directStore)
+  const module = cache.module
+  const computeSync = (entryPoint: string) =>
+    device.createComputePipeline({ layout: 'auto', compute: { module, entryPoint } })
+  const computeAsync = (entryPoint: string) =>
     device.createComputePipelineAsync!({ layout: 'auto', compute: { module, entryPoint } })
+
+  if (tiledOnly) {
+    const store = (tiledStore: AtlasPipeline): AtlasPipelines => {
+      cache.tiledStore = tiledStore
+      return asAtlasPipelines(workgroupDim, directStore, tiledStore)
+    }
+    if (!async) return store(computeSync('tiledStoreMain'))
+    const promise = computeAsync('tiledStoreMain').then(
+      (tiledStore) => store(tiledStore),
+      (error: unknown) => {
+        if (cache.tiledPromise === promise) cache.tiledPromise = undefined
+        throw error
+      },
+    )
+    cache.tiledPromise = promise
+    return promise
+  }
+
+  const resolveDesc = {
+    layout: 'auto' as const,
+    vertex: { module, entryPoint: 'fullscreenVert' },
+    fragment: { module, entryPoint: 'resolveFrag', targets: [{ format: 'r8unorm' }] },
+  }
+  const store = (
+    seed: AtlasPipeline,
+    jump: AtlasPipeline,
+    jumpStore: AtlasPipeline | null,
+    resolve: AtlasPipeline | null,
+  ): AtlasPipelines => {
+    const multi: MultiPassPipelines = { seed, jump, jumpStore, resolve }
+    cache.multi = multi
+    return asAtlasPipelines(workgroupDim, directStore, null, multi)
+  }
+
+  if (!async) {
+    return store(
+      computeSync('seedMain'),
+      computeSync('jumpMain'),
+      directStore ? computeSync('jumpStoreMain') : null,
+      directStore ? null : device.createRenderPipeline(resolveDesc),
+    )
+  }
+
   const promise = Promise.all([
     computeAsync('seedMain'),
     computeAsync('jumpMain'),
     directStore ? computeAsync('jumpStoreMain') : Promise.resolve(null),
-    directStore
-      ? Promise.resolve(null)
-      : device.createRenderPipelineAsync!({
-          layout: 'auto',
-          vertex: { module, entryPoint: 'fullscreenVert' },
-          fragment: { module, entryPoint: 'resolveFrag', targets: [{ format: 'r8unorm' }] },
-        }),
+    directStore ? Promise.resolve(null) : device.createRenderPipelineAsync!(resolveDesc),
   ]).then(
-    ([seed, jump, jumpStore, resolve]) => {
-      const pipelines: AtlasPipelines = {
-        workgroupDim,
-        directStore,
-        seed,
-        jump,
-        jumpStore,
-        resolve,
-      }
-      devicePipelines.set(device, pipelines)
-      return pipelines
-    },
+    ([seed, jump, jumpStore, resolve]) => store(seed, jump, jumpStore, resolve),
     (error: unknown) => {
-      devicePipelinePromises.delete(device)
+      if (cache.multiPromise === promise) cache.multiPromise = undefined
       throw error
     },
   )
-  devicePipelinePromises.set(device, { workgroupDim, directStore, promise })
+  cache.multiPromise = promise
   return promise
 }
 
@@ -357,22 +301,28 @@ function atlasPipelinesAsync(
  * @internal Starts the native compile of the device's atlas passes ahead of its first atlas,
  * while the caller reads the DOM.
  */
-export function prepareAtlasPasses(renderer: WebGPURenderer): void {
+export function prepareAtlasPasses(renderer: WebGPURenderer, pxRange?: number): void {
   const device = atlasDevice(renderer)
+  if (!device?.createShaderModule) return
+  const directStore = hasDirectStoreFeature(device.features)
+  const workgroupDim = selectWorkgroupDimension(device.limits)
+  const tiledOnly = prefersTiledJfa(directStore, pxRange)
+  const cached = devicePipelines.get(device)
+  const matches = cached?.workgroupDim === workgroupDim && cached.directStore === directStore
   if (
-    device?.createShaderModule &&
-    !devicePipelines.has(device) &&
-    !devicePipelinePromises.has(device)
+    matches &&
+    (tiledOnly ? cached.tiledStore || cached.tiledPromise : cached.multi || cached.multiPromise)
   ) {
-    const directStore = supportsDirectStore(device)
-    const workgroupDim = selectWorkgroupDimension(device.limits)
-    if (supportsAsyncAtlasPipelines(device, directStore)) {
-      void atlasPipelinesAsync(device, workgroupDim, directStore).catch(() => undefined)
-    } else {
-      atlasPipelinesSync(device, workgroupDim, directStore)
-    }
-    device.queue.submit([])
+    return
   }
+  if (supportsAsyncAtlasPipelines(device, directStore)) {
+    void buildAtlasPipelines(device, workgroupDim, directStore, tiledOnly, true).catch(
+      () => undefined,
+    )
+  } else {
+    buildAtlasPipelines(device, workgroupDim, directStore, tiledOnly, false)
+  }
+  device.queue.submit([])
 }
 
 /**
@@ -410,29 +360,33 @@ export async function encodeGpuSdf(
   finish?: (encoder: AtlasEncoder, texture: AtlasGpuTexture) => void,
   onSubmitted?: (texture: AtlasGpuTexture) => void,
 ): Promise<AtlasGpuTexture> {
-  const { width, height, pxRange } = raster
-  const { GPUBufferUsage: buffers, GPUTextureUsage: textures } = globalThis as UsageFlags
+  const { width, height, pxRange, canvas } = raster
+  const { GPUBufferUsage: buffers, GPUTextureUsage: textures } = globalThis as UsageGlobals
   if (!device?.createCommandEncoder || !buffers || !textures)
     throw new Error('buildGpuSdfAtlas: device cannot run the atlas passes')
   const steps = jfaSteps(pxRange)
-  const directStore = supportsDirectStore(device)
-  checkAtlasLimits(device.limits, width, height, steps[0]!, directStore)
+  const directStore = hasDirectStoreFeature(device.features)
+  checkCommonAtlasLimits(
+    'buildGpuSdfAtlas',
+    device.limits,
+    width,
+    height,
+    steps[0]!,
+    directStore,
+    '; use atlasMode "cpu"',
+  )
   const workgroupDim = selectWorkgroupDimension(device.limits)
-  let prebuilt: AtlasPipelines | undefined = devicePipelines.get(device)
-  if (
-    !(prebuilt?.directStore === directStore && prebuilt.workgroupDim === workgroupDim) &&
-    supportsAsyncAtlasPipelines(device, directStore)
-  ) {
+  const tiledOnly = directStore && steps[0] === 4
+  let prebuilt = cachedAtlasPipelines(device, workgroupDim, directStore, tiledOnly)
+  if (!prebuilt && supportsAsyncAtlasPipelines(device, directStore)) {
     try {
-      prebuilt = await atlasPipelinesAsync(device, workgroupDim, directStore)
+      prebuilt = await buildAtlasPipelines(device, workgroupDim, directStore, tiledOnly, true)
     } catch (error: unknown) {
       throw new Error(
         `buildGpuSdfAtlas: the device rejected the atlas passes: ${error instanceof Error ? error.message : String(error)}`,
         { cause: error },
       )
     }
-  } else if (!(prebuilt?.directStore === directStore && prebuilt.workgroupDim === workgroupDim)) {
-    prebuilt = undefined
   }
   const transient: { destroy(): void }[] = []
   let output: AtlasGpuTexture | undefined
@@ -440,39 +394,8 @@ export async function encodeGpuSdf(
     const scopes = openErrorScopes(device)
     let reported: Promise<string | null>
     try {
-      const pipelines = prebuilt ?? atlasPipelinesSync(device, workgroupDim, directStore)
-      const rowBytes = rasterRowBytes(width)
-      const buffer = (size: number, usage: number): AtlasGpuBuffer => {
-        const created = device.createBuffer({ size, usage })
-        transient.push(created)
-        return created
-      }
-      const upload = device.createTexture({
-        size: [width, height],
-        format: 'rgba8unorm',
-        usage: textures.COPY_SRC | textures.COPY_DST | textures.RENDER_ATTACHMENT,
-      })
-      transient.push(upload)
-      const words = buffer(rowBytes * height, buffers.STORAGE | buffers.COPY_DST)
-      const seedBytes = width * height * SEED_BYTES_PER_TEXEL
-      const seeds = [buffer(seedBytes, buffers.STORAGE), buffer(seedBytes, buffers.STORAGE)]
-      // Uniform slots 256 bytes apart: seed/resolve parameters at 0, then one per jump step.
-      const params = buffer(steps.length * 256 + 16, buffers.UNIFORM | buffers.COPY_DST)
-      const values = new Int32Array(steps.length * 64 + 4)
-      const invPxRange = 1 / pxRange
-      values.set([width, height, rowBytes / 4])
-      new Float32Array(values.buffer, 12, 1)[0] = invPxRange
-      steps.forEach((step, index) => {
-        const base = (index + 1) * 64
-        values.set([width, height, step], base)
-        new Float32Array(values.buffer, base * 4 + 12, 1)[0] = invPxRange
-      })
-      device.queue.writeBuffer(params, 0, values)
-      device.queue.copyExternalImageToTexture(
-        { source: raster.canvas, flipY: false },
-        { texture: upload, premultipliedAlpha: false },
-        [width, height],
-      )
+      const pipelines =
+        prebuilt ?? buildAtlasPipelines(device, workgroupDim, directStore, tiledOnly, false)
       output = device.createTexture({
         size: [width, height],
         mipLevelCount,
@@ -484,76 +407,21 @@ export async function encodeGpuSdf(
           textures.COPY_DST |
           (pipelines.directStore ? (textures.STORAGE_BINDING ?? 0) : 0),
       })
-      const bind = (
-        pipeline: AtlasPipeline,
-        offset: number,
-        ...storageBuffers: AtlasGpuBuffer[]
-      ): unknown =>
-        device.createBindGroup({
-          layout: pipeline.getBindGroupLayout(0),
-          entries: [
-            { binding: 0, resource: { buffer: params, offset, size: 16 } },
-            ...storageBuffers.map((resource, index) => ({
-              binding: index + 1,
-              resource: { buffer: resource },
-            })),
-          ],
-        })
       const encoder = device.createCommandEncoder()
-      encoder.copyTextureToBuffer(
-        { texture: upload },
-        { buffer: words, bytesPerRow: rowBytes, rowsPerImage: height },
-        [width, height],
+      encodeJfaWork(
+        device,
+        encoder,
+        pipelines,
+        canvas,
+        width,
+        height,
+        pxRange,
+        steps,
+        output,
+        transient,
+        buffers,
+        textures,
       )
-      const groupsX = Math.ceil(width / pipelines.workgroupDim)
-      const groupsY = Math.ceil(height / pipelines.workgroupDim)
-      const flood = encoder.beginComputePass()
-      flood.setPipeline(pipelines.seed)
-      flood.setBindGroup(0, bind(pipelines.seed, 0, words, seeds[0]!))
-      flood.dispatchWorkgroups(groupsX, groupsY)
-      if (pipelines.directStore && pipelines.jumpStore) {
-        const midSteps = steps.length - 1
-        if (midSteps > 0) {
-          flood.setPipeline(pipelines.jump)
-          for (let index = 0; index < midSteps; index++) {
-            const into = seeds[(index + 1) % 2]!
-            flood.setBindGroup(0, bind(pipelines.jump, (index + 1) * 256, seeds[index % 2]!, into))
-            flood.dispatchWorkgroups(groupsX, groupsY)
-          }
-        }
-        const finalView = output.createView({ mipLevelCount: 1 })
-        flood.setPipeline(pipelines.jumpStore)
-        flood.setBindGroup(
-          0,
-          device.createBindGroup({
-            layout: pipelines.jumpStore.getBindGroupLayout(0),
-            entries: [
-              { binding: 0, resource: { buffer: params, offset: steps.length * 256, size: 16 } },
-              { binding: 1, resource: { buffer: seeds[midSteps % 2]! } },
-              { binding: 2, resource: finalView },
-            ],
-          }),
-        )
-        flood.dispatchWorkgroups(groupsX, groupsY)
-        flood.end()
-      } else {
-        flood.setPipeline(pipelines.jump)
-        steps.forEach((_, index) => {
-          const into = seeds[(index + 1) % 2]!
-          flood.setBindGroup(0, bind(pipelines.jump, (index + 1) * 256, seeds[index % 2]!, into))
-          flood.dispatchWorkgroups(groupsX, groupsY)
-        })
-        flood.end()
-        const resolve = encoder.beginRenderPass({
-          colorAttachments: [
-            { view: output.createView({ mipLevelCount: 1 }), loadOp: 'clear', storeOp: 'store' },
-          ],
-        })
-        resolve.setPipeline(pipelines.resolve!)
-        resolve.setBindGroup(0, bind(pipelines.resolve!, 0, seeds[steps.length % 2]!))
-        resolve.draw(3)
-        resolve.end()
-      }
       finish?.(encoder, output)
       device.queue.submit([encoder.finish()])
     } finally {
@@ -563,7 +431,6 @@ export async function encodeGpuSdf(
     const rejection = await reported
     if (rejection !== null) {
       devicePipelines.delete(device)
-      devicePipelinePromises.delete(device)
       throw new Error(`buildGpuSdfAtlas: the device rejected the atlas passes: ${rejection}`)
     }
     const retained = output

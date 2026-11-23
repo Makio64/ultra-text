@@ -323,6 +323,31 @@ describe('buildVanillaSlugAtlas, packers, and createVanillaSlugPipeline', () => 
     atlas.dispose()
     expect(buffers.every((b) => b.destroyed)).toBe(true)
   })
+
+  it('emits no-discard structured WGSL when depthWriteEnabled is false and keeps cutout discard when depthWriteEnabled is true', () => {
+    const { device, shaders } = makeFakeDevice()
+    const blendPipeline = createVanillaSlugPipeline(device, { format: 'bgra8unorm' })
+    const depthPipeline = createVanillaSlugPipeline(device, {
+      format: 'bgra8unorm',
+      depthFormat: 'depth24plus',
+      depthWriteEnabled: true,
+    })
+    expect(shaders).toHaveLength(2)
+    expect(shaders[0]).not.toContain('discard;')
+    expect(shaders[0]).toContain('var earlyZero = false;')
+    expect(shaders[0]).toContain('if (!earlyZero)')
+    expect(shaders[0]).not.toContain('for (var axis')
+    expect(shaders[0]!.indexOf('slug_pixel_metrics_auto(input.glyphPos)')).toBeLessThan(
+      shaders[0]!.indexOf('let insideClip'),
+    )
+    expect(shaders[1]).toContain('discard;')
+    expect(shaders[1]).toContain('if (alpha < 0.001953125)')
+    expect(shaders[1]!.indexOf('discard;')).toBeGreaterThan(
+      shaders[1]!.indexOf('let alpha = coverage * input.color.a;'),
+    )
+    blendPipeline.dispose()
+    depthPipeline.dispose()
+  })
 })
 
 describe('VanillaDomSlug and VanillaSlugText lifecycle', () => {
@@ -406,5 +431,147 @@ describe('VanillaDomSlug and VanillaSlugText lifecycle', () => {
 
     text.dispose()
     expect(text.source.isConnected).toBe(false)
+  })
+
+  it('invokes outlineProvider across all requests concurrently before awaiting and uses vec4f/allLinear WGSL', async () => {
+    expect(SLUG_WGSL).toContain('>> 15u')
+    expect(SLUG_WGSL).toContain('0x4000u')
+    expect(SLUG_WGSL).toContain('array<vec4f>')
+    expect(SLUG_WGSL).toContain('slug_solve_linear_straddle')
+    expect(SLUG_WGSL).toContain('abs((bf.x - f32(hBi)) - 0.5)')
+    expect(SLUG_WGSL).not.toContain('struct SlugVSIn')
+    expect(SLUG_WGSL).toContain('& 15u')
+    expect(SLUG_WGSL).toContain('16.0')
+    expect(SLUG_WGSL).not.toContain('* 4.0')
+
+    const latinOutline = createTrueTypeOutlineProvider(latinBuffer)
+    const { device } = makeFakeDevice()
+    const resolvers: (() => void)[] = []
+    const requested: string[] = []
+    const provider = vi.fn(
+      (req: GlyphRequest, signal: AbortSignal) =>
+        new Promise<Awaited<ReturnType<typeof latinOutline>>>((resolve) => {
+          requested.push(req.character)
+          resolvers.push(() => {
+            resolve(latinOutline(req, signal))
+          })
+        }),
+    )
+    const reqs: GlyphRequest[] = ['A', 'B', 'C'].map((ch) => ({
+      key: `face\u0000${ch}`,
+      character: ch,
+      font,
+    }))
+
+    const promise = buildVanillaSlugAtlas(device, reqs, { outlineProvider: provider })
+    expect(requested).toEqual(['A', 'B', 'C'])
+    for (const resolve of resolvers) resolve()
+    const atlas = await promise
+    expect(atlas.glyphs.size).toBe(3)
+    atlas.dispose()
+  })
+
+  it('keeps initial VanillaDomSlug buffers tight, upgrades with headroom on first miss, and appends via writeBuffer thereafter', async () => {
+    const latinOutline = createTrueTypeOutlineProvider(latinBuffer)
+    const outlineProvider = vi.fn((req: GlyphRequest, signal: AbortSignal) =>
+      latinOutline(req, signal),
+    )
+    const { device, buffers } = makeFakeDevice()
+    const root = document.body.appendChild(document.createElement('div'))
+    let step = 0
+    domMocks.snapshot.mockImplementation(() => {
+      if (step === 0) return makeSnapshot(['A', 'B'])
+      if (step === 1) return makeSnapshot(['A', 'B', 'C'])
+      return makeSnapshot(['A', 'B', 'C', 'D'])
+    })
+
+    const instance = await DomText.create(
+      root,
+      { device },
+      { observe: false, reflowable: true, outlineProvider },
+    )
+    expect(outlineProvider).toHaveBeenCalledTimes(2)
+    const tightCurveSize = instance.atlas.curvesBuffer!.size ?? 0
+    const tightRowSize = instance.atlas.rowsBuffer!.size ?? 0
+
+    step = 1
+    await instance.rebuild()
+    expect(instance.glyphs.count).toBe(3)
+    const headroomBufferCount = buffers.length
+    const curvesBuf = instance.atlas.curvesBuffer as VanillaGpuBuffer & { writes: number }
+    const rowsBuf = instance.atlas.rowsBuffer as VanillaGpuBuffer & { writes: number }
+    const headroomCurveSize = curvesBuf.size ?? 0
+    const headroomRowSize = rowsBuf.size ?? 0
+    expect(headroomCurveSize).toBeGreaterThan(tightCurveSize)
+    expect(headroomRowSize).toBeGreaterThan(tightRowSize)
+    const curveWritesBefore = curvesBuf.writes
+    const rowWritesBefore = rowsBuf.writes
+    const callsAfterHeadroom = outlineProvider.mock.calls.length
+
+    step = 2
+    await instance.rebuild()
+    expect(outlineProvider).toHaveBeenCalledTimes(callsAfterHeadroom + 1)
+    expect(outlineProvider.mock.calls.at(-1)![0].character).toBe('D')
+    expect(buffers.length).toBe(headroomBufferCount)
+    expect(instance.atlas.curvesBuffer).toBe(curvesBuf)
+    expect(instance.atlas.rowsBuffer).toBe(rowsBuf)
+    expect(curvesBuf.size).toBe(headroomCurveSize)
+    expect(rowsBuf.size).toBe(headroomRowSize)
+    expect(curvesBuf.writes).toBeGreaterThan(curveWritesBefore)
+    expect(rowsBuf.writes).toBeGreaterThan(rowWritesBefore)
+    expect(instance.glyphs.count).toBe(4)
+
+    instance.reflow(90)
+    expect(instance.width).toBe(90)
+    expect(instance.snapshot?.width).toBe(90)
+    instance.dispose()
+  })
+
+  it('lazy-loads SVG shape conversion and traced outline providers when needed while keeping static re-exports', async () => {
+    expect(typeof slugVanilla.svgToWindfoilOutlines).toBe('function')
+    expect(typeof slugVanilla.createTracedOutlineProvider).toBe('function')
+    expect(typeof slugVanilla.createSvgEmojiOutlineProvider).toBe('function')
+    expect(typeof slugVanilla.windfoilOutlineFromSvgPaths).toBe('function')
+
+    const { device } = makeFakeDevice()
+    const shapeReq: GlyphRequest = {
+      key: 'shape:box',
+      character: '\ufffd',
+      font,
+      shape: {
+        box: [20, 20],
+        bounds: [2, 2, 18, 18],
+        paths: [
+          {
+            d: 'M 2 2 L 18 2 L 18 18 L 2 18 Z',
+            transform: [1, 0, 0, 1, 0, 0],
+            fillRule: 'nonzero',
+          },
+        ],
+      },
+    }
+    const shapeAtlas = await buildVanillaSlugAtlas(device, [shapeReq], {
+      outlineProvider: () => null,
+    })
+    expect(shapeAtlas.glyphs.has(shapeReq.key)).toBe(true)
+    expect(shapeAtlas.curves.length % 4).toBe(0)
+    shapeAtlas.dispose()
+
+    installFakeGlyphCanvas({
+      Z: {
+        boxes: [[0.1, 0.1, 0.8, 0.8]],
+        advance: 0.9,
+      },
+    })
+    const fonts = installFakeFonts()
+    try {
+      const reqZ: GlyphRequest = { key: 'face\u0000Z', character: 'Z', font }
+      const tracedAtlas = await buildVanillaSlugAtlas(device, [reqZ])
+      expect(tracedAtlas.glyphs.has(reqZ.key)).toBe(true)
+      expect(tracedAtlas.curves.length % 4).toBe(0)
+      tracedAtlas.dispose()
+    } finally {
+      fonts.restore()
+    }
   })
 })

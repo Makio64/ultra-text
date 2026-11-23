@@ -620,4 +620,49 @@ describe('buildWindfoilBackend', () => {
       backend!.dispose()
     }
   })
+
+  it('appends missing Windfoil glyphs via addUpdateRange when headroom is enabled and falls back on overflow', async () => {
+    const harness = rendererHarness(true, true)
+    const outlineProvider = vi.fn(() => rectangleOutline)
+    const reqA = request('test-font\u0000A', 'A')
+    const reqB = request('test-font\u0000B', 'B')
+    const backend = await buildWindfoilBackend(
+      harness.renderer,
+      [reqA],
+      { outlineProvider },
+      new AbortController().signal,
+      { build: () => Promise.reject(new Error('unused')), headroom: true },
+    )
+    expect(backend).not.toBeNull()
+    expect(outlineProvider).toHaveBeenCalledTimes(1)
+
+    const recentStorage = tslMocks.storage.mock.calls.slice(-2)
+    const curveAttr = recentStorage[0]![0]
+    const rowAttr = recentStorage[1]![0]
+    const curvesBefore = curveAttr.version
+    const rowsBefore = rowAttr.version
+
+    expect(await backend!.append!([reqA, reqB], new AbortController().signal)).toBe(true)
+    expect(outlineProvider).toHaveBeenCalledTimes(2)
+    expect(outlineProvider).toHaveBeenLastCalledWith(reqB, expect.any(AbortSignal))
+    expect(backend!.primaryCovers(reqB.key)).toBe(true)
+    expect(curveAttr.version).toBeGreaterThan(curvesBefore)
+    expect(rowAttr.version).toBeGreaterThan(rowsBefore)
+    expect(curveAttr.updateRanges.length).toBe(1)
+    expect(rowAttr.updateRanges.length).toBe(1)
+
+    // Layered upgrade cannot append into a non-layered WindfoilMaterial pipeline.
+    const reqLayered = request('test-font\u0000L', 'L')
+    outlineProvider.mockImplementationOnce(() => ({
+      ...rectangleOutline,
+      quadratics: [],
+      layers: [
+        { quadratics: rectangleOutline.quadratics, paint: { type: 'solid', color: [1, 0, 0, 1] } },
+        { quadratics: rectangleOutline.quadratics, paint: { type: 'solid', color: [0, 1, 0, 1] } },
+      ],
+    }))
+    expect(await backend!.append!([reqLayered], new AbortController().signal)).toBe(false)
+
+    backend!.dispose()
+  })
 })

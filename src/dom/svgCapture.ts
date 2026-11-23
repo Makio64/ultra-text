@@ -5,6 +5,7 @@ import type {
   GlyphRequest,
   GlyphShapePath,
   GlyphShapeStroke,
+  TextBlockLayout,
   WindfoilAffine,
 } from '../types.js'
 
@@ -815,4 +816,117 @@ export function normalizeSvgLines(
     previous = glyph
   }
   return sequences.size
+}
+
+/** Observes external `<use>` targets referenced outside `root` so dynamic symbol edits rebuild. */
+export function observeSvgUses(
+  observer: MutationObserver,
+  root: Element,
+  options: MutationObserverInit,
+): void {
+  const seen = new Set<Element>([root])
+  const pending: Element[] = [root]
+  while (pending.length) {
+    const source = pending.pop()!
+    const uses = [...source.querySelectorAll('use')]
+    if (source.localName === 'use') uses.unshift(source as SVGUseElement)
+    for (const use of uses) {
+      const href = use.getAttribute('href') ?? use.getAttribute('xlink:href') ?? ''
+      const tree = use.getRootNode() as Document | ShadowRoot
+      const target = href.startsWith('#') ? tree.getElementById(href.slice(1)) : null
+      if (!target || seen.has(target)) continue
+      seen.add(target)
+      if (!root.contains(target)) observer.observe(target, options)
+      pending.push(target)
+    }
+  }
+}
+
+export function createSvgRunner(
+  root: HTMLElement,
+  svgOption: boolean | DomSvgOptions,
+  contextCallbacks: Omit<SvgCaptureContext, 'options' | 'budget'>,
+  depthOf: (element: Element, fallback: number) => number,
+  textDepth: number,
+  glyphs: GlyphLayout[],
+  textSelector: string,
+  rootRect: DOMRect,
+  blockLayouts: TextBlockLayout[],
+) {
+  let shapeGroup = 0
+  const shapeBoxes = new Map<number, readonly [number, number, number, number]>()
+  const capturedSvgs = new Set<Element>()
+  const svgOptions = resolveSvgOptions(svgOption)
+  const svgContext: SvgCaptureContext = {
+    ...contextCallbacks,
+    options: svgOptions,
+    budget: { pathData: svgOptions.maxPathData ?? 1_000_000 },
+  }
+  const captureShape = (
+    element: Element,
+    blockIndex: number,
+    clip: readonly [number, number, number, number],
+    sequence: number,
+  ): boolean => {
+    if (
+      !element.matches(svgOptions.selector ?? 'svg') &&
+      !(svgOptions.images && element.localName === 'img')
+    )
+      return false
+    const ancestorSvg = element.parentElement?.closest('svg')
+    if (ancestorSvg && root.contains(ancestorSvg)) return false
+    capturedSvgs.add(element)
+    const capture = captureSvg(element as SVGSVGElement, svgContext)
+    if (capture) {
+      shapeBoxes.set(shapeGroup, capture.box)
+      appendSvg(
+        capture,
+        glyphs,
+        blockIndex,
+        shapeGroup++,
+        clip,
+        depthOf(element, textDepth),
+        sequence,
+      )
+    }
+    return true
+  }
+  return {
+    capture: captureShape,
+    finishBlock(blockStart: number, lineCountBefore: number, current: number): number {
+      for (let index = blockStart; index < glyphs.length; index++) {
+        if (glyphs[index]!.shapeGroup !== undefined) {
+          return lineCountBefore + normalizeSvgLines(glyphs, blockStart, shapeBoxes)
+        }
+      }
+      return current
+    },
+    finish(): void {
+      const invScale = svgContext.invScale
+      for (const element of root.querySelectorAll(
+        `${svgOptions.selector ?? 'svg'}${svgOptions.images ? ',img' : ''}`,
+      )) {
+        if (capturedSvgs.has(element) || element.closest(textSelector)) continue
+        const start = glyphs.length
+        const clip: readonly [number, number, number, number] = [
+          0,
+          0,
+          rootRect.width * invScale,
+          rootRect.height * invScale,
+        ]
+        captureShape(element, blockLayouts.length, clip, 0)
+        if (glyphs.length > start) {
+          const first = glyphs[start]!
+          blockLayouts.push({
+            left: first.originX,
+            firstBaseline: first.lineBottom,
+            linePitch: 0,
+            width: first.advance,
+            clip,
+          })
+        }
+      }
+      normalizeSvgMotion(glyphs)
+    },
+  }
 }

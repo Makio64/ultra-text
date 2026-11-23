@@ -14,6 +14,93 @@ const ATTRIBUTES = [
 ] as const
 const LAYERED_ATTRIBUTES = [...ATTRIBUTES, 'windfoilLayer'] as const
 
+const SLOT_RECT = 0
+const SLOT_CLIP = 1
+const SLOT_COLOR = 2
+const SLOT_META = 3
+const SLOT_BOUNDS = 4
+const SLOT_BAND = 5
+const SLOT_LAYER = 6
+const DIRTY_UNSET = 0x7fffffff
+const dirtyBounds = new Int32Array(14)
+
+function resetDirtyBounds(): void {
+  for (let slot = 0; slot < 7; slot++) {
+    const base = slot * 2
+    dirtyBounds[base] = DIRTY_UNSET
+    dirtyBounds[base + 1] = 0
+  }
+}
+
+function recordDirty(slot: number, start: number, end: number): void {
+  const base = slot * 2
+  if (start < dirtyBounds[base]!) dirtyBounds[base] = start
+  if (end > dirtyBounds[base + 1]!) dirtyBounds[base + 1] = end
+}
+
+function flushAttributeUpdate(
+  attribute: InstancedBufferAttribute,
+  dirtyStart: number,
+  dirtyEnd: number,
+): void {
+  if (attribute.version === 0) {
+    attribute.needsUpdate = true
+    return
+  }
+  if (dirtyEnd <= dirtyStart) return
+  let start = dirtyStart
+  let end = dirtyEnd
+  for (const range of attribute.updateRanges) {
+    if (range.count < 0) {
+      start = 0
+      end = attribute.array.length
+      break
+    }
+    if (range.start < start) start = range.start
+    const rangeEnd = range.start + range.count
+    if (rangeEnd > end) end = rangeEnd
+  }
+  attribute.clearUpdateRanges()
+  attribute.addUpdateRange(start, end - start)
+  attribute.needsUpdate = true
+}
+
+function writeFloat4(
+  target: Float32Array,
+  offset: number,
+  a: number,
+  b: number,
+  c: number,
+  d: number,
+  trackDirty: boolean,
+  slot: number,
+): void {
+  if (trackDirty) {
+    const fa = Math.fround(a)
+    const fb = Math.fround(b)
+    const fc = Math.fround(c)
+    const fd = Math.fround(d)
+    if (
+      target[offset] === fa &&
+      target[offset + 1] === fb &&
+      target[offset + 2] === fc &&
+      target[offset + 3] === fd
+    ) {
+      return
+    }
+    target[offset] = fa
+    target[offset + 1] = fb
+    target[offset + 2] = fc
+    target[offset + 3] = fd
+    recordDirty(slot, offset, offset + 4)
+    return
+  }
+  target[offset] = a
+  target[offset + 1] = b
+  target[offset + 2] = c
+  target[offset + 3] = d
+}
+
 export interface MutableWindfoilAttributes {
   readonly rects: Float32Array
   readonly clips: Float32Array
@@ -64,6 +151,7 @@ function writeInstance(
   c2: number,
   c3: number,
   glyphRect?: readonly [number, number, number, number],
+  trackDirty = false,
 ): void {
   const offset = index * 4
   const scale = glyph.fontSize / header.unitsPerEm
@@ -74,43 +162,82 @@ function writeInstance(
     b1 = lBox[1],
     b2 = lBox[2],
     b3 = lBox[3]
-  const rects = attributes.rects
-  rects[offset] = ox + b0 * scale
-  rects[offset + 1] = baseline + b1 * scale
-  rects[offset + 2] = ox + b2 * scale
-  rects[offset + 3] = baseline + b3 * scale
-  const clips = attributes.clips,
-    clip = glyph.clip
-  clips[offset] = clip[0]
-  clips[offset + 1] = clip[1]
-  clips[offset + 2] = clip[2]
-  clips[offset + 3] = clip[3]
+  writeFloat4(
+    attributes.rects,
+    offset,
+    ox + b0 * scale,
+    baseline + b1 * scale,
+    ox + b2 * scale,
+    baseline + b3 * scale,
+    trackDirty,
+    SLOT_RECT,
+  )
+  const clip = glyph.clip
+  writeFloat4(attributes.clips, offset, clip[0], clip[1], clip[2], clip[3], trackDirty, SLOT_CLIP)
   const colors = attributes.colors
-  colors[offset] = c0
-  colors[offset + 1] = c1
-  colors[offset + 2] = c2
-  colors[offset + 3] = c3
-  writeMeta(attributes.metadata, index, attributes.metaSize ?? 2, glyph)
-  const bounds = attributes.bounds
-  bounds[offset] = b0
-  bounds[offset + 1] = b1
-  bounds[offset + 2] = b2
-  bounds[offset + 3] = b3
-  const bands = attributes.bands
-  bands[offset] = layer.rowBase
-  bands[offset + 1] = layer.bandCount
-  bands[offset + 2] = layer.bandH
-  bands[offset + 3] = layer.invH
+  if (trackDirty) {
+    if (
+      colors[offset] !== c0 ||
+      colors[offset + 1] !== c1 ||
+      colors[offset + 2] !== c2 ||
+      colors[offset + 3] !== c3
+    ) {
+      colors[offset] = c0
+      colors[offset + 1] = c1
+      colors[offset + 2] = c2
+      colors[offset + 3] = c3
+      recordDirty(SLOT_COLOR, offset, offset + 4)
+    }
+  } else {
+    colors[offset] = c0
+    colors[offset + 1] = c1
+    colors[offset + 2] = c2
+    colors[offset + 3] = c3
+  }
+  const metaSizeValue = attributes.metaSize ?? 2
+  const metadata = attributes.metadata
+  if (trackDirty) {
+    const mOffset = index * metaSizeValue
+    const seq = Math.fround(glyph.sequence)
+    const gz = Math.fround(glyph.z)
+    const sw = metaSizeValue === 3 ? Math.fround(glyph.switchEm ?? 0) : 0
+    if (
+      metadata[mOffset] !== seq ||
+      metadata[mOffset + 1] !== gz ||
+      (metaSizeValue === 3 && metadata[mOffset + 2] !== sw)
+    ) {
+      writeMeta(metadata, index, metaSizeValue, glyph)
+      recordDirty(SLOT_META, mOffset, mOffset + metaSizeValue)
+    }
+  } else {
+    writeMeta(metadata, index, metaSizeValue, glyph)
+  }
+  writeFloat4(attributes.bounds, offset, b0, b1, b2, b3, trackDirty, SLOT_BOUNDS)
+  writeFloat4(
+    attributes.bands,
+    offset,
+    layer.rowBase,
+    layer.bandCount,
+    layer.bandH,
+    layer.invH,
+    trackDirty,
+    SLOT_BAND,
+  )
   const layers = attributes.layers
   if (layers) {
     const paint = 'paintKind' in layer ? layer : null
     const rect = glyphRect ?? fillWindfoilGlyphRect(glyph, header, header.bbox, scratchRect)
     const mo = glyph.motionOrigin
-    layers[offset] = mo ? mo[0] : (rect[0] + rect[2]) / 2
-    layers[offset + 1] = mo ? mo[1] : (rect[1] + rect[3]) / 2
-    layers[offset + 2] = ordinal
-    layers[offset + 3] =
-      paint?.paintKind === 2 ? 2 + (paint.paintIndex ?? 0) : (paint?.paintKind ?? 0)
+    writeFloat4(
+      layers,
+      offset,
+      mo ? mo[0] : (rect[0] + rect[2]) / 2,
+      mo ? mo[1] : (rect[1] + rect[3]) / 2,
+      ordinal,
+      paint?.paintKind === 2 ? 2 + (paint.paintIndex ?? 0) : (paint?.paintKind ?? 0),
+      trackDirty,
+      SLOT_LAYER,
+    )
   }
 }
 
@@ -123,6 +250,7 @@ export function writeLayerInstance(
   ordinal: number,
   attributes: MutableWindfoilAttributes,
   glyphRect?: readonly [number, number, number, number],
+  trackDirty = false,
 ): void {
   const paint = 'paintKind' in layer ? layer : null
   const rgb = paint?.paintKind === 1 ? paint.rgba : glyph.color
@@ -138,6 +266,7 @@ export function writeLayerInstance(
     byte(rgb[2]),
     byte(glyph.color[3] * (paint ? paint.rgba[3] : 1)),
     glyphRect,
+    trackDirty,
   )
 }
 
@@ -163,6 +292,7 @@ function writeGeometry(
   glyphs: ReadonlyMap<string, WindfoilGlyphHeader>,
   attributes: MutableWindfoilAttributes,
   ordinals?: Float32Array,
+  trackDirty = false,
 ): { instances: number; maxSequence: number; minZ: number; maxZ: number } {
   let instance = 0,
     drawable = 0,
@@ -196,7 +326,7 @@ function writeGeometry(
     }
     if (attributes.layers && header.layers) {
       for (const layer of header.layers) {
-        writeLayerInstance(glyph, header, layer, instance++, ordinal, attributes, rect)
+        writeLayerInstance(glyph, header, layer, instance++, ordinal, attributes, rect, trackDirty)
       }
     } else {
       const layer = header.layers?.[0] ?? header
@@ -215,6 +345,7 @@ function writeGeometry(
           byte(rgb[2]),
           byte(glyph.color[3] * paint.rgba[3]),
           rect,
+          trackDirty,
         )
       } else {
         const color = glyph.color
@@ -237,6 +368,7 @@ function writeGeometry(
           pc2,
           pc3,
           rect,
+          trackDirty,
         )
       }
     }
@@ -378,10 +510,20 @@ export function updateWindfoilGlyphGeometry(
   glyphs: ReadonlyMap<string, WindfoilGlyphHeader>,
   motionPadding: number,
   ordinals?: Float32Array,
+  checked = false,
 ): number | null {
-  if (!windfoilContentFits(geometry, snapshot, glyphs)) return null
+  if (!checked && !windfoilContentFits(geometry, snapshot, glyphs)) return null
   const array = (name: string): Float32Array => geometry.getAttribute(name).array as Float32Array
   const layer = geometry.getAttribute('windfoilLayer') as InstancedBufferAttribute | undefined
+  const trackDirty =
+    (geometry.getAttribute('sdfRect') as InstancedBufferAttribute).version > 0 ||
+    (geometry.getAttribute('sdfClip') as InstancedBufferAttribute).version > 0 ||
+    (geometry.getAttribute('sdfColor') as InstancedBufferAttribute).version > 0 ||
+    (geometry.getAttribute('sdfMeta') as InstancedBufferAttribute).version > 0 ||
+    (geometry.getAttribute('windfoilBounds') as InstancedBufferAttribute).version > 0 ||
+    (geometry.getAttribute('windfoilBand') as InstancedBufferAttribute).version > 0 ||
+    (layer?.version ?? 0) > 0
+  if (trackDirty) resetDirtyBounds()
   const result = writeGeometry(
     snapshot,
     glyphs,
@@ -401,9 +543,19 @@ export function updateWindfoilGlyphGeometry(
         : {}),
     },
     ordinals,
+    trackDirty,
   )
-  for (const name of layer ? LAYERED_ATTRIBUTES : ATTRIBUTES)
-    (geometry.getAttribute(name) as InstancedBufferAttribute).needsUpdate = true
+  const list = layer ? LAYERED_ATTRIBUTES : ATTRIBUTES
+  if (trackDirty) {
+    for (let i = 0; i < list.length; i++) {
+      const attribute = geometry.getAttribute(list[i]!) as InstancedBufferAttribute
+      const base = i * 2
+      flushAttributeUpdate(attribute, dirtyBounds[base]!, dirtyBounds[base + 1]!)
+    }
+  } else {
+    for (const name of list)
+      (geometry.getAttribute(name) as InstancedBufferAttribute).needsUpdate = true
+  }
   setBounds(geometry, snapshot.width, snapshot.height, motionPadding, result.minZ, result.maxZ)
   return result.maxSequence
 }

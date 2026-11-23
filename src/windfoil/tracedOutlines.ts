@@ -149,6 +149,8 @@ export function createTracedOutlineProvider(
   const colorGlyphs = options.colorGlyphs ?? 'emoji'
   const cache = new Map<string, WindfoilGlyphOutline | null>()
   let epoch = 0
+  let cachedCanvas: HTMLCanvasElement | null = null
+  let cachedContext: CanvasRenderingContext2D | null = null
   /** The batches still open to requests of this task, by signal. */
   const open = new Map<AbortSignal, Batch>()
 
@@ -160,32 +162,30 @@ export function createTracedOutlineProvider(
     const results = new Map<string, WindfoilGlyphOutline | null>()
     // Each font of the batch, as captured and as traced: the captured canvas font with only
     // its size rewritten, as an adaptive SDF bake does.
-    const groups = new Map<string, [GlyphRequest[], FontStyleSnapshot]>()
+    const groups = new Map<string, [GlyphRequest[], GlyphRequest[], FontStyleSnapshot]>()
+    const waitList: GlyphRequest[] = []
     for (const request of requests.values()) {
       // Shapes resolve elsewhere; a shaped run is one tile of a line, which no outline covers.
       if (request.shape || request.shaping) {
         results.set(request.key, null)
         continue
       }
-      const group = groups.get(request.font.key)
-      if (group) group[0].push(request)
-      else {
+      let group = groups.get(request.font.key)
+      if (!group) {
         const font = request.font
-        groups.set(font.key, [
-          [request],
-          { ...font, canvasFont: font.canvasFont.replace(SIZE_TOKEN, `${size}px`) },
-        ])
+        group = [[], [], { ...font, canvasFont: font.canvasFont.replace(SIZE_TOKEN, `${size}px`) }]
+        groups.set(font.key, group)
       }
+      const tracedReq: GlyphRequest = {
+        key: request.key,
+        character: request.character,
+        font: group[2],
+      }
+      group[0].push(request)
+      group[1].push(tracedReq)
+      waitList.push(tracedReq)
     }
-    const traced = (request: GlyphRequest): GlyphRequest => ({
-      ...request,
-      font: groups.get(request.font.key)![1],
-    })
-    await waitForFonts(
-      document,
-      [...groups.values()].flatMap(([list]) => list.map(traced)),
-      signal,
-    )
+    await waitForFonts(document, waitList, signal)
     throwIfAborted(signal)
 
     const preloaded = allFontsLoaded(document)
@@ -195,7 +195,8 @@ export function createTracedOutlineProvider(
       let ready = epoch === started
       if (ready && !preloaded) {
         try {
-          ready = fonts?.check(traced(request).font.canvasFont, request.character) ?? true
+          ready =
+            fonts?.check(groups.get(request.font.key)![2].canvasFont, request.character) ?? true
         } catch {
           ready = false
         }
@@ -203,9 +204,23 @@ export function createTracedOutlineProvider(
       if (ready) cache.set(request.key, outline)
     }
 
-    const canvas = createCanvas(document)
+    let canvas: HTMLCanvasElement
+    let context: CanvasRenderingContext2D | null
+    if (cachedCanvas?.ownerDocument === document && cachedContext) {
+      canvas = cachedCanvas
+      canvas.width = 1
+      canvas.height = 1
+      document.documentElement.append(canvas)
+      context = cachedContext
+    } else {
+      canvas = createCanvas(document)
+      context = canvas.getContext('2d', { willReadFrequently: true })
+      if (context) {
+        cachedCanvas = canvas
+        cachedContext = context
+      }
+    }
     try {
-      const context = canvas.getContext('2d', { willReadFrequently: true })
       if (!context) {
         // Not cached: the whole capture falls back to SDF, and a later build may try again.
         for (const [list] of groups.values())
@@ -229,9 +244,7 @@ export function createTracedOutlineProvider(
       // Measure every glyph first: sizing the canvas resets its context.
       const margin = Math.max(4, Math.ceil(size / 32))
       const measured: Measured[] = []
-      let canvasWidth = 1
-      let canvasHeight = 1
-      for (const [list] of groups.values()) {
+      for (const [list, tracedList] of groups.values()) {
         throwIfAborted(signal)
         const bake = Number.parseFloat(SIZE_TOKEN.exec(list[0]!.font.canvasFont)?.[0] ?? '')
         if (!(bake > 0) || !use(list[0]!)) {
@@ -247,37 +260,40 @@ export function createTracedOutlineProvider(
             Math.max(1, slot.fontBoundingBoxDescent || slot.actualBoundingBoxDescent) * scale,
           ] as const
         })
-        if (!use(traced(list[0]!))) {
+        if (!use(tracedList[0]!)) {
           for (const request of list) keep(request, null)
           continue
         }
-        list.forEach((request, index) => {
+        for (let index = 0; index < list.length; index++) {
+          const request = list[index]!
+          const tracedReq = tracedList[index]!
           const [ascent, descent] = slots[index]!
-          // Ink can only be found in the ink box and the font box.
+          // Ink can only be found in the tight actual bounding box when reported, or the font box.
           const metrics = context.measureText(request.character)
+          const hasHBox = metrics.actualBoundingBoxLeft > 0 || metrics.actualBoundingBoxRight > 0
+          const hasVBox =
+            metrics.actualBoundingBoxAscent > 0 || metrics.actualBoundingBoxDescent > 0
           const reach = [
             Math.max(0, metrics.actualBoundingBoxLeft || 0),
-            Math.max(metrics.width || 0, metrics.actualBoundingBoxRight || 0),
-            Math.max(ascent, metrics.actualBoundingBoxAscent || 0),
-            Math.max(descent, metrics.actualBoundingBoxDescent || 0),
+            Math.max(hasHBox ? 0 : metrics.width || 0, metrics.actualBoundingBoxRight || 0),
+            Math.max(hasVBox ? 0 : ascent, metrics.actualBoundingBoxAscent || 0),
+            Math.max(hasVBox ? 0 : descent, metrics.actualBoundingBoxDescent || 0),
           ] as const
           const [, , width, height] = boxOf(reach, margin)
           if (!(width <= 8 * size && height <= 8 * size)) {
             keep(request, null)
-            return
+            continue
           }
-          canvasWidth = Math.max(canvasWidth, width)
-          canvasHeight = Math.max(canvasHeight, height)
-          measured.push({ request: traced(request), ascent, descent, reach })
-        })
+          measured.push({ request: tracedReq, ascent, descent, reach })
+        }
       }
-      const resize = (width: number, height: number): void => {
-        if (width <= canvas.width && height <= canvas.height) return
+      const resize = (width: number, height: number): boolean => {
+        if (width <= canvas.width && height <= canvas.height) return false
         canvas.width = Math.max(width, canvas.width)
         canvas.height = Math.max(height, canvas.height)
         current = null
+        return true
       }
-      resize(canvasWidth, canvasHeight)
 
       const exact = 'textRendering' in context
       const draw = (
@@ -286,11 +302,11 @@ export function createTracedOutlineProvider(
         fill: string,
         rendering: CanvasTextRendering,
       ): Uint8ClampedArray => {
-        resize(width, height)
+        const resized = resize(width, height)
         use(glyph.request)
         context.fillStyle = fill
         if (exact) context.textRendering = rendering
-        context.clearRect(0, 0, width, height)
+        if (!resized) context.clearRect(0, 0, width, height)
         context.fillText(glyph.request.character, originX, baselineY)
         return context.getImageData(0, 0, width, height).data
       }
@@ -418,8 +434,8 @@ export function createTracedOutlineProvider(
         }
 
         const flushSheet = async (sheet: Tile[], sheetW: number, sheetH: number): Promise<void> => {
-          resize(sheetW, sheetH)
-          context.clearRect(0, 0, sheetW, sheetH)
+          const resized = resize(sheetW, sheetH)
+          if (!resized) context.clearRect(0, 0, sheetW, sheetH)
           context.fillStyle = '#606060'
           if (exact) context.textRendering = 'geometricPrecision'
           for (const item of sheet) {
@@ -476,6 +492,7 @@ export function createTracedOutlineProvider(
             await finishGlyph(item.glyph, item.box, false)
           }
         } else {
+          plain.sort((a, b) => b.box[3] - a.box[3] || b.box[2] - a.box[2])
           let sheet: Tile[] = []
           let packX = 0
           let packY = 0

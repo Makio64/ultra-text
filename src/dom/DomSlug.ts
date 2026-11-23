@@ -4,21 +4,10 @@ import {
   buildStandaloneSlugBackend,
   type StandaloneSlugBackend,
 } from '../slug/standaloneRuntime.js'
-import {
-  canUpdateDecorationGeometry,
-  createDecorationGeometry,
-  TextDecorationMaterial,
-  updateDecorationGeometry,
-} from '../text/decorations.js'
-import {
-  createRectGeometry,
-  needsRunMotion,
-  rectContentFits,
-  updateRectGeometry,
-} from '../text/geometry.js'
+import { hasDecorations, needsRunMotion } from '../text/geometryUtils.js'
 import { isAnimatedMotion, type GlyphTextMaterial } from '../text/GlyphTextMaterial.js'
-import { createRectMaterial } from '../text/RectMaterial.js'
-import { reflowSnapshot } from '../text/reflow.js'
+import type * as ReflowModule from '../text/reflow.js'
+import type { ReflowState } from '../text/reflow.js'
 import type { ResolvedTextTone } from '../text/tone.js'
 import type {
   DomLayoutSnapshot,
@@ -27,10 +16,14 @@ import type {
   DomSlugStats,
   SdfMotionOptions,
 } from '../types.js'
-import { createTracedOutlineProvider, type TracedOutlines } from '../windfoil/tracedOutlines.js'
+import type * as TracedOutlinesModule from '../windfoil/tracedOutlines.js'
+import type { TracedOutlines } from '../windfoil/tracedOutlines.js'
+import type * as DomExtrasModule from './domExtras.js'
+import type { ContentExtrasController, StagedExtras } from './domExtras.js'
 import { layoutSignatureOf } from './layoutSignature.js'
 import { DEFAULT_RECT_SELECTOR } from './markup.js'
 import { collectDomSnapshot } from './snapshot.js'
+import type * as SvgCaptureModule from './svgCapture.js'
 import { resolveDomTextTone } from './tone.js'
 
 const EMPTY_SLUG_STATS: Readonly<DomSlugStats> = Object.freeze({
@@ -90,6 +83,7 @@ function createSlugContent(
   options: DomSlugOptions,
   motion: SdfMotionOptions,
   tone: ResolvedTextTone | null,
+  extrasMod?: typeof DomExtrasModule | null,
 ): SlugContentBundle {
   const materialOptions = { ...options, tone: tone ?? (false as const) }
   const group = new Group()
@@ -137,141 +131,24 @@ function createSlugContent(
     group.clear()
   }
 
-  let decorations: Mesh<InstancedBufferGeometry, TextDecorationMaterial> | null = null
   const glyphDrawable = (retained: StandaloneSlugBackend, key: string): boolean =>
     (retained.glyphs.get(key)?.monotonePieceCount ?? 0) > 0
 
-  const prepareDecorations = (
-    layout: DomLayoutSnapshot,
-    retained: StandaloneSlugBackend,
-    liveMotion: SdfMotionOptions,
-    nextTextGeometry: InstancedBufferGeometry,
-    nextSequence: number,
-    drawable: (key: string) => boolean = (key) => glyphDrawable(retained, key),
-  ): readonly [InstancedBufferGeometry | null, TextDecorationMaterial | null] => {
-    const geometry = createDecorationGeometry(
-      layout,
-      nextTextGeometry,
-      drawable,
-      liveMotion.strength ?? 18,
-    )
-    try {
-      return [
-        geometry,
-        geometry && !decorations
-          ? new TextDecorationMaterial({
-              textShaping: options.textShaping ?? 'none',
-              side: options.side,
-              vertex: options.vertex,
-              motion: materialMotion(liveMotion),
-              maxSequence: nextSequence,
-            })
-          : null,
-      ]
-    } catch (error) {
-      geometry?.dispose()
-      throw error
-    }
-  }
-
-  const commitDecorations = (
-    [geometry, material]: ReturnType<typeof prepareDecorations>,
-    liveMotion: SdfMotionOptions,
-  ): void => {
-    if (!geometry) {
-      if (decorations) {
-        group.remove(decorations)
-        ownedMeshes.splice(ownedMeshes.indexOf(decorations), 1)
-        decorations.geometry.dispose()
-        decorations.material.dispose()
-        decorations = null
-      }
-      return
-    }
-    if (decorations) {
-      const previous = decorations.geometry
-      decorations.geometry = geometry
-      previous.dispose()
-      if (animated) decorations.material.setMotion(liveMotion)
-      decorations.material.maxSequence.value = textMaterial.maxSequence.value
-    } else {
-      decorations = new Mesh(geometry, material!)
-      decorations.name = 'ultra-text text decorations'
-      decorations.castShadow = options.castShadow !== false
-      decorations.renderOrder = 3
-      decorations.frustumCulled = false
-      group.add(decorations)
-      ownedMeshes.push(decorations)
-    }
-  }
-
-  const updateDecorations = (
-    layout: DomLayoutSnapshot,
-    retained: StandaloneSlugBackend,
-    liveMotion: SdfMotionOptions,
-    drawable: (key: string) => boolean = (key) => glyphDrawable(retained, key),
-  ): void => {
-    if (!decorations) return
-    if (
-      updateDecorationGeometry(
-        decorations.geometry,
-        layout,
-        text.geometry,
-        drawable,
-        liveMotion.strength ?? 18,
-      )
-    ) {
-      if (animated) decorations.material.setMotion(liveMotion)
-      decorations.material.maxSequence.value = textMaterial.maxSequence.value
-      return
-    }
-    commitDecorations(
-      prepareDecorations(
-        layout,
-        retained,
-        liveMotion,
-        text.geometry,
-        textMaterial.maxSequence.value,
-        drawable,
-      ),
-      liveMotion,
-    )
-  }
-
-  const addRects = (receiver: boolean, name: string): Mesh | null => {
-    const geometry = createRectGeometry(snapshot, receiver)
-    if (!geometry) return null
-    let mesh: Mesh
-    try {
-      mesh = new Mesh(geometry, createRectMaterial(receiver, options.shadowFloor))
-    } catch (error) {
-      geometry.dispose()
-      throw error
-    }
-    mesh.name = name
-    mesh.receiveShadow = receiver
-    mesh.frustumCulled = true
-    mesh.renderOrder = 0
-    mesh.matrixAutoUpdate = false
-    mesh.updateMatrix()
-    group.add(mesh)
-    ownedMeshes.push(mesh)
-    return mesh
-  }
-
-  let plainRects: Mesh | null = null
-  let receivers: Mesh | null = null
+  let ce: ContentExtrasController | null = null
   try {
-    const initialDecorations = prepareDecorations(
-      snapshot,
-      backend,
-      motion,
-      text.geometry,
-      textMaterial.maxSequence.value,
-    )
-    if (initialDecorations[0]) commitDecorations(initialDecorations, motion)
-    plainRects = addRects(false, 'ultra-text DOM rectangles')
-    receivers = addRects(true, 'ultra-text shadow receivers')
+    if (extrasMod) {
+      ce = extrasMod.createContentExtras(
+        snapshot,
+        text.geometry,
+        group,
+        ownedMeshes,
+        options,
+        () => animated,
+        motion,
+        textMaterial.maxSequence.value,
+        (key) => glyphDrawable(backend, key),
+      )
+    }
   } catch (error) {
     disposeMeshes()
     throw error
@@ -301,13 +178,14 @@ function createSlugContent(
     sm(change, live) {
       if (animated) {
         textMaterial.setMotion(change)
-        decorations?.material.setMotion(change)
+        ce?.setMotion(change)
         return
       }
       if (!isAnimatedMotion(live)) return
+      const decMesh = ce?.decMesh()
       const meshes: Mesh<InstancedBufferGeometry, GlyphTextMaterial>[] = [
         text,
-        ...(decorations ? [decorations] : []),
+        ...(decMesh ? [decMesh] : []),
       ]
       const twins: GlyphTextMaterial[] = []
       try {
@@ -325,7 +203,16 @@ function createSlugContent(
       animated = true
     },
     st: setTone,
-    ud: updateDecorations,
+    ud(layout, retained, liveMotion) {
+      ce?.updateDec(
+        layout,
+        text.geometry,
+        animated,
+        liveMotion,
+        textMaterial.maxSequence.value,
+        (key) => glyphDrawable(retained, key),
+      )
+    },
     rg(geometry: InstancedBufferGeometry): void {
       swapGeometry(text, geometry)
     },
@@ -337,49 +224,34 @@ function createSlugContent(
         return false
       }
       if (runMotion !== needsRunMotion(nextSnapshot)) return false
-      const wantsPlain = nextSnapshot.rects.some((rect) => !rect.receiveShadow)
-      const wantsReceivers = nextSnapshot.rects.some((rect) => rect.receiveShadow)
-      if (wantsPlain !== (plainRects !== null) || wantsReceivers !== (receivers !== null)) {
+      if (
+        ce
+          ? !ce.fitsLayout(nextSnapshot)
+          : nextSnapshot.rects.length > 0 || hasDecorations(nextSnapshot)
+      ) {
         return false
       }
       const nextStrength = liveMotion.strength ?? 18
       const drawable = (key: string): boolean => glyphDrawable(nextBackend, key)
-      const decorationsFit = canUpdateDecorationGeometry(
-        decorations?.geometry ?? null,
-        nextSnapshot,
-        drawable,
-      )
+      const decorationsFit = ce ? ce.decorationsFit(nextSnapshot, drawable) : true
       const glyphsFit = decorationsFit && nextBackend.contentFits(text.geometry, nextSnapshot)
-      const plainFit =
-        !plainRects ||
-        rectContentFits(plainRects.geometry as InstancedBufferGeometry, nextSnapshot, false)
-      const receiverFit =
-        !receivers ||
-        rectContentFits(receivers.geometry as InstancedBufferGeometry, nextSnapshot, true)
 
       let built: { geometry: InstancedBufferGeometry; maxSequence: number } | null = null
-      let nextPlain: InstancedBufferGeometry | null = null
-      let nextReceivers: InstancedBufferGeometry | null = null
-      let nextDecorations: ReturnType<typeof prepareDecorations> | null = null
+      let stagedExtras: StagedExtras | null = null
       const releaseStaged = (): void => {
         built?.geometry.dispose()
-        nextPlain?.dispose()
-        nextReceivers?.dispose()
-        nextDecorations?.[0]?.dispose()
-        nextDecorations?.[1]?.dispose()
+        stagedExtras?.dispose()
       }
       try {
         if (!glyphsFit) built = nextBackend.createGeometry(nextSnapshot, nextStrength)
-        if (plainRects && !plainFit) nextPlain = createRectGeometry(nextSnapshot, false)
-        if (receivers && !receiverFit) nextReceivers = createRectGeometry(nextSnapshot, true)
-        if (!decorationsFit) {
-          const source = built?.geometry ?? text.geometry
-          nextDecorations = prepareDecorations(
+        if (ce) {
+          stagedExtras = ce.prepare(
             nextSnapshot,
-            nextBackend,
+            built?.geometry ?? text.geometry,
+            animated,
             liveMotion,
-            source,
             built?.maxSequence ?? textMaterial.maxSequence.value,
+            decorationsFit,
             drawable,
           )
         }
@@ -392,23 +264,28 @@ function createSlugContent(
         swapGeometry(text, built.geometry)
         textMaterial.maxSequence.value = built.maxSequence
       } else {
-        const updatedMax = nextBackend.updateGeometry(text.geometry, nextSnapshot, nextStrength)
+        const updatedMax = nextBackend.updateGeometry(
+          text.geometry,
+          nextSnapshot,
+          nextStrength,
+          true,
+        )
         if (updatedMax === null) {
           releaseStaged()
           throw new Error('DomSlug: glyph buffers changed during the update')
         }
         textMaterial.maxSequence.value = updatedMax
       }
-      if (nextDecorations) commitDecorations(nextDecorations, liveMotion)
-      else updateDecorations(nextSnapshot, nextBackend, liveMotion, drawable)
-      if (plainRects && nextPlain) swapGeometry(plainRects, nextPlain)
-      else if (plainRects) {
-        updateRectGeometry(plainRects.geometry as InstancedBufferGeometry, nextSnapshot, false)
-      }
-      if (receivers && nextReceivers) swapGeometry(receivers, nextReceivers)
-      else if (receivers) {
-        updateRectGeometry(receivers.geometry as InstancedBufferGeometry, nextSnapshot, true)
-      }
+      ce?.commit(
+        stagedExtras!,
+        nextSnapshot,
+        text.geometry,
+        animated,
+        liveMotion,
+        textMaterial.maxSequence.value,
+        drawable,
+        swapGeometry,
+      )
       if (nextTone !== undefined) setTone(nextTone)
       return true
     },
@@ -443,11 +320,16 @@ export class DomSlug extends Group {
   #mo: MutationObserver | null = null
   #uf: (() => void) | null = null
   private snapshot: DomLayoutSnapshot | null = null
+  #rf: ReflowState | null = null
+  #rm: typeof ReflowModule | null = null
+  #em: typeof DomExtrasModule | null = null
+  #sm: typeof SvgCaptureModule | null = null
   #w = 0
   #h = 0
   #as = ''
   #ls = ''
   #cm = false
+  #ga = false
   #st: Readonly<DomSlugStats> = EMPTY_SLUG_STATS
   #m: SdfMotionOptions
   #to: TracedOutlines | null = null
@@ -512,7 +394,8 @@ export class DomSlug extends Group {
 
   reflow(width: number): this {
     if (this.#d) throw new Error('DomSlug.reflow: this instance is disposed')
-    if (!this.snapshot) {
+    const rm = this.#rm
+    if (!this.snapshot || !rm) {
       throw new Error('DomSlug.reflow: create the instance with reflowable: true first')
     }
     if (!this.#r || !this.#c) return this
@@ -521,7 +404,11 @@ export class DomSlug extends Group {
     retained.setGlyphEm(!!content.m.tone?.dilates)
 
     const started = now()
-    const reflowed = reflowSnapshot(this.snapshot, width)
+    const reflowed = rm.reflowSnapshotWithState(
+      this.snapshot,
+      width,
+      (this.#rf ??= rm.createReflowState(this.snapshot)),
+    )
     const strength = this.#m.strength ?? 18
     let maxSequence = retained.updateGeometry(content.tg, reflowed, strength)
     if (maxSequence === null) {
@@ -570,13 +457,27 @@ export class DomSlug extends Group {
     let ownsNextRetained = false
     let nextContent: SlugContentBundle | null = null
     const forceOutlines = rebuildOptions.outlines === true || rebuildOptions.atlas === true
+    let reflowPromise: Promise<unknown> | null = null
 
     try {
+      if (opts.reflowable === true && !this.#rm) {
+        reflowPromise = import('../text/reflow.js').then((mod) => {
+          this.#rm = mod
+        })
+      }
       await Promise.resolve()
       throwIfAborted(controller.signal)
       if (generation !== this.#g) {
         throw abortError('Superseded by a newer DOM Slug build')
       }
+
+      const customProvider = opts.outlineProvider ?? opts.slug?.outlineProvider
+      const preloadTraced: Promise<typeof TracedOutlinesModule | null> | null =
+        !customProvider && !this.#to
+          ? import('../windfoil/tracedOutlines.js').catch(() => null)
+          : null
+      const svgPromise =
+        opts.svg && !this.#sm ? import('./svgCapture.js').then((m) => (this.#sm = m)) : null
 
       const layoutStarted = now()
       const snapshot = await collectDomSnapshot(this.source, opts)
@@ -590,6 +491,13 @@ export class DomSlug extends Group {
       })
       const layoutReadMs = now() - layoutStarted
       throwIfAborted(controller.signal)
+
+      const extrasPromise: Promise<unknown> | null =
+        !this.#em && (snapshot.rects.length > 0 || hasDecorations(snapshot))
+          ? import('./domExtras.js').then((mod) => {
+              this.#em = mod
+            })
+          : null
 
       const retained = this.#r
       const canReuseRetainedText =
@@ -616,44 +524,63 @@ export class DomSlug extends Group {
           atlasBuildMs: 0,
           geometryBuildMs: 0,
         })
+        if (svgPromise) await svgPromise
         if (opts.svg) this.#om()
         return
       }
 
+      let appended = false
       let atlasBuildMs = 0
       if (canReuseRetainedText) {
         nextRetained = retained
       } else {
         const buildStarted = now()
-        const customProvider = opts.outlineProvider ?? opts.slug?.outlineProvider
-        if (customProvider !== undefined && typeof customProvider !== 'function') {
-          throw new TypeError('DomSlug: outlineProvider must be a function')
-        }
-        let resolvedProvider = customProvider
-        if (!resolvedProvider) {
-          if (!this.#to) {
-            this.#to = createTracedOutlineProvider(this.source.ownerDocument, {
-              ...(opts.colorGlyphs === undefined ? {} : { colorGlyphs: opts.colorGlyphs }),
-              ...(opts.traceSize === undefined ? {} : { size: opts.traceSize }),
-              ...(opts.traceTolerance === undefined ? {} : { tolerance: opts.traceTolerance }),
-            })
-          } else if (forceOutlines) {
-            this.#to.clear()
+        if (
+          !forceOutlines &&
+          retained?.append &&
+          (await retained.append(snapshot.requests, controller.signal))
+        ) {
+          appended = true
+          nextRetained = retained
+        } else {
+          if (forceOutlines) this.#ga = false
+          else if (retained !== null) this.#ga = true
+          if (customProvider !== undefined && typeof customProvider !== 'function') {
+            throw new TypeError('DomSlug: outlineProvider must be a function')
           }
-          resolvedProvider = this.#to.provider
+          let resolvedProvider = customProvider
+          if (!resolvedProvider) {
+            if (!this.#to) {
+              const { createTracedOutlineProvider } =
+                (await preloadTraced) ?? (await import('../windfoil/tracedOutlines.js'))
+              throwIfAborted(controller.signal)
+              if (generation !== this.#g) {
+                throw abortError('Superseded by a newer DOM Slug build')
+              }
+              this.#to ??= createTracedOutlineProvider(this.source.ownerDocument, {
+                ...(opts.colorGlyphs === undefined ? {} : { colorGlyphs: opts.colorGlyphs }),
+                ...(opts.traceSize === undefined ? {} : { size: opts.traceSize }),
+                ...(opts.traceTolerance === undefined ? {} : { tolerance: opts.traceTolerance }),
+              })
+            } else if (forceOutlines) {
+              this.#to.clear()
+            }
+            resolvedProvider = this.#to.provider
+          }
+          const targetPiecesPerBand = opts.targetPiecesPerBand ?? opts.slug?.targetPiecesPerBand
+          nextRetained = await buildStandaloneSlugBackend(
+            this.renderer,
+            snapshot.requests,
+            {
+              outlineProvider: resolvedProvider,
+              missingGlyphs: opts.missingGlyphs ?? (customProvider ? 'error' : 'skip'),
+              ...(targetPiecesPerBand === undefined ? {} : { targetPiecesPerBand }),
+            },
+            controller.signal,
+            this.#ga,
+          )
+          ownsNextRetained = true
         }
-        const targetPiecesPerBand = opts.targetPiecesPerBand ?? opts.slug?.targetPiecesPerBand
-        nextRetained = await buildStandaloneSlugBackend(
-          this.renderer,
-          snapshot.requests,
-          {
-            outlineProvider: resolvedProvider,
-            missingGlyphs: opts.missingGlyphs ?? (customProvider ? 'error' : 'skip'),
-            ...(targetPiecesPerBand === undefined ? {} : { targetPiecesPerBand }),
-          },
-          controller.signal,
-        )
-        ownsNextRetained = true
         atlasBuildMs = now() - buildStarted
       }
       throwIfAborted(controller.signal)
@@ -661,14 +588,24 @@ export class DomSlug extends Group {
         throw abortError('Superseded by a newer DOM Slug build')
       }
 
+      if (extrasPromise) {
+        await extrasPromise
+        throwIfAborted(controller.signal)
+        if (generation !== this.#g) {
+          throw abortError('Superseded by a newer DOM Slug build')
+        }
+      }
       const geometryStarted = now()
       nextRetained.setGlyphEm(!!tone?.dilationPx)
       const updatedInPlace =
-        canReuseRetainedText && (this.#c?.u(snapshot, nextRetained, this.#m, tone) ?? false)
+        (canReuseRetainedText || appended) &&
+        (this.#c?.u(snapshot, nextRetained, this.#m, tone) ?? false)
       if (!updatedInPlace) {
-        nextContent = createSlugContent(snapshot, nextRetained, opts, this.#m, tone)
+        nextContent = createSlugContent(snapshot, nextRetained, opts, this.#m, tone, this.#em)
       }
       const geometryBuildMs = now() - geometryStarted
+      if (reflowPromise) await reflowPromise
+      if (svgPromise) await svgPromise
       throwIfAborted(controller.signal)
 
       const oldContent = this.#c
@@ -684,6 +621,7 @@ export class DomSlug extends Group {
       }
       this.#r = nextRetained
       this.snapshot = opts.reflowable === true ? snapshot : null
+      this.#rf = null
       this.#w = snapshot.width
       this.#h = snapshot.height
       this.#as = snapshot.atlasSignature
@@ -808,23 +746,7 @@ export class DomSlug extends Group {
     observer.disconnect()
     const options = { attributes: true, characterData: true, childList: true, subtree: true }
     observer.observe(this.source, options)
-    if (!this.options.svg) return
-    const seen = new Set<Element>([this.source])
-    const pending: Element[] = [this.source]
-    while (pending.length) {
-      const source = pending.pop()!
-      const uses = [...source.querySelectorAll('use')]
-      if (source.localName === 'use') uses.unshift(source as SVGUseElement)
-      for (const use of uses) {
-        const href = use.getAttribute('href') ?? use.getAttribute('xlink:href') ?? ''
-        const tree = use.getRootNode() as Document | ShadowRoot
-        const target = href.startsWith('#') ? tree.getElementById(href.slice(1)) : null
-        if (!target || seen.has(target)) continue
-        seen.add(target)
-        if (!this.source.contains(target)) observer.observe(target, options)
-        pending.push(target)
-      }
-    }
+    if (this.options.svg) this.#sm?.observeSvgUses(observer, this.source, options)
   }
 
   override dispose(): void {

@@ -1,4 +1,4 @@
-import { Node, type UniformNode } from 'three/webgpu'
+import { Node, type NodeBuilder, type UniformNode } from 'three/webgpu'
 import {
   Fn,
   If,
@@ -24,10 +24,19 @@ import {
   type GlyphVertexExtension,
 } from '../text/GlyphTextMaterial.js'
 import { resolveTextTone } from '../text/tone.js'
-import type { WindfoilMaterialOptions } from '../windfoil/WindfoilMaterial.js'
-import { createSlugCoverage, slugPixelMetrics, slugVertexExtension } from './coverage.js'
+import type { SlugStorage } from '../windfoil/storage.js'
+import type { WindfoilMaterialOptions, WindfoilStorage } from '../windfoil/WindfoilMaterial.js'
+import {
+  createSlugCoverage,
+  slugPixelMetrics,
+  slugVertexExtension,
+  type SlugVertexClip,
+} from './coverage.js'
 
-export type SlugMaterialOptions = WindfoilMaterialOptions
+export interface SlugMaterialOptions
+  extends
+    Omit<WindfoilMaterialOptions, 'curves'>,
+    Pick<SlugStorage | WindfoilStorage, 'curves' | 'rows'> {}
 
 class LazyFloatNode extends Node {
   static readonly type = 'UltraTextLazyFloatNode'
@@ -52,9 +61,35 @@ class LazyFloatNode extends Node {
   }
 }
 
+class SlugClipSpaceNode extends Node {
+  static readonly type = 'UltraSlugClipSpaceNode'
+
+  constructor(
+    readonly clipBox: { current?: SlugVertexClip },
+    readonly fallback: Node,
+  ) {
+    super('vec4')
+  }
+
+  override setup(builder: NodeBuilder): Node {
+    const clip = this.clipBox.current
+    const mat = builder.material as { isShadowPassMaterial?: boolean; fog?: boolean }
+    if (
+      clip &&
+      !mat.isShadowPassMaterial &&
+      !((builder as { fogNode?: Node | null }).fogNode && mat.fog)
+    ) {
+      return clip.clip0.add(clip.colX.mul(clip.offset.x)).add(clip.colY.mul(clip.offset.y))
+    }
+    return this.fallback
+  }
+}
+
 /** Analytic, atlas-free quadratic-outline text using the dual-ray Slug coverage evaluator. */
 export class SlugMaterial extends GlyphTextMaterial {
   readonly #sc: UniformNode<'float', number> = uniform(0.5)
+  readonly #canFastClip: boolean
+  readonly #clipBox: { current?: SlugVertexClip }
 
   get shadowCutoff(): UniformNode<'float', number> {
     return this.#sc
@@ -65,22 +100,29 @@ export class SlugMaterial extends GlyphTextMaterial {
     target.shadowCutoff.value = this.#sc.value
   }
 
+  /**
+   * Reuses `clip0 + colX * offset.x + colY * offset.y` from the skirt pass so
+   * Three skips the extra `modelViewMatrix * positionLocal` and projection matrix
+   * multiply when no custom `vertex`, `keepGlyph`, fog, or shadow pass overrides it.
+   */
+  override setupVertex(builder: NodeBuilder): Node {
+    const mvp = super.setupVertex(builder)
+    return this.#canFastClip ? new SlugClipSpaceNode(this.#clipBox, mvp) : mvp
+  }
+
   constructor(options: SlugMaterialOptions) {
     const bounds = attribute<'vec4'>('windfoilBounds', 'vec4')
     const rawBand = attribute<'vec4'>('windfoilBand', 'vec4')
     const packedCounts = uint(rawBand.y)
-    const hBandCount = packedCounts.bitAnd(uint(255))
-    const vBandCount = packedCounts.shiftRight(uint(8))
-    const band = varying(
-      vec4(rawBand.x, rawBand.x.add(float(hBandCount)), rawBand.z, rawBand.w),
-      'vUltraWindfoilBand',
-    ).setInterpolation('flat', 'either')
+    const hBandCount = max(float(packedCounts.bitAnd(uint(255))), 1)
+    const vBandCount = max(float(packedCounts.shiftRight(uint(8))), 1)
+    const band = varying(rawBand, 'vUltraWindfoilBand').setInterpolation('flat', 'either')
     const bandOrigin = varying(
       vec4(
         bounds.y.negate().mul(rawBand.w),
         bounds.z.mul(rawBand.z),
-        float(hBandCount.sub(uint(1))),
-        float(vBandCount.sub(uint(1))),
+        float(16).div(hBandCount),
+        float(16).div(vBandCount),
       ),
       'vUltraSlugOrigin',
     ).setInterpolation('flat', 'either')
@@ -92,23 +134,37 @@ export class SlugMaterial extends GlyphTextMaterial {
     const dilation = resolveTextTone(options.tone)?.dilationPx
       ? varyingProperty('float', 'vUltraWindfoilDilation')
       : null
+    const clipBox: { current?: SlugVertexClip } = {}
+    const setClip = (clip: SlugVertexClip): void => {
+      clipBox.current = clip
+    }
     const extension: GlyphVertexExtension = dilation
       ? (...vertex) => {
           const meta = attribute<'vec3'>('sdfMeta', 'vec3')
           meta.getHash = () => String(meta.id)
           const em = abs(meta.z)
-          return slugVertexExtension(bounds, glyphPosition, {
-            law: this.tone!.dilation,
-            em: layer ? em.mul(step(layer.w, 0.25)) : em,
-            amount: dilation,
-          })(...vertex)
+          return slugVertexExtension(
+            bounds,
+            glyphPosition,
+            {
+              law: this.tone!.dilation,
+              em: layer ? em.mul(step(layer.w, 0.25)) : em,
+              amount: dilation,
+            },
+            setClip,
+          )(...vertex)
         }
-      : slugVertexExtension(bounds, glyphPosition)
+      : slugVertexExtension(bounds, glyphPosition, undefined, setClip)
     super(options, extension, layer ? { index: layer.z, center: layer.xy } : undefined)
+    this.#canFastClip = !options.vertex && !options.keepGlyph
+    this.#clipBox = clipBox
     this.name = 'ultra-text TSL Slug text'
     this.shadowCutoff.value = Math.min(1, Math.max(0, options.shadowCutoff ?? 0.5))
 
-    const { evaluateFace, evaluateShadow } = createSlugCoverage(options)
+    const { evaluateFace, evaluateShadow } = createSlugCoverage({
+      curves: options.curves,
+      rows: options.rows,
+    })
     let sharedDy: Node<'vec2'> | undefined
     let sharedMetrics: Node<'vec4'> | undefined
     const getDy = (): Node<'vec2'> => (sharedDy ??= dFdy(glyphPosition).toConst())
@@ -207,10 +263,23 @@ export class SlugMaterial extends GlyphTextMaterial {
         !!tone,
       )
     }
+    const clipTest = this.insideClip
     const clip = Fn(() => {
-      this.insideClip.not().discard()
+      clipTest.not().discard()
     })()
-    this.maskNode = this.maskNode!.bypass(clip)
-    this.maskShadowNode = this.maskShadowNode!.bypass(clip)
+    const stripClip = (node: Node): Node<'bool'> => {
+      const op = node as unknown as {
+        isOperatorNode?: boolean
+        op?: string
+        aNode?: Node
+        bNode?: Node
+      }
+      if (!op.isOperatorNode || op.op !== '&&') return node as Node<'bool'>
+      if (op.aNode === clipTest) return op.bNode as Node<'bool'>
+      const left = stripClip(op.aNode!)
+      return left === op.aNode ? (node as Node<'bool'>) : left.and(op.bNode as Node<'bool'>)
+    }
+    this.maskNode = stripClip(this.maskNode!).bypass(clip)
+    this.maskShadowNode = stripClip(this.maskShadowNode!).bypass(clip)
   }
 }

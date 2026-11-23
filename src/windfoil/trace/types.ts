@@ -33,10 +33,20 @@ export interface CoverageMask {
 export interface TraceScratch {
   next: Int32Array
   active: Int32Array
+  prevBits: Uint32Array
+  currBits: Uint32Array
   matrix: Float64Array
   rhs: Float64Array
   ratio: Float64Array
   work: Float64Array
+  error: Float64Array
+  knots: Float64Array
+  nextKnots: Float64Array
+  quads: Float64Array
+  outQuads: Float64Array
+  poly: Float64Array
+  polyStarts: Int32Array
+  result: Float32Array
 }
 
 /** `fitClosedPolyline`: a closed chain of quadratics in the polyline's own units. */

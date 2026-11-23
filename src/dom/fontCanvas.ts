@@ -60,8 +60,11 @@ export function setFontContext(
     if ('fontStretch' in extended) extended.fontStretch = canvasFontStretch(font.stretch)
     if ('fontVariantCaps' in extended)
       extended.fontVariantCaps =
-        (/\b(?:(?:all-)?(?:small|petite)-caps|unicase|titling-caps)\b/.exec(font.variant)?.[0] ??
-          'normal') as CanvasFontVariantCaps
+        font.variant === 'normal'
+          ? 'normal'
+          : ((/\b(?:(?:all-)?(?:small|petite)-caps|unicase|titling-caps)\b/.exec(
+              font.variant,
+            )?.[0] ?? 'normal') as CanvasFontVariantCaps)
   }
   shaping?.(context, request)
   return font
@@ -79,14 +82,8 @@ export function createCanvas(document: Document): HTMLCanvasElement {
   const canvas = document.createElement('canvas')
   canvas.width = 1
   canvas.height = 1
-  for (const [property, value] of [
-    ['all', 'initial'],
-    ['display', 'none'],
-    ['direction', 'ltr'],
-    ['-webkit-font-smoothing', 'antialiased'],
-    ['-moz-osx-font-smoothing', 'grayscale'],
-  ] as const)
-    canvas.style.setProperty(property, value, 'important')
+  canvas.style.cssText =
+    'all:initial!important;display:none!important;direction:ltr!important;-webkit-font-smoothing:antialiased!important;-moz-osx-font-smoothing:grayscale!important;'
   canvas.dir = 'ltr'
   canvas.lang = ''
   document.documentElement.append(canvas)
@@ -149,4 +146,45 @@ export async function waitForFonts(
   if (signal?.aborted) {
     throw signal.reason ?? new DOMException('The atlas build was aborted', 'AbortError')
   }
+}
+
+let sharedOffscreenMeasure: OffscreenCanvasRenderingContext2D | null | undefined
+
+/** @internal True in real browsers with native OffscreenCanvas and unmocked Canvas2D getContext. */
+export function isNativeMeasureBrowser(document: Document): boolean {
+  const view = document.defaultView
+  if (!view) return false
+  const fonts = document.fonts as FontFaceSet | undefined
+  if (
+    !('CanvasRenderingContext2D' in view) ||
+    !('OffscreenCanvas' in view) ||
+    fonts?.status !== 'loaded' ||
+    !Function.prototype.toString.call(view.OffscreenCanvas).includes('[native')
+  ) {
+    return false
+  }
+  const getContextFn = Object.getOwnPropertyDescriptor(
+    view.HTMLCanvasElement.prototype,
+    'getContext',
+  )?.value as object | undefined
+  return !(getContextFn && 'mock' in getContextFn)
+}
+
+/** @internal Shared OffscreenCanvas measurement context (without `willReadFrequently`) when native. */
+export function createSharedMeasureContext(document: Document): CanvasRenderingContext2D | null {
+  const view = document.defaultView
+  if (view && isNativeMeasureBrowser(document)) {
+    if (sharedOffscreenMeasure === undefined) {
+      sharedOffscreenMeasure = new (
+        view as Window & { OffscreenCanvas: typeof OffscreenCanvas }
+      ).OffscreenCanvas(1, 1).getContext('2d')
+    }
+    if (sharedOffscreenMeasure) {
+      if ('letterSpacing' in sharedOffscreenMeasure) sharedOffscreenMeasure.letterSpacing = '0px'
+      sharedOffscreenMeasure.textAlign = 'left'
+      sharedOffscreenMeasure.textBaseline = 'alphabetic'
+      return sharedOffscreenMeasure as unknown as CanvasRenderingContext2D
+    }
+  }
+  return document.createElement('canvas').getContext('2d')
 }

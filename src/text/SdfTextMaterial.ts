@@ -267,8 +267,9 @@ export class SdfTextMaterial extends GlyphTextMaterial {
           uvVarying.assign(glyphUvRect.xy.add(span.mul(trimmed)))
           // The quad's own size times the motion's scale: exact for every motion mode, whose
           // centre stays the untrimmed rect's.
+          if (options.motion === false) return rect.xy.add(rect.zw.sub(rect.xy).mul(trimmed))
           const step = rect.zw.sub(rect.xy).mul(trimmed.sub(quad))
-          return position.add(options.motion === false ? step : step.mul(motionScale))
+          return position.add(step.mul(motionScale))
         }
         uvVarying.assign(glyphUvRect.xy.add(uvSpan.mul(quad)))
       },
@@ -357,12 +358,12 @@ export class SdfTextMaterial extends GlyphTextMaterial {
     const rampAtEmptyField = (
       edge: Node<'float'>,
       lift: Node<'float'> = stemBoost,
-      slope?: Node<'float'>,
+      steep?: Node<'float'>,
     ) =>
       local(
         min(
-          slope
-            ? slope.mul(lift.div(screenPxRange).sub(edge)).add(0.5)
+          steep
+            ? steep.mul(lift.sub(screenPxRange.mul(edge))).add(0.5)
             : lift.add(0.5).sub(screenPxRange.mul(edge)),
           0,
         ),
@@ -373,11 +374,12 @@ export class SdfTextMaterial extends GlyphTextMaterial {
     // The field reaches zero screenPxRange / 2 pixels outside the contour. Where that is less
     // than the half pixel of ramp plus the dilation, the ramp steepens so that it still starts
     // at the empty field and its middle still lies `rise` outside: s / (s - 2 rise) for s.
-    const inkSlope = rise
-      ? local(max(screenPxRange, screenPxRange.div(max(screenPxRange.sub(rise.mul(2)), 0.25))))
+    const invClamp = rise
+      ? local(float(1).div(clamp(screenPxRange.sub(rise.mul(2)), 0.25, 1)))
       : undefined
+    const inkSlope = invClamp ? local(screenPxRange.mul(invClamp)) : undefined
     const castRamp = rampAtEmptyField(contour)
-    const fillRamp = rise || colour ? rampAtEmptyField(inkContour, lift, inkSlope) : castRamp
+    const fillRamp = rise || colour ? rampAtEmptyField(inkContour, lift, invClamp) : castRamp
     // The rise samples the field that many pixels lower on screen.
     const inkUv = rise ? uvVarying.sub(dFdy(uvVarying).mul(rise)) : uvVarying
     const coverageAt = (sampleUv: Node<'vec2'>): Node<'float'> => {
@@ -457,7 +459,7 @@ export class SdfTextMaterial extends GlyphTextMaterial {
         ? min(uvPerLocal.x.abs().mul((options.atlasWidth * width) / options.pxRange), 0.49)
         : null
     const outlineRamp = expansion
-      ? rampAtEmptyField(inkContour.sub(expansion), lift, inkSlope)
+      ? rampAtEmptyField(inkContour.sub(expansion), lift, invClamp)
       : fillRamp
     let coverage: Node<'float'>
     let outlined: Node<'float'> | null = null

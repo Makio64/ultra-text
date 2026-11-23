@@ -1,4 +1,7 @@
 import type { DomLayoutSnapshot, GlyphLayout } from '../types.js'
+import { snapGlyph } from './snap.js'
+
+export { snapGlyph }
 
 /**
  * Re-wraps a captured snapshot to a new content width without touching the DOM.
@@ -33,7 +36,61 @@ const rawOriginX = (glyph: GlyphLayout, grid: DomLayoutSnapshot['snapGrid']): nu
 const rawLineBottom = (glyph: GlyphLayout, grid: DomLayoutSnapshot['snapGrid']): number =>
   grid && glyph.snap ? glyph.lineBottom - glyph.snap[1] : glyph.lineBottom
 
+type PlacedGlyph = { -readonly [K in keyof GlyphLayout]: GlyphLayout[K] } & {
+  clip: [number, number, number, number]
+}
+
+export interface ReflowState {
+  readonly glyphs: PlacedGlyph[]
+  readonly clips: [number, number, number, number][]
+  readonly blockClips: [number, number, number, number][]
+  readonly glyphClips: ([number, number, number, number] | undefined)[]
+  readonly motionOrigins: ([number, number, number] | undefined)[]
+  readonly snaps: ([number, number] | undefined)[]
+}
+
+export function createReflowState(snapshot: DomLayoutSnapshot): ReflowState {
+  const captured = snapshot.glyphs
+  const glyphs = new Array<PlacedGlyph>(captured.length)
+  const glyphClips = new Array<[number, number, number, number] | undefined>(captured.length)
+  const motionOrigins = new Array<[number, number, number] | undefined>(captured.length)
+  const snaps = new Array<[number, number] | undefined>(captured.length)
+  const blockClips = snapshot.blocks.map((): [number, number, number, number] => [0, 0, 0, 0])
+  for (let i = 0; i < captured.length; i++) {
+    const glyph = captured[i]!
+    const block = snapshot.blocks[glyph.block]
+    const clip: [number, number, number, number] = [...glyph.clip]
+    if (!block || block.linePitch <= 0 || glyph.shapeGroup !== undefined) {
+      glyphClips[i] = [...glyph.clip]
+    }
+    if (glyph.motionOrigin) {
+      motionOrigins[i] = [...glyph.motionOrigin]
+    }
+    if (snapshot.snapGrid && glyph.snap) {
+      snaps[i] = [...glyph.snap]
+    }
+    glyphs[i] = { ...glyph, clip }
+  }
+  return { glyphs, clips: [], blockClips, glyphClips, motionOrigins, snaps }
+}
+
 export function reflowSnapshot(snapshot: DomLayoutSnapshot, width: number): DomLayoutSnapshot {
+  return reflowCore(snapshot, width, undefined)
+}
+
+export function reflowSnapshotWithState(
+  snapshot: DomLayoutSnapshot,
+  width: number,
+  state: ReflowState,
+): DomLayoutSnapshot {
+  return reflowCore(snapshot, width, state)
+}
+
+function reflowCore(
+  snapshot: DomLayoutSnapshot,
+  width: number,
+  state: ReflowState | undefined,
+): DomLayoutSnapshot {
   if (!Number.isFinite(width) || width <= 0) {
     throw new RangeError('reflowSnapshot: width must be a positive finite number')
   }
@@ -46,11 +103,8 @@ export function reflowSnapshot(snapshot: DomLayoutSnapshot, width: number): DomL
   const grid = snapshot.snapGrid
   const captured = snapshot.glyphs
   const widthDelta = width - snapshot.width
-  type PlacedGlyph = { -readonly [K in keyof GlyphLayout]: GlyphLayout[K] } & {
-    clip: [number, number, number, number]
-  }
-  const glyphs = new Array<PlacedGlyph>(captured.length)
-  const clips: [number, number, number, number][] = []
+  const glyphs = state ? state.glyphs : new Array<PlacedGlyph>(captured.length)
+  const clips = state ? ((state.clips.length = 0), state.clips) : []
   let flowShift = 0
   let cursor = 0
   let lineCount = 0
@@ -64,14 +118,31 @@ export function reflowSnapshot(snapshot: DomLayoutSnapshot, width: number): DomL
     if (!block || block.linePitch <= 0) {
       for (let index = cursor; index < end; index++) {
         const glyph = captured[index]!
-        const clip: [number, number, number, number] = [...glyph.clip]
-        clips.push(clip)
-        glyphs[index] = {
-          ...glyph,
-          originX: rawOriginX(glyph, grid),
-          lineBottom: rawLineBottom(glyph, grid),
-          clip,
+        const origClip = glyph.clip
+        let clip: [number, number, number, number]
+        if (state) {
+          clip = state.glyphClips[index]!
+          clip[0] = origClip[0]
+          clip[1] = origClip[1]
+          clip[2] = origClip[2]
+          clip[3] = origClip[3]
+          const slot = glyphs[index]!
+          slot.originX = rawOriginX(glyph, grid)
+          slot.lineBottom = rawLineBottom(glyph, grid)
+          slot.sequence = glyph.sequence
+          slot.clip = clip
+          if (glyph.snap !== undefined) slot.snap = glyph.snap
+          else if (slot.snap !== undefined) delete slot.snap
+        } else {
+          clip = [...origClip]
+          glyphs[index] = {
+            ...glyph,
+            originX: rawOriginX(glyph, grid),
+            lineBottom: rawLineBottom(glyph, grid),
+            clip,
+          }
         }
+        clips.push(clip)
       }
       if (block?.linePitch !== 0) lineCount += countCapturedLines(captured, cursor, end, grid)
       cursor = end
@@ -80,12 +151,16 @@ export function reflowSnapshot(snapshot: DomLayoutSnapshot, width: number): DomL
 
     const available = Math.max(1, block.width + widthDelta)
     const blockTop = block.clip[3] - flowShift
-    const clip: [number, number, number, number] = [
-      block.clip[0],
-      0,
-      block.clip[2] + available - block.width,
-      blockTop,
-    ]
+    let clip: [number, number, number, number]
+    if (state) {
+      clip = state.blockClips[blockIndex]!
+      clip[0] = block.clip[0]
+      clip[1] = 0
+      clip[2] = block.clip[2] + available - block.width
+      clip[3] = blockTop
+    } else {
+      clip = [block.clip[0], 0, block.clip[2] + available - block.width, blockTop]
+    }
     const capturedLines = countCapturedLines(captured, cursor, end, grid)
     let overflowClip: GlyphLayout['clip'] | undefined
     for (let index = cursor; index < end; index++) {
@@ -203,17 +278,28 @@ export function reflowSnapshot(snapshot: DomLayoutSnapshot, width: number): DomL
           const j = join(index)
           shift += rtl ? -j : j
         }
-        glyphs[index] = {
-          ...glyph,
-          originX: baseOriginX + rawOriginX(glyph, grid) + shift,
-          lineBottom: baseline,
-          sequence:
-            wordHasShape &&
-            glyph.shapeGroup !== undefined &&
-            captured[index + 1]?.shapeGroup === glyph.shapeGroup
-              ? lineSequence
-              : lineSequence++,
-          clip,
+        const nextSequence =
+          wordHasShape &&
+          glyph.shapeGroup !== undefined &&
+          captured[index + 1]?.shapeGroup === glyph.shapeGroup
+            ? lineSequence
+            : lineSequence++
+        if (state) {
+          const slot = glyphs[index]!
+          slot.originX = baseOriginX + rawOriginX(glyph, grid) + shift
+          slot.lineBottom = baseline
+          slot.sequence = nextSequence
+          slot.clip = clip
+          if (glyph.snap !== undefined) slot.snap = glyph.snap
+          else if (slot.snap !== undefined) delete slot.snap
+        } else {
+          glyphs[index] = {
+            ...glyph,
+            originX: baseOriginX + rawOriginX(glyph, grid) + shift,
+            lineBottom: baseline,
+            sequence: nextSequence,
+            clip,
+          }
         }
       }
       penX = x + ink
@@ -249,60 +335,56 @@ export function reflowSnapshot(snapshot: DomLayoutSnapshot, width: number): DomL
     if (original.shapeGroup !== undefined) {
       const dx = glyph.originX - origX,
         dy = glyph.lineBottom - origY
-      glyph.clip = [
-        Math.max(glyph.clip[0], original.clip[0] + dx),
-        Math.max(glyph.clip[1], original.clip[1] + dy),
-        Math.min(glyph.clip[2], original.clip[2] + dx),
-        Math.min(glyph.clip[3], original.clip[3] + dy),
-      ]
+      if (state) {
+        const sg = state.glyphClips[index]!
+        sg[0] = Math.max(glyph.clip[0], original.clip[0] + dx)
+        sg[1] = Math.max(glyph.clip[1], original.clip[1] + dy)
+        sg[2] = Math.min(glyph.clip[2], original.clip[2] + dx)
+        sg[3] = Math.min(glyph.clip[3], original.clip[3] + dy)
+        glyph.clip = sg
+      } else {
+        glyph.clip = [
+          Math.max(glyph.clip[0], original.clip[0] + dx),
+          Math.max(glyph.clip[1], original.clip[1] + dy),
+          Math.min(glyph.clip[2], original.clip[2] + dx),
+          Math.min(glyph.clip[3], original.clip[3] + dy),
+        ]
+      }
     }
-    if (original.motionOrigin)
-      glyph.motionOrigin = [
-        original.motionOrigin[0] + glyph.originX - origX,
-        original.motionOrigin[1] + glyph.lineBottom - origY,
-        original.motionOrigin[2],
-      ]
+    if (original.motionOrigin) {
+      if (state) {
+        const mo = state.motionOrigins[index]!
+        mo[0] = original.motionOrigin[0] + glyph.originX - origX
+        mo[1] = original.motionOrigin[1] + glyph.lineBottom - origY
+        mo[2] = original.motionOrigin[2]
+        glyph.motionOrigin = mo
+      } else {
+        glyph.motionOrigin = [
+          original.motionOrigin[0] + glyph.originX - origX,
+          original.motionOrigin[1] + glyph.lineBottom - origY,
+          original.motionOrigin[2],
+        ]
+      }
+    }
     if (grid && glyph.snap) {
       const dx = glyph.originX - origX,
         dy = origY - glyph.lineBottom + flowShift
       if (Math.abs(dx) + Math.abs(dy) < 1e-9) {
         glyph.originX += glyph.snap[0]
         glyph.lineBottom += glyph.snap[1]
-      } else snapGlyph(glyph, (dx - glyph.snap[0]) * grid[0], (dy + glyph.snap[1]) * grid[1], grid)
+      } else {
+        snapGlyph(
+          glyph,
+          (dx - glyph.snap[0]) * grid[0],
+          (dy + glyph.snap[1]) * grid[1],
+          grid,
+          0,
+          state?.snaps[index],
+        )
+      }
     }
   }
   return { ...snapshot, glyphs, width, height: snapshot.height + flowShift, lineCount }
-}
-
-/**
- * @internal Moves a glyph onto the pixel grid of `pixelSnap` and records the move. `column`
- * is its origin in quarter device pixels and `row` the bottom of its text box in layout
- * pixels down the page, each counted from any whole one. The box takes the nearest row, a
- * half going down the page, as the browser paints a line. The origin takes the nearest
- * quarter pixel where the browser draws glyph masks: under 162 device pixels per em.
- *
- * `lean` is how far under its own nearest row the glyph's line starts. The browser rounds
- * the line first and a box where that leaves it, so a box held off the line's rows by a
- * fraction (the text beside a superscript) can end a row away from its own nearest one.
- */
-export function snapGlyph(
-  glyph: {
-    -readonly [
-      K in keyof Pick<GlyphLayout, 'fontSize' | 'originX' | 'lineBottom' | 'snap'>
-    ]: GlyphLayout[K]
-  },
-  column: number,
-  row: number,
-  grid: readonly [number, number],
-  lean = 0,
-): void {
-  // Coordinates reach here through float arithmetic; the bias keeps a half a half.
-  const x =
-    glyph.fontSize * grid[0] < 648 ? (Math.floor(column + 0.5 + 1e-6) - column) / grid[0] : 0
-  const y = (row - Math.floor(row - lean + 0.5 + 1e-6)) / grid[1]
-  glyph.originX += x
-  glyph.lineBottom += y
-  glyph.snap = [x, y]
 }
 
 const scratchBaselines = new Set<number>()

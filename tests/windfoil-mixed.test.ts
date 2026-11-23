@@ -1,9 +1,15 @@
 import {
   type InstancedBufferAttribute,
   InstancedBufferGeometry,
+  LinearFilter,
+  type Material,
+  Mesh,
+  PerspectiveCamera,
+  Scene,
   Texture,
   WebGPUBackend,
   type WebGPURenderer,
+  WGSLNodeBuilder,
 } from 'three/webgpu'
 import { describe, expect, it, vi } from 'vitest'
 import type {
@@ -20,6 +26,7 @@ import type {
 import { buildWindfoilBackend, type WindfoilBackend } from '../src/windfoil/runtime.js'
 import { buildSlugBackend } from '../src/slug/runtime.js'
 import { createExtraTextParts } from '../src/windfoil/mixed.js'
+import { SdfTextMaterial } from '../src/text/SdfTextMaterial.js'
 import { glyphRectTable } from '../src/text/decorations.js'
 import { disposeShaderRenderer, fragmentWgsl, shaderRenderer } from './helpers/wgsl-build.js'
 
@@ -580,5 +587,84 @@ describe('outlines and drop shadows on analytic text', () => {
     }
     primary.dispose()
     release(extras, backend)
+  })
+
+  it('enables sdfTrim and omits sdfRunMotion on companion SDF when motion is disabled', async () => {
+    const layout = snapshot(['a', 'sdf'])
+    const builder = bakingBuilder()
+    const backend = await effectBackend('windfoil', layout, {}, builder)
+    backend.companion!.texture.minFilter = LinearFilter
+    backend.companion!.texture.generateMipmaps = false
+    const compileMesh = (
+      renderer: WebGPURenderer,
+      mesh: ReturnType<typeof createExtraTextParts>['meshes'][number],
+    ) => {
+      const scene = new Scene()
+      scene.add(mesh)
+      const camera = new PerspectiveCamera()
+      camera.updateMatrixWorld()
+      const wgsl = new WGSLNodeBuilder(mesh, renderer) as unknown as {
+        scene: Scene
+        camera: PerspectiveCamera
+        material: Material
+        context: { material: Material }
+        build(): void
+        vertexShader: string
+        fragmentShader: string
+      }
+      wgsl.scene = scene
+      wgsl.camera = camera
+      wgsl.material = mesh.material
+      wgsl.context.material = mesh.material
+      wgsl.build()
+      return { vertex: wgsl.vertexShader, fragment: wgsl.fragmentShader }
+    }
+    for (const disabled of [false, { enabled: false, mode: 'none' as const }] as const) {
+      const extras = createExtraTextParts(layout, backend, {}, disabled)
+      expect(extras.meshes).toHaveLength(1)
+      const companion = extras.meshes[0]!
+      expect(companion.material.animated).toBe(false)
+      expect(companion.geometry.getAttribute('sdfTrim')).toBeDefined()
+      expect(companion.geometry.getAttribute('sdfRunMotion')).toBeUndefined()
+      const renderer = shaderRenderer()
+      const companionCode = compileMesh(renderer, companion)
+      expect(companionCode.vertex).toContain('sdfTrim')
+      expect(companionCode.vertex).not.toContain('sdfRunMotion')
+      const plainMaterial = new SdfTextMaterial({
+        atlas: backend.companion!.texture,
+        atlasWidth: backend.companion!.width,
+        atlasHeight: backend.companion!.height,
+        pxRange: backend.companion!.pxRange,
+        bakeSize: backend.companion!.bakeSize,
+        shapeTop: backend.companion!.shapeTop,
+        motion: false,
+        runMotion: false,
+        maxSequence: 2,
+      })
+      const plainMesh = new Mesh(companion.geometry, plainMaterial) as unknown as typeof companion
+      const plainCode = compileMesh(renderer, plainMesh)
+      expect(companionCode).toEqual(plainCode)
+      plainMaterial.dispose()
+      await disposeShaderRenderer(renderer)
+      for (const mesh of extras.meshes) {
+        mesh.geometry.dispose()
+        mesh.material.dispose()
+      }
+    }
+    backend.dispose()
+  })
+
+  it('skips Float32Array allocation in mergeRects when there are no extra parts', async () => {
+    const layout = snapshot(['a', 'a'])
+    const backend = await effectBackend('windfoil', layout, {}, bakingBuilder())
+    const primary = backend.createGeometry(layout, 0).geometry
+    const extras = createExtraTextParts(layout, backend, {}, false)
+    expect(extras.meshes).toHaveLength(0)
+    const alloc = vi.spyOn(globalThis, 'Float32Array')
+    extras.mergeRects(layout, primary)
+    expect(alloc).not.toHaveBeenCalled()
+    alloc.mockRestore()
+    primary.dispose()
+    backend.dispose()
   })
 })

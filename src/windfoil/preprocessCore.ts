@@ -509,6 +509,8 @@ let scratchBandXMax = new Float64Array(256)
 interface PackedBuffers {
   curveLen: number
   rowLen: number
+  curveStartOffset: number
+  rowIndexOffset: number
 }
 
 function ensureCurveCapacity(required: number, currentLen: number): Float32Array {
@@ -612,7 +614,7 @@ function fileBands(
     }
   }
 
-  const rowBase = packed.rowLen / WINDFOIL_ROW_STRIDE
+  const rowBase = packed.rowLen / WINDFOIL_ROW_STRIDE + packed.rowIndexOffset
   assertUint32(rowBase, 'rowBase')
   const exactBandH = bandCount > 1 ? (y1 - y0) / bandCount : y1 - y0
   const roundedInvH = checkFloat32(invH, 'inverse band height')
@@ -734,7 +736,7 @@ function fileBands(
       gatherLen++
     }
 
-    const curveStart = packed.curveLen / 6
+    const curveStart = packed.curveLen / 6 + packed.curveStartOffset
     assertUint32(curveStart, 'curveStart')
     assertUint32(gatherLen, 'curveCount')
     const curves = ensureCurveCapacity(packed.curveLen + gatherLen * 12, packed.curveLen)
@@ -851,6 +853,15 @@ export function preprocessWindfoilGlyphs(
   sources: readonly WindfoilGlyphSource[],
   options: WindfoilPreprocessOptions = {},
 ): WindfoilPreprocessResult {
+  return preprocessWindfoilGlyphsBatch(sources, options, 0, 0)
+}
+
+export function preprocessWindfoilGlyphsBatch(
+  sources: readonly WindfoilGlyphSource[],
+  options: WindfoilPreprocessOptions = {},
+  curveFloatOffset = 0,
+  rowUintOffset = 0,
+): WindfoilPreprocessResult {
   throwIfAborted(options.signal)
   const targetPiecesPerBand = options.targetPiecesPerBand ?? WINDFOIL_TARGET_PIECES_PER_BAND
   if (!Number.isInteger(targetPiecesPerBand) || targetPiecesPerBand <= 0) {
@@ -884,7 +895,12 @@ export function preprocessWindfoilGlyphs(
     }
   }
 
-  const packed: PackedBuffers = { curveLen: 0, rowLen: 0 }
+  const packed: PackedBuffers = {
+    curveLen: 0,
+    rowLen: 0,
+    curveStartOffset: curveFloatOffset / 6,
+    rowIndexOffset: rowUintOffset / WINDFOIL_ROW_STRIDE,
+  }
   const glyphs = new Map<string, WindfoilGlyphHeader>()
   let monotonePieces = 0
   let paintLayers = 0

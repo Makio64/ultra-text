@@ -38,17 +38,28 @@ function push(value: number): void {
   words[count++] = value
 }
 
-function walkString(value: string): void {
-  const id = strings.get(value)
+function walkString(value: string): number {
+  let id = strings.get(value)
   if (id === undefined) {
-    strings.set(value, strings.size)
-    push(STRING)
-    push(value.length)
-    for (let index = 0; index < value.length; index++) push(value.charCodeAt(index))
+    id = strings.size
+    strings.set(value, id)
+    const len = value.length
+    if (len < 128) {
+      if (count + 2 + len > WORDS) flush()
+      words[count++] = STRING
+      words[count++] = len
+      for (let index = 0; index < len; index++) words[count++] = value.charCodeAt(index)
+    } else {
+      push(STRING)
+      push(len)
+      for (let index = 0; index < len; index++) push(value.charCodeAt(index))
+    }
   } else {
-    push(STRING_ID)
-    push(id)
+    if (count > WORDS - 2) flush()
+    words[count++] = STRING_ID
+    words[count++] = id
   }
+  return id
 }
 
 function walk(value: unknown): void {
@@ -90,37 +101,77 @@ export function layoutSignatureOf(snapshot: DomLayoutSnapshot): string {
   push(glyphs.length)
   let prevKey: string | undefined
   let prevKeyId = -1
+  let prevClip: readonly [number, number, number, number] | undefined
+  let pClip0 = 0
+  let pClip1 = 0
+  let pClip2 = 0
+  let pClip3 = 0
+  let prevColor: readonly [number, number, number, number] | undefined
+  let pColor0 = 0
+  let pColor1 = 0
+  let pColor2 = 0
+  let pColor3 = 0
   for (let index = 0, length = glyphs.length; index < length; index++) {
     const g = glyphs[index]!
     const { clip, color } = g
     const glyphKey = g.glyphKey
     if (glyphKey === prevKey) {
-      push(STRING_ID)
-      push(prevKeyId)
+      if (count > WORDS - 2) flush()
+      words[count++] = STRING_ID
+      words[count++] = prevKeyId
     } else {
-      prevKey = glyphKey
-      let id = strings.get(glyphKey)
-      if (id === undefined) {
-        id = strings.size
-        strings.set(glyphKey, id)
-        push(STRING)
-        push(glyphKey.length)
-        for (let i = 0; i < glyphKey.length; i++) push(glyphKey.charCodeAt(i))
-      } else {
-        push(STRING_ID)
-        push(id)
-      }
-      prevKeyId = id
+      prevKeyId = walkString((prevKey = glyphKey))
+    }
+    let sameClip = index > 0 && clip === prevClip
+    let c0 = 0
+    let c1 = 0
+    let c2 = 0
+    let c3 = 0
+    if (!sameClip) {
+      c0 = clip[0] + 0
+      c1 = clip[1] + 0
+      c2 = clip[2] + 0
+      c3 = clip[3] + 0
+      sameClip = index > 0 && c0 === pClip0 && c1 === pClip1 && c2 === pClip2 && c3 === pClip3
+    }
+    let sameColor = index > 0 && color === prevColor
+    let col0 = 0
+    let col1 = 0
+    let col2 = 0
+    let col3 = 0
+    if (!sameColor) {
+      col0 = color[0] + 0
+      col1 = color[1] + 0
+      col2 = color[2] + 0
+      col3 = color[3] + 0
+      sameColor =
+        index > 0 && col0 === pColor0 && col1 === pColor1 && col2 === pColor2 && col3 === pColor3
     }
     const breakBefore: string = g.breakBefore
-    if (breakBefore === 'none') push(0)
-    else if (breakBefore === 'soft') push(1)
-    else if (breakBefore === 'hard') push(2)
-    else {
-      push(3)
-      walkString(breakBefore)
-    }
-    if (count > WORDS - 24) flush()
+    let flags =
+      breakBefore === 'none' ? 0 : breakBefore === 'soft' ? 1 : breakBefore === 'hard' ? 2 : 3
+    if (sameClip) flags |= 4
+    if (sameColor) flags |= 8
+    const shapeGroup = g.shapeGroup
+    const decorationWidth = g.decorationWidth
+    const baselineOffset = g.baselineOffset
+    const switchEm = g.switchEm
+    const gapBefore = g.gapBefore
+    const decorations = g.decorations
+    const snap = g.snap
+    const motionOrigin = g.motionOrigin
+    if (shapeGroup !== undefined) flags |= 16
+    if (decorationWidth !== undefined) flags |= 32
+    if (baselineOffset !== undefined) flags |= 64
+    if (switchEm !== undefined) flags |= 128
+    if (gapBefore !== undefined) flags |= 256
+    if (decorations !== undefined) flags |= 512
+    if (snap !== undefined) flags |= 1024
+    if (motionOrigin !== undefined) flags |= 2048
+    if (count === WORDS) flush()
+    words[count++] = flags
+    if ((flags & 3) === 3) walkString(breakBefore)
+    if (count > WORDS - 26) flush()
     words[count++] = g.fontSize + 0
     words[count++] = g.originX + 0
     words[count++] = g.lineBottom + 0
@@ -128,27 +179,90 @@ export function layoutSignatureOf(snapshot: DomLayoutSnapshot): string {
     words[count++] = g.block + 0
     words[count++] = g.sequence + 0
     words[count++] = g.z + 0
-    words[count++] = clip[0] + 0
-    words[count++] = clip[1] + 0
-    words[count++] = clip[2] + 0
-    words[count++] = clip[3] + 0
-    words[count++] = color[0] + 0
-    words[count++] = color[1] + 0
-    words[count++] = color[2] + 0
-    words[count++] = color[3] + 0
-    words[count++] = (g.shapeGroup ?? OTHER) + 0
-    words[count++] = (g.decorationWidth ?? OTHER) + 0
-    words[count++] = (g.baselineOffset ?? OTHER) + 0
-    words[count++] = (g.switchEm ?? OTHER) + 0
-    words[count++] = (g.gapBefore ?? OTHER) + 0
-    if (g.decorations) walk(g.decorations)
-    if (g.snap) walk(g.snap)
-    if (g.motionOrigin) walk(g.motionOrigin)
+    if (!sameClip) {
+      words[count++] = pClip0 = c0
+      words[count++] = pClip1 = c1
+      words[count++] = pClip2 = c2
+      words[count++] = pClip3 = c3
+      prevClip = clip
+    }
+    if (!sameColor) {
+      words[count++] = pColor0 = col0
+      words[count++] = pColor1 = col1
+      words[count++] = pColor2 = col2
+      words[count++] = pColor3 = col3
+      prevColor = color
+    }
+    if (shapeGroup !== undefined) words[count++] = shapeGroup + 0
+    if (decorationWidth !== undefined) words[count++] = decorationWidth + 0
+    if (baselineOffset !== undefined) words[count++] = baselineOffset + 0
+    if (switchEm !== undefined) words[count++] = switchEm + 0
+    if (gapBefore !== undefined) words[count++] = gapBefore + 0
+    if (snap !== undefined) {
+      words[count++] = snap[0] + 0
+      words[count++] = snap[1] + 0
+    }
+    if (motionOrigin !== undefined) {
+      words[count++] = motionOrigin[0] + 0
+      words[count++] = motionOrigin[1] + 0
+      words[count++] = motionOrigin[2] + 0
+    }
+    if (decorations !== undefined) walk(decorations)
+  }
+  const blocks = snapshot.blocks
+  push(blocks.length)
+  for (let index = 0, length = blocks.length; index < length; index++) {
+    const b = blocks[index]!
+    const bClip = b.clip
+    if (count > WORDS - 10) flush()
+    words[count++] = b.left + 0
+    words[count++] = b.firstBaseline + 0
+    words[count++] = b.linePitch + 0
+    words[count++] = b.width + 0
+    words[count++] = bClip[0] + 0
+    words[count++] = bClip[1] + 0
+    words[count++] = bClip[2] + 0
+    words[count++] = bClip[3] + 0
+    let bFlags = 0
+    if (b.direction !== undefined) bFlags |= 1
+    if (b.textAlign !== undefined) bFlags |= 2
+    if (b.textAlignLast !== undefined) bFlags |= 4
+    words[count++] = bFlags
+    if (b.direction !== undefined) walkString(b.direction)
+    if (b.textAlign !== undefined) walkString(b.textAlign)
+    if (b.textAlignLast !== undefined) walkString(b.textAlignLast)
+  }
+  const rects = snapshot.rects
+  push(rects.length)
+  for (let index = 0, length = rects.length; index < length; index++) {
+    const r = rects[index]!
+    const rr = r.rect
+    const rc = r.color
+    if (count > WORDS - 12) flush()
+    words[count++] = rr[0] + 0
+    words[count++] = rr[1] + 0
+    words[count++] = rr[2] + 0
+    words[count++] = rr[3] + 0
+    words[count++] = rc[0] + 0
+    words[count++] = rc[1] + 0
+    words[count++] = rc[2] + 0
+    words[count++] = rc[3] + 0
+    words[count++] = r.radius + 0
+    words[count++] = r.z + 0
+    words[count++] = r.receiveShadow ? TRUE : FALSE
   }
   // Requests select retained glyph data separately through atlasSignature.
   const root = snapshot as unknown as Record<string, unknown>
   for (const key in root) {
-    if (key !== 'requests' && key !== 'glyphs' && Object.hasOwn(root, key)) walk(root[key])
+    if (
+      key !== 'requests' &&
+      key !== 'glyphs' &&
+      key !== 'blocks' &&
+      key !== 'rects' &&
+      Object.hasOwn(root, key)
+    ) {
+      walk(root[key])
+    }
   }
   flush()
   strings.clear()

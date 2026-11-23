@@ -89,7 +89,7 @@ import { DomSdf } from '../src/dom/DomSdf.js'
 import { Text } from '../src/dom/Text.js'
 import { resolveDomTextTone } from '../src/dom/tone.js'
 import type { GlyphTextMaterial } from '../src/text/GlyphTextMaterial.js'
-import * as geometryBuilders from '../src/text/geometry.js'
+import * as geometryBuilders from '../src/text/rectGeometry.js'
 import { SdfTextMaterial } from '../src/text/SdfTextMaterial.js'
 import { resolveTextTone, toneLightness } from '../src/text/tone.js'
 import { WindfoilMaterial } from '../src/windfoil/WindfoilMaterial.js'
@@ -626,6 +626,9 @@ describe('resolveDomTextTone', () => {
         },
       )
       expect(backdrop(block(), glyphs, [])).toBe(1)
+      expect(visited).toBe(0)
+      visited = 0
+      expect(backdrop(block(), glyphs, [box([0, 0, 240, 120], [1, 1, 1, 1])])).toBe(1)
       expect(visited).toBe(512)
     })
 

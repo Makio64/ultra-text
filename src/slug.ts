@@ -24,7 +24,7 @@ export {
   updateWindfoilGlyphGeometry as updateSlugGlyphGeometry,
   windfoilContentFits as slugContentFits,
 } from './windfoil/geometry.js'
-export { createWindfoilStorage as createSlugStorage } from './windfoil/storage.js'
+export { createSlugStorage } from './windfoil/storage.js'
 export {
   createTracedOutlineProvider,
   type TracedOutlineOptions,

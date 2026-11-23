@@ -20,7 +20,10 @@ export type SlugGlyphHeader = WindfoilGlyphHeader
 export type SlugLayerHeader = WindfoilLayerHeader
 export type SlugPreprocessStats = WindfoilPreprocessStats
 export type SlugPreprocessResult = WindfoilPreprocessResult
-export type SlugPreprocessOptions = Omit<WindfoilPreprocessOptions, 'orientLayers'>
+export type SlugPreprocessOptions = Omit<WindfoilPreprocessOptions, 'orientLayers'> & {
+  /** Pack `[c1, c3]` and paired `c2` entries into 128-bit `vec4f` slots (`true` by default). */
+  readonly vec4Curves?: boolean
+}
 
 function throwIfAborted(signal?: AbortSignal): void {
   if (signal?.aborted) {
@@ -31,11 +34,6 @@ function throwIfAborted(signal?: AbortSignal): void {
 function chooseBandCount(pieceCount: number, targetPiecesPerBand: number): number {
   if (pieceCount <= targetPiecesPerBand) return 1
   return Math.min(Math.ceil(pieceCount / targetPiecesPerBand), SLUG_MAX_BANDS)
-}
-
-function bandIndex(coord: number, origin: number, invSpan: number, bandCount: number): number {
-  if (invSpan <= 0) return 0
-  return Math.min(Math.max(Math.floor((coord - origin) * invSpan), 0), bandCount - 1)
 }
 
 function extremumParameter(start: number, control: number, end: number): number | undefined {
@@ -166,8 +164,10 @@ let xMaxScratch = new Float32Array(256)
 let yMinScratch = new Float32Array(256)
 let yMaxScratch = new Float32Array(256)
 let spanFlagsScratch = new Uint8Array(256)
+let collinearScratch = new Uint8Array(256)
 let bandClippedScratch = new Float32Array(256 * 6)
 let bandRayMaxScratch = new Float32Array(256)
+let bandLinearScratch = new Uint8Array(256)
 let descOrder = new Int32Array(256)
 let scratchCurves = new Float32Array(1024)
 let scratchRows = new Uint32Array(256)
@@ -175,6 +175,7 @@ let scratchRows = new Uint32Array(256)
 interface PackedSlugBuffers {
   curveLen: number
   rowLen: number
+  curveStartOffset: number
 }
 
 function ensureSlugCurveCapacity(required: number, currentLen: number): Float32Array {
@@ -206,6 +207,11 @@ function solveMonotoneT(v0: number, vc: number, v1: number, target: number): num
   return Math.abs(q) > 1e-12 ? Math.min(Math.max(c / q, 0), 1) : 0
 }
 
+const SLUG_CURVE_START_LIMIT = 1 << 17
+const SLUG_CURVE_START_LIMIT_VEC2 = 1 << 18
+const SLUG_ALL_LINEAR_BIT = 0x4000
+const SLUG_LINEAR_EPS = 1e-6
+
 function packBandRow(
   curveStart: number,
   count: number,
@@ -214,12 +220,24 @@ function packBandRow(
   uMinGlyph: number,
   uMaxGlyph: number,
   uInvSpan: number,
+  allLinear: boolean,
+  vec4Curves: boolean,
 ): number {
+  const shift = vec4Curves ? 15 : 14
+  const limit = vec4Curves ? SLUG_CURVE_START_LIMIT : SLUG_CURVE_START_LIMIT_VEC2
+  if (curveStart >= limit) {
+    throw new RangeError(
+      `Slug curve buffer exceeded ${vec4Curves ? 17 : 18}-bit band start limit (${curveStart} >= ${limit})`,
+    )
+  }
   const safeCount = count > 63 ? 63 : count
-  if (safeCount === 0 || uInvSpan <= 0) return (curveStart << 12) | safeCount
+  const linearBit = vec4Curves && allLinear ? SLUG_ALL_LINEAR_BIT : 0
+  if (safeCount === 0 || uInvSpan <= 0) {
+    return ((curveStart << shift) | linearBit | safeCount) >>> 0
+  }
   const qMin = Math.max(0, Math.min(15, Math.floor((bandUMin - uMinGlyph) * uInvSpan * 16 - 1e-3)))
-  const qMax = Math.max(0, Math.min(3, Math.floor((uMaxGlyph - bandUMax) * uInvSpan * 4 - 1e-3)))
-  return (curveStart << 12) | (qMax << 10) | (qMin << 6) | safeCount
+  const qMax = Math.max(0, Math.min(15, Math.floor((uMaxGlyph - bandUMax) * uInvSpan * 16 - 1e-3)))
+  return ((curveStart << shift) | linearBit | (qMax << 10) | (qMin << 6) | safeCount) >>> 0
 }
 
 function emitDirectionalBands(
@@ -235,15 +253,19 @@ function emitDirectionalBands(
   uMaxGlyph: number,
   uInvSpan: number,
   rotated: boolean,
+  vec4Curves: boolean,
   packed: PackedSlugBuffers,
 ): number {
   let bandedPieces = 0
   const rows = ensureSlugRowCapacity(packed.rowLen + bandCount, packed.rowLen)
+  const startShift = vec4Curves ? 15 : 14
+  const startLimit = vec4Curves ? SLUG_CURVE_START_LIMIT : SLUG_CURVE_START_LIMIT_VEC2
   for (let band = 0; band < bandCount; band++) {
     const count = bucketCounts[band]!
-    const curveStart = packed.curveLen >>> 1
+    const curveStart =
+      (vec4Curves ? packed.curveLen >>> 2 : packed.curveLen >>> 1) + packed.curveStartOffset
     if (count === 0) {
-      rows[packed.rowLen++] = curveStart << 12
+      rows[packed.rowLen++] = curveStart >= startLimit ? 0 : (curveStart << startShift) >>> 0
       continue
     }
     if (bandRayMaxScratch.length < count) {
@@ -251,6 +273,7 @@ function emitDirectionalBands(
       while (size < count) size *= 2
       bandRayMaxScratch = new Float32Array(size)
       bandClippedScratch = new Float32Array(size * 6)
+      bandLinearScratch = new Uint8Array(size)
       descOrder = new Int32Array(size)
     }
     const vLo = bandOrigin + band * bandStep - epsOrtho
@@ -276,9 +299,16 @@ function emitDirectionalBands(
         q2u = u1,
         q2v = v1
 
-      if (bandCount > 1 && bandStep > 0 && !(u0 === u1 && u0 === uc)) {
+      const vMin = v0 < v1 ? v0 : v1
+      const vMax = v0 < v1 ? v1 : v0
+      if (
+        bandCount > 1 &&
+        bandStep > 0 &&
+        !(u0 === u1 && u0 === uc) &&
+        (vMin < vLo || vMax > vHi)
+      ) {
         const rising = v0 < v1
-        const collinear = Math.abs(u0 - 2 * uc + u1) <= 1e-7 && Math.abs(v0 - 2 * vc + v1) <= 1e-7
+        const collinear = collinearScratch[pieceIdx] === 1
         let ta: number
         let tb: number
         if (collinear && v1 !== v0) {
@@ -320,8 +350,8 @@ function emitDirectionalBands(
             q0v = Math.fround(ta === 0 ? v0 : rising ? vLo : vHi)
             q2u = Math.fround(u0 + du * tb)
             q2v = Math.fround(tb === 1 ? v1 : rising ? vHi : vLo)
-            q1u = Math.fround((q0u + q2u) * 0.5)
-            q1v = Math.fround((q0v + q2v) * 0.5)
+            q1u = (q0u + q2u) * 0.5
+            q1v = (q0v + q2v) * 0.5
           } else {
             const ua = 1 - ta
             const ub = 1 - tb
@@ -345,28 +375,9 @@ function emitDirectionalBands(
       else if (q1v > pieceVMax) q1v = pieceVMax
       if (pieceUMin < bandUMin) bandUMin = pieceUMin
 
-      if (count === 1) {
-        const curves = ensureSlugCurveCapacity(packed.curveLen + 6, packed.curveLen)
-        const w = packed.curveLen
-        curves[w] = q0u
-        curves[w + 1] = q0v
-        curves[w + 2] = q2u
-        curves[w + 3] = q2v
-        curves[w + 4] = q1u
-        curves[w + 5] = q1v
-        packed.curveLen = w + 6
-        rows[packed.rowLen++] = packBandRow(
-          curveStart,
-          1,
-          bandUMin,
-          pieceUMax,
-          uMinGlyph,
-          uMaxGlyph,
-          uInvSpan,
-        )
-        bandedPieces += 1
-        break
-      }
+      const isLinear =
+        Math.abs(q0u - 2 * q1u + q2u) <= SLUG_LINEAR_EPS &&
+        Math.abs(q0v - 2 * q1v + q2v) <= SLUG_LINEAR_EPS
 
       const outOffset = i * 6
       // Scratch stores [p1.u, p1.v, p3.u, p3.v, p2.u, p2.v] before SoA band emission.
@@ -377,41 +388,8 @@ function emitDirectionalBands(
       bandClippedScratch[outOffset + 4] = q1u
       bandClippedScratch[outOffset + 5] = q1v
       bandRayMaxScratch[i] = pieceUMax
+      bandLinearScratch[i] = isLinear ? 1 : 0
       descOrder[i] = i
-    }
-    if (count === 1) continue
-
-    if (count === 2) {
-      const curves = ensureSlugCurveCapacity(packed.curveLen + 12, packed.curveLen)
-      const w = packed.curveLen
-      const r0 = bandRayMaxScratch[0]!
-      const r1 = bandRayMaxScratch[1]!
-      const firstOff = r0 >= r1 ? 0 : 6
-      const secondOff = 6 - firstOff
-      curves[w] = bandClippedScratch[firstOff]!
-      curves[w + 1] = bandClippedScratch[firstOff + 1]!
-      curves[w + 2] = bandClippedScratch[firstOff + 2]!
-      curves[w + 3] = bandClippedScratch[firstOff + 3]!
-      curves[w + 4] = bandClippedScratch[secondOff]!
-      curves[w + 5] = bandClippedScratch[secondOff + 1]!
-      curves[w + 6] = bandClippedScratch[secondOff + 2]!
-      curves[w + 7] = bandClippedScratch[secondOff + 3]!
-      curves[w + 8] = bandClippedScratch[firstOff + 4]!
-      curves[w + 9] = bandClippedScratch[firstOff + 5]!
-      curves[w + 10] = bandClippedScratch[secondOff + 4]!
-      curves[w + 11] = bandClippedScratch[secondOff + 5]!
-      packed.curveLen = w + 12
-      rows[packed.rowLen++] = packBandRow(
-        curveStart,
-        2,
-        bandUMin,
-        r0 >= r1 ? r0 : r1,
-        uMinGlyph,
-        uMaxGlyph,
-        uInvSpan,
-      )
-      bandedPieces += 2
-      continue
     }
 
     for (let i = 1; i < count; i++) {
@@ -428,8 +406,21 @@ function emitDirectionalBands(
     }
 
     const emitCount = count > 63 ? 63 : count
+    let allLinear = vec4Curves
+    if (allLinear) {
+      for (let i = 0; i < emitCount; i++) {
+        if (bandLinearScratch[descOrder[i]!] === 0) {
+          allLinear = false
+          break
+        }
+      }
+    }
+    const c2Floats = vec4Curves ? (allLinear ? 0 : ((emitCount + 1) >>> 1) * 4) : emitCount * 2
     // Emit all endpoint pairs [p1_i, p3_i] contiguously first, then middle controls [p2_i].
-    const curves = ensureSlugCurveCapacity(packed.curveLen + emitCount * 6, packed.curveLen)
+    const curves = ensureSlugCurveCapacity(
+      packed.curveLen + emitCount * 4 + c2Floats,
+      packed.curveLen,
+    )
     let curveWrite = packed.curveLen
     for (let i = 0; i < emitCount; i++) {
       const outOffset = descOrder[i]! * 6
@@ -439,11 +430,18 @@ function emitDirectionalBands(
       curves[curveWrite + 3] = bandClippedScratch[outOffset + 3]!
       curveWrite += 4
     }
-    for (let i = 0; i < emitCount; i++) {
-      const outOffset = descOrder[i]! * 6
-      curves[curveWrite] = bandClippedScratch[outOffset + 4]!
-      curves[curveWrite + 1] = bandClippedScratch[outOffset + 5]!
-      curveWrite += 2
+    if (!allLinear) {
+      for (let i = 0; i < emitCount; i++) {
+        const outOffset = descOrder[i]! * 6
+        curves[curveWrite] = bandClippedScratch[outOffset + 4]!
+        curves[curveWrite + 1] = bandClippedScratch[outOffset + 5]!
+        curveWrite += 2
+      }
+      if (vec4Curves && (emitCount & 1) !== 0) {
+        curves[curveWrite] = 0
+        curves[curveWrite + 1] = 0
+        curveWrite += 2
+      }
     }
     packed.curveLen = curveWrite
     rows[packed.rowLen++] = packBandRow(
@@ -454,6 +452,8 @@ function emitDirectionalBands(
       uMinGlyph,
       uMaxGlyph,
       uInvSpan,
+      allLinear,
+      vec4Curves,
     )
     bandedPieces += emitCount
   }
@@ -464,6 +464,7 @@ function buildSlugBands(
   quadratics: ArrayLike<number>,
   bbox: WindfoilBoundingBox,
   targetPiecesPerBand: number,
+  vec4Curves: boolean,
   packed: PackedSlugBuffers,
   signal?: AbortSignal,
 ): {
@@ -480,7 +481,15 @@ function buildSlugBands(
   const monotonePieceCount = pieceLen / 6
   const rowBase = packed.rowLen
   if (monotonePieceCount === 0) {
-    const emptyRow = (packed.curveLen >>> 1) << 12
+    const emptyStart =
+      (vec4Curves ? packed.curveLen >>> 2 : packed.curveLen >>> 1) + packed.curveStartOffset
+    const emptyRow = vec4Curves
+      ? emptyStart >= SLUG_CURVE_START_LIMIT
+        ? 0
+        : (emptyStart << 15) >>> 0
+      : emptyStart >= SLUG_CURVE_START_LIMIT_VEC2
+        ? 0
+        : (emptyStart << 14) >>> 0
     const rows = ensureSlugRowCapacity(packed.rowLen + 2, packed.rowLen)
     rows[packed.rowLen++] = emptyRow
     rows[packed.rowLen++] = emptyRow
@@ -502,6 +511,7 @@ function buildSlugBands(
     yMinScratch = new Float32Array(size)
     yMaxScratch = new Float32Array(size)
     spanFlagsScratch = new Uint8Array(size)
+    collinearScratch = new Uint8Array(size)
   }
   if (bucketCapacity < monotonePieceCount) {
     while (bucketCapacity < monotonePieceCount) bucketCapacity *= 2
@@ -515,12 +525,16 @@ function buildSlugBands(
     const offset = i * 6
     const x0 = pieces[offset]!,
       y0 = pieces[offset + 1]!,
+      cx = pieces[offset + 2]!,
+      cy = pieces[offset + 3]!,
       x1 = pieces[offset + 4]!,
       y1 = pieces[offset + 5]!
     xMinScratch[i] = x0 < x1 ? x0 : x1
     xMaxScratch[i] = x0 > x1 ? x0 : x1
     yMinScratch[i] = y0 < y1 ? y0 : y1
     yMaxScratch[i] = y0 > y1 ? y0 : y1
+    collinearScratch[i] =
+      Math.abs(x0 - 2 * cx + x1) <= 1e-7 && Math.abs(y0 - 2 * cy + y1) <= 1e-7 ? 1 : 0
     const hActive = yMinScratch[i] !== yMaxScratch[i] ? 1 : 0
     const vActive = xMinScratch[i] !== xMaxScratch[i] ? 2 : 0
     spanFlagsScratch[i] = hActive | vActive
@@ -544,14 +558,23 @@ function buildSlugBands(
 
   const rotY0 = -bbox[2]
   const stride = bucketCapacity
+  const hOrigin = bbox[1]
+  const hMax = hBandCount - 1
+  const vMax = vBandCount - 1
+  const hasHInv = invH > 0
+  const hasVInv = invW > 0
   for (let i = 0; i < monotonePieceCount; i++) {
     const flags = spanFlagsScratch[i]!
     // Cull horizontal segments from horizontal bands (zero Y span never crosses a horizontal ray).
     if (flags & 1) {
-      const firstH =
-        hBandCount > 1 ? bandIndex(yMinScratch[i]! - epsY, bbox[1], invH, hBandCount) : 0
-      const lastH =
-        hBandCount > 1 ? bandIndex(yMaxScratch[i]! + epsY, bbox[1], invH, hBandCount) : 0
+      let firstH = 0
+      let lastH = 0
+      if (hBandCount > 1 && hasHInv) {
+        const f = Math.floor((yMinScratch[i]! - epsY - hOrigin) * invH)
+        const l = Math.floor((yMaxScratch[i]! + epsY - hOrigin) * invH)
+        firstH = f < 0 ? 0 : f > hMax ? hMax : f
+        lastH = l < 0 ? 0 : l > hMax ? hMax : l
+      }
       for (let band = firstH; band <= lastH; band++) {
         const idx = hBucketCounts[band]!
         hBucketData[band * stride + idx] = i
@@ -561,9 +584,14 @@ function buildSlugBands(
 
     // Cull vertical segments from vertical bands (zero X span never crosses a vertical ray).
     if (flags & 2) {
-      const firstV =
-        vBandCount > 1 ? bandIndex(-xMaxScratch[i]! - epsX, rotY0, invW, vBandCount) : 0
-      const lastV = vBandCount > 1 ? bandIndex(-xMinScratch[i]! + epsX, rotY0, invW, vBandCount) : 0
+      let firstV = 0
+      let lastV = 0
+      if (vBandCount > 1 && hasVInv) {
+        const f = Math.floor((-xMaxScratch[i]! - epsX - rotY0) * invW)
+        const l = Math.floor((-xMinScratch[i]! + epsX - rotY0) * invW)
+        firstV = f < 0 ? 0 : f > vMax ? vMax : f
+        lastV = l < 0 ? 0 : l > vMax ? vMax : l
+      }
       for (let band = firstV; band <= lastV; band++) {
         const idx = vBucketCounts[band]!
         vBucketData[band * stride + idx] = i
@@ -585,6 +613,7 @@ function buildSlugBands(
     bbox[2],
     invSpanX,
     false,
+    vec4Curves,
     packed,
   )
   const vBanded = emitDirectionalBands(
@@ -600,6 +629,7 @@ function buildSlugBands(
     bbox[3],
     invSpanY,
     true,
+    vec4Curves,
     packed,
   )
 
@@ -627,20 +657,22 @@ interface NormalizedOutline {
 function readQuadraticsFast(value: unknown, label: string): ArrayLike<number> {
   if (value instanceof Float32Array) {
     let check = 0
-    for (let i = 0, len = value.length; i < len; i++) {
+    const len = value.length
+    let i = 0
+    for (const end = len - 3; i < end; i += 4) {
+      const v0 = value[i]!
+      const v1 = value[i + 1]!
+      const v2 = value[i + 2]!
+      const v3 = value[i + 3]!
+      check += v0 - v0 + (v1 - v1) + (v2 - v2) + (v3 - v3)
+    }
+    for (; i < len; i++) {
       const v = value[i]!
       check += v - v
     }
     if (!Number.isNaN(check)) return value
-  } else if (value instanceof Float64Array) {
-    let check = 0
-    for (let i = 0, len = value.length; i < len; i++) {
-      const v = Math.fround(value[i]!)
-      check += v - v
-    }
-    if (!Number.isNaN(check)) return value
-  } else if (Array.isArray(value)) {
-    const list = value as readonly unknown[]
+  } else if (value instanceof Float64Array || Array.isArray(value)) {
+    const list = value as ArrayLike<unknown>
     let valid = true
     for (let i = 0, len = list.length; i < len; i++) {
       const item = list[i]
@@ -654,7 +686,7 @@ function readQuadraticsFast(value: unknown, label: string): ArrayLike<number> {
         break
       }
     }
-    if (valid) return list as readonly number[]
+    if (valid) return list as ArrayLike<number>
   }
   return readFlatNumbers(value, label)
 }
@@ -745,6 +777,15 @@ export function preprocessSlugGlyphs(
   sources: readonly SlugGlyphSource[],
   options: SlugPreprocessOptions = {},
 ): SlugPreprocessResult {
+  return preprocessSlugGlyphsBatch(sources, options, 0, 0)
+}
+
+export function preprocessSlugGlyphsBatch(
+  sources: readonly SlugGlyphSource[],
+  options: SlugPreprocessOptions = {},
+  curveFloatOffset = 0,
+  rowUintOffset = 0,
+): SlugPreprocessResult {
   throwIfAborted(options.signal)
   if (!Array.isArray(sources)) {
     throw new TypeError('sources must be an array of SlugGlyphSource records')
@@ -792,8 +833,34 @@ export function preprocessSlugGlyphs(
     uniqueRaw.set(key, raw.outline)
   }
 
+  const vec4Curves = options.vec4Curves !== false
+  if (vec4Curves && (curveFloatOffset & 3) !== 0) {
+    throw new RangeError('curveFloatOffset must be a multiple of 4 for vec4 Slug curves')
+  }
+  if (!vec4Curves && (curveFloatOffset & 1) !== 0) {
+    throw new RangeError('curveFloatOffset must be a multiple of 2 for vec2 Slug curves')
+  }
+
   const sortedKeys = [...uniqueByKey.keys()].sort()
-  const packed: PackedSlugBuffers = { curveLen: 0, rowLen: 0 }
+  let estimatedQuadFloats = 0
+  let estimatedLayers = 0
+  for (const key of sortedKeys) {
+    const outline = uniqueByKey.get(key)!
+    if (outline.layers !== undefined) {
+      estimatedLayers += outline.layers.length
+      for (const layer of outline.layers) estimatedQuadFloats += layer.quadratics.length
+    } else {
+      estimatedLayers++
+      estimatedQuadFloats += outline.quadratics.length
+    }
+  }
+  ensureSlugCurveCapacity(Math.ceil(estimatedQuadFloats * 4.5), 0)
+  ensureSlugRowCapacity(estimatedLayers * 16, 0)
+  const packed: PackedSlugBuffers = {
+    curveLen: 0,
+    rowLen: 0,
+    curveStartOffset: vec4Curves ? curveFloatOffset >>> 2 : curveFloatOffset >>> 1,
+  }
   const glyphs = new Map<string, SlugGlyphHeader>()
   let totalMonotonePieces = 0
   let totalBands = 0
@@ -813,6 +880,7 @@ export function preprocessSlugGlyphs(
           layer.quadratics,
           layer.bbox,
           targetPiecesPerBand,
+          vec4Curves,
           packed,
           options.signal,
         )
@@ -822,7 +890,7 @@ export function preprocessSlugGlyphs(
         totalBandedPieces += built.bandedPieces
         totalPaintLayers++
         layerHeaders.push({
-          rowBase: built.rowBase,
+          rowBase: built.rowBase + rowUintOffset,
           bandCount: built.bandCount,
           bandH: built.bandH,
           invH: built.invH,
@@ -836,7 +904,7 @@ export function preprocessSlugGlyphs(
       }
       const first = layerHeaders[0]
       glyphs.set(key, {
-        rowBase: first?.rowBase ?? packed.rowLen,
+        rowBase: first?.rowBase ?? packed.rowLen + rowUintOffset,
         bandCount: first ? 1 : 0,
         bandH: first?.bandH ?? 0,
         invH: first?.invH ?? 0,
@@ -855,6 +923,7 @@ export function preprocessSlugGlyphs(
       outline.quadratics,
       outline.bbox,
       targetPiecesPerBand,
+      vec4Curves,
       packed,
       options.signal,
     )
@@ -863,7 +932,7 @@ export function preprocessSlugGlyphs(
     totalBandedPieces += built.bandedPieces
     if (built.monotonePieceCount > 0) totalPaintLayers++
     glyphs.set(key, {
-      rowBase: built.rowBase,
+      rowBase: built.rowBase + rowUintOffset,
       bandCount: built.bandCount,
       bandH: built.bandH,
       invH: built.invH,

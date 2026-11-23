@@ -185,7 +185,7 @@ const WIREFRAME_LINE_LUMINANCE = 0.4
 
 /** `solid`, giving way to `lines` when the material draws wireframe. */
 function outsideWireframe<T extends Node>(solid: T, makeLines: () => T): T {
-  return new WireframeNode(solid, makeLines) as unknown as T
+  return new WireframeNode(solid, makeLines) as Node as T
 }
 
 /**
@@ -210,7 +210,7 @@ export class GlyphTextMaterial extends MeshBasicNodeMaterial {
   #mspd: UniformNode<'float', number> | null
   #mstg: UniformNode<'float', number> | null
   readonly #maxSeq: UniformNode<'float', number> = uniform(0)
-  readonly #cv = varyingProperty('vec4', 'vUltraTextColor')
+  readonly #cv: Node<'vec4'>
   readonly #ic: Node<'bool'>
   readonly #fn: Node<'vec4'> | null
   readonly #bc: Node<'vec3'>
@@ -292,16 +292,18 @@ export class GlyphTextMaterial extends MeshBasicNodeMaterial {
     this.tone = tone && new TextTone(tone)
 
     const localVarying = varyingProperty('vec2', 'vUltraTextLocal')
-    const clipVarying = varyingProperty('vec4', 'vUltraTextClip')
     const glyphRect = attribute<'vec4'>('sdfRect', 'vec4')
     const glyphClip = attribute<'vec4'>('sdfClip', 'vec4')
     const glyphColor = attribute<'vec4'>('sdfColor', 'vec4')
+    const workingColor = srgbAttributeToWorking(vec3(glyphColor.rgb)).toConst()
+    const clipVarying = varying(glyphClip, 'vUltraTextClip').setInterpolation('flat', 'either')
+    this.#cv = varying(vec4(workingColor, glyphColor.a), 'vUltraTextColor').setInterpolation(
+      'flat',
+      'either',
+    )
     this.#gt =
       this.tone &&
-      varying(
-        this.tone.inkTerms(srgbAttributeToWorking(vec3(glyphColor.rgb))),
-        'vUltraTextTone',
-      ).setInterpolation('flat', 'either')
+      varying(this.tone.inkTerms(workingColor), 'vUltraTextTone').setInterpolation('flat', 'either')
     // Sequence and depth are the only per-glyph metadata. The compacted draw's
     // global index is already supplied by the GPU, including after blank glyphs.
     const keepGlyph = options.keepGlyph
@@ -350,8 +352,6 @@ export class GlyphTextMaterial extends MeshBasicNodeMaterial {
         ? vec2(keep.select(extendedPosition, center)).toConst()
         : extendedPosition
       localVarying.assign(drawnPosition)
-      this.colorVarying.assign(vec4(srgbAttributeToWorking(vec3(glyphColor.rgb)), glyphColor.a))
-      clipVarying.assign(glyphClip)
       const localPosition = vec3(drawnPosition, glyphMeta.y)
       if (!options.vertex) return localPosition
       const displaced = options.vertex({

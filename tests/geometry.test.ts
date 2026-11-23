@@ -1,4 +1,4 @@
-import { Texture } from 'three/webgpu'
+import { Texture, type BufferAttribute } from 'three/webgpu'
 import { describe, expect, it } from 'vitest'
 
 import {
@@ -353,5 +353,113 @@ describe('instanced DOM geometry', () => {
     expect(createRectGeometry(empty, false)).toBeNull()
     receiver?.dispose()
     plain?.dispose()
+  })
+
+  it('tracks dirty element updateRanges in updateGlyphContent and skips unchanged attributes after version > 0', () => {
+    const slotB: GlyphSlot = { ...glyphSlot, key: 'face\u0000B', character: 'B', u0: 0.5, u1: 0.75 }
+    const twoGlyphAtlas: SdfAtlas = {
+      ...atlas,
+      glyphs: new Map([
+        [glyphSlot.key, glyphSlot],
+        [slotB.key, slotB],
+      ]),
+    }
+    const base: DomLayoutSnapshot = {
+      ...snapshot,
+      glyphs: [snapshot.glyphs[0]!, snapshot.glyphs[2]!, { ...snapshot.glyphs[2]!, originX: 60 }],
+    }
+    const { geometry } = createGlyphGeometry(base, twoGlyphAtlas, 0)
+    const names = ['sdfRect', 'sdfUvRect', 'sdfClip', 'sdfColor', 'sdfMeta', 'sdfTrim'] as const
+    const attr = (name: (typeof names)[number]) => geometry.getAttribute(name) as BufferAttribute
+
+    // Initial version === 0 must keep full upload (no partial updateRanges).
+    for (const name of names) expect(attr(name).version).toBe(0)
+    expect(updateGlyphContent(geometry, base, twoGlyphAtlas, 0)).not.toBeNull()
+    for (const name of names) {
+      expect(attr(name).version).toBe(1)
+      expect(attr(name).updateRanges).toEqual([])
+    }
+
+    // Identical follow-up after version > 0 skips all attribute version increments.
+    expect(updateGlyphContent(geometry, base, twoGlyphAtlas, 0)).not.toBeNull()
+    for (const name of names) expect(attr(name).version).toBe(1)
+
+    // Modify only glyph #2's originX + character: only sdfRect, sdfUvRect, sdfTrim become dirty for [8, 4].
+    const movedThird: DomLayoutSnapshot = {
+      ...base,
+      glyphs: [
+        base.glyphs[0]!,
+        base.glyphs[1]!,
+        { ...base.glyphs[2]!, glyphKey: slotB.key, originX: 72 },
+      ],
+    }
+    expect(updateGlyphContent(geometry, movedThird, twoGlyphAtlas, 0)).not.toBeNull()
+    expect(attr('sdfRect').version).toBe(2)
+    expect(attr('sdfRect').updateRanges).toEqual([{ start: 8, count: 4 }])
+    expect(attr('sdfUvRect').version).toBe(2)
+    expect(attr('sdfUvRect').updateRanges).toEqual([{ start: 8, count: 4 }])
+    expect(attr('sdfTrim').version).toBe(2)
+    expect(attr('sdfTrim').updateRanges).toEqual([{ start: 8, count: 4 }])
+    expect(attr('sdfClip').version).toBe(1)
+    expect(attr('sdfColor').version).toBe(1)
+    expect(attr('sdfMeta').version).toBe(1)
+
+    // Second update before renderer clears updateRanges must coalesce [8..12) with [0..4) -> [0, 12].
+    const movedFirst: DomLayoutSnapshot = {
+      ...movedThird,
+      glyphs: [
+        { ...movedThird.glyphs[0]!, originX: 15 },
+        movedThird.glyphs[1]!,
+        movedThird.glyphs[2]!,
+      ],
+    }
+    expect(updateGlyphContent(geometry, movedFirst, twoGlyphAtlas, 0)).not.toBeNull()
+    expect(attr('sdfRect').version).toBe(3)
+    expect(attr('sdfRect').updateRanges).toEqual([{ start: 0, count: 12 }])
+    // Unchanged on this pass still preserves its prior unflushed updateRange and version.
+    expect(attr('sdfUvRect').version).toBe(2)
+    expect(attr('sdfUvRect').updateRanges).toEqual([{ start: 8, count: 4 }])
+
+    // Pending unbounded range (count < 0) expands to full attribute length when coalesced.
+    attr('sdfRect').clearUpdateRanges()
+    attr('sdfRect').addUpdateRange(0, -1)
+    expect(updateGlyphContent(geometry, base, twoGlyphAtlas, 0)).not.toBeNull()
+    expect(attr('sdfRect').updateRanges).toEqual([
+      { start: 0, count: attr('sdfRect').array.length },
+    ])
+    geometry.dispose()
+  })
+
+  it('tracks dirty updateRanges in updateGlyphGeometry and skips unchanged clip/meta attributes', () => {
+    const base: DomLayoutSnapshot = {
+      ...snapshot,
+      glyphs: [snapshot.glyphs[0]!, snapshot.glyphs[2]!, { ...snapshot.glyphs[2]!, originX: 60 }],
+    }
+    const { geometry } = createGlyphGeometry(base, atlas, 0)
+    const names = ['sdfRect', 'sdfClip', 'sdfMeta'] as const
+    const attr = (name: (typeof names)[number]) => geometry.getAttribute(name) as BufferAttribute
+
+    // First upload after version === 0 forces full buffer upload without partial ranges.
+    expect(updateGlyphGeometry(geometry, base, atlas, 0)).not.toBeNull()
+    for (const name of names) {
+      expect(attr(name).version).toBe(1)
+      expect(attr(name).updateRanges).toEqual([])
+    }
+
+    // Identical follow-up after version > 0 skips every upload.
+    expect(updateGlyphGeometry(geometry, base, atlas, 0)).not.toBeNull()
+    for (const name of names) expect(attr(name).version).toBe(1)
+
+    // Reflowing only glyph #2 updates only sdfRect [8, 4] and skips sdfClip & sdfMeta.
+    const movedThird: DomLayoutSnapshot = {
+      ...base,
+      glyphs: [base.glyphs[0]!, base.glyphs[1]!, { ...base.glyphs[2]!, originX: 72 }],
+    }
+    expect(updateGlyphGeometry(geometry, movedThird, atlas, 0)).not.toBeNull()
+    expect(attr('sdfRect').version).toBe(2)
+    expect(attr('sdfRect').updateRanges).toEqual([{ start: 8, count: 4 }])
+    expect(attr('sdfClip').version).toBe(1)
+    expect(attr('sdfMeta').version).toBe(1)
+    geometry.dispose()
   })
 })

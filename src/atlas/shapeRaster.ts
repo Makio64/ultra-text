@@ -27,6 +27,7 @@ export function measureShape(
     drawOffsetX: 0,
     x: 0,
     y: 0,
+    flags: 0,
   }
 }
 
