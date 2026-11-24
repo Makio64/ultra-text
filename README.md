@@ -4,34 +4,56 @@
 [![npm](https://img.shields.io/npm/v/ultra-text)](https://www.npmjs.com/package/ultra-text)
 [![License: MIT](https://img.shields.io/badge/license-MIT-2f81f7.svg)](./LICENSE)
 
-**DOM to WebGPU/TSL.** Real HTML, laid out by the browser, becomes live 3D text in the Three.js
-`WebGPURenderer`, drawn by TSL shaders from a retained SDF atlas or analytic Windfoil outlines.
+**Real HTML & CSS, rendered as live 3D WebGPU text in 1 draw call.**
 
-[Gallery](https://ultra-text.makio.io/) ·
-[Documentation](https://ultra-text.makio.io/docs) ·
-[HTML/3D demo](https://ultra-text.makio.io/demo) ·
+Keep browser typography, webfonts, CSS layout, colour emoji, and accessibility—with zero font-file
+fetching or offline baking. Built for Three.js `WebGPURenderer` + TSL (R3F, TresJS), Mini3, and raw
+WebGPU.
+
+[Live HTML/3D Demo](https://ultra-text.makio.io/demo) ·
+[3D Gallery](https://ultra-text.makio.io/) ·
+[Docs](https://ultra-text.makio.io/docs) ·
+[Agent Skill](https://ultra-text.makio.io/skills) ·
+[Benchmarks](#comparison-with-other-3d-web-text-libraries) ·
 [Changelog](https://github.com/Makio64/ultra-text/blob/main/CHANGELOG.md)
 
 [![The ultra-text WebGPU gallery](https://ultra-text.makio.io/og.png)](https://ultra-text.makio.io/)
 
-`ultra-text` measures marked HTML or a CSS-styled string with the browser and returns a retained
-`THREE.Group` (or packed typed arrays via `ultra-text/vanilla`). Default rendering bakes a
-single-channel SDF atlas; experimental `windfoil` and `slug` backends retain quadratic curves.
+`ultra-text` measures marked HTML or a CSS-styled string with the browser (`Range`, or lazy Pretext
+Canvas layout) and returns a retained `THREE.Group` (or packed typed arrays via
+`ultra-text/vanilla`).
 
-- Browser-native layout and line breaking (`Range`, or lazy Pretext Canvas layout)
-- Retained instanced geometry with zero DOM reads in the render loop
-- Single-pass tiled GPU SDF baking (with exact CPU worker fallback) or analytic quadratic outlines
-- TSL motion, clipping, antialiasing, custom `fill`/`vertex` hooks, `outline`, `dropShadow`,
-  solid CSS decorations, and [browser-matched ink weight](#matching-the-browser) (`tone`)
-- Tree-shaken `DomText + Text`: **41.1 kB** min+gzip (**36.6 kB** brotli; Vite build). Enforced
-  `size-limit` IIFE budget: **44.1 kB** min+brotli (limit 46 kB, excluding Three.js and lazy chunks),
-  plus **3.6 kB** CPU fallback (limit 4.5 kB) and **2.2 kB** worker asset (limit 2.5 kB).
+- **0.074 ms / 1 draw call** for 200 HUD labels (`0.075 ms` for a 1,000-glyph paragraph) — 2× faster
+  than `troika` `BatchedText` and ~3× faster than `@pmndrs/glyph` MSDF on Apple M3 Max / Chrome 157
+  ([full benchmarks](#comparison-with-other-3d-web-text-libraries)).
+- **Zero DOM reads per frame & `0.041 ms` width `reflow()`** (`1.46 ms` end-to-end): retained
+  instanced GPU geometry with automatic DOM/resize/font observers and transactional async rebuilds.
+- **Two GPU backends, four tree-shaken entries:** `0.64 MiB` single-channel SDF atlas (tiled GPU JFA
+  - exact CPU worker fallback) or `0.17 MiB` analytic **Slug** / **Windfoil** quadratic curves for
+    infinite zoom — **41.1 kB** min+gzip (`36.6 kB` brotli; **31.7 kB** Three-free
+    `ultra-text/vanilla`).
+- **Browser-matched ink & TSL shaders:** `tone` matches browser ink weight; compose custom TSL
+  `fill`/`vertex` hooks, `motion`, `outline`, `dropShadow`, solid CSS decorations, inline SVG, and
+  native colour emoji.
+- **Built for the AI era:** coding agents already master HTML & CSS—ship the progressive
+  [Agent Skill](https://ultra-text.makio.io/skills) (`SKILL.md` + stack references in git and npm)
+  so they get WebGPU 3D text right on the first try.
 
-> [!NOTE]
-> The SDF atlas is single-channel (not MSDF). Analytic backends (`slug`, `windfoil`) are WebGPU-only
-> and experimental. See [Limitations](#limitations).
+## Install
 
-## Requirements and install
+```sh
+# Coding agents (Claude Code, Cursor, Codex, Antigravity, Windsurf):
+npx skills add Makio64/ultra-text
+
+# Three.js WebGPU / R3F / TresJS:
+npm install ultra-text three@0.187
+npm install --save-dev @types/three@0.187
+
+# Three-free engines (Mini3, custom WebGPU):
+npm install ultra-text
+```
+
+**Requirements & budgets:**
 
 - ESM only (`require()` unsupported), Canvas 2D, font-loading APIs, `Range`, and
   `ResizeObserver`/`MutationObserver` (unless `observe: false`).
@@ -40,14 +62,15 @@ single-channel SDF atlas; experimental `windfoil` and `slug` backends retain qua
   optional).
 - `atlasMode: 'auto'` falls back to CPU EDT on WebGL2 or unsupported GPU limits; `windfoil`/`slug`
   require WebGPU unless `fallback: 'sdf'` is set.
+- `@chenglou/pretext` (`^1.0.0`) is the only runtime dependency, loaded dynamically (~38 kB
+  min+brotli) only when `layoutEngine: 'pretext'` is requested.
+- Enforced `size-limit` IIFE budget: **44.1 kB** min+brotli (limit 46 kB, excluding Three.js and
+  lazy chunks), plus **3.6 kB** CPU fallback (limit 4.5 kB) and **2.2 kB** worker asset (limit
+  2.5 kB).
 
-```sh
-npm install ultra-text three@0.187
-npm install --save-dev @types/three@0.187   # TypeScript declarations
-```
-
-`@chenglou/pretext` (`^1.0.0`) is the only runtime dependency, loaded dynamically (~38 kB
-min+brotli) only when `layoutEngine: 'pretext'` is requested.
+> [!NOTE]
+> The SDF atlas is single-channel (not MSDF). Analytic backends (`slug`, `windfoil`) are WebGPU-only
+> and experimental. See [Limitations](#limitations).
 
 ## Quick start
 
@@ -142,7 +165,7 @@ up GPU resources, observers, and the owned DOM node. Types `TextOptions`, `TextC
 Copy a starter once, then use `<UltraText source={source} />` (React/Vue) or
 `await UltraText.create(renderer, source)` (Mini3):
 
-- [TresJS guide](https://ultra-text.makio.io/docs-tres) — TresJS 5.10.0 · Vue 3.5.44
+- [TresJS guide](https://ultra-text.makio.io/docs-tres) — TresJS 5.12.0 · Vue 3.5.46
 - [React Three Fiber guide](https://ultra-text.makio.io/docs-r3f) — R3F 9.8.2 · React 19.3.1 (plus R3F 10 alpha)
 - [Mini3 & Vanilla JS guide](https://ultra-text.makio.io/docs-mini3) — Mini3 0.1.0-alpha.0 · `ultra-text/vanilla`
 - [Agent skills](https://ultra-text.makio.io/skills) — `npx skills add Makio64/ultra-text` (`skills/ultra-text/` in git and npm)
@@ -711,6 +734,16 @@ pnpm install --frozen-lockfile && pnpm test
 
 The unit suite does not render; prefer local WebGPU hardware for rendering checks. See
 [`CONTRIBUTING.md`](./CONTRIBUTING.md) and [`AGENTS.md`](./AGENTS.md).
+
+## Built by Makio64 · Commercial support
+
+Created and maintained by [David Ronai (Makio64)](https://makio.io)
+([X](https://x.com/makio64) · [LinkedIn](https://www.linkedin.com/in/davidronai/)).
+
+`ultra-text` is MIT-licensed and free for personal and commercial projects. Need a custom WebGPU
+or Three.js interactive experience, graphics R&D, performance audit, or priority integration
+support for your studio? Reach out via [makio.io](https://makio.io) or
+[ultra-text.makio.io/connect](https://ultra-text.makio.io/connect).
 
 ## License
 

@@ -37,7 +37,7 @@ Canonical integration guide for coding agents: `https://ultra-text.makio.io/inte
 ## Verified baselines
 
 - **Three.js**: `>=0.187.0 <0.188.0` (matches `package.json` peer dependency; use one Three.js copy).
-- **R3F v9**: `@react-three/fiber` 9.8.2 + React 19.3.1.
+- **R3F v9**: `@react-three/fiber` 9.8.2 + React 19.3.1 (verified 24 November 2026 with Three.js `0.187.0`).
 - **R3F v10 alpha**: `@react-three/fiber` 10.0.0-alpha.6 + React 19.3.1 (prerelease APIs subject to change).
-- **TresJS**: `@tresjs/core` 5.10.0 + Vue 3.5.44.
+- **TresJS**: `@tresjs/core` 5.12.0 + Vue 3.5.46 (verified 24 November 2026 with Three.js `0.187.0`).
 - **Mini3**: `0.1.0-alpha.0` with `ultra-text/vanilla`.

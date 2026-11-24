@@ -1,7 +1,7 @@
 {
   "name": "ultra-text",
   "version": "1.0.2",
-  "description": "DOM to WebGPU/TSL: real HTML, laid out by the browser, rendered as live 3D text (Three.js, R3F, TresJS, Mini3, and vanilla JS).",
+  "description": "Real HTML & CSS rendered as live 3D WebGPU text in 1 draw call (SDF & analytic Slug) for Three.js TSL, R3F, TresJS, Mini3, and vanilla WebGPU.",
   "keywords": [
     "three",
     "three.js",
@@ -36,6 +36,7 @@
     "url": "git+https://github.com/Makio64/ultra-text.git"
   },
   "license": "MIT",
+  "funding": "https://github.com/sponsors/Makio64",
   "author": {
     "name": "David Ronai",
     "url": "https://makio.io"

@@ -4,6 +4,8 @@
 
 Both vanilla entry points run DOM capture, Pretext/Range layout, `reflow()`, observers, and GPU preprocessing with **zero Three.js dependency** and **zero `@webgpu/types` dependency** (structural `GPUDevice` / `GPUTexture` / `GPUBuffer` interfaces).
 
+> **TypeScript 7+ / `@webgpu/types` note**: In `ultra-text@1.0.2`, standard DOM `GPUDevice` and `GPURenderPassEncoder` use narrower string-literal unions than the structural `VanillaGpuDevice`, `VanillaSlugGpuDevice`, and `VanillaSlugGpuRenderPass` interfaces. Under strict TypeScript, cast at the call boundary: `gpuDevice as unknown as VanillaGpuDevice` (or `VanillaSlugGpuDevice`) and `pass as unknown as VanillaSlugGpuRenderPass`.
+
 ## SDF controller (`ultra-text/vanilla`)
 
 Note the argument order: `DomText.create(element, gpuDevice, options)` takes the HTML element **first** and the `GPUDevice` (or `{ device }` object) **second**.
