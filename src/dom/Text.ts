@@ -1,4 +1,6 @@
-import type { TextClass, TextCss, TextOptions } from '../types.js'
+import type { WebGPURenderer } from 'three/webgpu'
+
+import type { DomSdfOptions, TextClass, TextCss, TextOptions } from '../types.js'
 import { DomSdf, type DomSdfRebuildOptions } from './DomSdf.js'
 import {
   classNames,
@@ -31,6 +33,23 @@ export class Text extends DomSdf {
       throw error
     }
     this.ready = this.#p()
+  }
+
+  static override create(message: string, options: TextOptions): Promise<Text>
+  static override create(
+    renderer: WebGPURenderer,
+    source: HTMLElement,
+    options?: DomSdfOptions,
+  ): Promise<DomSdf>
+  static override async create(
+    messageOrRenderer: string | WebGPURenderer,
+    optionsOrSource: TextOptions | HTMLElement,
+    maybeOptions?: DomSdfOptions,
+  ): Promise<DomSdf> {
+    if (typeof messageOrRenderer === 'string') {
+      return new Text(messageOrRenderer, optionsOrSource as TextOptions).ready
+    }
+    return super.create(messageOrRenderer, optionsOrSource as HTMLElement, maybeOptions)
   }
 
   async #p(): Promise<this> {

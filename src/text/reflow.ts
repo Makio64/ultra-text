@@ -1,3 +1,4 @@
+import { SNAPSHOT_FLAG_RUN_MOTION, snapshotFlags } from '../dom/markup.js'
 import type { DomLayoutSnapshot, GlyphLayout } from '../types.js'
 import { snapGlyph } from './snap.js'
 
@@ -47,6 +48,8 @@ export interface ReflowState {
   readonly glyphClips: ([number, number, number, number] | undefined)[]
   readonly motionOrigins: ([number, number, number] | undefined)[]
   readonly snaps: ([number, number] | undefined)[]
+  /** Contiguous runs and original line counts depend only on the captured layout. */
+  readonly runs: { end: number; lines: number }[]
 }
 
 export function createReflowState(snapshot: DomLayoutSnapshot): ReflowState {
@@ -59,7 +62,6 @@ export function createReflowState(snapshot: DomLayoutSnapshot): ReflowState {
   for (let i = 0; i < captured.length; i++) {
     const glyph = captured[i]!
     const block = snapshot.blocks[glyph.block]
-    const clip: [number, number, number, number] = [...glyph.clip]
     if (!block || block.linePitch <= 0 || glyph.shapeGroup !== undefined) {
       glyphClips[i] = [...glyph.clip]
     }
@@ -69,9 +71,9 @@ export function createReflowState(snapshot: DomLayoutSnapshot): ReflowState {
     if (snapshot.snapGrid && glyph.snap) {
       snaps[i] = [...glyph.snap]
     }
-    glyphs[i] = { ...glyph, clip }
+    glyphs[i] = { ...glyph, clip: [0, 0, 0, 0] }
   }
-  return { glyphs, clips: [], blockClips, glyphClips, motionOrigins, snaps }
+  return { glyphs, clips: [], blockClips, glyphClips, motionOrigins, snaps, runs: [] }
 }
 
 export function reflowSnapshot(snapshot: DomLayoutSnapshot, width: number): DomLayoutSnapshot {
@@ -86,6 +88,48 @@ export function reflowSnapshotWithState(
   return reflowCore(snapshot, width, state)
 }
 
+function joinWidth(
+  captured: readonly GlyphLayout[],
+  index: number,
+  rtl: boolean,
+  grid: DomLayoutSnapshot['snapGrid'],
+): number {
+  const left = captured[index - +!rtl]!
+  return (
+    captured[index]!.gapBefore! +
+    rawOriginX(left, grid) +
+    (left.decorationWidth ?? left.advance) -
+    rawOriginX(captured[index - +rtl]!, grid)
+  )
+}
+
+function alignLineGlyphs(
+  captured: readonly GlyphLayout[],
+  glyphs: PlacedGlyph[],
+  lineStart: number,
+  lineEnd: number,
+  available: number,
+  penX: number,
+  lineSpaces: number,
+  rtl: boolean,
+  side: NonNullable<DomLayoutSnapshot['blocks'][number]['textAlign']> | undefined,
+): void {
+  const slack = side ? available - penX : 0
+  if (slack <= 0) return
+  const dir = rtl ? -slack : slack
+  if (side === 'justify') {
+    if (!lineSpaces) return
+    const invSpaces = dir / lineSpaces
+    for (let i = lineStart, spaces = 0; i < lineEnd; i++) {
+      if (i > lineStart && captured[i]!.gapBefore !== undefined) spaces++
+      glyphs[i]!.originX += spaces * invSpaces
+    }
+  } else {
+    const shift = side === 'center' ? dir * 0.5 : (side === 'right') !== rtl ? dir : 0
+    if (shift) for (let i = lineStart; i < lineEnd; i++) glyphs[i]!.originX += shift
+  }
+}
+
 function reflowCore(
   snapshot: DomLayoutSnapshot,
   width: number,
@@ -98,26 +142,38 @@ function reflowCore(
     if (width === snapshot.width) return snapshot
     throw new Error('reflowSnapshot: browser-shaped text requires a DOM rebuild to change width')
   }
-  if (snapshot.glyphs.length === 0) return { ...snapshot, width, lineCount: 0 }
+  const captured = snapshot.glyphs
+  const totalGlyphs = captured.length
+  if (totalGlyphs === 0) return { ...snapshot, width, lineCount: 0 }
 
   const grid = snapshot.snapGrid
-  const captured = snapshot.glyphs
+  const hasGrid = grid !== undefined
   const widthDelta = width - snapshot.width
-  const glyphs = state ? state.glyphs : new Array<PlacedGlyph>(captured.length)
+  const glyphs = state ? state.glyphs : new Array<PlacedGlyph>(totalGlyphs)
   const clips = state ? ((state.clips.length = 0), state.clips) : []
   let flowShift = 0
   let cursor = 0
   let lineCount = 0
+  let hasShapeOrMotion = false
+  let runIndex = 0
 
-  while (cursor < captured.length) {
+  while (cursor < totalGlyphs) {
     const blockIndex = captured[cursor]!.block
-    let end = cursor
-    while (end < captured.length && captured[end]!.block === blockIndex) end++
-
     const block = snapshot.blocks[blockIndex]
+    const run = state?.runs[runIndex++]
+    let end = run?.end ?? cursor
+    let capturedLines = run?.lines ?? 0
+    if (!run) {
+      while (end < totalGlyphs && captured[end]!.block === blockIndex) end++
+      if (block?.linePitch !== 0) capturedLines = countCapturedLines(captured, cursor, end, grid)
+      state?.runs.push({ end, lines: capturedLines })
+    }
     if (!block || block.linePitch <= 0) {
       for (let index = cursor; index < end; index++) {
         const glyph = captured[index]!
+        if (glyph.shapeGroup !== undefined || glyph.motionOrigin !== undefined) {
+          hasShapeOrMotion = true
+        }
         const origClip = glyph.clip
         let clip: [number, number, number, number]
         if (state) {
@@ -127,55 +183,51 @@ function reflowCore(
           clip[2] = origClip[2]
           clip[3] = origClip[3]
           const slot = glyphs[index]!
-          slot.originX = rawOriginX(glyph, grid)
-          slot.lineBottom = rawLineBottom(glyph, grid)
+          slot.originX = hasGrid ? rawOriginX(glyph, grid) : glyph.originX
+          slot.lineBottom = hasGrid ? rawLineBottom(glyph, grid) : glyph.lineBottom
           slot.sequence = glyph.sequence
           slot.clip = clip
           if (glyph.snap !== undefined) slot.snap = glyph.snap
           else if (slot.snap !== undefined) delete slot.snap
         } else {
-          clip = [...origClip]
+          clip = [origClip[0], origClip[1], origClip[2], origClip[3]]
           glyphs[index] = {
             ...glyph,
-            originX: rawOriginX(glyph, grid),
-            lineBottom: rawLineBottom(glyph, grid),
+            originX: hasGrid ? rawOriginX(glyph, grid) : glyph.originX,
+            lineBottom: hasGrid ? rawLineBottom(glyph, grid) : glyph.lineBottom,
             clip,
           }
         }
         clips.push(clip)
       }
-      if (block?.linePitch !== 0) lineCount += countCapturedLines(captured, cursor, end, grid)
+      lineCount += capturedLines
       cursor = end
       continue
     }
 
     const available = Math.max(1, block.width + widthDelta)
-    const blockTop = block.clip[3] - flowShift
+    const bClip = block.clip
+    const blockTop = bClip[3] - flowShift
     let clip: [number, number, number, number]
     if (state) {
       clip = state.blockClips[blockIndex]!
-      clip[0] = block.clip[0]
+      clip[0] = bClip[0]
       clip[1] = 0
-      clip[2] = block.clip[2] + available - block.width
+      clip[2] = bClip[2] + available - block.width
       clip[3] = blockTop
     } else {
-      clip = [block.clip[0], 0, block.clip[2] + available - block.width, blockTop]
+      clip = [bClip[0], 0, bClip[2] + available - block.width, blockTop]
     }
-    const capturedLines = countCapturedLines(captured, cursor, end, grid)
     let overflowClip: GlyphLayout['clip'] | undefined
     for (let index = cursor; index < end; index++) {
       const glyph = captured[index]!
       if (glyph.shapeGroup !== undefined) continue
-      if (
-        glyph.clip[0] < block.clip[0] ||
-        glyph.clip[1] < block.clip[1] ||
-        glyph.clip[2] > block.clip[2] ||
-        glyph.clip[3] > block.clip[3]
-      ) {
-        overflowClip = glyph.clip
-        clip[0] += glyph.clip[0] - block.clip[0]
-        clip[2] += glyph.clip[2] - block.clip[2]
-        clip[3] = glyph.clip[3] - flowShift
+      const gc = glyph.clip
+      if (gc[0] < bClip[0] || gc[1] < bClip[1] || gc[2] > bClip[2] || gc[3] > bClip[3]) {
+        overflowClip = gc
+        clip[0] += gc[0] - bClip[0]
+        clip[2] += gc[2] - bClip[2]
+        clip[3] = gc[3] - flowShift
       }
       break
     }
@@ -186,50 +238,34 @@ function reflowCore(
     let lineStart = cursor
     let lineSpaces = 0
     const rtl = block.direction === 'rtl'
-    const join = (index: number): number => {
-      const left = captured[index - +!rtl]!
-      return (
-        captured[index]!.gapBefore! +
-        rawOriginX(left, grid) +
-        (left.decorationWidth ?? left.advance) -
-        rawOriginX(captured[index - +rtl]!, grid)
-      )
-    }
     const align = block.textAlign
     const lastAlign = block.textAlignLast ?? (align === 'justify' ? undefined : align)
-    const alignLine = (lineEnd: number, finalLine: boolean): void => {
-      const side = finalLine ? lastAlign : align
-      const slack = side ? available - penX : 0
-      if (slack <= 0) return
-      const dir = rtl ? -slack : slack
-      if (side === 'justify') {
-        const invSpaces = dir / lineSpaces
-        for (let i = lineStart, spaces = 0; lineSpaces && i < lineEnd; i++) {
-          if (i > lineStart && captured[i]!.gapBefore !== undefined) spaces++
-          glyphs[i]!.originX += spaces * invSpaces
-        }
-      } else {
-        const shift = side === 'center' ? dir * 0.5 : (side === 'right') !== rtl ? dir : 0
-        if (shift) for (let i = lineStart; i < lineEnd; i++) glyphs[i]!.originX += shift
-      }
-    }
+    const blockLeft = block.left
+    const firstBaseline = block.firstBaseline - flowShift
+    const linePitch = block.linePitch
 
     let prevLeft = 0
     for (let start = cursor; start < end;) {
       const first = captured[start]!
       let wordEnd = start
       let wordWidth = 0
-      let wordLeft = rawOriginX(first, grid)
+      let wordLeft = hasGrid ? rawOriginX(first, grid) : first.originX
       let wordRight = wordLeft
       let joined = 0
       let wordHasShape = false
       do {
         const glyph = captured[wordEnd++]!
         wordWidth += glyph.advance
-        if (glyph.shapeGroup !== undefined) wordHasShape = true
-        if (glyph.gapBefore !== undefined && wordEnd > start + 1) joined += join(wordEnd - 1)
+        if (glyph.shapeGroup !== undefined) {
+          wordHasShape = true
+          hasShapeOrMotion = true
+        }
+        if (glyph.motionOrigin !== undefined) hasShapeOrMotion = true
+        if (glyph.gapBefore !== undefined && wordEnd > start + 1) {
+          joined += joinWidth(captured, wordEnd - 1, rtl, grid)
+        }
         if (rtl) {
-          const gx = rawOriginX(glyph, grid)
+          const gx = hasGrid ? rawOriginX(glyph, grid) : glyph.originX
           if (gx < wordLeft) wordLeft = gx
           const gr = gx + (glyph.decorationWidth ?? Math.abs(glyph.advance))
           if (gr > wordRight) wordRight = gr
@@ -246,12 +282,15 @@ function reflowCore(
         gapBefore = first.fontSize * 0.26
         if (start > cursor) {
           const last = captured[start - 1]!
-          if (rawLineBottom(last, grid) === rawLineBottom(first, grid)) {
+          const lastBottom = hasGrid ? rawLineBottom(last, grid) : last.lineBottom
+          const firstBottom = hasGrid ? rawLineBottom(first, grid) : first.lineBottom
+          if (lastBottom === firstBottom) {
+            const lastX = hasGrid ? rawOriginX(last, grid) : last.originX
             gapBefore = Math.max(
               0,
               rtl
                 ? prevLeft - wordRight
-                : wordLeft - rawOriginX(last, grid) - (last.decorationWidth ?? last.advance),
+                : wordLeft - lastX - (last.decorationWidth ?? last.advance),
             )
           }
         }
@@ -260,7 +299,19 @@ function reflowCore(
         lineSequence > 0 &&
         (first.breakBefore === 'hard' || penX + gapBefore + ink > available)
       ) {
-        alignLine(start, first.breakBefore === 'hard')
+        if (align) {
+          alignLineGlyphs(
+            captured,
+            glyphs,
+            lineStart,
+            start,
+            available,
+            penX,
+            lineSpaces,
+            rtl,
+            first.breakBefore === 'hard' ? lastAlign : align,
+          )
+        }
         line++
         penX = 0
         lineSequence = 0
@@ -268,14 +319,14 @@ function reflowCore(
         lineSpaces = 0
       }
       const x = lineSequence > 0 ? penX + gapBefore : 0
-      const baseline = block.firstBaseline - flowShift - line * block.linePitch
-      const baseOriginX = block.left + (rtl ? Math.max(0, available - x - ink) : x) - wordLeft
+      const baseline = firstBaseline - line * linePitch
+      const baseOriginX = blockLeft + (rtl ? Math.max(0, available - x - ink) : x) - wordLeft
       if (start > lineStart && first.gapBefore !== undefined) lineSpaces++
       for (let index = start, shift = rtl ? joined : 0; index < wordEnd; index++) {
         const glyph = captured[index]!
         if (index > start && glyph.gapBefore !== undefined) {
           lineSpaces++
-          const j = join(index)
+          const j = joinWidth(captured, index, rtl, grid)
           shift += rtl ? -j : j
         }
         const nextSequence =
@@ -284,9 +335,10 @@ function reflowCore(
           captured[index + 1]?.shapeGroup === glyph.shapeGroup
             ? lineSequence
             : lineSequence++
+        const ox = baseOriginX + (hasGrid ? rawOriginX(glyph, grid) : glyph.originX) + shift
         if (state) {
           const slot = glyphs[index]!
-          slot.originX = baseOriginX + rawOriginX(glyph, grid) + shift
+          slot.originX = ox
           slot.lineBottom = baseline
           slot.sequence = nextSequence
           slot.clip = clip
@@ -295,7 +347,7 @@ function reflowCore(
         } else {
           glyphs[index] = {
             ...glyph,
-            originX: baseOriginX + rawOriginX(glyph, grid) + shift,
+            originX: ox,
             lineBottom: baseline,
             sequence: nextSequence,
             clip,
@@ -306,85 +358,102 @@ function reflowCore(
       prevLeft = wordLeft
       start = wordEnd
     }
-    alignLine(end, true)
+    if (lastAlign) {
+      alignLineGlyphs(captured, glyphs, lineStart, end, available, penX, lineSpaces, rtl, lastAlign)
+    }
 
     const addedLines = line + 1 - capturedLines
     clip[1] = overflowClip
-      ? overflowClip[1] - flowShift - addedLines * block.linePitch
-      : block.firstBaseline - flowShift - line * block.linePitch - block.linePitch
+      ? overflowClip[1] - flowShift - addedLines * linePitch
+      : firstBaseline - line * linePitch - linePitch
 
-    flowShift += addedLines * block.linePitch
+    flowShift += addedLines * linePitch
     lineCount += line + 1
     cursor = end
   }
 
   if (flowShift !== 0) {
-    for (const clip of clips) {
+    for (let i = 0, len = clips.length; i < len; i++) {
+      const clip = clips[i]!
       clip[1] += flowShift
       clip[3] += flowShift
     }
   }
 
-  for (let index = 0; index < glyphs.length; index++) {
-    const glyph = glyphs[index]!
-    glyph.lineBottom += flowShift
-    const original = captured[index]!
-    if (!grid && original.shapeGroup === undefined && !original.motionOrigin) continue
-    const origX = rawOriginX(original, grid),
-      origY = rawLineBottom(original, grid)
-    if (original.shapeGroup !== undefined) {
-      const dx = glyph.originX - origX,
-        dy = glyph.lineBottom - origY
-      if (state) {
-        const sg = state.glyphClips[index]!
-        sg[0] = Math.max(glyph.clip[0], original.clip[0] + dx)
-        sg[1] = Math.max(glyph.clip[1], original.clip[1] + dy)
-        sg[2] = Math.min(glyph.clip[2], original.clip[2] + dx)
-        sg[3] = Math.min(glyph.clip[3], original.clip[3] + dy)
-        glyph.clip = sg
-      } else {
-        glyph.clip = [
-          Math.max(glyph.clip[0], original.clip[0] + dx),
-          Math.max(glyph.clip[1], original.clip[1] + dy),
-          Math.min(glyph.clip[2], original.clip[2] + dx),
-          Math.min(glyph.clip[3], original.clip[3] + dy),
-        ]
+  if (hasGrid || hasShapeOrMotion) {
+    for (let index = 0; index < totalGlyphs; index++) {
+      const glyph = glyphs[index]!
+      glyph.lineBottom += flowShift
+      const original = captured[index]!
+      if (!hasGrid && original.shapeGroup === undefined && !original.motionOrigin) continue
+      const origX = rawOriginX(original, grid),
+        origY = rawLineBottom(original, grid)
+      if (original.shapeGroup !== undefined) {
+        const dx = glyph.originX - origX,
+          dy = glyph.lineBottom - origY
+        if (state) {
+          const sg = state.glyphClips[index]!
+          sg[0] = Math.max(glyph.clip[0], original.clip[0] + dx)
+          sg[1] = Math.max(glyph.clip[1], original.clip[1] + dy)
+          sg[2] = Math.min(glyph.clip[2], original.clip[2] + dx)
+          sg[3] = Math.min(glyph.clip[3], original.clip[3] + dy)
+          glyph.clip = sg
+        } else {
+          glyph.clip = [
+            Math.max(glyph.clip[0], original.clip[0] + dx),
+            Math.max(glyph.clip[1], original.clip[1] + dy),
+            Math.min(glyph.clip[2], original.clip[2] + dx),
+            Math.min(glyph.clip[3], original.clip[3] + dy),
+          ]
+        }
+      }
+      if (original.motionOrigin) {
+        if (state) {
+          const mo = state.motionOrigins[index]!
+          mo[0] = original.motionOrigin[0] + glyph.originX - origX
+          mo[1] = original.motionOrigin[1] + glyph.lineBottom - origY
+          mo[2] = original.motionOrigin[2]
+          glyph.motionOrigin = mo
+        } else {
+          glyph.motionOrigin = [
+            original.motionOrigin[0] + glyph.originX - origX,
+            original.motionOrigin[1] + glyph.lineBottom - origY,
+            original.motionOrigin[2],
+          ]
+        }
+      }
+      if (grid && glyph.snap) {
+        const dx = glyph.originX - origX,
+          dy = origY - glyph.lineBottom + flowShift
+        if (Math.abs(dx) + Math.abs(dy) < 1e-9) {
+          glyph.originX += glyph.snap[0]
+          glyph.lineBottom += glyph.snap[1]
+        } else {
+          snapGlyph(
+            glyph,
+            (dx - glyph.snap[0]) * grid[0],
+            (dy + glyph.snap[1]) * grid[1],
+            grid,
+            0,
+            state?.snaps[index],
+          )
+        }
       }
     }
-    if (original.motionOrigin) {
-      if (state) {
-        const mo = state.motionOrigins[index]!
-        mo[0] = original.motionOrigin[0] + glyph.originX - origX
-        mo[1] = original.motionOrigin[1] + glyph.lineBottom - origY
-        mo[2] = original.motionOrigin[2]
-        glyph.motionOrigin = mo
-      } else {
-        glyph.motionOrigin = [
-          original.motionOrigin[0] + glyph.originX - origX,
-          original.motionOrigin[1] + glyph.lineBottom - origY,
-          original.motionOrigin[2],
-        ]
-      }
-    }
-    if (grid && glyph.snap) {
-      const dx = glyph.originX - origX,
-        dy = origY - glyph.lineBottom + flowShift
-      if (Math.abs(dx) + Math.abs(dy) < 1e-9) {
-        glyph.originX += glyph.snap[0]
-        glyph.lineBottom += glyph.snap[1]
-      } else {
-        snapGlyph(
-          glyph,
-          (dx - glyph.snap[0]) * grid[0],
-          (dy + glyph.snap[1]) * grid[1],
-          grid,
-          0,
-          state?.snaps[index],
-        )
-      }
+  } else if (flowShift !== 0) {
+    for (let index = 0; index < totalGlyphs; index++) {
+      glyphs[index]!.lineBottom += flowShift
     }
   }
-  return { ...snapshot, glyphs, width, height: snapshot.height + flowShift, lineCount }
+  const result: DomLayoutSnapshot = {
+    ...snapshot,
+    glyphs,
+    width,
+    height: snapshot.height + flowShift,
+    lineCount,
+  }
+  snapshotFlags.set(result, hasShapeOrMotion ? SNAPSHOT_FLAG_RUN_MOTION : 0)
+  return result
 }
 
 const scratchBaselines = new Set<number>()
@@ -396,11 +465,29 @@ function countCapturedLines(
   grid: DomLayoutSnapshot['snapGrid'],
 ): number {
   if (to <= from) return 1
-  scratchBaselines.clear()
   let prev = NaN
+  let prevRounded = NaN
+  let count = 0
   for (let index = from; index < to; index++) {
-    const bottom = rawLineBottom(glyphs[index]!, grid)
-    if (bottom !== prev) scratchBaselines.add(Math.round((prev = bottom) * 4))
+    const g = glyphs[index]!
+    const bottom = grid && g.snap ? g.lineBottom - g.snap[1] : g.lineBottom
+    if (bottom !== prev) {
+      prev = bottom
+      const rounded = Math.round(bottom * 4)
+      if (rounded !== prevRounded) {
+        if (rounded > prevRounded) {
+          scratchBaselines.clear()
+          for (let i = from; i < to; i++) {
+            const gi = glyphs[i]!
+            const bi = grid && gi.snap ? gi.lineBottom - gi.snap[1] : gi.lineBottom
+            scratchBaselines.add(Math.round(bi * 4))
+          }
+          return scratchBaselines.size
+        }
+        prevRounded = rounded
+        count++
+      }
+    }
   }
-  return scratchBaselines.size
+  return count
 }

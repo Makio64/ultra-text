@@ -1,5 +1,12 @@
 import { Mesh, type InstancedBufferGeometry } from 'three/webgpu'
-import type { DomLayoutSnapshot, DomSdfOptions, SdfAtlas, SdfMotionOptions } from '../types.js'
+import type {
+  DomLayoutSnapshot,
+  DomSdfOptions,
+  SdfAtlas,
+  SdfDropShadowOptions,
+  SdfMotionOptions,
+  SdfOutlineOptions,
+} from '../types.js'
 import type { WindfoilBackend } from './runtime.js'
 import type { GlyphTextMaterial, GlyphKeepHook } from '../text/GlyphTextMaterial.js'
 import { isAnimatedMotion } from '../text/GlyphTextMaterial.js'
@@ -23,6 +30,23 @@ interface Part {
   readonly fitsMotion: (snapshot: DomLayoutSnapshot) => boolean
   readonly update: (snapshot: DomLayoutSnapshot, strength: number) => void
 }
+type SdfMaterialEffectsOptions = Omit<DomSdfOptions, 'outline' | 'dropShadow'> & {
+  readonly outline?: SdfOutlineOptions
+  readonly dropShadow?: SdfDropShadowOptions
+}
+
+function resolveSdfEffects(src: DomSdfOptions): SdfMaterialEffectsOptions {
+  if (typeof src.outline !== 'string' && typeof src.dropShadow !== 'string') {
+    return src as SdfMaterialEffectsOptions
+  }
+  const { outline, dropShadow, ...rest } = src
+  return {
+    ...rest,
+    ...(typeof outline === 'object' ? { outline } : {}),
+    ...(typeof dropShadow === 'object' ? { dropShadow } : {}),
+  }
+}
+
 /**
  * Optional colour and SDF companions. Loaded only when a backend actually has extra parts.
  * `motion` false builds them static, like the primary; `strength` pads their bounds.
@@ -100,7 +124,7 @@ export function createExtraTextParts(
         sizeSwitch?.layout(layout) ?? layout
       const addSdf = (
         subAtlas: SdfAtlas,
-        matOpts: DomSdfOptions & { readonly underlay?: boolean },
+        matOpts: SdfMaterialEffectsOptions & { readonly underlay?: boolean },
         keepGlyph: GlyphKeepHook | undefined,
         name: string,
         order: number,
@@ -228,7 +252,7 @@ export function createExtraTextParts(
         if (underlaid.length)
           addSdf(
             { ...atlas, glyphs: new Map(underlaid) },
-            { ...plain, ...effects, underlay: true },
+            resolveSdfEffects({ ...plain, ...effects, underlay: true } as DomSdfOptions),
             sizeSwitch?.windfoil,
             'ultra-text text effects',
             2,
@@ -254,13 +278,19 @@ export function createExtraTextParts(
         if (whole.length)
           addSdf(
             { ...atlas, glyphs: new Map(whole) },
-            options,
+            resolveSdfEffects(options),
             sizeSwitch?.sdf,
             'ultra-text fallback glyphs',
             2.5,
           )
       } else {
-        addSdf(atlas, options, sizeSwitch?.sdf, 'ultra-text fallback glyphs', 2.5)
+        addSdf(
+          atlas,
+          resolveSdfEffects(options),
+          sizeSwitch?.sdf,
+          'ultra-text fallback glyphs',
+          2.5,
+        )
       }
     }
   } catch (error) {

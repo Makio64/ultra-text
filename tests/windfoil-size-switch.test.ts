@@ -533,6 +533,13 @@ describe('size-switch layouts', () => {
     expect(fixed.updateGeometry(narrow, captured, 0)).toBeNull()
     const wide = fixed.createGeometry(captured, 0).geometry
     expect(ems(wide)).toEqual([-10, -10, 0])
+    const enlarged = layout(['a', 'layered', 'a'], (index) => ({
+      fontSize: index + 12,
+      switchEm: 99,
+      ...(index === 2 ? { shapeGroup: 0 } : {}),
+    }))
+    expect(fixed.updateGeometry(wide, enlarged, 0)).not.toBeNull()
+    expect(ems(wide)).toEqual([-12, -13, 0])
     // An empty batch stays three wide, as the material that reads it expects.
     const empty = fixed.createGeometry(layout([]), 0).geometry
     expect(empty.getAttribute('sdfMeta').itemSize).toBe(3)

@@ -14,8 +14,13 @@ export {
   type StandaloneSlugBuildOptions,
 } from './slug/standaloneRuntime.js'
 export {
+  createFontOutlineProvider,
   createTrueTypeOutlineProvider,
+  parseFont,
   parseTrueTypeFont,
+  type FontOutlineProviderOptions,
+  type FontSource,
+  type ParsedFont,
   type TrueTypeFont,
   type TrueTypeFontSource,
 } from './slug/truetype.js'

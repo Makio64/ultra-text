@@ -19,9 +19,10 @@ import type {
 } from '../types.js'
 import type { WindfoilColorPart, WindfoilColorResources } from './color.js'
 import {
-  createWindfoilGlyphGeometry,
-  updateWindfoilGlyphGeometry,
-  windfoilContentFits,
+  createAnalyticGeometry,
+  updateAnalyticGeometry,
+  analyticGeometryFits,
+  reflowWindfoilGlyphGeometry,
 } from './geometry.js'
 import { WindfoilMaterial } from './WindfoilMaterial.js'
 import {
@@ -65,6 +66,11 @@ export interface WindfoilBackend {
   readonly glyphs: ReadonlyMap<string, WindfoilGlyphHeader>
   readonly storageBytes: number
   readonly preprocessStats: WindfoilPreprocessStats
+  reflowGeometry(
+    geometry: InstancedBufferGeometry,
+    snapshot: DomLayoutSnapshot,
+    padding: number,
+  ): number | null
   contentFits(geometry: InstancedBufferGeometry, snapshot: DomLayoutSnapshot): boolean
   createGeometry(
     snapshot: DomLayoutSnapshot,
@@ -274,26 +280,8 @@ export async function buildWindfoilBackend(
     // below never switches, so the size switch keeps its own meaning of the sign. An SVG
     // shape has no font size: its outline stays where it is.
     let glyphEm = false
-    const sized = new WeakMap<DomLayoutSnapshot, DomLayoutSnapshot>()
-    const withEm = (snapshot: DomLayoutSnapshot): DomLayoutSnapshot => {
-      let layout = sized.get(snapshot)
-      if (!layout) {
-        layout = {
-          ...snapshot,
-          sizeSwitched: true,
-          glyphs: snapshot.glyphs.map((glyph) => ({
-            ...glyph,
-            switchEm: glyph.shapeGroup === undefined ? -glyph.fontSize : 0,
-          })),
-        }
-        sized.set(snapshot, layout)
-      }
-      return layout
-    }
-    const switched = (snapshot: DomLayoutSnapshot): DomLayoutSnapshot => {
-      const layout = glyphEm ? withEm(snapshot) : snapshot
-      return sizeSwitch?.layout(layout) ?? layout
-    }
+    const switched = (snapshot: DomLayoutSnapshot): DomLayoutSnapshot =>
+      sizeSwitch?.layout(snapshot, glyphEm) ?? snapshot
     let geometryLayered = layered,
       disposed = false
     const retained = coverage
@@ -323,7 +311,15 @@ export async function buildWindfoilBackend(
         return stats
       },
       contentFits(geometry, snapshot) {
-        return windfoilContentFits(geometry, switched(snapshot), plainGlyphs)
+        return analyticGeometryFits(
+          geometry,
+          switched(snapshot),
+          plainGlyphs,
+          glyphEm && !sizeSwitch,
+        )
+      },
+      reflowGeometry(this: WindfoilBackend, geometry, snapshot, padding) {
+        return reflowWindfoilGlyphGeometry(geometry, snapshot, this, padding, glyphEm)
       },
       createGeometry(snapshot, padding, ordinals) {
         snapshot = switched(snapshot)
@@ -332,24 +328,26 @@ export async function buildWindfoilBackend(
           layered || !!ordinals || snapshot.glyphs.some((glyph) => !!glyph.motionOrigin)
         if (geometryLayered && limit < 8)
           throw new Error('DomSdf: layered Windfoil requires eight vertex buffers')
-        return createWindfoilGlyphGeometry(
+        return createAnalyticGeometry(
           snapshot,
           plainGlyphs,
           padding,
           geometryLayered,
           ordinals,
+          glyphEm && !sizeSwitch,
         )
       },
       updateGeometry(geometry, snapshot, padding, ordinals, checked = false) {
         snapshot = switched(snapshot)
         ordinals ??= companion || colorResources?.composite ? motionOrdinals(snapshot) : undefined
-        return updateWindfoilGlyphGeometry(
+        return updateAnalyticGeometry(
           geometry,
           snapshot,
           plainGlyphs,
           padding,
           ordinals,
           checked,
+          glyphEm && !sizeSwitch,
         )
       },
       async append(nextRequests, appendSignal) {

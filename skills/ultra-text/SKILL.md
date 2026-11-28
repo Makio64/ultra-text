@@ -17,12 +17,12 @@ description: >-
 
 Never import internal module paths or `THREE.WebGLRenderer` (unsupported). Do not invent framework subpaths like `ultra-text/r3f`, `ultra-text/tres`, or `ultra-text/mini3`.
 
-| Entry point               | Stack                       | Renderer / device                 | Coverage backend                                               |
-| ------------------------- | --------------------------- | --------------------------------- | -------------------------------------------------------------- |
-| `ultra-text`              | Three.js / R3F / TresJS     | `WebGPURenderer` (`three/webgpu`) | SDF (GPU JFA / CPU EDT), plus optional `windfoil` or `slug`    |
-| `ultra-text/slug`         | Three.js Slug-only apps     | `WebGPURenderer` (`three/webgpu`) | Pure analytic Slug (zero SDF code, `DomSlug` / `SlugText`)     |
-| `ultra-text/vanilla`      | Mini3 & custom engines      | `GPUDevice` (Three.js-free)       | SDF atlas + packed typed-array instance buffers                |
-| `ultra-text/slug-vanilla` | Mini3 & custom Slug engines | `GPUDevice` (Three.js-free)       | Pure analytic Slug + `SLUG_WGSL` / `createVanillaSlugPipeline` |
+| Entry point               | Stack                       | Renderer / device                 | Coverage backend                                                            |
+| ------------------------- | --------------------------- | --------------------------------- | --------------------------------------------------------------------------- |
+| `ultra-text`              | Three.js / R3F / TresJS     | `WebGPURenderer` (`three/webgpu`) | SDF (GPU AA-EDT / multi-worker CPU EDT), plus optional `windfoil` or `slug` |
+| `ultra-text/slug`         | Three.js Slug-only apps     | `WebGPURenderer` (`three/webgpu`) | Pure analytic Slug (zero SDF code, `DomSlug` / `SlugText`)                  |
+| `ultra-text/vanilla`      | Mini3 & custom engines      | `GPUDevice` (Three.js-free)       | SDF atlas + packed typed-array instance buffers                             |
+| `ultra-text/slug-vanilla` | Mini3 & custom Slug engines | `GPUDevice` (Three.js-free)       | Pure analytic Slug + `SLUG_WGSL` / `createVanillaSlugPipeline`              |
 
 - Install Three.js within `ultra-text`'s peer range (`three` `>=0.187.0 <0.188.0`) and keep a single Three.js instance across the app.
 - For Three-free engines, `three` is an optional peer dependency and does not need to be installed.
@@ -80,24 +80,23 @@ renderer.setAnimationLoop(() => renderer.render(scene, camera))
 
 ### Direct string text (`Text`)
 
-Use `Text` (in `ultra-text`) when there is no existing HTML block to mirror:
+Use `Text` (in `ultra-text`, `ultra-text/slug`, `ultra-text/vanilla`, or `ultra-text/slug-vanilla`) when there is no existing HTML block to mirror:
 
 ```ts
 import { Text } from 'ultra-text'
 
-const label = new Text('Hello, WebGPU!', {
+const label = await Text.create('Hello, WebGPU!', {
   renderer,
   css: { fontFamily: 'sans-serif', fontSize: 48, color: '#ffcc00', width: 320 },
   cssClass: 'headline',
 })
-await label.ready
 scene.add(label)
 
 label.text = 'Updated text'
 await label.rebuild()
 ```
 
-Note: `ultra-text` exports `new Text(message, options)` (`await label.ready`); `ultra-text/slug` (`SlugText`), `ultra-text/vanilla`, and `ultra-text/slug-vanilla` support both `new Text(...)` and `Text.create(...)`.
+Note: every entry supports both `await Text.create(...)` and `new Text(...)` (`await label.ready`). Pass `textBackend: 'auto'` to use hybrid Slug + SDF on WebGPU and fall back automatically to `'sdf'` on WebGL2.
 
 ## Read deeper references by task
 

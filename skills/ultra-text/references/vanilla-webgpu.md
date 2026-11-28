@@ -4,7 +4,7 @@
 
 Both vanilla entry points run DOM capture, Pretext/Range layout, `reflow()`, observers, and GPU preprocessing with **zero Three.js dependency** and **zero `@webgpu/types` dependency** (structural `GPUDevice` / `GPUTexture` / `GPUBuffer` interfaces).
 
-> **TypeScript 7+ / `@webgpu/types` note**: In `ultra-text@1.0.2`, standard DOM `GPUDevice` and `GPURenderPassEncoder` use narrower string-literal unions than the structural `VanillaGpuDevice`, `VanillaSlugGpuDevice`, and `VanillaSlugGpuRenderPass` interfaces. Under strict TypeScript, cast at the call boundary: `gpuDevice as unknown as VanillaGpuDevice` (or `VanillaSlugGpuDevice`) and `pass as unknown as VanillaSlugGpuRenderPass`.
+> **TypeScript 7+ / `@webgpu/types` note**: In `ultra-text@1.x`, standard DOM `GPUDevice` and `GPURenderPassEncoder` use narrower string-literal unions than the structural `VanillaGpuDevice`, `VanillaSlugGpuDevice`, and `VanillaSlugGpuRenderPass` interfaces. Under strict TypeScript, cast at the call boundary: `gpuDevice as unknown as VanillaGpuDevice` (or `VanillaSlugGpuDevice`) and `pass as unknown as VanillaSlugGpuRenderPass`.
 
 ## SDF controller (`ultra-text/vanilla`)
 
@@ -95,4 +95,4 @@ pipeline.dispose()
 ```
 
 - **Incremental rebuilds & buffer caution**: `DomSlug` (`VanillaDomSlug`) allocates tight curve/row `GPUBuffer`s on `create()` and switches to headroom on the first unseen glyph so subsequent unseen glyphs append via `device.queue.writeBuffer` without recreating storage buffers; `gpuInstances.update(next)` calls `writeBuffer` into the existing vertex buffers, so if a rebuild increases glyph capacity beyond initial sizes, recreate `gpuInstances = uploadSlugGlyphBuffers(gpuDevice, next)` after disposing the old one.
-- **Standalone lower-level Slug exports**: `buildVanillaSlugAtlas` (`buildSlugAtlas`, which resolves missing `outlineProvider` requests concurrently via `Promise.all`), `packSlugGlyphInstances`, `updateSlugGlyphInstances`, `preprocessSlugGlyphs`, `createTrueTypeOutlineProvider`, `parseTrueTypeFont`, `createTracedOutlineProvider`, `createSvgEmojiOutlineProvider`, `svgToWindfoilOutlines`, `windfoilOutlineFromSvgPaths`, `SLUG_WGSL`.
+- **Standalone lower-level Slug exports**: `buildVanillaSlugAtlas` (`buildSlugAtlas`, which resolves missing `outlineProvider` requests concurrently via `Promise.all`), `packSlugGlyphInstances`, `updateSlugGlyphInstances`, `preprocessSlugGlyphs`, `parseFont` / `createFontOutlineProvider` (plus `parseTrueTypeFont` / `createTrueTypeOutlineProvider` for `.ttf` and `.otf` CFF, with optional `decodeWoff2` hook for `.woff2`), `createTracedOutlineProvider` (`worker: true` background worker pool by default), `createSvgEmojiOutlineProvider`, `svgToWindfoilOutlines`, `windfoilOutlineFromSvgPaths`, `SLUG_WGSL`.

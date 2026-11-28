@@ -4,7 +4,6 @@ import {
   If,
   abs,
   attribute,
-  clamp,
   dFdy,
   float,
   max,
@@ -12,6 +11,7 @@ import {
   step,
   uint,
   uniform,
+  uvec2,
   varying,
   varyingProperty,
   vec3,
@@ -101,6 +101,33 @@ export class SlugMaterial extends GlyphTextMaterial {
   }
 
   /**
+   * Keeps alpha-blended beauty draws discard-free on TBDR GPUs (`insideClip` gates coverage to 0),
+   * while opaque cutout (`transparent: false`), depth-writing, wireframe, and shadow draws still
+   * keep `maskNode` early discard.
+   */
+  override setupDiffuseColor(builder: NodeBuilder): void {
+    const mat = builder.material as {
+      depthWrite?: boolean
+      wireframe?: boolean
+      transparent?: boolean
+      isShadowPassMaterial?: boolean
+    }
+    const dropMask =
+      mat.transparent !== false &&
+      !mat.depthWrite &&
+      !mat.wireframe &&
+      !mat.isShadowPassMaterial &&
+      this.maskNode !== this.maskShadowNode
+    const saved = dropMask ? this.maskNode : null
+    if (dropMask) this.maskNode = null
+    try {
+      super.setupDiffuseColor(builder)
+    } finally {
+      if (dropMask) this.maskNode = saved
+    }
+  }
+
+  /**
    * Reuses `clip0 + colX * offset.x + colY * offset.y` from the skirt pass so
    * Three skips the extra `modelViewMatrix * positionLocal` and projection matrix
    * multiply when no custom `vertex`, `keepGlyph`, fog, or shadow pass overrides it.
@@ -113,16 +140,27 @@ export class SlugMaterial extends GlyphTextMaterial {
   constructor(options: SlugMaterialOptions) {
     const bounds = attribute<'vec4'>('windfoilBounds', 'vec4')
     const rawBand = attribute<'vec4'>('windfoilBand', 'vec4')
-    const packedCounts = uint(rawBand.y)
-    const hBandCount = max(float(packedCounts.bitAnd(uint(255))), 1)
-    const vBandCount = max(float(packedCounts.shiftRight(uint(8))), 1)
-    const band = varying(rawBand, 'vUltraWindfoilBand').setInterpolation('flat', 'either')
+    const packedCounts = uint(rawBand.y).toConst()
+    const uintMax = max as unknown as (a: Node<'uint'>, b: Node<'uint'>) => Node<'uint'>
+    const hBandCount = uintMax(packedCounts.bitAnd(uint(255)), uint(1)).toConst()
+    const vBandCount = uintMax(packedCounts.shiftRight(uint(8)), uint(1)).toConst()
+    const hBandCountF = float(hBandCount).toConst()
+    const vBandCountF = float(vBandCount).toConst()
+    const hRowBase = uint(rawBand.x).toConst()
+    const bandScale = varying(
+      vec4(rawBand.z, rawBand.w, hBandCountF.sub(1), vBandCountF.sub(1)),
+      'vUltraSlugScale',
+    ).setInterpolation('flat', 'either')
+    const bandRows = varying(
+      uvec2(hRowBase, hRowBase.add(hBandCount)),
+      'vUltraSlugRows',
+    ).setInterpolation('flat', 'either')
     const bandOrigin = varying(
       vec4(
         bounds.y.negate().mul(rawBand.w),
         bounds.z.mul(rawBand.z),
-        float(16).div(hBandCount),
-        float(16).div(vBandCount),
+        float(16).div(hBandCountF),
+        float(16).div(vBandCountF),
       ),
       'vUltraSlugOrigin',
     ).setInterpolation('flat', 'either')
@@ -167,23 +205,37 @@ export class SlugMaterial extends GlyphTextMaterial {
     })
     let sharedDy: Node<'vec2'> | undefined
     let sharedMetrics: Node<'vec4'> | undefined
-    const getDy = (): Node<'vec2'> => (sharedDy ??= dFdy(glyphPosition).toConst())
+    const getDy = (): Node<'vec2'> => (sharedDy ??= dFdy(glyphPosition).toVar())
     const getMetrics = (): Node<'vec4'> =>
-      (sharedMetrics ??= slugPixelMetrics(glyphPosition, dilation ? getDy() : undefined).toConst())
-    const coverageOf = (grown: Node<'float'> | null): Node<'float'> => {
-      const metrics = getMetrics()
-      if (!grown) return evaluateFace(band, bandOrigin, glyphPosition, metrics).toConst()
-      const amount = max(grown, 0).toConst()
-      const growth = amount.mul(2).add(1).toConst()
-      const invGrowth = float(1).div(growth).toConst()
-      const halfAndInv = vec4(metrics.xy.mul(growth), metrics.zw.mul(invGrowth)).toConst()
-      const center = glyphPosition.sub(getDy().mul(amount)).toConst()
-      return clamp(evaluateFace(band, bandOrigin, center, halfAndInv).mul(growth), 0, 1).toConst()
-    }
+      (sharedMetrics ??= slugPixelMetrics(glyphPosition, dilation ? getDy() : undefined).toVar())
+    const coverageOf = (grown: Node<'float'> | null): Node<'float'> =>
+      Fn<Node<'float'>>(() => {
+        // Screen-space derivatives must run in uniform control flow outside `If(this.insideClip)`.
+        const metrics = getMetrics()
+        const dy = grown ? getDy() : null
+        const cov = float(0).toVar()
+        If(this.insideClip, () => {
+          if (!grown) {
+            cov.assign(evaluateFace(bandScale, bandOrigin, glyphPosition, metrics, bandRows))
+          } else {
+            const amount = max(grown, 0).toConst()
+            const growth = amount.mul(2).add(1).toConst()
+            const invGrowth = float(1).div(growth).toConst()
+            const halfAndInv = vec4(metrics.xy.mul(growth), metrics.zw.mul(invGrowth)).toConst()
+            const center = glyphPosition.sub(dy!.mul(amount)).toConst()
+            cov.assign(
+              evaluateFace(bandScale, bandOrigin, center, halfAndInv, bandRows)
+                .mul(growth)
+                .saturate(),
+            )
+          }
+        })
+        return cov
+      })().toConst()
     let plainCoverage: Node<'float'> | undefined
     const getPlainCoverage = (): Node<'float'> => (plainCoverage ??= coverageOf(null))
     const shadowCoverage = new LazyFloatNode(() =>
-      evaluateShadow(band, bandOrigin, glyphPosition).toConst(),
+      evaluateShadow(bandScale, bandOrigin, glyphPosition, bandRows).toConst(),
     ) as unknown as Node<'float'>
     const tone = this.tone
     const exact = tone ? (dilation ? coverageOf(dilation) : getPlainCoverage()) : getPlainCoverage()
@@ -219,7 +271,7 @@ export class SlugMaterial extends GlyphTextMaterial {
                 result.assign(
                   vec4(
                     this.fillNode.rgb,
-                    (toning ? inked(this.fillNode.rgb) : own).mul(clamp(this.fillNode.a, 0, 1)),
+                    (toning ? inked(this.fillNode.rgb) : own).mul(this.fillNode.a.saturate()),
                   ),
                 )
               else if (toning) result.assign(vec4(this.colorVarying.rgb, inked()))
@@ -238,7 +290,7 @@ export class SlugMaterial extends GlyphTextMaterial {
     } else if (paintVarying && this.fillNode) {
       const solid = paintVarying.greaterThan(0.5).toConst()
       const opacity = solid
-        .select(float(1), clamp(this.fillNode.a, 0, 1))
+        .select(float(1), this.fillNode.a.saturate())
         .context({ uniformFlow: true })
         .toConst()
       const beautyAlpha = (tone ? foreground(this.fillNode.rgb) : getPlainCoverage())

@@ -7,6 +7,8 @@ const scope = globalThis as unknown as {
       width: number
       height: number
       pxRange: number
+      outStart?: number
+      outEnd?: number
     }>,
   ) => void
   postMessage: (value: Uint8Array, transfer: ArrayBuffer[]) => void
@@ -14,6 +16,13 @@ const scope = globalThis as unknown as {
 
 // The page reads the canvas and sends the RGBA pixels: encode directly without an alpha copy.
 scope.onmessage = ({ data }) => {
-  const result = encodeSdfFromRgba(data.rgba, data.width, data.height, data.pxRange)
+  const result = encodeSdfFromRgba(
+    data.rgba,
+    data.width,
+    data.height,
+    data.pxRange,
+    data.outStart,
+    data.outEnd,
+  )
   scope.postMessage(result, [result.buffer as ArrayBuffer])
 }

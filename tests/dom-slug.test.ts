@@ -113,4 +113,67 @@ describe('DomSlug lazy tracedOutlines loading', () => {
     expect(buildBackendSpy.mock.calls[1]?.[2]).toMatchObject({ outlineProvider: tracedProviderFn })
     withDefault.dispose()
   })
+
+  it('short-circuits unchanged immediate rebuilds via snapshotsEqual and cancels idle signature on dispose', async () => {
+    const snap = {
+      atlasSignature: 'sig',
+      width: 120,
+      height: 24,
+      lineCount: 1,
+      requests: [],
+      glyphs: [],
+      blocks: [],
+      rects: [],
+    }
+    const collectMock = vi.fn(() => snap)
+    vi.doMock('../src/dom/snapshot.js', () => ({ collectDomSnapshot: collectMock }))
+    vi.doMock('../src/slug/standaloneRuntime.js', () => ({
+      buildStandaloneSlugBackend: vi.fn(() =>
+        Promise.resolve({
+          glyphs: new Map(),
+          covers: vi.fn(() => true),
+          setGlyphEm: vi.fn(),
+          shapeCount: 0,
+          colorGlyphCount: 0,
+          fallbackGlyphCount: 0,
+          switchableGlyphCount: 0,
+          createGeometry: vi.fn(() => ({
+            geometry: new InstancedBufferGeometry(),
+            maxSequence: 0,
+          })),
+          createMaterial: vi.fn(() => ({
+            tone: null,
+            maxSequence: { value: 0 },
+            setTone: vi.fn(() => true),
+            setMotion: vi.fn(),
+            setOpacity: vi.fn(),
+            setClip: vi.fn(),
+            dispose: vi.fn(),
+          })),
+          dispose: vi.fn(),
+        }),
+      ),
+    }))
+    vi.stubGlobal(
+      'ResizeObserver',
+      class {
+        observe = vi.fn()
+        disconnect = vi.fn()
+      },
+    )
+
+    const { DomSlug } = await import('../src/dom/DomSlug.js')
+    const root = document.body.appendChild(document.createElement('div'))
+    const domSlug = await DomSlug.create({} as never, root, {
+      observe: false,
+      outlineProvider: vi.fn(),
+    })
+    const initialGroup = domSlug.children[0]
+    await domSlug.rebuild()
+    expect(collectMock).toHaveBeenCalledTimes(2)
+    expect(domSlug.children[0]).toBe(initialGroup)
+    expect(domSlug.stats.geometryBuildMs).toBe(0)
+    domSlug.dispose()
+    await new Promise((resolve) => setTimeout(resolve, 10))
+  })
 })

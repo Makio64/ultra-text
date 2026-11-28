@@ -6,6 +6,7 @@ import {
   preprocessWindfoilGlyphs,
   splitQuadraticIntoMonotonePieces,
   validateWindfoilGlyphOutline,
+  WINDFOIL_ALL_LINEAR_BIT,
   WINDFOIL_ROW_STRIDE,
   type WindfoilBoundingBox,
   type WindfoilGlyphOutline,
@@ -120,17 +121,15 @@ describe('Windfoil quadratic preprocessing', () => {
     expect(splitQuadraticIntoMonotonePieces(quadratic)).toEqual([quadratic])
     const prepared = preprocessWindfoilGlyphs([source('font:Q', outline(quadratic))])
     expect(prepared.stats.monotonePieces).toBe(1)
-    // Nonhorizontal segments are stored in both traversal orders in SoA [q1, q3] | [q2]
-    // order without changing their control points. Horizontal segments retain density/bounds only.
+    // Nonhorizontal segments are stored in both traversal orders in 128-bit vec4f SoA [q1, q3] | [q2_0, q2_1]
+    // order without changing their control points; pure-linear bands omit q2. Horizontal segments retain density/bounds only.
     if (quadratic[1] !== quadratic[3] || quadratic[1] !== quadratic[5]) {
-      const soa = [
-        quadratic[0],
-        quadratic[1],
-        quadratic[4],
-        quadratic[5],
-        quadratic[2],
-        quadratic[3],
-      ]
+      const isLinear =
+        Math.abs(quadratic[0] - 2 * quadratic[2] + quadratic[4]) <= 1e-6 &&
+        Math.abs(quadratic[1] - 2 * quadratic[3] + quadratic[5]) <= 1e-6
+      const soa = isLinear
+        ? [quadratic[0], quadratic[1], quadratic[4], quadratic[5]]
+        : [quadratic[0], quadratic[1], quadratic[4], quadratic[5], quadratic[2], quadratic[3], 0, 0]
       expect([...prepared.curves]).toEqual([...soa, ...soa])
     } else expect(prepared.curves).toHaveLength(0)
   })
@@ -218,12 +217,12 @@ describe('Windfoil quadratic preprocessing', () => {
     expect(result.rows).toHaveLength(4 * WINDFOIL_ROW_STRIDE)
     expect(result.stats.bandedPieces).toBe(8)
     expect(result.stats.duplication).toBe(2)
-    // Each band keeps its two pieces in both traversal orders.
-    expect(result.curves).toHaveLength(2 * 8 * 6)
+    // Each band keeps its two linear pieces in both traversal orders (vec4f [q1, q3], 0 q2).
+    expect(result.curves).toHaveLength(2 * 8 * 4)
 
     for (let row = 0; row < 4; row++) {
       const offset = row * WINDFOIL_ROW_STRIDE
-      expect(result.rows[offset + 1]).toBe(2)
+      expect(result.rows[offset + 1]).toBe((WINDFOIL_ALL_LINEAR_BIT | 2) >>> 0)
       expect(floatFromBits(result.rows[offset + 2]!)).toBeCloseTo(1)
       expect(floatFromBits(result.rows[offset + 3]!)).toBe(0)
       expect(floatFromBits(result.rows[offset + 4]!)).toBe(10)
@@ -236,9 +235,9 @@ describe('Windfoil quadratic preprocessing', () => {
       source('font:bars', outline(quadratics, [0, 0, 8, 10])),
     ])
 
-    expect(result.rows[1]).toBe(5)
+    expect(result.rows[1]).toBe((WINDFOIL_ALL_LINEAR_BIT | 5) >>> 0)
     expect([0, 1, 2, 3, 4].map((index) => result.curves[index * 4])).toEqual([8, 6, 4, 2, 0])
-    expect([0, 1, 2, 3, 4].map((index) => result.curves[30 + index * 4])).toEqual([0, 2, 4, 6, 8])
+    expect([0, 1, 2, 3, 4].map((index) => result.curves[20 + index * 4])).toEqual([0, 2, 4, 6, 8])
     expect(floatFromBits(result.rows[2]!)).toBeCloseTo(2.5)
     // Left of x = 4, fewer bars start before a pixel than end after it.
     expect(floatFromBits(result.rows[5]!)).toBe(4)
@@ -247,7 +246,7 @@ describe('Windfoil quadratic preprocessing', () => {
     const short = preprocessWindfoilGlyphs([
       source('font:pair', outline([...line(2, 0, 2, 10), ...line(6, 10, 6, 0)], [2, 0, 6, 10])),
     ])
-    expect([short.curves[0], short.curves[4], short.curves[12], short.curves[16]]).toEqual([
+    expect([short.curves[0], short.curves[4], short.curves[8], short.curves[12]]).toEqual([
       6, 2, 2, 6,
     ])
     expect(floatFromBits(short.rows[5]!)).toBe(4)
@@ -258,10 +257,8 @@ describe('Windfoil quadratic preprocessing', () => {
       second = line(4, 10, 4, 0),
       left = line(0, 0, 0, 10),
       right = line(8, 10, 8, 0)
-    const packSoA = (pieces: readonly (readonly number[])[]) => [
-      ...pieces.flatMap((p) => [p[0]!, p[1]!, p[4]!, p[5]!]),
-      ...pieces.flatMap((p) => [p[2]!, p[3]!]),
-    ]
+    const packSoA = (pieces: readonly (readonly number[])[]) =>
+      pieces.flatMap((p) => [p[0]!, p[1]!, p[4]!, p[5]!])
     const result = preprocessWindfoilGlyphs([
       source(
         'font:ties',
@@ -272,13 +269,31 @@ describe('Windfoil quadratic preprocessing', () => {
       ...packSoA([right, first, second, left]),
       ...packSoA([left, first, second, right]),
     ])
-    expect(result.rows[1]).toBe(4)
+    expect(result.rows[1]).toBe((WINDFOIL_ALL_LINEAR_BIT | 4) >>> 0)
     expect(floatFromBits(result.rows[5]!)).toBe(4)
     // Horizontal pieces still widen the density profile's bounds, even though
     // they contribute no winding integral and are omitted from both walks.
     expect(floatFromBits(result.rows[3]!)).toBe(-10)
     expect(floatFromBits(result.rows[4]!)).toBe(20)
     expect(floatFromBits(result.rows[2]!)).toBeCloseTo(-8 / 30)
+  })
+
+  it('preserves source order for repeated bounds in crowded bands', () => {
+    const stems = Array.from({ length: 150 }, (_, i) => {
+      const x = (i * 23) % 37
+      return line(x, i, x, i + 6)
+    })
+    const result = preprocessWindfoilGlyphs(
+      [source('font:dense', outline(stems.flat(), [0, 0, 36, 156]))],
+      { targetPiecesPerBand: 256 },
+    )
+    const traversal = (direction: number) =>
+      [...stems]
+        .sort((a, b) => direction * (a[0]! - b[0]!))
+        .flatMap((p) => [p[0], p[1], p[4], p[5]])
+    expect(result.rows[1]).toBe((WINDFOIL_ALL_LINEAR_BIT | stems.length) >>> 0)
+    expect(Array.from(result.curves)).toEqual([...traversal(-1), ...traversal(1)])
+    expect(floatFromBits(result.rows[5]!)).toBe(18)
   })
 
   it('lets a fragment walk either order of a band and integrate the same coverage', () => {
@@ -310,6 +325,7 @@ describe('Windfoil quadratic preprocessing', () => {
     const leftEdgeArea = (
       walkFloatBase: number,
       count: number,
+      allLinear: boolean,
       offset: number,
       centerX: number,
       halfX: number,
@@ -317,13 +333,13 @@ describe('Windfoil quadratic preprocessing', () => {
       high: number,
     ): number => {
       const pair = walkFloatBase + offset * 4
-      const mid = walkFloatBase + count * 4 + offset * 2
+      const mid = walkFloatBase + count * 4 + (offset >> 1) * 4 + (offset & 1) * 2
       const x0 = result.curves[pair]!,
         y0 = result.curves[pair + 1]!,
         x1 = result.curves[pair + 2]!,
         y1 = result.curves[pair + 3]!,
-        cx = result.curves[mid]!,
-        cy = result.curves[mid + 1]!
+        cx = allLinear ? (x0 + x1) * 0.5 : result.curves[mid]!,
+        cy = allLinear ? (y0 + y1) * 0.5 : result.curves[mid + 1]!
       let area = 0
       let previousX = x0
       let previousY = y0
@@ -348,8 +364,11 @@ describe('Windfoil quadratic preprocessing', () => {
       leftward: boolean,
     ): { integral: number; visited: number } => {
       const start = result.rows[row * WINDFOIL_ROW_STRIDE]!
-      const count = result.rows[row * WINDFOIL_ROW_STRIDE + 1]!
-      const walkFloatBase = (start + (leftward ? count : 0)) * 6
+      const rawCount = result.rows[row * WINDFOIL_ROW_STRIDE + 1]!
+      const count = rawCount & 0x7fffffff
+      const allLinear = (rawCount & WINDFOIL_ALL_LINEAR_BIT) !== 0
+      const vec4PerTraversal = allLinear ? count : count + ((count + 1) >>> 1)
+      const walkFloatBase = (start + (leftward ? vec4PerTraversal : 0)) * 4
       let integral = 0
       let visited = 0
       for (let offset = 0; offset < count; offset++) {
@@ -363,7 +382,7 @@ describe('Windfoil quadratic preprocessing', () => {
         const rise =
           clamp(result.curves[pair + 3]!, low, high) - clamp(result.curves[pair + 1]!, low, high)
         integral +=
-          leftEdgeArea(walkFloatBase, count, offset, centerX, halfX, low, high) -
+          leftEdgeArea(walkFloatBase, count, allLinear, offset, centerX, halfX, low, high) -
           (leftward ? 2 * halfX * rise : 0)
       }
       return { integral, visited }

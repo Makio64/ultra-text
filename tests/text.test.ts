@@ -661,6 +661,26 @@ describe('Text', () => {
     expect(text.atlasTexture).toBeNull()
   })
 
+  it('supports static Text.create(message, options) matching new Text().ready', async () => {
+    const retained = atlas()
+    domMocks.buildAtlas.mockResolvedValue(retained)
+    const text = await Text.create('Created', { renderer, observe: false })
+    expect(text).toBeInstanceOf(Text)
+    expect(text.text).toBe('Created')
+    expect(text.source.isConnected).toBe(true)
+    expect(text.atlasTexture).toBe(retained.texture)
+    text.dispose()
+    expect(retained.dispose).toHaveBeenCalledOnce()
+    expect(document.body.children).toHaveLength(0)
+
+    const controller = new AbortController()
+    controller.abort(new Error('create aborted'))
+    await expect(
+      Text.create('Aborted', { renderer, observe: false, signal: controller.signal }),
+    ).rejects.toThrow('create aborted')
+    expect(document.body.children).toHaveLength(0)
+  })
+
   it('keeps a supplied atlas caller-owned when removing its source on disposal', async () => {
     const shared = atlas()
     const text = new Text('Shared', { renderer, observe: false, sharedAtlas: shared })

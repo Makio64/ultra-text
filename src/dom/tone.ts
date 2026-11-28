@@ -307,24 +307,30 @@ function domBackdrop(root: Element, above: boolean): readonly [Rgb, boolean] | n
     const document = root.ownerDocument
     const view = document.defaultView
     if (!view) return null
-    const parent = (element: Element): Element | null =>
-      element.assignedSlot ??
-      element.parentElement ??
-      (element.getRootNode() as Partial<ShadowRoot>).host ??
-      null
-    for (let element: Element | null = root; element; element = parent(element)) {
+    const rootDocEl = document.documentElement
+    const bodyEl = document.body
+    for (
+      let element: Element | null = root;
+      element;
+      element =
+        element.assignedSlot ??
+        element.parentElement ??
+        (element.getRootNode() as Partial<ShadowRoot>).host ??
+        null
+    ) {
       const style = view.getComputedStyle(element)
+      if (prop(style, 'display') === 'contents') continue
       if (
-        prop(style, 'display') === 'contents' ||
-        (element !== document.documentElement &&
-          element !== document.body &&
-          (/hidden|collapse/.test(prop(style, 'visibility')) ||
-            (prop(style, 'background-clip') + prop(style, '-webkit-background-clip')).includes(
-              'text',
-            )))
-      )
+        element !== rootDocEl &&
+        element !== bodyEl &&
+        (/hidden|collapse/.test(prop(style, 'visibility')) ||
+          style.getPropertyValue('background-clip').includes('text') ||
+          style.getPropertyValue('-webkit-background-clip').includes('text'))
+      ) {
         continue
-      image ||= !/^(none)?$/.test(prop(style, 'background-image'))
+      }
+      const bgImg = prop(style, 'background-image')
+      if (bgImg && bgImg !== 'none') image = true
       if (above && element === root) continue
       const layer = parseCssColor(document, style.backgroundColor)
       if (!layer || !(layer[3] > 0)) continue
@@ -361,7 +367,9 @@ function captureBackdrop(
   }
   const painted = sorted ? rects : [...rects].sort((first, second) => first.z - second.z)
   const samples = Math.min(glyphs.length, 512)
-  const stacks = new Map<string, [number | undefined, boolean, number, number]>()
+  // A paint stack fits in one bit mask for up to 32 rectangles, including the sign bit.
+  const useMask = painted.length <= 32
+  const stacks = new Map<number | string, [number | undefined, boolean, number, number]>()
   let half = 0
   let prevColor: readonly [number, number, number, number] | undefined
   let prevLift = 0
@@ -370,18 +378,21 @@ function captureBackdrop(
     if (glyph.shapeGroup !== undefined) continue
     const x = glyph.originX + glyph.advance / 2
     const y = glyph.lineBottom + glyph.fontSize / 2
-    let key = ''
+    let key: number | string = useMask ? 0 : ''
     for (let order = 0; order < painted.length; order++) {
       const { rect, z } = painted[order]!
-      if (z > glyph.z || x < rect[0] || x > rect[2] || y < rect[1] || y > rect[3]) continue
-      key += `${order},`
+      if (z > glyph.z) break
+      if (x < rect[0] || x > rect[2] || y < rect[1] || y > rect[3]) continue
+      if (typeof key === 'number') key |= 1 << order
+      else key += `${order},`
     }
     let stack = stacks.get(key)
     if (!stack) {
       let color = base
       let framed = false
       for (const { rect, color: paint, z } of painted) {
-        if (z > glyph.z || x < rect[0] || x > rect[2] || y < rect[1] || y > rect[3]) continue
+        if (z > glyph.z) break
+        if (x < rect[0] || x > rect[2] || y < rect[1] || y > rect[3]) continue
         if (paint[3] >= 1) framed = true
         color = paint[3] >= 1 ? [paint[0], paint[1], paint[2]] : color && over(color, paint)
       }

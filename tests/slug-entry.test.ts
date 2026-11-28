@@ -1,7 +1,13 @@
 import { existsSync, readFileSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 
-import { Group, Mesh, WebGPUBackend, type WebGPURenderer } from 'three/webgpu'
+import {
+  Group,
+  type InstancedBufferGeometry,
+  Mesh,
+  WebGPUBackend,
+  type WebGPURenderer,
+} from 'three/webgpu'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type {
@@ -23,6 +29,7 @@ vi.mock('../src/dom/snapshot.js', () => ({
   collectDomSnapshot: domMocks.snapshot,
 }))
 
+import { SNAPSHOT_FLAG_IMMUTABLE_DOM, snapshotFlags } from '../src/dom/markup.js'
 import * as slugApi from '../src/slug.js'
 import {
   createTrueTypeOutlineProvider,
@@ -275,6 +282,45 @@ describe('parseTrueTypeFont and createTrueTypeOutlineProvider', () => {
     expect(parsed.outlineForCodePoint(0xf8ff)).toBeNull()
   })
 
+  it('keeps sparse format 12 glyph mappings distinct across Unicode pages', () => {
+    const buffer = latinBuffer.slice(0)
+    const view = new DataView(buffer)
+    // Replace the fixture's cmap with one Unicode format 12 subtable.
+    const cmap = view.getUint32(latinBytes.indexOf('cmap') + 8)
+    view.setUint16(cmap + 2, 1)
+    view.setUint16(cmap + 4, 3)
+    view.setUint16(cmap + 6, 10)
+    view.setUint32(cmap + 8, 12)
+    const sub = cmap + 12
+    const groups = [
+      [0xff, 0x101, 0],
+      [0x100ff, 0x10101, 0],
+      [0x20000, 0x20000, 0x10001],
+    ] as const
+    view.setUint16(sub, 12)
+    view.setUint16(sub + 2, 0)
+    view.setUint32(sub + 4, 16 + groups.length * 12)
+    view.setUint32(sub + 8, 0)
+    view.setUint32(sub + 12, groups.length)
+    groups.forEach(([first, last, glyph], i) => {
+      const at = sub + 16 + i * 12
+      view.setUint32(at, first)
+      view.setUint32(at + 4, last)
+      view.setUint32(at + 8, glyph)
+    })
+
+    const parsed = parseTrueTypeFont(buffer)
+    expect(parsed.outlineForCodePoint(0x100)).not.toBeNull()
+    expect(parsed.outlineForCodePoint(0x10100)).toBe(parsed.outlineForCodePoint(0x100))
+    expect(parsed.has(0x10101)).toBe(true)
+    for (const missing of [0xff, 0x102, 0x100ff, -1, 256.5, NaN, 2 ** 32 + 256]) {
+      expect(parsed.has(missing)).toBe(false)
+      expect(parsed.outlineForCodePoint(missing)).toBeNull()
+    }
+    expect(parsed.has(0x20000)).toBe(true)
+    expect(parsed.outlineForCodePoint(0x20000)).toBeNull()
+  })
+
   it('resolves CSS font-family lists, wildcard fallbacks, Uint8Array views, and AbortSignals', () => {
     const provider = createTrueTypeOutlineProvider({
       'Noto Sans': new Uint8Array(latinBuffer),
@@ -320,6 +366,48 @@ describe('parseTrueTypeFont and createTrueTypeOutlineProvider', () => {
     expect(() => provider({ key: 'face\u0000A', character: 'A', font }, controller.signal)).toThrow(
       /abort/i,
     )
+  })
+
+  it('retains callback order across family switches, repeated names, and wildcard misses', () => {
+    const parsed = parseTrueTypeFont(latinBuffer)
+    const outline = parsed.outline('A')
+    const calls: string[] = []
+    let winner = ''
+    const customFont = (name: string) => ({
+      ...parsed,
+      outline: (character: string) => {
+        calls.push(name + character)
+        return winner === name ? outline : null
+      },
+    })
+    const provider = createTrueTypeOutlineProvider({
+      First: customFont('1'),
+      Second: customFont('2'),
+      '*': customFont('*'),
+    })
+    const controller = new AbortController()
+    const request = {
+      key: 'A',
+      character: 'A',
+      font: { ...font, family: '"FIRST", First, Second, *' },
+    }
+    expect(provider(request, controller.signal)).toBeNull()
+    expect(calls.splice(0)).toEqual(['1A', '1A', '2A', '*A', '*A'])
+
+    winner = '2'
+    expect(provider(request, controller.signal)).toBe(outline)
+    expect(calls.splice(0)).toEqual(['1A', '1A', '2A'])
+    for (let i = 0; i < 40; i++) {
+      const switched = { ...request, font: { ...font, family: `unknown ${i}, Second` } }
+      expect(provider(switched, controller.signal)).toBe(outline)
+    }
+    expect(calls.splice(0)).toEqual(Array<string>(40).fill('2A'))
+    winner = '1'
+    expect(provider(request, controller.signal)).toBe(outline)
+    expect(calls.splice(0)).toEqual(['1A'])
+    controller.abort()
+    expect(() => provider(request, controller.signal)).toThrow(/abort/i)
+    expect(calls).toEqual([])
   })
 
   it('rejects WOFF, WOFF2, CFF OpenType, and truncated buffers with actionable errors', () => {
@@ -550,6 +638,63 @@ describe('DomSlug and SlugText lifecycle', () => {
       }
     })
     expect(updatedMaterial).toBe(headroomMaterial)
+    instance.dispose()
+  })
+
+  it('skips renderer.init() when initialized and handles fast contentFits on DOM snapshots with zero-piece fallbacks', async () => {
+    const provider = createTrueTypeOutlineProvider(latinBuffer)
+    const root = document.createElement('div')
+    document.body.append(root)
+    const renderer = makeRenderer()
+    const initSpy = vi.fn(() => Promise.resolve(renderer))
+    Object.assign(renderer, { initialized: true, init: initSpy })
+
+    const stripExtras = (snap: DomLayoutSnapshot): DomLayoutSnapshot => ({
+      ...snap,
+      rects: [],
+      glyphs: snap.glyphs.map(({ decorations: _decorations, ...rest }) => rest),
+    })
+
+    let phase = 0
+    domMocks.snapshot.mockImplementation(() => {
+      const snap =
+        phase === 0
+          ? stripExtras(makeSnapshot(['A', 'B', ' ']))
+          : phase === 1
+            ? stripExtras(makeSnapshot(['B', 'A', ' ']))
+            : stripExtras(makeSnapshot(['B', 'A', 'A']))
+      snapshotFlags.set(snap, SNAPSHOT_FLAG_IMMUTABLE_DOM)
+      return snap
+    })
+
+    const instance = await DomSlug.create(renderer, root, {
+      observe: false,
+      tone: false,
+      slug: { outlineProvider: provider },
+    })
+    expect(initSpy).not.toHaveBeenCalled()
+
+    const currentMesh = (): Mesh<InstancedBufferGeometry> => {
+      let found: Mesh<InstancedBufferGeometry> | undefined
+      instance.traverse((child) => {
+        if (child instanceof Mesh) found = child as Mesh<InstancedBufferGeometry>
+      })
+      return found!
+    }
+    const initialGeometry = currentMesh().geometry
+    expect(initialGeometry.instanceCount).toBe(2)
+
+    // Phase 1: zero-piece space (' ') triggers windfoilContentFits fallback and reuses geometry
+    phase = 1
+    await instance.rebuild()
+    expect(currentMesh().geometry).toBe(initialGeometry)
+    expect(instance.stats.glyphs).toBe(3)
+
+    // Phase 2: replacing space with drawable 'A' misses fast path (2 -> 3 instances) and rebuilds geometry
+    phase = 2
+    await instance.rebuild()
+    expect(currentMesh().geometry).not.toBe(initialGeometry)
+    expect(currentMesh().geometry.instanceCount).toBe(3)
     instance.dispose()
   })
 })

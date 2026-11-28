@@ -2,7 +2,7 @@ import type { DataTexture } from 'three/webgpu'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { buildCpuSdfAtlas } from '../src/atlas/cpuAtlas.js'
-import { alphaOfRgba, encodeSdfFromAlpha } from '../src/atlas/cpuSdf.js'
+import { alphaOfRgba, encodeSdfFromAlpha, encodeSdfFromRgba } from '../src/atlas/cpuSdf.js'
 import { disposeCpuWorkerPool, encodeInWorker, prepareCpuWorker } from '../src/atlas/cpuWorker.js'
 import type { RasterAtlas } from '../src/types.js'
 
@@ -167,6 +167,36 @@ describe('CPU worker baking', () => {
     second.dispose()
   })
 
+  it('loads the page encoder only for a main-thread bake and checks cancellation after import', async () => {
+    const controller = new AbortController()
+    const encodeSdfFromRgba = vi.fn()
+    const load = vi.fn(() => {
+      controller.abort(new Error('cancelled while loading the page encoder'))
+      return { encodeSdfFromRgba }
+    })
+    const bytes = new Uint8Array(5)
+    vi.resetModules()
+    vi.doMock('../src/atlas/cpuSdf.js', load)
+    vi.doMock('../src/atlas/cpuWorker.js', () => ({ encodeInWorker: () => Promise.resolve(bytes) }))
+    vi.stubGlobal('Worker', FakeWorker)
+    try {
+      const { buildCpuSdfAtlas } = await import('../src/atlas/cpuAtlas.js')
+      const atlas = await buildCpuSdfAtlas(raster())
+      expect((atlas.texture as DataTexture).image.data).toBe(bytes)
+      atlas.dispose()
+      expect(load).not.toHaveBeenCalled()
+      await expect(
+        buildCpuSdfAtlas(raster(), { cpuWorker: false, signal: controller.signal }),
+      ).rejects.toThrow('cancelled while loading the page encoder')
+      expect(load).toHaveBeenCalledOnce()
+      expect(encodeSdfFromRgba).not.toHaveBeenCalled()
+    } finally {
+      vi.doUnmock('../src/atlas/cpuWorker.js')
+      vi.doUnmock('../src/atlas/cpuSdf.js')
+      vi.resetModules()
+    }
+  })
+
   it('does not fall back to synchronous work after cancellation', async () => {
     const controller = new AbortController()
     vi.stubGlobal(
@@ -253,7 +283,7 @@ describe('the CPU SDF worker module', () => {
     expect(failedWorker.terminate).toHaveBeenCalledOnce()
   })
 
-  it('spawns a dedicated worker when the pooled slot is busy and terminates on overflow, abort, and error', async () => {
+  it('spawns dedicated workers when busy, pools up to 6 idle workers, and terminates on overflow, abort, and error', async () => {
     const workers: FakeWorker[] = []
     vi.stubGlobal(
       'Worker',
@@ -265,35 +295,38 @@ describe('the CPU SDF worker module', () => {
       },
     )
 
-    // Warm the pool, then claim via prepareCpuWorker and start two overlapping bakes.
-    const first = encodeInWorker(pixels([0, 255, 0]), 3, 1, 4)
+    // Start seven overlapping bakes: up to 6 return to the warm pool; the 7th terminates on overflow.
     const expected1 = encodeSdfFromAlpha(new Uint8Array([0, 255, 0]), 3, 1, 4)
-    const second = encodeInWorker(pixels([255, 0, 0]), 3, 1, 4)
     const expected2 = encodeSdfFromAlpha(new Uint8Array([255, 0, 0]), 3, 1, 4)
-    expect(workers).toHaveLength(2)
+    const pending = Array.from({ length: 7 }, (_, i) =>
+      encodeInWorker(pixels(i === 1 ? [255, 0, 0] : [0, 255, 0]), 3, 1, 4),
+    )
+    expect(workers).toHaveLength(7)
 
-    workers[0]!.onmessage!(new MessageEvent('message', { data: expected1 }))
-    await expect(first).resolves.toEqual(expected1)
-    // First worker takes the single warm slot; second must terminate on completion.
-    expect(workers[0]!.terminate).not.toHaveBeenCalled()
-    workers[1]!.onmessage!(new MessageEvent('message', { data: expected2 }))
-    await expect(second).resolves.toEqual(expected2)
-    expect(workers[1]!.terminate).toHaveBeenCalledOnce()
+    for (let i = 0; i < 6; i++) {
+      const exp = i === 1 ? expected2 : expected1
+      workers[i]!.onmessage!(new MessageEvent('message', { data: exp }))
+      await expect(pending[i]).resolves.toEqual(exp)
+      expect(workers[i]!.terminate).not.toHaveBeenCalled()
+    }
+    workers[6]!.onmessage!(new MessageEvent('message', { data: expected1 }))
+    await expect(pending[6]).resolves.toEqual(expected1)
+    expect(workers[6]!.terminate).toHaveBeenCalledOnce()
 
-    // Aborting the pooled worker terminates it rather than leaving stale work queued.
+    // LIFO reuse pops workers[5] from the warm pool; aborting terminates it rather than re-pooling.
     const controller = new AbortController()
     const aborted = encodeInWorker(pixels([0, 255, 0]), 3, 1, 4, controller.signal)
-    expect(workers).toHaveLength(2)
+    expect(workers).toHaveLength(7)
     controller.abort(new DOMException('aborted', 'AbortError'))
     await expect(aborted).rejects.toThrow()
-    expect(workers[0]!.terminate).toHaveBeenCalledOnce()
+    expect(workers[5]!.terminate).toHaveBeenCalledOnce()
 
-    // An invalid result also terminates rather than repooling.
+    // An invalid result on a pooled worker also terminates rather than re-pooling.
     const bad = encodeInWorker(pixels([0, 255, 0]), 3, 1, 4)
-    expect(workers).toHaveLength(3)
-    workers[2]!.onmessage!(new MessageEvent('message', { data: new Uint8Array([1]) }))
+    expect(workers).toHaveLength(7)
+    workers[4]!.onmessage!(new MessageEvent('message', { data: new Uint8Array([1]) }))
     await expect(bad).rejects.toThrow()
-    expect(workers[2]!.terminate).toHaveBeenCalledOnce()
+    expect(workers[4]!.terminate).toHaveBeenCalledOnce()
 
     // Unrefs idle timeout handle when the host timer returns an unref-capable object.
     const unref = vi.fn()
@@ -302,9 +335,77 @@ describe('the CPU SDF worker module', () => {
       vi.fn(() => ({ unref }) as unknown as ReturnType<typeof setTimeout>),
     )
     vi.stubGlobal('clearTimeout', vi.fn())
-    const fourth = encodeInWorker(pixels([0, 255, 0]), 3, 1, 4)
+    const reused = encodeInWorker(pixels([0, 255, 0]), 3, 1, 4)
     workers[3]!.onmessage!(new MessageEvent('message', { data: expected1 }))
-    await expect(fourth).resolves.toEqual(expected1)
+    await expect(reused).resolves.toEqual(expected1)
     expect(unref).toHaveBeenCalledOnce()
+  })
+
+  it('splits large atlases into haloed horizontal strips across pooled workers and cleans up on abort', async () => {
+    const dispatches: {
+      worker: FakeWorker
+      payload: {
+        rgba: Uint8ClampedArray
+        width: number
+        height: number
+        pxRange: number
+        outStart?: number
+        outEnd?: number
+      }
+    }[] = []
+    class StripWorker extends FakeWorker {
+      override postMessage = vi.fn((data: unknown, transfer: Transferable[]) => {
+        const cloned = structuredClone(data, { transfer }) as (typeof dispatches)[number]['payload']
+        // Node's structuredClone returns a root-realm view; re-wrap in this realm like a worker does.
+        cloned.rgba = new Uint8ClampedArray(cloned.rgba)
+        dispatches.push({ worker: this, payload: cloned })
+      })
+    }
+    vi.stubGlobal('Worker', StripWorker)
+
+    const width = 512
+    const height = 512
+    const pxRange = 12
+    const rgba = new Uint8ClampedArray(width * height * 4)
+    for (let y = 200; y < 320; y++) {
+      for (let x = 200; x < 320; x++) {
+        rgba[(y * width + x) * 4 + 3] = 255
+      }
+    }
+    const expected = encodeSdfFromRgba(rgba.slice(), width, height, pxRange)
+    const promise = encodeInWorker(rgba, width, height, pxRange)
+    expect(dispatches.length).toBeGreaterThanOrEqual(2)
+    expect(rgba.byteLength).toBe(0)
+
+    for (const { worker, payload } of dispatches) {
+      const strip = encodeSdfFromRgba(
+        payload.rgba,
+        payload.width,
+        payload.height,
+        payload.pxRange,
+        payload.outStart,
+        payload.outEnd,
+      )
+      queueMicrotask(() => worker.onmessage?.(new MessageEvent('message', { data: strip })))
+    }
+    const result = await promise
+    expect(result).toEqual(expected)
+
+    // Aborting terminates every active strip worker.
+    dispatches.length = 0
+    const controller = new AbortController()
+    const aborted = encodeInWorker(
+      new Uint8ClampedArray(width * height * 4),
+      width,
+      height,
+      pxRange,
+      controller.signal,
+    )
+    expect(dispatches.length).toBeGreaterThanOrEqual(2)
+    controller.abort(new DOMException('cancel strips', 'AbortError'))
+    await expect(aborted).rejects.toThrow('cancel strips')
+    for (const { worker } of dispatches) {
+      expect(worker.terminate).toHaveBeenCalledOnce()
+    }
   })
 })

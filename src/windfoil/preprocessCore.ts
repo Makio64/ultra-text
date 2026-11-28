@@ -47,6 +47,8 @@ export type { GlyphRequest, WindfoilBoundingBox, WindfoilGlyphOutline, WindfoilQ
 export const WINDFOIL_ROW_STRIDE = 6
 export const WINDFOIL_TARGET_PIECES_PER_BAND = 10
 export const WINDFOIL_MAX_BANDS = 64
+export const WINDFOIL_ALL_LINEAR_BIT = 0x80000000
+const WINDFOIL_LINEAR_EPS = 1e-6
 
 const FLOAT32_FAR = 3e38
 
@@ -449,37 +451,23 @@ function bandWindingArea(
  * A fragment right of the split walks the band by descending x-maximum and stops
  * at the first piece wholly to its left; one left of it walks by ascending
  * x-minimum and stops at the first piece wholly to its right. Each walk then
- * visits at most the pieces on its own side. Because `byXMin` is ascending and
- * `byXMax` is descending, the median interval of their 2N bounds is found in
+ * visits at most the pieces on its own side. Because `xMin` is ascending and
+ * `xMax` is descending, the median interval of their 2N bounds is found in
  * O(log N) steps and centered at its midpoint.
  */
-function balancedSplit(
-  byXMin: Int32Array,
-  byXMax: Int32Array,
-  count: number,
-  pieceXMin: Float64Array,
-  pieceXMax: Float64Array,
-): number {
+function balancedSplit(count: number, xMin: Float64Array, xMax: Float64Array): number {
   if (count === 0) return 0
   let lo = 0
   let hi = count
   while (lo < hi) {
     const i = (lo + hi) >>> 1
-    if (pieceXMax[byXMax[i]!]! > pieceXMin[byXMin[i]!]!) lo = i + 1
+    if (xMax[i]! > xMin[i]!) lo = i + 1
     else hi = i
   }
   const lower =
-    lo === 0
-      ? pieceXMax[byXMax[0]!]!
-      : lo === count
-        ? pieceXMin[byXMin[count - 1]!]!
-        : Math.max(pieceXMin[byXMin[lo - 1]!]!, pieceXMax[byXMax[lo]!]!)
+    lo === 0 ? xMax[0]! : lo === count ? xMin[count - 1]! : Math.max(xMin[lo - 1]!, xMax[lo]!)
   const upper =
-    lo === 0
-      ? pieceXMin[byXMin[0]!]!
-      : lo === count
-        ? pieceXMax[byXMax[count - 1]!]!
-        : Math.min(pieceXMin[byXMin[lo]!]!, pieceXMax[byXMax[lo - 1]!]!)
+    lo === 0 ? xMin[0]! : lo === count ? xMax[count - 1]! : Math.min(xMin[lo]!, xMax[lo - 1]!)
   return 0.5 * (lower + upper)
 }
 
@@ -729,50 +717,85 @@ function fileBands(
       if (pMin < xMin) xMin = pMin
       if (pMax > xMax) xMax = pMax
       bandSource[gatherLen] = sourceOff
-      bandXMin[gatherLen] = pMin
-      bandXMax[gatherLen] = pMax
-      gather[gatherLen] = gatherLen
-      byXMin[gatherLen] = gatherLen
+      // Maintain both stable traversal orders alongside their bounds.
+      let j = gatherLen
+      while (j > 0 && bandXMin[j - 1]! > pMin) {
+        bandXMin[j] = bandXMin[j - 1]!
+        byXMin[j] = byXMin[j - 1]!
+        j--
+      }
+      bandXMin[j] = pMin
+      byXMin[j] = gatherLen
+      j = gatherLen
+      while (j > 0 && bandXMax[j - 1]! < pMax) {
+        bandXMax[j] = bandXMax[j - 1]!
+        gather[j] = gather[j - 1]!
+        j--
+      }
+      bandXMax[j] = pMax
+      gather[j] = gatherLen
       gatherLen++
     }
 
-    const curveStart = packed.curveLen / 6 + packed.curveStartOffset
+    const curveStart = (packed.curveLen >>> 2) + packed.curveStartOffset
     assertUint32(curveStart, 'curveStart')
     assertUint32(gatherLen, 'curveCount')
-    const curves = ensureCurveCapacity(packed.curveLen + gatherLen * 12, packed.curveLen)
     const bandClipped = scratchBandClipped
+    let allLinear = gatherLen > 0
+    for (let i = 0; i < gatherLen; i++) {
+      const srcOff = bandSource[i]!
+      const src = srcOff < 0 ? bandClipped : pieces
+      const off = srcOff < 0 ? ~srcOff : srcOff
+      const x0 = src[off]!,
+        y0 = src[off + 1]!,
+        cx = src[off + 2]!,
+        cy = src[off + 3]!,
+        x1 = src[off + 4]!,
+        y1 = src[off + 5]!
+      if (
+        Math.abs(x0 - 2 * cx + x1) > WINDFOIL_LINEAR_EPS ||
+        Math.abs(y0 - 2 * cy + y1) > WINDFOIL_LINEAR_EPS
+      ) {
+        allLinear = false
+        break
+      }
+    }
+    const q2Vec4Floats = allLinear ? 0 : ((gatherLen + 1) >>> 1) * 4
+    const curves = ensureCurveCapacity(
+      packed.curveLen + 2 * (gatherLen * 4 + q2Vec4Floats),
+      packed.curveLen,
+    )
     let curveWrite = packed.curveLen
     for (let traversal = 0; traversal < 2; traversal++) {
       const list = traversal ? byXMin : gather
-      const keys = traversal ? bandXMin : bandXMax
-      for (let i = 1; i < gatherLen; i++) {
-        const idx = list[i]!,
-          key = keys[idx]!
-        let j = i - 1
-        while (j >= 0 && (traversal ? keys[list[j]!]! > key : keys[list[j]!]! < key)) {
-          list[j + 1] = list[j]!
-          j--
-        }
-        list[j + 1] = idx
-      }
-      const q2Start = curveWrite + gatherLen * 4
       for (let i = 0; i < gatherLen; i++) {
         const srcOff = bandSource[list[i]!]!
         const src = srcOff < 0 ? bandClipped : pieces
         const off = srcOff < 0 ? ~srcOff : srcOff
-        const pairOff = curveWrite + i * 4
-        const midOff = q2Start + i * 2
-        curves[pairOff] = src[off]!
-        curves[pairOff + 1] = src[off + 1]!
-        curves[pairOff + 2] = src[off + 4]!
-        curves[pairOff + 3] = src[off + 5]!
-        curves[midOff] = src[off + 2]!
-        curves[midOff + 1] = src[off + 3]!
+        curves[curveWrite] = src[off]!
+        curves[curveWrite + 1] = src[off + 1]!
+        curves[curveWrite + 2] = src[off + 4]!
+        curves[curveWrite + 3] = src[off + 5]!
+        curveWrite += 4
       }
-      curveWrite += gatherLen * 6
+      if (!allLinear) {
+        for (let i = 0; i < gatherLen; i++) {
+          const srcOff = bandSource[list[i]!]!
+          const src = srcOff < 0 ? bandClipped : pieces
+          const off = srcOff < 0 ? ~srcOff : srcOff
+          curves[curveWrite] = src[off + 2]!
+          curves[curveWrite + 1] = src[off + 3]!
+          curveWrite += 2
+        }
+        if ((gatherLen & 1) !== 0) {
+          curves[curveWrite] = 0
+          curves[curveWrite + 1] = 0
+          curveWrite += 2
+        }
+      }
     }
     packed.curveLen = curveWrite
-    const split = balancedSplit(byXMin, gather, gatherLen, bandXMin, bandXMax)
+    const split = balancedSplit(gatherLen, bandXMin, bandXMax)
     const area = pieceCount
       ? bandWindingArea(
           pieces,
@@ -787,7 +810,7 @@ function fileBands(
     const density = area / Math.max(bandH * (xMax - xMin), 1e-30)
     const rowWrite = packed.rowLen
     rows[rowWrite] = curveStart
-    rows[rowWrite + 1] = gatherLen
+    rows[rowWrite + 1] = ((allLinear ? WINDFOIL_ALL_LINEAR_BIT : 0) | gatherLen) >>> 0
     rows[rowWrite + 2] = float32Bits(density, 'band density')
     rows[rowWrite + 3] = float32Bits(xMin, 'band xMin')
     rows[rowWrite + 4] = float32Bits(xMax, 'band xMax')
@@ -895,10 +918,13 @@ export function preprocessWindfoilGlyphsBatch(
     }
   }
 
+  if ((curveFloatOffset & 3) !== 0) {
+    throw new RangeError('curveFloatOffset must be a multiple of 4 for vec4 Windfoil curves')
+  }
   const packed: PackedBuffers = {
     curveLen: 0,
     rowLen: 0,
-    curveStartOffset: curveFloatOffset / 6,
+    curveStartOffset: curveFloatOffset >>> 2,
     rowIndexOffset: rowUintOffset / WINDFOIL_ROW_STRIDE,
   }
   const glyphs = new Map<string, WindfoilGlyphHeader>()
@@ -1041,7 +1067,7 @@ export function preprocessWindfoilGlyphsBatch(
     // Band filing duplication only; each band's second traversal order is not counted.
     let bandedPieces = 0
     for (let row = 1; row < packed.rowLen; row += WINDFOIL_ROW_STRIDE) {
-      bandedPieces += scratchRows[row]!
+      bandedPieces += scratchRows[row]! & 0x7fffffff
     }
     return {
       layered,

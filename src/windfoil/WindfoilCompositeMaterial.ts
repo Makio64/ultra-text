@@ -1,4 +1,10 @@
-import { SRGBColorSpace, type Node, type StorageBufferNode, type UniformNode } from 'three/webgpu'
+import {
+  SRGBColorSpace,
+  type Node,
+  type NodeBuilder,
+  type StorageBufferNode,
+  type UniformNode,
+} from 'three/webgpu'
 import {
   Break,
   Continue,
@@ -27,8 +33,13 @@ import {
   srgbAttributeToWorking,
   type GlyphTextMaterialOptions,
 } from '../text/GlyphTextMaterial.js'
-import { createWindfoilCoverage, windfoilPixelBox, windfoilVertexExtension } from './coverage.js'
-import type { WindfoilMaterialOptions } from './WindfoilMaterial.js'
+import {
+  createWindfoilCoverage,
+  lazyFloat,
+  windfoilPixelBox,
+  windfoilVertexExtension,
+} from './coverage.js'
+import { runBeautyClipDiffuseColor, type WindfoilMaterialOptions } from './WindfoilMaterial.js'
 import { WINDFOIL_SOLID, WINDFOIL_TREE_DEPTH } from './layerGrid.js'
 
 const swapVec2 = wgslFn<{ v: Node<'vec2'>; swap: Node<'bool'> }>(`
@@ -87,6 +98,13 @@ export class WindfoilCompositeMaterial extends GlyphTextMaterial {
   readonly shadowCutoff: UniformNode<'float', number> = uniform(0.5)
   /** The layer table with each glyph's cell index (see `appendWindfoilLayerGrids`). */
   readonly windfoilLayers: StorageBufferNode<'uint'>
+
+  /** @internal */
+  override setupDiffuseColor(builder: NodeBuilder): void {
+    runBeautyClipDiffuseColor(this, builder, this.insideClip, () => {
+      super.setupDiffuseColor(builder)
+    })
+  }
   constructor(options: WindfoilCompositeMaterialOptions) {
     const bounds = attribute<'vec4'>('windfoilBounds', 'vec4')
     const range = attribute<'vec3'>('windfoilLayers', 'vec3')
@@ -283,49 +301,51 @@ export class WindfoilCompositeMaterial extends GlyphTextMaterial {
       })
       return acc
     })()
-    const shadow = Fn<Node<'float'>>(() => {
-      const size = windfoilPixelBox(position).toConst()
-      const halfSize = size.mul(0.5).toConst()
-      const pixelLow = position.sub(halfSize).toConst(),
-        pixelHigh = position.add(halfSize).toConst(),
-        invArea = float(1).div(size.x.mul(size.y)).toConst()
-      const acc = localVar(float(0), 'windfoilShadowUnion')
-      const clipped = clipCoverage(pixelLow, pixelHigh, invArea).toConst()
-      If(clipped.greaterThan(this.shadowCutoff), () => {
-        const [begin, finish] = layerList(pixelLow, pixelHigh)
-        const fgAlpha = this.fillNode ? clamp(this.fillNode.a, 0, 1).toConst() : null
-        const cutoff = this.shadowCutoff.div(clipped).toConst()
-        Loop({ start: begin, end: finish, type: 'uint', condition: '<' }, ({ i }) => {
-          const entry = uint(layers.element(i)).toConst()
-          const row = entry
-            .bitAnd(uint(WINDFOIL_SOLID - 1))
-            .mul(uint(12))
-            .toConst()
-          const coverage = entryCoverage(entry, row, size, pixelLow, pixelHigh, invArea)
-          If(coverage.lessThan(1 / 1024), () => {
-            Continue()
-          })
-          const alpha = bitcast(
-            layers.element(row.add(uint(10))),
-            'float',
-          ) as unknown as Node<'float'>
-          const layerAlpha = fgAlpha
-            ? alpha.mul(
-                mix(
-                  float(1),
-                  fgAlpha,
-                  float(uint(layers.element(row.add(uint(9)))).bitAnd(uint(1))),
-                ),
-              )
-            : alpha
-          acc.addAssign(coverage.mul(layerAlpha).mul(acc.oneMinus()))
-          If(acc.greaterThan(cutoff), () => {
-            Break()
+    const shadow = lazyFloat(() =>
+      Fn<Node<'float'>>(() => {
+        const size = windfoilPixelBox(position).toConst()
+        const halfSize = size.mul(0.5).toConst()
+        const pixelLow = position.sub(halfSize).toConst(),
+          pixelHigh = position.add(halfSize).toConst(),
+          invArea = float(1).div(size.x.mul(size.y)).toConst()
+        const acc = localVar(float(0), 'windfoilShadowUnion')
+        const clipped = clipCoverage(pixelLow, pixelHigh, invArea).toConst()
+        If(clipped.greaterThan(this.shadowCutoff), () => {
+          const [begin, finish] = layerList(pixelLow, pixelHigh)
+          const fgAlpha = this.fillNode ? clamp(this.fillNode.a, 0, 1).toConst() : null
+          const cutoff = this.shadowCutoff.div(clipped).toConst()
+          Loop({ start: begin, end: finish, type: 'uint', condition: '<' }, ({ i }) => {
+            const entry = uint(layers.element(i)).toConst()
+            const row = entry
+              .bitAnd(uint(WINDFOIL_SOLID - 1))
+              .mul(uint(12))
+              .toConst()
+            const coverage = entryCoverage(entry, row, size, pixelLow, pixelHigh, invArea)
+            If(coverage.lessThan(1 / 1024), () => {
+              Continue()
+            })
+            const alpha = bitcast(
+              layers.element(row.add(uint(10))),
+              'float',
+            ) as unknown as Node<'float'>
+            const layerAlpha = fgAlpha
+              ? alpha.mul(
+                  mix(
+                    float(1),
+                    fgAlpha,
+                    float(uint(layers.element(row.add(uint(9)))).bitAnd(uint(1))),
+                  ),
+                )
+              : alpha
+            acc.addAssign(coverage.mul(layerAlpha).mul(acc.oneMinus()))
+            If(acc.greaterThan(cutoff), () => {
+              Break()
+            })
           })
         })
-      })
-      return acc.mul(clipped)
-    })()
+        return acc.mul(clipped)
+      })(),
+    )
     this.applyCoverage(composite.a, shadow, this.shadowCutoff, composite)
     const clip = Fn(() => {
       this.insideClip.not().discard()

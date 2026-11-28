@@ -1,4 +1,10 @@
-import { Group, Mesh, type InstancedBufferGeometry, type WebGPURenderer } from 'three/webgpu'
+import {
+  Group,
+  Mesh,
+  WebGPUBackend,
+  type InstancedBufferGeometry,
+  type WebGPURenderer,
+} from 'three/webgpu'
 
 import type * as AppendAtlas from '../atlas/appendAtlas.js'
 import { buildSdfAtlas } from '../atlas/buildAtlas.js'
@@ -13,7 +19,7 @@ import {
   updateGlyphContent,
   updateGlyphGeometry,
 } from '../text/glyphGeometry.js'
-import { hasDecorations, needsRunMotion } from '../text/geometryUtils.js'
+import { hasDecorations, isDomSnapshot, needsRunMotion } from '../text/geometryUtils.js'
 import type * as ReflowModule from '../text/reflow.js'
 import type { ReflowState } from '../text/reflow.js'
 import type { ResolvedTextTone } from '../text/tone.js'
@@ -22,7 +28,10 @@ import type {
   DomSdfOptions,
   DomSdfStats,
   SdfAtlas,
+  SdfDropShadowOptions,
   SdfMotionOptions,
+  SdfOutlineOptions,
+  WindfoilOptions,
 } from '../types.js'
 import type * as SlugRuntime from '../slug/runtime.js'
 import type * as WindfoilRuntime from '../windfoil/runtime.js'
@@ -34,9 +43,9 @@ import type * as DomAnalyticModule from './domAnalytic.js'
 import type { ContentExtrasController, StagedExtras } from './domExtras.js'
 import type * as DomExtrasModule from './domExtras.js'
 import type * as SvgCaptureModule from './svgCapture.js'
-import { DEFAULT_RECT_SELECTOR } from './markup.js'
+import { DEFAULT_RECT_SELECTOR, withImmutableCapture } from './markup.js'
 import { collectDomSnapshot } from './snapshot.js'
-import { layoutSignatureOf } from './layoutSignature.js'
+import { snapshotsEqual } from './snapshotsEqual.js'
 import { resolveDomTextTone } from './tone.js'
 
 const EMPTY_STATS: Readonly<DomSdfStats> = Object.freeze({
@@ -108,6 +117,18 @@ function now(): number {
   return performance.now()
 }
 
+function prepareCpuAtlas(cpuWorker: boolean | undefined): Promise<PreparedCpuWorker | null> | null {
+  const useWorker = cpuWorker !== false && typeof Worker !== 'undefined'
+  void import('../atlas/cpuAtlas.js')
+    .then((mod) => (useWorker ? undefined : mod.loadCpuEncoder()))
+    .catch(() => null)
+  return useWorker
+    ? import('../atlas/cpuWorker.js')
+        .then(({ prepareCpuWorker }) => prepareCpuWorker())
+        .catch(() => null)
+    : null
+}
+
 function copyDefined(
   target: Record<string, unknown>,
   source: object,
@@ -125,10 +146,25 @@ function throwIfAborted(signal: AbortSignal): void {
   if (signal.aborted) throw signal.reason ?? abortError()
 }
 
+type ResolvedEffectsOptions = Omit<DomSdfOptions, 'outline' | 'dropShadow'> & {
+  readonly outline?: SdfOutlineOptions | undefined
+  readonly dropShadow?: SdfDropShadowOptions | undefined
+}
+
+function sameEffect(a: unknown, b: unknown): boolean {
+  if (a === b) return true
+  if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false
+  const keys = Object.keys(a)
+  return (
+    keys.length === Object.keys(b).length &&
+    keys.every((k) => (a as Record<string, unknown>)[k] === (b as Record<string, unknown>)[k])
+  )
+}
+
 function createContent(
   snapshot: DomLayoutSnapshot,
   backend: SdfAtlas,
-  options: DomSdfOptions,
+  options: ResolvedEffectsOptions,
   motion: SdfMotionOptions,
   tone: ResolvedTextTone | null,
   extrasMod?: typeof DomExtrasModule | null,
@@ -296,7 +332,15 @@ function createContent(
       const strength = liveMotion.strength ?? 18
       const drawable = (key: string): boolean => glyphDrawable(nextBackend, key)
       const decorationsFit = ce ? ce.decorationsFit(nextSnapshot, drawable) : true
-      const glyphsFit = decorationsFit && glyphContentFits(text.geometry, nextSnapshot, nextBackend)
+      const glyphsFit =
+        decorationsFit &&
+        glyphContentFits(
+          text.geometry,
+          nextSnapshot,
+          nextBackend,
+          undefined,
+          !nextSnapshot.textShaping && !options.svg,
+        )
       let built: { geometry: InstancedBufferGeometry; maxSequence: number } | null = null
       let stagedExtras: StagedExtras | null = null
       const releaseStaged = (): void => {
@@ -387,12 +431,12 @@ export class DomSdf extends Group {
   #w = 0
   #h = 0
   #as = ''
-  #ls = ''
   #ps: DomLayoutSnapshot | null = null
-  #pc: (() => void) | null = null
   #cm = false
   #ga = false
+  #apm: typeof AppendAtlas | null = null
   #ac: Promise<typeof AppendAtlas | null> | undefined
+  #sb = 0
   #st: Readonly<DomSdfStats> = EMPTY_STATS
   #m: SdfMotionOptions
   #to: TracedOutlines | null = null
@@ -516,6 +560,7 @@ export class DomSdf extends Group {
       reflowedLines = reflowed.lineCount
     }
     this.#cm = false
+    this.#ps = null
     this.#w = reflowedWidth
     this.#h = reflowedHeight
     this.#st = Object.freeze({
@@ -557,24 +602,26 @@ export class DomSdf extends Group {
     let reflowPromise: Promise<unknown> | null = null
     try {
       const opts = this.options
-      const backendKind = opts.textBackend
-      const isAnalyticOption = backendKind === 'windfoil' || backendKind === 'slug'
-      const analytic = (backendKind === 'slug' ? (opts.slug ?? opts.windfoil) : opts.windfoil) ?? {}
-      const fallback = analytic.fallback ?? (analytic.outlineProvider ? 'error' : 'sdf-glyphs')
+      const requestedBackend = opts.textBackend ?? 'sdf'
+      const mayAutoAnalytic = requestedBackend === 'auto'
+      const initialAnalytic =
+        requestedBackend === 'slug' ? (opts.slug ?? opts.windfoil) : opts.windfoil
+      const initialSharedAtlas =
+        requestedBackend === 'windfoil' || requestedBackend === 'slug'
+          ? undefined
+          : opts.sharedAtlas
       const mayBuildSdf =
-        !isAnalyticOption ||
+        requestedBackend === 'sdf' ||
+        mayAutoAnalytic ||
         opts.textShaping === 'browser' ||
-        fallback !== 'error' ||
-        analytic.sdfBelowPx !== undefined ||
+        (initialAnalytic?.fallback ??
+          (initialAnalytic?.outlineProvider ? 'error' : 'sdf-glyphs')) !== 'error' ||
+        initialAnalytic?.sdfBelowPx !== undefined ||
         opts.outline !== undefined ||
         opts.dropShadow !== undefined
-      if (opts.atlasMode === 'cpu' && mayBuildSdf && !this.#r) {
-        void import('../atlas/cpuAtlas.js').catch(() => null)
-        if (opts.cpuWorker !== false && typeof Worker !== 'undefined') {
-          preparedWorkerPromise = import('../atlas/cpuWorker.js')
-            .then(({ prepareCpuWorker }) => prepareCpuWorker())
-            .catch(() => null)
-        }
+      const prewarm = mayBuildSdf && !this.#r && !initialSharedAtlas
+      if (prewarm && opts.atlasMode === 'cpu') {
+        preparedWorkerPromise = prepareCpuAtlas(opts.cpuWorker)
       }
       if (opts.reflowable === true && !this.#rm) {
         reflowPromise = import('../text/reflow.js').then((mod) => {
@@ -588,11 +635,47 @@ export class DomSdf extends Group {
         throw abortError('Superseded by a newer DOM SDF build')
       }
 
+      let backendKind: 'sdf' | 'windfoil' | 'slug'
+      if (mayAutoAnalytic) {
+        if (!this.renderer.initialized && typeof this.renderer.init === 'function') {
+          await this.renderer.init()
+          throwIfAborted(controller.signal)
+          if (generation !== this.#g) throw abortError('Superseded by a newer DOM SDF build')
+        }
+        const backend = this.renderer.backend as
+          | {
+              readonly isWebGPUBackend?: boolean
+              readonly device?: { readonly limits?: { readonly maxVertexBuffers?: number } }
+            }
+          | undefined
+        const webgpu =
+          !!backend &&
+          (backend.isWebGPUBackend === true || backend instanceof WebGPUBackend) &&
+          ((
+            backend as {
+              readonly device?: { readonly limits?: { readonly maxVertexBuffers?: number } }
+            }
+          ).device?.limits?.maxVertexBuffers ?? 8) >= 7
+        backendKind = webgpu ? 'slug' : 'sdf'
+      } else {
+        backendKind = requestedBackend
+      }
+      const isAnalyticOption = backendKind === 'windfoil' || backendKind === 'slug'
+      const analytic: WindfoilOptions =
+        mayAutoAnalytic && backendKind === 'slug'
+          ? {
+              ...opts.windfoil,
+              ...opts.slug,
+              sdfBelowPx: opts.slug?.sdfBelowPx ?? opts.windfoil?.sdfBelowPx ?? opts.bakeSize ?? 96,
+              fallback: 'sdf-glyphs',
+            }
+          : ((backendKind === 'slug' ? (opts.slug ?? opts.windfoil) : opts.windfoil) ?? {})
+
       const gpuUpload =
         opts.atlasMode !== 'cpu' &&
         this.renderer.initialized &&
         (this.renderer.backend as { isWebGPUBackend?: boolean }).isWebGPUBackend === true
-      if (gpuUpload && mayBuildSdf && !this.#r) prepareAtlasPasses(this.renderer, opts.padding)
+      if (prewarm && gpuUpload) prepareAtlasPasses(this.renderer, opts.padding)
       let preloadAnalytic: Promise<typeof DomAnalyticModule> | null = null
       let preloadBackend: Promise<typeof SlugRuntime | typeof WindfoilRuntime | null> | null = null
       let preloadTraced: Promise<typeof TracedOutlinesModule | null> | null = null
@@ -609,13 +692,22 @@ export class DomSdf extends Group {
         opts.svg && !this.#sm ? import('./svgCapture.js').then((m) => (this.#sm = m)) : null
 
       const layoutStarted = now()
-      const snapshot = await collectDomSnapshot(this.source, opts)
+      const snapshot = await withImmutableCapture(() => collectDomSnapshot(this.source, opts))
+      const resolvedOpts: ResolvedEffectsOptions =
+        opts.dropShadow === 'css' || opts.outline === 'css'
+          ? {
+              ...opts,
+              dropShadow: opts.dropShadow === 'css' ? snapshot.dropShadow : opts.dropShadow,
+              outline: opts.outline === 'css' ? snapshot.outline : opts.outline,
+            }
+          : (opts as ResolvedEffectsOptions)
       const tone = resolveDomTextTone(this.source, opts.tone, {
         glyphs: snapshot.glyphs,
         rects: snapshot.rects,
         rootRect:
           opts.includeRootBackground !== false ||
-          this.source.matches(opts.rectSelector ?? DEFAULT_RECT_SELECTOR),
+          (snapshot.rects.length > 0 &&
+            this.source.matches(opts.rectSelector ?? DEFAULT_RECT_SELECTOR)),
         page: this.pageBackdrop,
       })
       const layoutReadMs = now() - layoutStarted
@@ -651,31 +743,33 @@ export class DomSdf extends Group {
         })
       }
       const retained = this.#r
+      const previousSnapshot = this.#ps ?? this.snapshot
+      const effectsChanged =
+        previousSnapshot !== null &&
+        ((opts.dropShadow === 'css' &&
+          !sameEffect(previousSnapshot.dropShadow, snapshot.dropShadow)) ||
+          (opts.outline === 'css' && !sameEffect(previousSnapshot.outline, snapshot.outline)))
+      const needsAnalyticUnderlay =
+        retained !== null &&
+        isWindfoilBackend(retained) &&
+        !retained.effects &&
+        effectsChanged &&
+        (resolvedOpts.outline !== undefined || resolvedOpts.dropShadow !== undefined)
       const canReuseRetainedText =
         rebuildOptions.atlas !== true &&
+        !needsAnalyticUnderlay &&
         retained !== null &&
         (this.#as === snapshot.atlasSignature ||
           (isWindfoilBackend(retained)
             ? snapshot.requests.every((request) => retained.covers(request.key))
             : atlasCovers(retained)))
-      if (canReuseRetainedText && this.#c !== null && this.#cm && this.#ls === '') {
-        const previousSnapshot = this.#ps ?? this.snapshot
-        if (previousSnapshot) {
-          this.#ls = layoutSignatureOf(previousSnapshot)
-          this.#cs()
-        }
-      }
-      const signature =
-        canReuseRetainedText && this.#c !== null && this.#cm
-          ? layoutSignatureOf(snapshot)
-          : undefined
+      const canCheckSame = canReuseRetainedText && this.#c !== null && this.#cm
       if (
-        canReuseRetainedText &&
-        this.#c !== null &&
-        this.#cm &&
-        signature === this.#ls &&
+        canCheckSame &&
+        previousSnapshot !== null &&
+        snapshotsEqual(previousSnapshot, snapshot) &&
         generation === this.#g &&
-        this.#c.st(tone)
+        this.#c!.st(tone)
       ) {
         this.#st = Object.freeze({
           ...this.#st,
@@ -698,6 +792,11 @@ export class DomSdf extends Group {
         ownsNextRetained = false
       } else {
         const atlasStarted = now()
+        // A partial shared atlas still overlaps private pipeline or worker startup with rasterization.
+        if (sharedAtlas && !retained) {
+          if (gpuUpload) prepareAtlasPasses(this.renderer, opts.padding)
+          else if (opts.atlasMode === 'cpu') preparedWorkerPromise = prepareCpuAtlas(opts.cpuWorker)
+        }
         if (
           isAnalyticOption &&
           opts.textShaping !== 'browser' &&
@@ -718,8 +817,12 @@ export class DomSdf extends Group {
             !isWindfoilBackend(retained)
               ? retained
               : null
-          const chunk =
-            appendTo && (await (this.#ac ??= import('../atlas/appendAtlas.js').catch(() => null)))
+          const chunk = appendTo
+            ? (this.#apm ??
+              (await (this.#ac ??= import('../atlas/appendAtlas.js')
+                .then((mod) => (this.#apm = mod))
+                .catch(() => null))))
+            : null
           if (appendTo && chunk) {
             this.#ga = true
             nextRetained = await chunk.appendGlyphs(
@@ -750,7 +853,7 @@ export class DomSdf extends Group {
             signal,
             previousAtlas,
             appendable,
-            ...(gpuUpload ? { gpuUpload } : {}),
+            ...(gpuUpload ? { gpuUpload, deferColorBleed: true } : {}),
           }
           copyDefined(rasterOptions as Record<string, unknown>, opts, [
             'colorGlyphs',
@@ -786,7 +889,7 @@ export class DomSdf extends Group {
                       staged.content = createContent(
                         snapshot,
                         provisionalAtlas,
-                        opts,
+                        resolvedOpts,
                         this.#m,
                         tone,
                         this.#em,
@@ -817,7 +920,11 @@ export class DomSdf extends Group {
             raster.canvas.height = 0
           }
         }
-        if (!appended && isAnalyticOption && opts.textShaping !== 'browser') {
+        if (
+          !appended &&
+          (backendKind === 'windfoil' || backendKind === 'slug') &&
+          opts.textShaping !== 'browser'
+        ) {
           if (rebuildOptions.atlas === true) this.#ga = false
           else if (retained !== null) this.#ga = true
           const am = this.#am ?? (this.#am = await (preloadAnalytic ?? import('./domAnalytic.js')))
@@ -826,7 +933,7 @@ export class DomSdf extends Group {
             this.renderer,
             this.source.ownerDocument,
             snapshot,
-            opts,
+            resolvedOpts as DomSdfOptions,
             backendKind,
             analytic,
             this.#ga,
@@ -885,6 +992,7 @@ export class DomSdf extends Group {
           throwIfAborted(controller.signal)
           const analyticBundle = this.#c as AnalyticContentBundle | null
           const updatedInPlace =
+            !effectsChanged &&
             (canReuseRetainedText || appended) &&
             (analyticBundle?.u(snapshot, nextRetained, this.#m, tone) ?? false)
           if (!updatedInPlace) {
@@ -894,7 +1002,7 @@ export class DomSdf extends Group {
             nextContent = am.createAnalyticContent(
               snapshot,
               nextRetained,
-              opts,
+              resolvedOpts as DomSdfOptions,
               this.#m,
               tone,
               extra?.createExtraTextParts,
@@ -904,10 +1012,18 @@ export class DomSdf extends Group {
         } else {
           const sdfBundle = this.#c as ContentBundle | null
           const updatedInPlace =
+            !effectsChanged &&
             (canReuseRetainedText || appended) &&
             (sdfBundle?.u(snapshot, nextRetained, this.#m, tone) ?? false)
           if (!updatedInPlace) {
-            nextContent = createContent(snapshot, nextRetained, opts, this.#m, tone, this.#em)
+            nextContent = createContent(
+              snapshot,
+              nextRetained,
+              resolvedOpts,
+              this.#m,
+              tone,
+              this.#em,
+            )
           }
         }
         geometryBuildMs = now() - geometryStarted
@@ -930,19 +1046,13 @@ export class DomSdf extends Group {
       const ownedPrevious = this.#o
       this.#r = nextRetained
       this.#o = canReuseRetainedText || appended ? ownedPrevious : ownsNextRetained
-      this.#cs()
       this.snapshot = opts.reflowable === true ? snapshot : null
+      this.#ps = opts.reflowable === true ? null : snapshot
       this.#rf = null
       this.#w = snapshot.width
       this.#h = snapshot.height
       this.#as = snapshot.atlasSignature
       this.#cm = true
-      if (signature !== undefined) {
-        this.#ls = signature
-      } else {
-        this.#ls = ''
-        this.#ds(snapshot)
-      }
       if (opts.svg) this.#om()
       this.#to?.retain(snapshot.requests.map((request) => request.key))
       const windfoil = isWindfoilBackend(nextRetained) ? nextRetained : null
@@ -955,16 +1065,35 @@ export class DomSdf extends Group {
       if (windfoil && this.#am) {
         ;[glyphCount, shapeCount, colorGlyphCount, fallbackGlyphCount, switchableGlyphCount] =
           this.#am.countAnalyticStats(snapshot, windfoil)
+      } else if (
+        isDomSnapshot(snapshot) &&
+        atlas?.colorLayer === undefined &&
+        !opts.svg &&
+        !snapshot.textShaping
+      ) {
+        glyphCount = snapshot.glyphs.length
       } else {
         const glyphs = atlas?.glyphs
+        let prevKey: string | undefined
+        let prevColor = false
         for (const glyph of snapshot.glyphs) {
           if (glyph.shapeGroup !== undefined) {
             shapeCount++
           } else {
             glyphCount++
-            if (glyphs?.get(glyph.glyphKey)?.color) colorGlyphCount++
+            if (glyphs) {
+              const key = glyph.glyphKey
+              const isCol =
+                key === prevKey
+                  ? prevColor
+                  : ((prevKey = key), (prevColor = !!glyphs.get(key)?.color))
+              if (isCol) colorGlyphCount++
+            }
           }
         }
+      }
+      if (nextRetained !== oldRetained || appended) {
+        this.#sb = atlas ? sdfStorageBytes(atlas, opts.quality === 'high') : 0
       }
       this.#st = Object.freeze({
         atlasBuildMs,
@@ -982,9 +1111,7 @@ export class DomSdf extends Group {
         atlasHeight: atlas?.height ?? 0,
         textBackend: windfoil ? windfoil.kind : ('sdf' as const),
         atlasMode: atlas?.mode ?? null,
-        textStorageBytes:
-          (windfoil?.storageBytes ?? 0) +
-          (atlas ? sdfStorageBytes(atlas, opts.quality === 'high') : 0),
+        textStorageBytes: (windfoil?.storageBytes ?? 0) + (atlas ? this.#sb : 0),
       })
       nextContent = null
       ownsNextRetained = false
@@ -1002,38 +1129,6 @@ export class DomSdf extends Group {
       externalSignal?.removeEventListener('abort', forwardAbort)
       if (this.#a === controller) this.#a = null
     }
-  }
-
-  #cs(): void {
-    this.#pc?.()
-    this.#pc = null
-    this.#ps = null
-  }
-
-  #ds(snapshot: DomLayoutSnapshot): void {
-    this.#cs()
-    if (this.snapshot === snapshot) return
-    if (typeof MessageChannel !== 'function') {
-      this.#ls = layoutSignatureOf(snapshot)
-      return
-    }
-    this.#ps = snapshot
-    const { port1, port2 } = new MessageChannel()
-    const cancel = (): void => {
-      port1.onmessage = null
-      port1.close()
-      port2.close()
-    }
-    this.#pc = cancel
-    port1.onmessage = () => {
-      cancel()
-      if (this.#pc === cancel) this.#pc = null
-      if (!this.#d && this.#ps === snapshot) {
-        this.#ps = null
-        this.#ls = layoutSignatureOf(snapshot)
-      }
-    }
-    port2.postMessage(null)
   }
 
   #sr(forceAtlas = false, lazy = false): void {
@@ -1126,13 +1221,23 @@ export class DomSdf extends Group {
       this.remove(this.#c.g)
       this.#c.d()
     }
-    this.#cs()
     if (this.#o) this.#r?.dispose()
     this.#to?.clear()
-    this.#a = this.#ro = this.#mo = this.#uf = this.#c = this.#r = this.#to = this.snapshot = null
-    this.#f = this.#t = this.#w = this.#h = 0
+    this.#rf = null
+    this.#a =
+      this.#ro =
+      this.#mo =
+      this.#uf =
+      this.#c =
+      this.#r =
+      this.#to =
+      this.snapshot =
+      this.#ps =
+        null
+    this.#f = this.#t = this.#w = this.#h = this.#sb = 0
     this.#o = this.#cm = false
-    this.#as = this.#ls = ''
+    this.#apm = null
+    this.#as = ''
     this.#st = EMPTY_STATS
     this.source.classList.remove('sdf-selectable')
     this.clear()

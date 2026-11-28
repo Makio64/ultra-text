@@ -6,7 +6,6 @@ import type { TracedOutlines } from '../windfoil/tracedOutlines.js'
 import type * as SlugRuntime from '../slug/runtime.js'
 import type * as WindfoilRuntime from '../windfoil/runtime.js'
 import type * as TracedOutlinesModule from '../windfoil/tracedOutlines.js'
-import type { RasterizeOptions } from '../atlas/rasterize.js'
 import { isAnimatedMotion, type GlyphTextMaterial } from '../text/GlyphTextMaterial.js'
 import { hasDecorations } from '../text/geometryUtils.js'
 import type { ReflowState } from '../text/reflow.js'
@@ -34,7 +33,7 @@ export interface AnalyticBuildCallbacks {
   readonly buildAtlas: (
     requests: DomLayoutSnapshot['requests'],
     signal: AbortSignal,
-    appendable?: RasterizeOptions['appendable'],
+    appendable?: boolean | 'headroom',
   ) => Promise<SdfAtlas>
 }
 
@@ -402,7 +401,7 @@ export function reflowAnalytic(
     if (!content.u(reflowed, retained, motion))
       throw new Error('DomSdf.reflow: incompatible retained content')
   } else {
-    let maxSequence = retained.updateGeometry(content.tg, reflowed, strength)
+    let maxSequence = retained.reflowGeometry(content.tg, reflowed, strength)
     if (maxSequence === null) {
       const built = retained.createGeometry(reflowed, strength)
       content.rg(built.geometry)

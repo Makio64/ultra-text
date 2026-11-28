@@ -37,6 +37,20 @@ vi.mock('../src/atlas/rasterize.js', async (importOriginal) => ({
   rasterizeGlyphAtlas: domMocks.rasterize,
 }))
 
+import {
+  destroyDeviceGpuPool,
+  getDeviceGpuPool,
+  getGpuPoolStats,
+  POOL_RING_BYTES,
+  poolSizeClass,
+  registerDeferredColorBleed,
+  trimDeviceGpuPool,
+} from '../src/atlas/gpuCommon.js'
+import {
+  canUseSpdMips,
+  encodeSpdMipmapChain,
+  getDeviceSpdMipPipeline,
+} from '../src/atlas/vanillaGpuHelpers.js'
 import * as vanilla from '../src/vanilla.js'
 import {
   buildSdfAtlas,
@@ -365,21 +379,65 @@ describe('buildVanillaCpuSdfAtlas, buildVanillaGpuSdfAtlas, and buildVanillaSdfA
     expect(atlas.colorLayer?.gpuTexture).toBeDefined()
     expect(atlas.mipmaps).toBe(true)
     expect(atlas.anisotropy).toBe(8)
+    // Cold Build #1 cleans up all scratch buffers and ring immediately; Build #2 activates pooling.
+    expect(buffers.every((b) => b.destroyed)).toBe(true)
+    expect(getGpuPoolStats(device)?.idle).toBe(0)
+    const atlas2 = await buildVanillaGpuSdfAtlas(device, raster, {
+      mipmaps: true,
+      anisotropy: 8,
+    })
+    expect(getGpuPoolStats(device)?.idle).toBeGreaterThan(0)
+    trimDeviceGpuPool(device)
+    destroyDeviceGpuPool(device)
     expect(buffers.every((b) => b.destroyed)).toBe(true)
 
     atlas.dispose()
+    atlas2.dispose()
     atlas.dispose()
     expect(textures.every((t) => t.destroyed)).toBe(true)
 
-    const tier1 = makeMockGpuDevice({ limits: { maxComputeInvocationsPerWorkgroup: 256 } })
-    Object.assign(tier1.device, {
-      features: { has: (name: string) => name === 'texture-formats-tier1' },
+    vi.stubGlobal('GPUTextureUsage', {
+      COPY_SRC: 1,
+      COPY_DST: 2,
+      TEXTURE_BINDING: 4,
+      STORAGE_BINDING: 8,
+      RENDER_ATTACHMENT: 16,
     })
-    const tier1Atlas = await buildVanillaGpuSdfAtlas(tier1.device, raster, { mipmaps: true })
-    expect(tier1Atlas.mode).toBe('gpu')
-    expect(tier1.buffers.every((b) => b.destroyed)).toBe(true)
-    tier1Atlas.dispose()
-    expect(tier1.textures.every((t) => t.destroyed)).toBe(true)
+    vi.stubGlobal('GPUBufferUsage', { COPY_DST: 8, UNIFORM: 64, STORAGE: 128 })
+    try {
+      const tier1 = makeMockGpuDevice({ limits: { maxComputeInvocationsPerWorkgroup: 256 } })
+      Object.assign(tier1.device, {
+        features: { has: (name: string) => name === 'texture-formats-tier1' },
+      })
+      const tier1Atlas = await buildVanillaGpuSdfAtlas(tier1.device, raster, { mipmaps: true })
+      expect(tier1Atlas.mode).toBe('gpu')
+      // Small tier-1 atlases use 1-pass tiledStoreMain + SPD compute mipmaps (uniform ring only).
+      const createBufSizes = (
+        tier1.device.createBuffer as unknown as { mock: { calls: [{ size: number }][] } }
+      ).mock.calls.map(([desc]) => desc.size)
+      expect(createBufSizes).toContain(POOL_RING_BYTES)
+      expect(
+        (tier1.device.createCommandEncoder as unknown as { mock: { calls: unknown[] } }).mock.calls,
+      ).toHaveLength(2)
+      // Larger tier-1 atlases (> 450k texels) use sepHorizPx12 + sepVertStoreMain with pooled seed buffer.
+      const largeRaster = { ...raster, width: 1024, height: 512 }
+      const largeAtlas = await buildVanillaGpuSdfAtlas(tier1.device, largeRaster, {
+        mipmaps: false,
+      })
+      const largeBufSizes = (
+        tier1.device.createBuffer as unknown as { mock: { calls: [{ size: number }][] } }
+      ).mock.calls.map(([desc]) => desc.size)
+      expect(largeBufSizes).toContain(poolSizeClass(1024 * 512 * 4))
+      destroyDeviceGpuPool(tier1.device)
+      expect(tier1.buffers.every((b) => b.destroyed)).toBe(true)
+      tier1Atlas.dispose()
+      largeAtlas.dispose()
+      expect(
+        tier1.textures.filter((t) => !t.label?.includes('spd-scratch')).every((t) => t.destroyed),
+      ).toBe(true)
+    } finally {
+      vi.unstubAllGlobals()
+    }
   })
 
   it('rejects oversized GPU atlases and device error scope failures, and falls back in auto mode', async () => {
@@ -406,9 +464,112 @@ describe('buildVanillaCpuSdfAtlas, buildVanillaGpuSdfAtlas, and buildVanillaSdfA
       /requires a WebGPU GPUDevice/,
     )
   })
+
+  it.each(['cpu', 'gpu'] as const)(
+    'releases every texture on %s colour upload failure',
+    async (mode) => {
+      const raster = makeRaster(true)
+      for (const failure of ['allocation', 'write', 'mip']) {
+        const { device, textures, buffers } = makeMockGpuDevice()
+        const createTexture = vi.spyOn(device, 'createTexture')
+        const allocate = createTexture.getMockImplementation()!
+        const error = new Error(failure)
+        createTexture.mockImplementation((descriptor) => {
+          if (descriptor.format === 'rgba8unorm-srgb' && failure === 'allocation') throw error
+          const texture = allocate(descriptor)
+          if (descriptor.format === 'rgba8unorm-srgb' && failure === 'mip') {
+            vi.spyOn(texture, 'createView').mockImplementationOnce(() => {
+              throw error
+            })
+          }
+          return texture
+        })
+        vi.spyOn(device.queue, 'writeTexture').mockImplementation(({ texture }) => {
+          if (texture.format === 'rgba8unorm-srgb' && failure === 'write') throw error
+        })
+
+        await expect(
+          buildVanillaSdfAtlas(device, raster, { mode, mipmaps: true, cpuWorker: false }),
+        ).rejects.toBe(error)
+        expect(textures.some((texture) => texture.format === 'r8unorm')).toBe(true)
+        for (const texture of textures)
+          expect(vi.spyOn(texture, 'destroy')).toHaveBeenCalledTimes(1)
+        expect(buffers.every((buffer) => buffer.destroyed)).toBe(true)
+        destroyDeviceGpuPool(device)
+      }
+    },
+  )
+
+  it('keeps only the fallback textures when a GPU colour upload fails in auto mode', async () => {
+    const raster = makeRaster(true)
+    const { device, textures } = makeMockGpuDevice()
+    vi.spyOn(device.queue, 'writeTexture').mockImplementationOnce(() => {
+      throw new Error('colour upload failed')
+    })
+    const atlas = await buildVanillaSdfAtlas(device, raster, { cpuWorker: false, mipmaps: true })
+    expect(atlas.mode).toBe('cpu')
+    expect(textures.filter((texture) => !texture.destroyed)).toEqual([
+      atlas.gpuTexture,
+      atlas.colorLayer!.gpuTexture,
+    ])
+    atlas.dispose()
+    atlas.dispose()
+    for (const texture of textures) expect(vi.spyOn(texture, 'destroy')).toHaveBeenCalledTimes(1)
+    destroyDeviceGpuPool(device)
+  })
 })
 
 describe('typed-array instance buffer packing and in-place updates', () => {
+  it('preserves shape-group motion ordinals across missing glyphs and explicit overrides', () => {
+    const raster = makeRaster(false)
+    const base = makeSnapshot('AXBAA')
+    const layout = {
+      ...base,
+      glyphs: base.glyphs.map((glyph, i) => ({
+        ...glyph,
+        ...(i < 4 ? { shapeGroup: i === 1 ? 9 : 7 } : {}),
+        ...(i === 0 ? { motionOrigin: [4, 5, 19] as const } : {}),
+      })),
+    }
+    const packed = packGlyphInstances(layout, raster)
+    const ordinals = (): number[] => Array.from(packed.runMotion!).filter((_, i) => i % 3 === 2)
+    expect(ordinals()).toEqual([19, 2, 2, 3])
+    const explicit = new Float32Array([0, 11, 12])
+    updateGlyphInstances(packed, layout, raster, 0, explicit)
+    expect(ordinals()).toEqual([19, 12, 3, 4])
+    updateGlyphContentInstances(packed, layout, raster)
+    expect(ordinals()).toEqual([19, 2, 2, 3])
+  })
+
+  it('rechecks drawable membership and keeps decoration writes transactional', () => {
+    const snapshot = makeSnapshot('AB')
+    const source = new Float32Array([0, 1, 2, 3, 4, 5, 6, 7])
+    const included = new Set(snapshot.glyphs.map((glyph) => glyph.glyphKey))
+    const drawable = vi.fn((key: string) => included.has(key))
+    const packed = packDecorationInstances(snapshot, source, drawable)!
+    expect(drawable).toHaveBeenCalledTimes(2)
+    const before = packDecorationInstances(snapshot, source, () => true)
+    included.delete(snapshot.glyphs[0]!.glyphKey)
+    expect(updateDecorationInstances(packed, snapshot, source, drawable)).toBe(false)
+    expect(drawable).toHaveBeenCalledTimes(4)
+    expect(packed).toEqual(before)
+    const remaining = packDecorationInstances(snapshot, source, drawable)!
+    expect(remaining.count).toBe(1)
+    expect(Array.from(remaining.rects)).toEqual([0, 1, 2, 3])
+    expect(Array.from(remaining.decorationIndices)).toEqual([0])
+  })
+
+  it('clears a previous decoration motion origin when it moves to a different glyph', () => {
+    const base = makeSnapshot('AB')
+    const source = new Float32Array(8)
+    const motionOrigin = [1, 2, 3] as const
+    const first = { ...base, glyphs: [{ ...base.glyphs[0]!, motionOrigin }, base.glyphs[1]!] }
+    const second = { ...base, glyphs: [base.glyphs[0]!, { ...base.glyphs[1]!, motionOrigin }] }
+    const drawable = () => true
+    const packed = packDecorationInstances(first, source, drawable)!
+    expect(updateDecorationInstances(packed, second, source, drawable)).toBe(true)
+    expect(packed).toEqual(packDecorationInstances(second, source, drawable))
+  })
   it('packs and updates glyph, rect, and decoration buffers in place', async () => {
     const raster = makeRaster(true)
     const atlas = await buildVanillaCpuSdfAtlas(raster, { cpuWorker: false })
@@ -470,6 +631,42 @@ describe('VanillaDomText and VanillaText lifecycle', () => {
     element.remove()
   })
 
+  it('uses packed geometry as the baseline after exposing a snapshot to JavaScript', async () => {
+    const instance = await VanillaDomText.create(element, null, {
+      cpuWorker: false,
+      observe: false,
+    })
+    const originalX = instance.glyphs.rects[0]!
+    const snapshot = instance.snapshot!
+    Object.assign(snapshot.glyphs[0]!, { originX: snapshot.glyphs[0]!.originX + 17 })
+    domMocks.snapshot.mockImplementation(() => snapshot)
+    await instance.rebuild()
+    expect(instance.glyphs.rects[0]).toBeCloseTo(originalX + 17)
+    Object.assign(snapshot.glyphs[0]!, { originX: snapshot.glyphs[0]!.originX + 6 })
+    await instance.rebuild()
+    expect(instance.glyphs.rects[0]).toBeCloseTo(originalX + 23)
+    instance.dispose()
+  })
+
+  it('preserves the last successful reflow snapshot across an interrupted pack', async () => {
+    const instance = await VanillaDomText.create(element, null, {
+      reflowable: true,
+      cpuWorker: false,
+    })
+    const initial = instance.snapshot!
+    const expected = vanilla.reflowSnapshot(initial, 160)
+    instance.reflow(160)
+    vi.spyOn(instance.atlas.glyphs, 'get').mockImplementationOnce(() => {
+      throw new Error('atlas lookup failed')
+    })
+    expect(() => instance.reflow(20)).toThrow('atlas lookup failed')
+    expect(instance.width).toBe(160)
+    expect(instance.snapshot).toEqual(expected)
+    instance.reflow(20)
+    expect(instance.snapshot).toEqual(vanilla.reflowSnapshot(initial, 20))
+    instance.dispose()
+  })
+
   it('creates, observes, reflows, updates motion, reuses atlases, and disposes idempotently', async () => {
     const { device } = makeMockGpuDevice()
     const events: string[] = []
@@ -497,7 +694,16 @@ describe('VanillaDomText and VanillaText lifecycle', () => {
     expect(domText.glyphs.bounds.max[0]).toBe(224)
     expect(events.at(-1)).toBe('motion')
 
+    const expected = vanilla.reflowSnapshot(domText.snapshot!, 160)
+    const staticReflow = vi.spyOn(await import('../src/text/reflow.js'), 'reflowSnapshot')
     domText.reflow(160)
+    const observed = domText.snapshot
+    expect(observed).toEqual(expected)
+    expect(domText.snapshot).toBe(observed)
+    domText.reflow(96)
+    expect(domText.snapshot?.width).toBe(96)
+    expect(observed).toEqual(expected)
+    expect(staticReflow).not.toHaveBeenCalled()
     expect(events.at(-1)).toBe('reflow')
 
     // Rebuild with identical snapshot reuses layout signature and private atlas
@@ -521,6 +727,9 @@ describe('VanillaDomText and VanillaText lifecycle', () => {
 
     expect(text.text).toBe('Hello Vanilla')
     expect(text.element.isConnected).toBe(true)
+    // hidden by a clip: the capture skips an element that is `visibility: hidden`
+    expect(text.element.style.visibility).toBe('')
+    expect(text.element.style.getPropertyValue('clip-path')).toBe('inset(100%)')
     expect(text.element.style.fontSize).toBe('28px')
     expect(text.element.style.lineHeight).toBe('1.4')
     expect(text.element.classList.contains('headline')).toBe(true)
@@ -531,6 +740,7 @@ describe('VanillaDomText and VanillaText lifecycle', () => {
     expect(text.text).toBe('Updated')
     await text.setCss('font-size: 20px')
     expect(text.element.style.fontSize).toBe('20px')
+    expect(text.element.style.getPropertyValue('clip-path')).toBe('inset(100%)')
     await text.setClass('next-class')
     expect(text.element.classList.contains('next-class')).toBe(true)
     expect(text.element.classList.contains('headline')).toBe(false)
@@ -572,6 +782,126 @@ describe('VanillaDomText and VanillaText lifecycle', () => {
       (cpuMip.device.createComputePipeline as unknown as { mock: { calls: unknown[] } }).mock.calls,
     ).toHaveLength(0)
     expect(mipFormats(cpuMip.device)).toEqual(['r8unorm'])
+    const mipViews = vi.spyOn(cpuAtlas.gpuTexture!, 'createView')
+    expect(mipViews.mock.calls.map(([view]) => view?.baseMipLevel)).toEqual([0, 1, 2, 3, 4])
     cpuAtlas.dispose()
+  })
+
+  it('packs SPD compute mipmap dispatches for power-of-two and odd NPOT atlases', async () => {
+    const { device } = makeMockGpuDevice({ limits: { maxStorageTexturesPerShaderStage: 4 } })
+    expect(canUseSpdMips(device, false, 16)).toBe(false)
+    expect(canUseSpdMips(device, true, 8)).toBe(false)
+    expect(canUseSpdMips(device, true, 16)).toBe(true)
+
+    const lowTexDevice = makeMockGpuDevice({
+      limits: { maxStorageTexturesPerShaderStage: 2 },
+    }).device
+    expect(canUseSpdMips(lowTexDevice, true, 16)).toBe(false)
+
+    const spd = await getDeviceSpdMipPipeline(device)
+    const pool = getDeviceGpuPool(device)
+    const uniforms: number[][] = []
+    device.queue.writeBuffer = vi.fn((_b: unknown, _o: number, data: ArrayBufferView) => {
+      uniforms.push([...new Uint32Array(data.buffer, data.byteOffset, 3)])
+    })
+    const tex = device.createTexture({
+      size: [2048, 2048],
+      mipLevelCount: 12,
+      format: 'r8unorm',
+      usage: 15,
+    })
+    const dispatches: [number, number][] = []
+    const pass = {
+      setPipeline: vi.fn(),
+      setBindGroup: vi.fn(),
+      dispatchWorkgroups: vi.fn((x: number, y: number) => void dispatches.push([x, y])),
+      end: vi.fn(),
+    }
+    const encoder = {
+      beginComputePass: vi.fn(() => pass),
+      beginRenderPass: vi.fn(),
+      copyTextureToBuffer: vi.fn(),
+      finish: vi.fn(() => ({})),
+    } as unknown as ReturnType<VanillaGpuDevice['createCommandEncoder']>
+
+    encodeSpdMipmapChain(device, encoder, tex, 2048, 2048, 12, spd, pool)
+    // 2048->128 (4 mips), 128->8 (4 mips), 8->1 (3 mips) in one compute pass.
+    expect(
+      (encoder.beginComputePass as unknown as { mock: { calls: unknown[] } }).mock.calls,
+    ).toHaveLength(1)
+    expect(dispatches).toEqual([
+      [64, 64],
+      [4, 4],
+      [1, 1],
+    ])
+    expect(uniforms).toEqual([
+      [2048, 2048, 4],
+      [128, 128, 4],
+      [8, 8, 3],
+    ])
+
+    // NPOT 980x184 (10 mips): 980->245x46 (count=2), then 7 single-level polyphase odd dispatches.
+    dispatches.length = 0
+    uniforms.length = 0
+    encodeSpdMipmapChain(device, encoder, tex, 980, 184, 10, spd, pool)
+    expect(uniforms).toHaveLength(8)
+    expect(uniforms).toEqual([
+      [980, 184, 2],
+      [245, 46, 0],
+      [122, 23, 0],
+      [61, 11, 0],
+      [30, 5, 0],
+      [15, 2, 0],
+      [7, 1, 0],
+      [3, 1, 0],
+    ])
+    destroyDeviceGpuPool(device)
+  })
+
+  it('encodes deferred colour-band bleed on GPU in buildVanillaGpuSdfAtlas and flushes CPU fallback on rejection', async () => {
+    const base = makeRaster(true)
+    const data = base.colorBand!.data
+    const applyCpu = vi.fn(() => {
+      data[3] = 255
+    })
+    registerDeferredColorBleed(data, {
+      white: new Uint8ClampedArray(base.width * 8 * 4),
+      black: new Uint8ClampedArray(base.width * 8 * 4),
+      width: base.width,
+      height: 8,
+      pxRange: 4,
+      applyCpu,
+    })
+    const { device, textures } = makeMockGpuDevice()
+    const gpuAtlas = await buildVanillaGpuSdfAtlas(device, base, { mipmaps: true })
+    expect(applyCpu).not.toHaveBeenCalled()
+    expect(gpuAtlas.colorLayer?.gpuTexture).toBeDefined()
+    expect(textures.some((t) => t.format === 'rgba8unorm-srgb')).toBe(true)
+    gpuAtlas.dispose()
+    destroyDeviceGpuPool(device)
+
+    const cpuFallbackData = new Uint8Array(base.width * 8 * 4)
+    const fallbackApply = vi.fn(() => {
+      cpuFallbackData[3] = 255
+    })
+    registerDeferredColorBleed(cpuFallbackData, {
+      white: new Uint8ClampedArray(base.width * 8 * 4),
+      black: new Uint8ClampedArray(base.width * 8 * 4),
+      width: base.width,
+      height: 8,
+      pxRange: 4,
+      applyCpu: fallbackApply,
+    })
+    const { device: badDevice } = makeMockGpuDevice({ rejectScope: 'bleed fail' })
+    const cpuAtlas = await buildVanillaSdfAtlas(
+      badDevice,
+      { ...base, colorBand: { top: 0, height: 8, data: cpuFallbackData } },
+      { mode: 'auto', cpuWorker: false },
+    )
+    expect(cpuAtlas.mode).toBe('cpu')
+    expect(fallbackApply).toHaveBeenCalledOnce()
+    expect(cpuFallbackData[3]).toBe(255)
+    cpuAtlas.dispose()
+    destroyDeviceGpuPool(badDevice)
   })
 })

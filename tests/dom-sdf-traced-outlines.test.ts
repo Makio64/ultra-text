@@ -95,6 +95,7 @@ function windfoilBackend(): WindfoilBackend {
       duplication: 1,
     },
     createGeometry: () => ({ geometry: new InstancedBufferGeometry(), maxSequence: 0 }),
+    reflowGeometry: () => 0,
     updateGeometry: () => 0,
     setGlyphEm: () => undefined,
     createMaterial: ({ maxSequence, motion }) =>

@@ -1,3 +1,4 @@
+import { runInNewContext } from 'node:vm'
 import {
   BufferAttribute,
   WebGPUBackend,
@@ -31,6 +32,7 @@ import type {
 } from '../src/types.js'
 import { WindfoilMaterial } from '../src/windfoil/WindfoilMaterial.js'
 import { buildWindfoilBackend } from '../src/windfoil/runtime.js'
+import { resolveOutlineRequests } from '../src/windfoil/storage.js'
 
 const font = {
   key: 'test-font',
@@ -147,9 +149,9 @@ describe('buildWindfoilBackend', () => {
       bandCount: 2,
       bandedPieces: 4,
     })
-    // Two glyphs × two banded pieces × two traversal orders × 24 bytes, plus
-    // two six-word rows.
-    expect(backend?.storageBytes).toBe(240)
+    // Two glyphs × two banded linear pieces × two traversal orders × 16 bytes (vec4f allLinear),
+    // plus two six-word rows.
+    expect(backend?.storageBytes).toBe(176)
 
     const material = backend!.createMaterial({
       motion: { enabled: false },
@@ -170,9 +172,9 @@ describe('buildWindfoilBackend', () => {
     ).toEqual([
       {
         name: 'ultraWindfoilCurves',
-        count: 24,
-        itemSize: 2,
-        bytes: 192,
+        count: 8,
+        itemSize: 4,
+        bytes: 128,
         access: 'readOnly',
       },
       {
@@ -186,6 +188,54 @@ describe('buildWindfoilBackend', () => {
 
     material.dispose()
     backend?.dispose()
+  })
+
+  it('retains request order for synchronous outlines and promises from another realm', async () => {
+    const requests = ['A', 'B', 'C'].map((key) => request(key, key))
+    const foreign = runInNewContext('Promise.resolve(value)', {
+      value: rectangleOutline,
+    }) as Promise<WindfoilGlyphOutline>
+    expect(foreign).not.toBeInstanceOf(Promise)
+    let finish!: (value: WindfoilGlyphOutline | null) => void
+    const deferred = new Promise<WindfoilGlyphOutline | null>((resolve) => {
+      finish = resolve
+    })
+    const provider = vi.fn<WindfoilOutlineProvider>((req) =>
+      req.key === 'A' ? deferred : req.key === 'B' ? rectangleOutline : foreign,
+    )
+    const pending = resolveOutlineRequests(
+      requests,
+      { outlineProvider: provider },
+      new AbortController().signal,
+      null,
+    )
+    expect(provider.mock.calls.map(([req]) => req.key)).toEqual(['A', 'B', 'C'])
+    finish(null)
+    expect(await pending).toEqual(
+      requests.map((req, i) => ({ request: req, outline: i === 0 ? null : rectangleOutline })),
+    )
+  })
+
+  it('observes outstanding provider rejections when a later request throws', async () => {
+    let fail!: (error: Error) => void
+    const deferred = new Promise<WindfoilGlyphOutline | null>((_, reject) => {
+      fail = reject
+    })
+    const failure = new Error('synchronous failure')
+    const provider = vi.fn<WindfoilOutlineProvider>((req) => {
+      if (req.key === 'A') return deferred
+      throw failure
+    })
+    const pending = resolveOutlineRequests(
+      ['A', 'B', 'C'].map((k) => request(k, k)),
+      { outlineProvider: provider },
+      new AbortController().signal,
+      null,
+    )
+    await expect(pending).rejects.toBe(failure)
+    expect(provider).toHaveBeenCalledTimes(2)
+    fail(new Error('late rejection'))
+    await new Promise<void>((resolve) => setTimeout(resolve, 0))
   })
 
   it('uses non-empty placeholder bindings for an empty capture while reporting zero payload bytes', async () => {
@@ -202,7 +252,7 @@ describe('buildWindfoilBackend', () => {
     const attributes = has.mock.calls.map(([attribute]) => attribute as BufferAttribute)
     expect(attributes.map((attribute) => attribute.count).sort((a, b) => a - b)).toEqual([1, 1])
     expect(attributes.map((attribute) => attribute.array.byteLength).sort((a, b) => a - b)).toEqual(
-      [4, 8],
+      [4, 16],
     )
   })
 

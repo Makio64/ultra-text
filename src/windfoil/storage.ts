@@ -8,10 +8,13 @@ import { storage } from 'three/tsl'
 import type {
   DomSdfOptions,
   GlyphRequest,
+  SdfDropShadowOptions,
+  SdfOutlineOptions,
   WindfoilOptions,
   WindfoilOutlineProvider,
 } from '../types.js'
 import { abortable, throwIfAborted } from './abortable.js'
+import { storeOutline, type ResolvedOutline } from './resolveOutline.js'
 import type * as WindfoilRequests from './requests.js'
 import type { WindfoilStorage } from './WindfoilMaterial.js'
 
@@ -51,14 +54,25 @@ export interface RetainedSlugStorage extends SlugStorage {
 /** The text effects of `DomSdfOptions` that an SDF underlay draws for analytic text. */
 export type TextEffects = Pick<DomSdfOptions, 'outline' | 'dropShadow'>
 /**
- * The effects that draw anything, or null: an outline unless its width is zero or its opacity
- * at most zero, a drop shadow unless its opacity is at most zero. Values the SDF material
- * rejects, such as a negative width or a NaN, stay for it to reject.
+ * The effects that draw anything, or null: an outline unless both its width and blur are zero
+ * or its opacity at most zero, a drop shadow unless its opacity is at most zero. Values the SDF
+ * material rejects, such as a negative width or a NaN, stay for it to reject.
  */
-export function drawnEffects({ outline, dropShadow }: TextEffects): TextEffects | null {
-  const drawn: TextEffects = {}
-  if (outline && outline.width !== 0 && !((outline.opacity ?? 1) <= 0)) drawn.outline = outline
-  if (dropShadow && !((dropShadow.opacity ?? 0.5) <= 0)) drawn.dropShadow = dropShadow
+export function drawnEffects({
+  outline,
+  dropShadow,
+}: TextEffects): { outline?: SdfOutlineOptions; dropShadow?: SdfDropShadowOptions } | null {
+  const drawn: { outline?: SdfOutlineOptions; dropShadow?: SdfDropShadowOptions } = {}
+  if (
+    typeof outline === 'object' &&
+    (outline.width !== 0 || (outline.blur ?? 0) > 0) &&
+    !((outline.opacity ?? 1) <= 0)
+  ) {
+    drawn.outline = outline
+  }
+  if (typeof dropShadow === 'object' && !((dropShadow.opacity ?? 0.5) <= 0)) {
+    drawn.dropShadow = dropShadow
+  }
   return (drawn.outline ?? drawn.dropShadow) ? drawn : null
 }
 export function disposeWindfoilStorage(renderer: WebGPURenderer, attribute: BufferAttribute): void {
@@ -216,12 +230,21 @@ function createRetainedCurveStorage<T extends 'vec2' | 'vec4'>(
   }
 }
 
+const VEC2_CURVES_SYM = Symbol.for('ultraTextVec2Curves')
+
 export function createRetainedWindfoilStorage(
   renderer: WebGPURenderer,
   data: { curves: Float32Array; rows: Uint32Array },
   headroom?: WindfoilStorageHeadroom | false,
 ): RetainedWindfoilStorage {
-  return createRetainedCurveStorage(renderer, data, 'vec2', 2, headroom)
+  const isVec2 = (data as { readonly [VEC2_CURVES_SYM]?: boolean })[VEC2_CURVES_SYM] === true
+  return createRetainedCurveStorage(
+    renderer,
+    data,
+    isVec2 ? 'vec2' : 'vec4',
+    isVec2 ? 2 : 4,
+    headroom,
+  )
 }
 
 export function createRetainedSlugStorage(
@@ -262,40 +285,78 @@ export function createSlugStorage(
   }
 }
 
+export type ResolvedOutlineRecord = ResolvedOutline
+
+export function resolveOutlineRequestsFast(
+  requests: readonly GlyphRequest[],
+  options: WindfoilOptions & { readonly outlineProvider: WindfoilOutlineProvider },
+  signal: AbortSignal,
+  extensions: typeof WindfoilRequests | null,
+): ResolvedOutline[] | Promise<ResolvedOutline[]> {
+  const resolved = new Array<ResolvedOutline>(requests.length)
+  let pending: Promise<void>[] | null = null
+  try {
+    for (let i = 0; i < requests.length; i++) {
+      const request = requests[i]!
+      const outline = extensions
+        ? extensions.resolveShapeRequest(request, options, signal)
+        : options.outlineProvider(request, signal)
+      const wait = storeOutline(resolved, i, request, outline)
+      if (wait) (pending ??= []).push(wait)
+    }
+    if (!pending) return resolved
+    throwIfAborted(signal)
+    return abortable(
+      Promise.all(pending).then(() => resolved),
+      signal,
+    )
+  } catch (error) {
+    // A later provider can throw while earlier promises are still outstanding.
+    if (pending) void Promise.allSettled(pending)
+    throw error
+  }
+}
+
+export interface PartitionedOutlines {
+  readonly missing: ResolvedOutlineRecord[]
+  readonly nonNull: (ResolvedOutlineRecord & {
+    outline: NonNullable<ResolvedOutlineRecord['outline']>
+  })[]
+  readonly hasLayers: boolean
+  readonly hasClipBox: boolean
+}
+
+export function partitionResolvedOutlines(
+  resolved: readonly ResolvedOutlineRecord[],
+): PartitionedOutlines {
+  const missing: ResolvedOutlineRecord[] = []
+  const nonNull: (ResolvedOutlineRecord & {
+    outline: NonNullable<ResolvedOutlineRecord['outline']>
+  })[] = []
+  let hasLayers = false
+  let hasClipBox = false
+  for (const item of resolved) {
+    const outline = item.outline
+    if (outline === null) {
+      missing.push(item)
+    } else {
+      nonNull.push(
+        item as ResolvedOutlineRecord & { outline: NonNullable<ResolvedOutlineRecord['outline']> },
+      )
+      if (outline.layers !== undefined) hasLayers = true
+      if (outline.clipBox !== undefined) hasClipBox = true
+    }
+  }
+  return { missing, nonNull, hasLayers, hasClipBox }
+}
+
 export async function resolveOutlineRequests(
   requests: readonly GlyphRequest[],
   options: WindfoilOptions & { readonly outlineProvider: WindfoilOutlineProvider },
   signal: AbortSignal,
   extensions: typeof WindfoilRequests | null,
-): Promise<{ request: GlyphRequest; outline: Awaited<ReturnType<WindfoilOutlineProvider>> }[]> {
-  if (extensions) {
-    return abortable(
-      Promise.all(
-        requests.map(async (request) => ({
-          request,
-          outline: await extensions.resolveShapeRequest(request, options, signal),
-        })),
-      ),
-      signal,
-    )
-  }
-  const syncResolved: {
-    request: GlyphRequest
-    outline: Awaited<ReturnType<WindfoilOutlineProvider>>
-  }[] = []
-  let pending: Promise<(typeof syncResolved)[number]>[] | null = null
-  for (const request of requests) {
-    const out = options.outlineProvider(request, signal)
-    if (out instanceof Promise) {
-      pending ??= syncResolved.map((item) => Promise.resolve(item))
-      pending.push(out.then((outline) => ({ request, outline })))
-    } else if (pending) {
-      pending.push(Promise.resolve({ request, outline: out }))
-    } else {
-      syncResolved.push({ request, outline: out })
-    }
-  }
-  return pending ? abortable(Promise.all(pending), signal) : syncResolved
+): Promise<ResolvedOutlineRecord[]> {
+  return resolveOutlineRequestsFast(requests, options, signal, extensions)
 }
 
 export function collectMissingRequests(

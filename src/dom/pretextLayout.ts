@@ -17,7 +17,13 @@ import { transformText, type TextTransform } from './textTransform.js'
 
 const MAX_FONT_METRICS_CACHE = 64
 const ASCII_CHARS = Array.from({ length: 128 }, (_, i) => String.fromCharCode(i))
-type FontMetricsEntry = readonly [Map<string, number>, Float64Array]
+interface FontMetricsEntry {
+  advances: Map<string, number>
+  singles: number[]
+  // Each observed ASCII predecessor gets one row of pair advances.
+  pairs: (Float64Array | undefined)[]
+  emojiCorrection: number
+}
 const sharedFontMetricsCache = new Map<string, FontMetricsEntry>()
 let lastPretextFontSetSize = -1
 
@@ -27,6 +33,7 @@ function acquireFontEntry(
 ): FontMetricsEntry {
   const hit = cache.get(layoutFont)
   if (hit) {
+    if (cache.size === 1) return hit
     cache.delete(layoutFont)
     cache.set(layoutFont, hit)
     return hit
@@ -36,10 +43,12 @@ function acquireFontEntry(
     const oldestKey = cache.keys().next().value!
     entry = cache.get(oldestKey)!
     cache.delete(oldestKey)
-    entry[0].clear()
-    entry[1].fill(NaN)
+    entry.advances.clear()
+    entry.singles.length = 0
+    for (const row of entry.pairs) row?.fill(NaN)
+    entry.emojiCorrection = NaN
   } else {
-    entry = [new Map(), new Float64Array(16513).fill(NaN)]
+    entry = { advances: new Map(), singles: [], pairs: [], emojiCorrection: NaN }
   }
   cache.set(layoutFont, entry)
   return entry
@@ -126,20 +135,23 @@ export function createPretextCapture(
   if (measuresBaselines && deviceScale !== 1) {
     const range = document.createRange()
     const walker = document.createTreeWalker(root, 4)
+    const nonWs = /\S/gu
     let samples = 16
     for (let node = walker.nextNode(); node && samples > 0; node = walker.nextNode()) {
       const text = node as Text
       const record = text.parentElement ? resolveParent(text.parentElement) : null
       if (!record?.inline || !record.owner) continue
-      for (const { index, 0: character } of text.data.matchAll(/\S/gu)) {
-        range.setStart(text, index)
-        range.setEnd(text, index + character.length)
+      nonWs.lastIndex = 0
+      let match: RegExpExecArray | null
+      while (samples > 0 && (match = nonWs.exec(text.data)) !== null) {
+        range.setStart(text, match.index)
+        range.setEnd(text, match.index + match[0].length)
         const box = range.getBoundingClientRect()
         const height = box.height
         if (box.width <= 0 || height <= 0) continue
         trackLayoutGrid(box)
         if (!boxHeights.has(record.inline.font)) boxHeights.set(record.inline.font, height)
-        if (--samples === 0) break
+        samples--
       }
     }
     layoutScale = resolveLayoutScale(context)
@@ -344,23 +356,22 @@ export function createPretextCapture(
             let runWidth = 0
             let renderedCharacters = 0
 
-            const [advances, ascii] = acquireFontEntry(fontMetricsCache, inline.layoutFont)
+            const entry = acquireFontEntry(fontMetricsCache, inline.layoutFont)
+            const { advances, singles, pairs } = entry
             let emojiFragment = false
             const emitCharacter = (character: string, code: number, isAscii: boolean): void => {
-              let loneAdvance = isAscii ? ascii[code]! : NaN
-              if (Number.isNaN(loneAdvance)) {
-                loneAdvance = measureAdvance(advances, '', character)
-                if (isAscii) ascii[code] = loneAdvance
-              }
+              const loneAdvance = isAscii
+                ? (singles[code] ??= measureAdvance(advances, '', character))
+                : measureAdvance(advances, '', character)
               let advance = loneAdvance
               if (previousCharacter) {
                 if (isAscii && previousCode >= 0 && previousCode < 128) {
-                  const pairIdx = ((previousCode + 1) << 7) | code
-                  advance = ascii[pairIdx]!
+                  const row = (pairs[previousCode] ??= new Float64Array(128).fill(NaN))
+                  advance = row[code]!
                   if (Number.isNaN(advance)) {
-                    ascii[pairIdx] = advance =
+                    row[code] = advance =
                       context.measureText(previousCharacter + character).width -
-                      ascii[previousCode]!
+                      singles[previousCode]!
                   }
                 } else {
                   advance = measureAdvance(advances, previousCharacter, character)
@@ -368,16 +379,19 @@ export function createPretextCapture(
               }
               const kerning = advance - loneAdvance
               if (emojiFragment && isEmojiGrapheme(character)) {
-                if (Number.isNaN(ascii[16512]!)) {
+                if (Number.isNaN(entry.emojiCorrection)) {
                   const probe = prepareRichInline([{ text: '\u{1F600}', font: inline.layoutFont }])
                   let corrected = 0
                   walkRichInlineLineRanges(probe, 1e6, (probeLine) => {
                     corrected = probeLine.width
                   })
                   context.font = measuredFont = inline.layoutFont
-                  ascii[16512] = Math.max(0, context.measureText('\u{1F600}').width - corrected)
+                  entry.emojiCorrection = Math.max(
+                    0,
+                    context.measureText('\u{1F600}').width - corrected,
+                  )
                 }
-                advance -= ascii[16512]!
+                advance -= entry.emojiCorrection
               }
               const spacing = renderedCharacters > 0 ? inline.letterSpacing : 0
               const nextWidth = runWidth + spacing + advance

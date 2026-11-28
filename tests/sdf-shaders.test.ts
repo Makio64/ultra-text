@@ -1,6 +1,8 @@
 import { createHash } from 'node:crypto'
 import {
   GLSLNodeBuilder,
+  InstancedBufferAttribute,
+  InstancedBufferGeometry,
   LinearFilter,
   LinearMipmapLinearFilter,
   Mesh,
@@ -13,9 +15,11 @@ import {
   type Material,
   type Node,
 } from 'three/webgpu'
-import { vec3, vec4 } from 'three/tsl'
+import { float, vec3, vec4 } from 'three/tsl'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { TextDecorationMaterial } from '../src/text/decorations.js'
 import { SdfTextMaterial, type SdfTextMaterialOptions } from '../src/text/SdfTextMaterial.js'
+import { TextTone, resolveTextTone } from '../src/text/tone.js'
 import { createGlyphGeometry } from '../src/text/geometry.js'
 import type { DomLayoutSnapshot, SdfAtlas, TextFill, TextVertex } from '../src/types.js'
 import baseline from './fixtures/sdf-shader-baseline.json'
@@ -92,6 +96,8 @@ interface Variant {
   mipmaps?: boolean
   /** The text material draws wireframe, as an inspector's toggle sets it. */
   wireframe?: boolean
+  /** Writes depth, retaining `maskNode` early discard in fragment passes. */
+  depthWrite?: boolean
 }
 
 /** A texture sampled at level 0, as `buildSdfAtlas` makes one by default. */
@@ -180,6 +186,7 @@ function generate(options: Partial<SdfTextMaterialOptions>, variant: Variant = {
     ...options,
   })
   material.wireframe = variant.wireframe === true
+  if (variant.depthWrite !== undefined) material.depthWrite = variant.depthWrite
   let selected: Material = material
   if (variant.shadow === 'pass') {
     const nodes = (
@@ -277,23 +284,32 @@ describe('SDF no-colour shader compatibility with the pre-emoji baseline', () =>
     it(`${recorded.webgl ? 'GLSL' : 'WGSL'} configuration ${recorded.index}, ${recorded.shadow ? 'shadow' : 'beauty'}`, () => {
       // Without a tone the graph is the recorded one: no varying, no uniform, no local of it.
       // A geometry without `sdfTrim` keeps whole quads, and the vertex stage it always had.
+      // Beauty passes now fold `insideClip` into `colorNode.a` without `discard;`, while
+      // `depthWrite` retains the pre-emoji `maskNode` discard path recorded in the fixture.
       const shader = generate(
         { ...configurations[recorded.index]!, tone: false },
-        { ...recorded, untrimmed: true },
+        { ...recorded, untrimmed: true, depthWrite: !recorded.shadow },
       )
-      if (recorded.vertex && !(recorded.index === 1 && !recorded.webgl))
+      const changedForEffectsHoist = recorded.index === 1 && (!recorded.webgl || !recorded.shadow)
+      const changedForHighTapScale = recorded.index === 3 && !recorded.shadow
+      if (recorded.vertex && !changedForEffectsHoist && !changedForHighTapScale)
         expect(hash(shader.vertex)).toBe(recorded.vertex)
       // The original effects hashes contain an invalid same-scope WGSL let
-      // redeclaration. Preserve every other baseline hash, while testing those
-      // effects explicitly for the compiler failure instead of blessing it.
-      // WGSL shares its uniform layout across stages, so fixing fragment locals
-      // also reorders effect-only vertex uniforms. GLSL vertices remain exact.
-      // GLSL configuration 1 was re-recorded when the fill and the outline's silhouette came to
-      // read each tap once: one sample per tap gives both contours, and the texture's flip
-      // uniform moved after the effect colours in the block both stages share.
-      if (recorded.fragment && !(recorded.index === 1 && !recorded.webgl))
+      // redeclaration, Wave 1 hoisted shared derivatives in effects beauty, and
+      // Wave 2 doubles the per-tap ramp scale in high-quality beauty to cancel rook blur.
+      // Preserve every other baseline hash (standard beauty, all shadow maps,
+      // fills, browser shaping).
+      if (recorded.fragment && !changedForEffectsHoist && !changedForHighTapScale)
         expect(hash(asRecorded(shader.fragment))).toBe(recorded.fragment)
       if (!recorded.webgl) expect(redeclared(shader.fragment)).toEqual([])
+      if (!recorded.shadow) {
+        const beauty = generate(
+          { ...configurations[recorded.index]!, tone: false },
+          { ...recorded, untrimmed: true },
+        )
+        expect(beauty.fragment).not.toContain('discard')
+        if (!recorded.webgl) expect(redeclared(beauty.fragment)).toEqual([])
+      }
     })
 })
 
@@ -521,6 +537,7 @@ describe('SDF shader text by tone', () => {
     expect(high).toMatch(/dpdx\( vUltraSdfUv \) \* vec2<f32>\( 0\.125 \)/)
     expect(high).toMatch(/dpdy\( vUltraSdfUv \) \* vec2<f32>\( 0\.125 \)/)
     expect(high.match(/\* vec2<f32>\( 3\.0 \)/g)).toHaveLength(4)
+    expect(high).toContain('2.9')
   })
 
   it("measures the footprint by the length of each UV axis's screen gradient", () => {
@@ -796,5 +813,227 @@ describe('SDF effects underlay', () => {
   it('leaves every shader without the option as it was', () => {
     for (const options of [{}, effects, { ...effects, quality: 'high' as const, fill }])
       expect(generate({ ...options, underlay: false })).toEqual(generate(options))
+  })
+})
+
+describe('SDF beauty discard-free, saturate, and varying reduction', () => {
+  const cases: [string, Partial<SdfTextMaterialOptions>, Variant][] = [
+    ['static plain', { motion: false }, {}],
+    ['static macOS', { motion: false, tone: { model: 'macos', backdrop: '#000' } }, {}],
+    ['static high quality', { motion: false, quality: 'high' }, {}],
+    ['static tone off', { motion: false, tone: false }, {}],
+    ['static untrimmed', { motion: false }, { untrimmed: true }],
+    ['static mipmapped', { motion: false }, { mipmaps: true }],
+    ['static browser shaping', { motion: false, textShaping: 'browser' }, {}],
+    ['static colour layer', { motion: false }, { layer: true, shapes: true }],
+    [
+      'static fill without position',
+      { motion: false, fill: ({ uv, color }) => vec4(color.mul(uv.x), 1) },
+      {},
+    ],
+    ['animated plain', {}, {}],
+    ['effects', { outline: { width: 1 }, dropShadow: {} }, {}],
+    [
+      'custom vertex',
+      {
+        motion: false,
+        vertex: ({ position }) => position.add(vec3(0, 0, 1)),
+      },
+      {},
+    ],
+  ]
+
+  it.each(cases)(
+    'emits zero discard in beauty passes for %s while keeping discard on depthWrite, wireframe, and shadow',
+    (_, options, variant) => {
+      for (const webgl of [false, true]) {
+        const beauty = generate(options, { ...variant, webgl })
+        expect(beauty.fragment).not.toContain('discard')
+        expect(beauty.vertex).not.toContain('tsl_clampWrapping_float')
+        expect(beauty.fragment).not.toContain('tsl_clampWrapping_float')
+        if (!webgl) {
+          expect(redeclared(beauty.vertex)).toEqual([])
+          expect(redeclared(beauty.fragment)).toEqual([])
+        }
+        // Non-vertex-clipped beauty passes must gate colorNode.a to 0 outside insideClip.
+        if (options.motion !== false || options.outline || options.dropShadow || options.vertex) {
+          if (webgl)
+            expect(beauty.fragment).toMatch(/vUltraTextLocal\.x >= vUltraTextClip\.x.*\? .* : 0\.0/)
+          else
+            expect(beauty.fragment).toMatch(
+              /select\( 0\.0, .*, .*vUltraTextLocal\.x >= vUltraTextClip\.x/,
+            )
+        }
+
+        for (const retained of [
+          { ...variant, webgl, depthWrite: true },
+          { ...variant, webgl, wireframe: true },
+          { ...variant, webgl, shadow: true as const },
+          { ...variant, webgl, shadow: 'pass' as const },
+        ]) {
+          expect(generate(options, retained).fragment).toContain('discard')
+        }
+      }
+    },
+  )
+
+  it('clips static non-effect quads in vertex stage and omits unused vUltraTextLocal / vUltraTextClip', () => {
+    for (const webgl of [false, true]) {
+      for (const options of [
+        { motion: false as const },
+        { motion: false as const, quality: 'high' as const },
+        { motion: false as const, tone: { model: 'macos' as const, backdrop: '#000' } },
+        { motion: false as const, textShaping: 'browser' as const },
+        {
+          motion: false as const,
+          fill: ({ uv, color }) => vec4(color.mul(uv.x), 1),
+        },
+      ] as Partial<SdfTextMaterialOptions>[]) {
+        for (const untrimmed of [false, true]) {
+          const beauty = generate(options, { webgl, untrimmed })
+          expect(beauty.vertex).toContain('sdfClip')
+          expect(beauty.vertex).not.toContain('vUltraTextLocal')
+          expect(beauty.vertex).not.toContain('vUltraTextClip')
+          expect(beauty.fragment).not.toContain('vUltraTextLocal')
+          expect(beauty.fragment).not.toContain('vUltraTextClip')
+        }
+      }
+
+      // A fill that reads `position` retains `vUltraTextLocal`, while vertex clipping still drops `vUltraTextClip`.
+      const posFill = generate(
+        {
+          motion: false,
+          fill: ({ position, color }) => vec4(color, position.x),
+        },
+        { webgl },
+      )
+      expect(posFill.vertex).toContain('vUltraTextLocal')
+      expect(posFill.fragment).toContain('vUltraTextLocal')
+      expect(posFill.vertex).not.toContain('vUltraTextClip')
+      expect(posFill.fragment).not.toContain('vUltraTextClip')
+
+      // Depth-writing, shadow, animated, and effect passes retain clip varyings.
+      for (const [opts, variant] of [
+        [{ motion: false }, { depthWrite: true }],
+        [{ motion: false }, { shadow: true }],
+        [{ motion: false }, { shadow: 'pass' }],
+        [{}, {}],
+        [{ motion: false, outline: { width: 1 } }, {}],
+      ] as [Partial<SdfTextMaterialOptions>, Variant][]) {
+        const shader = generate(opts, { ...variant, webgl })
+        expect(shader.fragment).toContain('vUltraTextLocal')
+        expect(shader.fragment).toContain('vUltraTextClip')
+      }
+    }
+  })
+
+  it('uses [0, 1] saturate clamps in SdfTextMaterial and TextTone', () => {
+    const tone = new TextTone(resolveTextTone({ model: 'outline', backdrop: '#fff' })!)
+    const terms = tone.inkTerms(vec3(0.5, 0.25, 0.1))
+    const seen = new Set<unknown>()
+    const clamps: unknown[] = []
+    terms.traverse((node) => {
+      if (seen.has(node)) return
+      seen.add(node)
+      const m = node as {
+        method?: string
+        bNode?: { value?: unknown }
+        cNode?: { value?: unknown }
+      }
+      if (m.method === 'clamp') clamps.push([m.bNode?.value, m.cNode?.value])
+    })
+    expect(clamps).toEqual([[0, 1]])
+
+    const shader = generate({
+      motion: false,
+      fill: ({ uv, color }) => vec4(color, uv.x.add(float(0.1))),
+      outline: { width: 1 },
+    })
+    expect(shader.fragment).toContain('clamp(')
+    expect(shader.fragment).toContain('0.0, 1.0 )')
+  })
+
+  it('drops discard in TextDecorationMaterial beauty passes while keeping depthWrite, wireframe, and shadow discard', () => {
+    vi.stubGlobal('GPUShaderStage', { VERTEX: 1, FRAGMENT: 2, COMPUTE: 4 })
+    const renderer = readyForShaderGeneration(
+      new WebGPURenderer({ canvas: document.createElement('canvas') }),
+    )
+    vi.spyOn(renderer, 'hasFeature').mockReturnValue(false)
+    const geometry = new InstancedBufferGeometry()
+    geometry.setAttribute(
+      'position',
+      new InstancedBufferAttribute(new Float32Array([0, 0, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0]), 3),
+    )
+    geometry.setIndex([0, 1, 2, 0, 2, 3])
+    geometry.setAttribute(
+      'sdfRect',
+      new InstancedBufferAttribute(new Float32Array([0, 0, 10, 10]), 4),
+    )
+    geometry.setAttribute(
+      'decorationRect',
+      new InstancedBufferAttribute(new Float32Array([0, 0, 10, 2]), 4),
+    )
+    geometry.setAttribute('decorationIndex', new InstancedBufferAttribute(new Float32Array([0]), 1))
+    geometry.setAttribute(
+      'sdfColor',
+      new InstancedBufferAttribute(new Uint8Array([255, 255, 255, 255]), 4, true),
+    )
+    geometry.setAttribute(
+      'sdfClip',
+      new InstancedBufferAttribute(new Float32Array([0, 0, 20, 20]), 4),
+    )
+    geometry.setAttribute('sdfMeta', new InstancedBufferAttribute(new Float32Array([0, 0]), 2))
+    geometry.instanceCount = 1
+
+    const compile = (material: Material) => {
+      const mesh = new Mesh(geometry, material)
+      const scene = new Scene()
+      scene.add(mesh)
+      const builder = new WGSLNodeBuilder(mesh, renderer) as unknown as {
+        scene: Scene
+        camera: OrthographicCamera
+        material: Material
+        context: { material: Material }
+        build(): void
+        fragmentShader: string
+      }
+      builder.scene = scene
+      builder.camera = new OrthographicCamera(0, 20, 20, 0, 0.1, 10)
+      builder.material = material
+      builder.context.material = material
+      builder.build()
+      return builder.fragmentShader
+    }
+
+    try {
+      const beautyMat = new TextDecorationMaterial({ motion: false })
+      const beautyFrag = compile(beautyMat)
+      expect(beautyFrag).not.toContain('discard')
+      expect(beautyFrag).toMatch(/select\( 0\.0, .*, .*vUltraTextLocal\.x >= vUltraTextClip\.x/)
+      expect(redeclared(beautyFrag)).toEqual([])
+
+      const depthMat = new TextDecorationMaterial({ motion: false })
+      depthMat.depthWrite = true
+      expect(compile(depthMat)).toContain('discard;')
+
+      const wireMat = new TextDecorationMaterial({ motion: false })
+      wireMat.wireframe = true
+      expect(compile(wireMat)).toContain('discard;')
+
+      const shadowMat = new MeshBasicNodeMaterial()
+      shadowMat.positionNode = beautyMat.castShadowPositionNode
+      shadowMat.maskNode = beautyMat.maskShadowNode
+      shadowMat.colorNode = vec4(1)
+      expect(compile(shadowMat)).toContain('discard;')
+
+      beautyMat.dispose()
+      depthMat.dispose()
+      wireMat.dispose()
+      shadowMat.dispose()
+    } finally {
+      geometry.dispose()
+      vi.spyOn(renderer, 'setAnimationLoop').mockResolvedValue(undefined)
+      void renderer.dispose()
+    }
   })
 })

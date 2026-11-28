@@ -238,19 +238,22 @@ export function layerCoverage(
       if (high <= low) continue
       if (counters) counters.bands++
       const at = (rowBase + i) * 6,
-        pieces = rows[at + 1]!,
+        rawCount = rows[at + 1]!,
+        pieces = rawCount & 0x7fffffff,
+        allLinear = (rawCount & 0x80000000) !== 0,
+        vec4PerTraversal = allLinear ? pieces : pieces + ((pieces + 1) >>> 1),
         leftward = x < rowFloats[at + 5]!,
-        start = rows[at]! + (leftward ? pieces : 0),
+        start = rows[at]! + (leftward ? vec4PerTraversal : 0),
         direction = leftward ? -1 : 1,
         halfX = sx / 2,
         edgeOffset = leftward ? -sx : 0,
         ulp = Math.max(Math.abs(x), Math.abs(y)) * 1.2e-7,
-        bandFloatBase = start * 6,
+        bandFloatBase = start * 4,
         q2FloatBase = bandFloatBase + pieces * 4
       for (let k = 0; k < pieces; k++) {
         if (counters) counters.pieces++
         const pair = bandFloatBase + k * 4,
-          mid = q2FloatBase + k * 2,
+          mid = q2FloatBase + (k >> 1) * 4 + (k & 1) * 2,
           q1 = [curves[pair]! - x, curves[pair + 1]! - y],
           q3 = [curves[pair + 2]! - x, curves[pair + 3]! - y],
           xMax = Math.max(q1[0]!, q3[0]!),
@@ -272,7 +275,9 @@ export function layerCoverage(
             (Math.min(Math.max((q1[0]! + q3[0]!) / 2, -halfX), halfX) + halfX + edgeOffset) * rise
           continue
         }
-        const q2 = [curves[mid]! - x, curves[mid + 1]! - y]
+        const q2 = allLinear
+          ? [(q1[0]! + q3[0]!) * 0.5, (q1[1]! + q3[1]!) * 0.5]
+          : [curves[mid]! - x, curves[mid + 1]! - y]
         integral += integratePiece(q1, q2, q3, lo, hi, halfX) + edgeOffset * rise
       }
     }

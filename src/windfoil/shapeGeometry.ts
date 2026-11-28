@@ -114,45 +114,84 @@ export function shapeGlyphs(instances: readonly WindfoilShapeInstance[]): GlyphL
   }
   return out
 }
-/** Tight local bounds of every written quad, at its instance depth. */
-export function setShapeBounds(geometry: InstancedBufferGeometry): void {
-  const rects = geometry.getAttribute('sdfRect').array as Float32Array,
-    meta = geometry.getAttribute('sdfMeta').array as Float32Array,
-    bbox = geometry.boundingBox ?? new Box3(),
-    count = geometry.instanceCount
+function applyShapeBounds(
+  geometry: InstancedBufferGeometry,
+  count: number,
+  minX: number,
+  minY: number,
+  minZ: number,
+  maxX: number,
+  maxY: number,
+  maxZ: number,
+): void {
+  const bbox = geometry.boundingBox ?? new Box3()
   if (count === 0) {
     bbox.min.set(0, 0, 0)
     bbox.max.set(0, 0, 0)
   } else {
-    let minX = Infinity,
-      minY = Infinity,
-      minZ = Infinity,
-      maxX = -Infinity,
-      maxY = -Infinity,
-      maxZ = -Infinity
-    for (let i = 0; i < count; i++) {
-      const r = i * 4,
-        z = meta[i * 2 + 1]!
-      minX = Math.min(minX, rects[r]!, rects[r + 2]!)
-      minY = Math.min(minY, rects[r + 1]!, rects[r + 3]!)
-      if (z < minZ) minZ = z
-      maxX = Math.max(maxX, rects[r]!, rects[r + 2]!)
-      maxY = Math.max(maxY, rects[r + 1]!, rects[r + 3]!)
-      if (z > maxZ) maxZ = z
-    }
     bbox.min.set(minX, minY, minZ)
     bbox.max.set(maxX, maxY, maxZ)
   }
   geometry.boundingBox = bbox
   geometry.boundingSphere = bbox.getBoundingSphere(geometry.boundingSphere ?? new Sphere())
 }
+
+/** Tight local bounds of every written quad, at its instance depth. */
+export function setShapeBounds(geometry: InstancedBufferGeometry): void {
+  const rects = geometry.getAttribute('sdfRect').array as Float32Array,
+    meta = geometry.getAttribute('sdfMeta').array as Float32Array,
+    count = geometry.instanceCount
+  if (count === 0) {
+    applyShapeBounds(geometry, 0, 0, 0, 0, 0, 0, 0)
+    return
+  }
+  let minX = Infinity,
+    minY = Infinity,
+    minZ = Infinity,
+    maxX = -Infinity,
+    maxY = -Infinity,
+    maxZ = -Infinity
+  for (let i = 0; i < count; i++) {
+    const r = i * 4,
+      z = meta[i * 2 + 1]!,
+      x0 = rects[r]!,
+      y0 = rects[r + 1]!,
+      x1 = rects[r + 2]!,
+      y1 = rects[r + 3]!
+    if (x0 < minX) minX = x0
+    if (x1 < minX) minX = x1
+    if (x0 > maxX) maxX = x0
+    if (x1 > maxX) maxX = x1
+    if (y0 < minY) minY = y0
+    if (y1 < minY) minY = y1
+    if (y0 > maxY) maxY = y0
+    if (y1 > maxY) maxY = y1
+    if (z < minZ) minZ = z
+    if (z > maxZ) maxZ = z
+  }
+  applyShapeBounds(geometry, count, minX, minY, minZ, maxX, maxY, maxZ)
+}
 function writeInstances(
   instances: readonly WindfoilShapeInstance[],
   headers: ReadonlyMap<string, WindfoilGlyphHeader>,
   attrs: MutableWindfoilAttributes,
-): number {
+): {
+  maxSequence: number
+  minX: number
+  minY: number
+  minZ: number
+  maxX: number
+  maxY: number
+  maxZ: number
+} {
   let index = 0,
-    maxSequence = 0
+    maxSequence = 0,
+    minX = Infinity,
+    minY = Infinity,
+    minZ = Infinity,
+    maxX = -Infinity,
+    maxY = -Infinity,
+    maxZ = -Infinity
   const color: [number, number, number, number] = [1, 1, 1, 1]
   const glyph = {
     glyphKey: '',
@@ -191,13 +230,33 @@ function writeInstances(
       glyph.sequence = sequence
       glyph.z = instance.z ?? 0
       const rect = hasLayers ? fillWindfoilGlyphRect(glyph, header) : undefined
+      const startIdx = index
       // eslint-disable-next-line @typescript-eslint/prefer-nullish-coalescing
       for (const layer of (hasLayers && header.layers) || [header])
         writeLayerInstance(glyph, header, layer, index++, ordinal, attrs, rect)
+      const z = glyph.z
+      if (z < minZ) minZ = z
+      if (z > maxZ) maxZ = z
+      const rects = attrs.rects
+      for (let i = startIdx; i < index; i++) {
+        const r = i * 4
+        const x0 = rects[r]!,
+          y0 = rects[r + 1]!,
+          x1 = rects[r + 2]!,
+          y1 = rects[r + 3]!
+        if (x0 < minX) minX = x0
+        if (x1 < minX) minX = x1
+        if (x0 > maxX) maxX = x0
+        if (x1 > maxX) maxX = x1
+        if (y0 < minY) minY = y0
+        if (y1 < minY) minY = y1
+        if (y0 > maxY) maxY = y0
+        if (y1 > maxY) maxY = y1
+      }
       if (sequence > maxSequence) maxSequence = sequence
     }
   }
-  return maxSequence
+  return { maxSequence, minX, minY, minZ, maxX, maxY, maxZ }
 }
 export function createWindfoilShapeGeometry(
   instances: readonly WindfoilShapeInstance[],
@@ -214,7 +273,7 @@ export function createWindfoilShapeGeometry(
     bands: new Float32Array(count * 4),
     ...(layered ? { layers: new Float32Array(count * 4) } : {}),
   }
-  const maxSequence = writeInstances(instances, headers, attrs)
+  const written = writeInstances(instances, headers, attrs)
   const geometry = new InstancedBufferGeometry()
   geometry.name = 'ultra-text instanced Windfoil shape quads'
   setUnitQuad(geometry)
@@ -230,8 +289,17 @@ export function createWindfoilShapeGeometry(
   if (attrs.layers)
     geometry.setAttribute('windfoilLayer', new InstancedBufferAttribute(attrs.layers, 4))
   geometry.instanceCount = count
-  setShapeBounds(geometry)
-  return { geometry, maxSequence }
+  applyShapeBounds(
+    geometry,
+    count,
+    written.minX,
+    written.minY,
+    written.minZ,
+    written.maxX,
+    written.maxY,
+    written.maxZ,
+  )
+  return { geometry, maxSequence: written.maxSequence }
 }
 export function updateWindfoilShapeGeometry(
   geometry: InstancedBufferGeometry,
@@ -239,21 +307,39 @@ export function updateWindfoilShapeGeometry(
   headers: ReadonlyMap<string, WindfoilGlyphHeader>,
 ): number | null {
   const layer = geometry.getAttribute('windfoilLayer') as InstancedBufferAttribute | undefined
-  if (geometry.instanceCount !== countInstances(instances, headers, !!layer)) return null
-  const array = <T extends Float32Array | Uint8Array>(name: string): T => {
-    const attribute = geometry.getAttribute(name)
-    attribute.needsUpdate = true
-    return attribute.array as T
-  }
-  const maxSequence = writeInstances(instances, headers, {
-    rects: array('sdfRect'),
-    clips: array('sdfClip'),
-    colors: array('sdfColor'),
-    metadata: array('sdfMeta'),
-    bounds: array('windfoilBounds'),
-    bands: array('windfoilBand'),
-    ...(layer ? { layers: array<Float32Array>('windfoilLayer') } : {}),
+  const count = countInstances(instances, headers, !!layer)
+  if (geometry.instanceCount !== count) return null
+  const rectAttr = geometry.getAttribute('sdfRect')
+  const clipAttr = geometry.getAttribute('sdfClip')
+  const colorAttr = geometry.getAttribute('sdfColor')
+  const metaAttr = geometry.getAttribute('sdfMeta')
+  const boundsAttr = geometry.getAttribute('windfoilBounds')
+  const bandAttr = geometry.getAttribute('windfoilBand')
+  rectAttr.needsUpdate = true
+  clipAttr.needsUpdate = true
+  colorAttr.needsUpdate = true
+  metaAttr.needsUpdate = true
+  boundsAttr.needsUpdate = true
+  bandAttr.needsUpdate = true
+  if (layer) layer.needsUpdate = true
+  const written = writeInstances(instances, headers, {
+    rects: rectAttr.array as Float32Array,
+    clips: clipAttr.array as Float32Array,
+    colors: colorAttr.array as Uint8Array,
+    metadata: metaAttr.array as Float32Array,
+    bounds: boundsAttr.array as Float32Array,
+    bands: bandAttr.array as Float32Array,
+    ...(layer ? { layers: layer.array as Float32Array } : {}),
   })
-  setShapeBounds(geometry)
-  return maxSequence
+  applyShapeBounds(
+    geometry,
+    count,
+    written.minX,
+    written.minY,
+    written.minZ,
+    written.maxX,
+    written.maxY,
+    written.maxZ,
+  )
+  return written.maxSequence
 }

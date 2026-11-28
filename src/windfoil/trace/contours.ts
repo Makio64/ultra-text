@@ -4,6 +4,8 @@ import type { CoverageMask, Polyline, TraceScratch } from './types.js'
 
 const PURE = 0.499
 const SINGLE_EDGE = new Int8Array([-1, 3, 4, 7, 9, -1, 8, 11, 14, 2, -1, 6, 13, 1, 12, -1])
+const DIR_IS_BOTTOM = new Uint8Array([0, 0, 1, 0])
+const DIR_EDGE_OFF = new Int8Array([0, 3, 0, 1])
 const LITTLE_ENDIAN = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1
 const BYTE_COVERAGE = new Float32Array(256)
 for (let i = 0; i < 256; i++) BYTE_COVERAGE[i] = Math.fround(i * (1 / 255) - 0.5)
@@ -14,6 +16,22 @@ function collinearFlat(points: Float64Array, a: number, b: number, c: number): b
   const ex = points[c]! - points[b]!
   const ey = points[c + 1]! - points[b + 1]!
   return dx * ey === dy * ex && dx * ex + dy * ey >= 0
+}
+
+function sampleMask(
+  alpha: CoverageMask['alpha'],
+  width: number,
+  height: number,
+  stride: number,
+  offset: number,
+  rowStride: number,
+  isFloat: boolean,
+  gx: number,
+  gy: number,
+): number {
+  if (gx <= 0 || gy <= 0 || gx > width || gy > height) return -0.5
+  const v = alpha[(gy - 1) * rowStride + (gx - 1) * stride + offset]!
+  return isFloat ? Math.fround(v - 0.5) : BYTE_COVERAGE[v]!
 }
 
 /**
@@ -38,25 +56,6 @@ export function marchingSquaresFlat(mask: CoverageMask, scratch: TraceScratch): 
   const next = scratch.next
   let active = scratch.active
   let activeLen = 0
-  const pushPair = (vertex: number, pair: number): void => {
-    const pFrom = pair >>> 2
-    const pTo = pair & 3
-    const from = pFrom === 2 ? (vertex + colStride) << 1 : (vertex << 1) + (pFrom ? 4 - pFrom : 0)
-    next[from] = (pTo === 2 ? (vertex + colStride) << 1 : (vertex << 1) + (pTo ? 4 - pTo : 0)) + 1
-    if (activeLen === active.length) {
-      const grown = new Int32Array(Math.max(active.length * 2, 1024))
-      grown.set(active)
-      active = scratch.active = grown
-    }
-    active[activeLen++] = from
-  }
-
-  const sample = (gx: number, gy: number): number =>
-    gx <= 0 || gy <= 0 || gx > width || gy > height
-      ? -0.5
-      : isFloat
-        ? Math.fround(alpha[(gy - 1) * rowStride + (gx - 1) * stride + offset]! - 0.5)
-        : BYTE_COVERAGE[alpha[(gy - 1) * rowStride + (gx - 1) * stride + offset]!]!
 
   const words = ((columns + 31) >>> 5) + 1
   if (scratch.prevBits.length < words) {
@@ -69,6 +68,7 @@ export function marchingSquaresFlat(mask: CoverageMask, scratch: TraceScratch): 
   let currBits = scratch.currBits
   prevBits.fill(0, 0, words)
   let prevOr = 0
+  let currNeedsZero = true
 
   const rgbaWords =
     LITTLE_ENDIAN &&
@@ -94,12 +94,66 @@ export function marchingSquaresFlat(mask: CoverageMask, scratch: TraceScratch): 
   const byteWordOffset = offset >>> 2
 
   for (let gy = 0; gy <= height; gy++) {
-    currBits.fill(0, 0, words)
+    if (currNeedsZero) currBits.fill(0, 0, words)
     let currOr = 0
     if (gy < height) {
       if (rgbaWords !== null && gy * wordRowStride + wordOffset + width <= rgbaWords.length) {
         let gx = 1
         let wi = gy * wordRowStride + wordOffset
+        // Pack 8 pixels per step, writing currBits once per 32-pixel word.
+        if (width >= 31) {
+          let wAcc = 0
+          for (let bit = 1; bit < 29; bit += 4, gx += 4, wi += 4) {
+            const a0 = rgbaWords[wi]!
+            const a1 = rgbaWords[wi + 1]!
+            const a2 = rgbaWords[wi + 2]!
+            const a3 = rgbaWords[wi + 3]!
+            if ((a0 | a1 | a2 | a3) < 0) {
+              wAcc |=
+                ((a0 >>> 31) | ((a1 >>> 31) << 1) | ((a2 >>> 31) << 2) | ((a3 >>> 31) << 3)) << bit
+            }
+          }
+          for (; gx <= 31; gx++, wi++) {
+            if (rgbaWords[wi]! < 0) wAcc |= 1 << gx
+          }
+          if (wAcc !== 0) {
+            currBits[0] = wAcc
+            currOr = 1
+          }
+          for (let wiBit = 1; gx + 31 <= width; wiBit++, gx += 32, wi += 32) {
+            let word = 0
+            for (let sub = 0; sub < 32; sub += 8) {
+              const b0 = rgbaWords[wi + sub]!
+              const b1 = rgbaWords[wi + sub + 1]!
+              const b2 = rgbaWords[wi + sub + 2]!
+              const b3 = rgbaWords[wi + sub + 3]!
+              const b4 = rgbaWords[wi + sub + 4]!
+              const b5 = rgbaWords[wi + sub + 5]!
+              const b6 = rgbaWords[wi + sub + 6]!
+              const b7 = rgbaWords[wi + sub + 7]!
+              if ((b0 | b1 | b2 | b3 | b4 | b5 | b6 | b7) < 0) {
+                if ((b0 & b1 & b2 & b3 & b4 & b5 & b6 & b7) < 0) {
+                  word |= 0xff << sub
+                } else {
+                  word |=
+                    ((b0 >>> 31) |
+                      ((b1 >>> 31) << 1) |
+                      ((b2 >>> 31) << 2) |
+                      ((b3 >>> 31) << 3) |
+                      ((b4 >>> 31) << 4) |
+                      ((b5 >>> 31) << 5) |
+                      ((b6 >>> 31) << 6) |
+                      ((b7 >>> 31) << 7)) <<
+                    sub
+                }
+              }
+            }
+            if (word !== 0) {
+              currBits[wiBit] = word
+              currOr = 1
+            }
+          }
+        }
         const fastEnd = width - 3
         for (; gx <= fastEnd; gx += 4, wi += 4) {
           const w0 = rgbaWords[wi]!
@@ -155,32 +209,74 @@ export function marchingSquaresFlat(mask: CoverageMask, scratch: TraceScratch): 
     }
     if ((prevOr | currOr) !== 0) {
       const rowBase = gy << colShift
+      const botShift = colStride << 1
+      const maxRowNeed = activeLen + (words << 6)
+      if (maxRowNeed > active.length) {
+        const grown = new Int32Array(Math.max(active.length * 2, maxRowNeed, 1024))
+        grown.set(active)
+        active = scratch.active = grown
+      }
+      let nextTop = prevBits[0]!
+      let nextBot = currBits[0]!
       for (let w = 0; w < words - 1; w++) {
-        const top0 = prevBits[w]!
-        const bot0 = currBits[w]!
-        const top1 = (top0 >>> 1) | (prevBits[w + 1]! << 31)
-        const bot1 = (bot0 >>> 1) | (currBits[w + 1]! << 31)
+        const top0 = nextTop
+        const bot0 = nextBot
+        nextTop = prevBits[w + 1]!
+        nextBot = currBits[w + 1]!
+        if (
+          ((top0 | bot0) === 0 && ((nextTop | nextBot) & 1) === 0) ||
+          (top0 === 0xffffffff && bot0 === 0xffffffff && (nextTop & nextBot & 1) === 1)
+        ) {
+          continue
+        }
+        const top1 = (top0 >>> 1) | (nextTop << 31)
+        const bot1 = (bot0 >>> 1) | (nextBot << 31)
         let activeWords = (top0 ^ top1) | (bot0 ^ bot1) | (top0 ^ bot0)
         while (activeWords !== 0) {
           const lsb = activeWords & -activeWords
           const bit = 31 - Math.clz32(lsb)
           activeWords ^= lsb
           const gx = (w << 5) + bit
-          const vertex = rowBase + gx
+          const baseE = (rowBase + gx) << 1
           const cell =
             ((top0 >>> bit) & 1) |
             (((top1 >>> bit) & 1) << 1) |
             (((bot1 >>> bit) & 1) << 2) |
             (((bot0 >>> bit) & 1) << 3)
-          const pair = SINGLE_EDGE[cell]!
+          let pair = SINGLE_EDGE[cell]!
           if (pair >= 0) {
-            pushPair(vertex, pair)
+            const pFrom = pair >>> 2
+            const pTo = pair & 3
+            const from = baseE + (DIR_IS_BOTTOM[pFrom]! ? botShift : DIR_EDGE_OFF[pFrom]!)
+            next[from] = baseE + (DIR_IS_BOTTOM[pTo]! ? botShift : DIR_EDGE_OFF[pTo]!) + 1
+            // Top and left edges already meet a segment in an earlier cell. A contour's first
+            // segment in scan order therefore connects the right and bottom edges, in either direction.
+            if (pair === 6 || pair === 9) active[activeLen++] = from
           } else {
             const saddle =
-              sample(gx, gy) * sample(gx + 1, gy + 1) - sample(gx + 1, gy) * sample(gx, gy + 1)
-            const p = cell === 5 ? (saddle > 0 ? 1 : 3) : saddle < 0 ? 12 : 4
-            pushPair(vertex, p)
-            pushPair(vertex, p ^ 10)
+              sampleMask(alpha, width, height, stride, offset, rowStride, isFloat, gx, gy) *
+                sampleMask(
+                  alpha,
+                  width,
+                  height,
+                  stride,
+                  offset,
+                  rowStride,
+                  isFloat,
+                  gx + 1,
+                  gy + 1,
+                ) -
+              sampleMask(alpha, width, height, stride, offset, rowStride, isFloat, gx + 1, gy) *
+                sampleMask(alpha, width, height, stride, offset, rowStride, isFloat, gx, gy + 1)
+            pair = cell === 5 ? (saddle > 0 ? 1 : 3) : saddle < 0 ? 12 : 4
+            for (let pass = 0; pass < 2; pass++) {
+              const p = pass === 0 ? pair : pair ^ 10
+              const pFrom = p >>> 2
+              const pTo = p & 3
+              const from = baseE + (DIR_IS_BOTTOM[pFrom]! ? botShift : DIR_EDGE_OFF[pFrom]!)
+              next[from] = baseE + (DIR_IS_BOTTOM[pTo]! ? botShift : DIR_EDGE_OFF[pTo]!) + 1
+              if (p === 6 || p === 9) active[activeLen++] = from
+            }
           }
         }
       }
@@ -188,6 +284,7 @@ export function marchingSquaresFlat(mask: CoverageMask, scratch: TraceScratch): 
     const swap = prevBits
     prevBits = currBits
     currBits = swap
+    currNeedsZero = prevOr !== 0
     prevOr = currOr
   }
 
@@ -204,14 +301,16 @@ export function marchingSquaresFlat(mask: CoverageMask, scratch: TraceScratch): 
     let cStart = polyLen
     let len = 0
     let edge = start
+    let ax = 0
+    let ay = 0
+    let bx = 0
+    let by = 0
     do {
       const vertex = edge >>> 1
       const vertical = edge & 1
       const y = vertex >>> colShift
       const x = vertex & colMask
-      let a = 0
-      let b = 0
-      let t = -1
+      let t: number
       if (
         !isFloat &&
         x >= 1 &&
@@ -221,24 +320,21 @@ export function marchingSquaresFlat(mask: CoverageMask, scratch: TraceScratch): 
         const idxA = (y - 1) * rowStride + (x - 1) * stride + offset
         const aByte = alpha[idxA]!
         const bByte = alpha[idxA + (vertical ? rowStride : stride)]!
-        if ((aByte === 255 && bByte === 0) || (aByte === 0 && bByte === 255)) {
-          t = 0.5
-        } else {
-          a = BYTE_COVERAGE[aByte]!
-          b = BYTE_COVERAGE[bByte]!
-          if (aByte === 0 || aByte === 255 || bByte === 0 || bByte === 255) {
-            const high = a >= 0 ? a : b
-            const low = a >= 0 ? b : a
-            let fromHigh = high + low + 0.5
-            fromHigh = fromHigh < 0 ? 0 : fromHigh > 1 ? 1 : fromHigh
-            t = a >= 0 ? fromHigh : 1 - fromHigh
-          }
+        // At a crossing with one pure endpoint, the area rule reduces to a single offset.
+        if (aByte === 0) t = 1 - BYTE_COVERAGE[bByte]!
+        else if (aByte === 255) t = 1 + BYTE_COVERAGE[bByte]!
+        else if (bByte === 0) t = BYTE_COVERAGE[aByte]!
+        else if (bByte === 255) t = -BYTE_COVERAGE[aByte]!
+        else {
+          const a = BYTE_COVERAGE[aByte]!
+          const b = BYTE_COVERAGE[bByte]!
+          t = -a / (b - a)
         }
       } else {
-        a = sample(x, y)
-        b = vertical ? sample(x, y + 1) : sample(x + 1, y)
-      }
-      if (t < 0) {
+        const a = sampleMask(alpha, width, height, stride, offset, rowStride, isFloat, x, y)
+        const b = vertical
+          ? sampleMask(alpha, width, height, stride, offset, rowStride, isFloat, x, y + 1)
+          : sampleMask(alpha, width, height, stride, offset, rowStride, isFloat, x + 1, y)
         t = -a / (b - a)
         const high = a >= 0 ? a : b
         const low = a >= 0 ? b : a
@@ -251,24 +347,23 @@ export function marchingSquaresFlat(mask: CoverageMask, scratch: TraceScratch): 
       const px = x - 0.5 + (vertical ? 0 : t)
       const py = y - 0.5 + (vertical ? t : 0)
       if (len >= 4) {
-        const bOff = cStart + len - 2
-        const bx = poly[bOff]!
-        const by = poly[bOff + 1]!
-        const dx = bx - poly[bOff - 2]!
-        const dy = by - poly[bOff - 1]!
+        const dx = bx - ax
+        const dy = by - ay
         const ex = px - bx
         const ey = py - by
         if (dx * ey === dy * ex && dx * ex + dy * ey >= 0) {
-          poly[bOff] = px
-          poly[bOff + 1] = py
+          poly[cStart + len - 2] = bx = px
+          poly[cStart + len - 1] = by = py
         } else {
           if (cStart + len + 2 > poly.length) {
             const grown = new Float64Array(poly.length * 2)
             grown.set(poly)
             poly = scratch.poly = grown
           }
-          poly[cStart + len] = px
-          poly[cStart + len + 1] = py
+          ax = bx
+          ay = by
+          poly[cStart + len] = bx = px
+          poly[cStart + len + 1] = by = py
           len += 2
         }
       } else {
@@ -276,6 +371,13 @@ export function marchingSquaresFlat(mask: CoverageMask, scratch: TraceScratch): 
           const grown = new Float64Array(poly.length * 2)
           grown.set(poly)
           poly = scratch.poly = grown
+        }
+        if (len === 0) {
+          ax = px
+          ay = py
+        } else {
+          bx = px
+          by = py
         }
         poly[cStart + len] = px
         poly[cStart + len + 1] = py

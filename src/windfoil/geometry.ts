@@ -1,8 +1,28 @@
 import { InstancedBufferAttribute, InstancedBufferGeometry } from 'three/webgpu'
-import { byte, metaSize, setBounds, setUnitQuad, writeMeta } from '../text/geometryUtils.js'
+import {
+  byte,
+  flushAttributeUpdate,
+  isDomSnapshot,
+  metaSize,
+  needsRunMotion,
+  setBounds,
+  setUnitQuad,
+} from '../text/geometryUtils.js'
 import { GLYPH_RECTS_KEY } from '../text/decorations.js'
 import type { DomLayoutSnapshot, GlyphLayout, WindfoilBoundingBox } from '../types.js'
 import type { WindfoilGlyphHeader, WindfoilLayerHeader } from './preprocess.js'
+
+interface PrevWindfoilBatch {
+  readonly glyphs: readonly GlyphLayout[]
+  readonly glyphsMap: ReadonlyMap<string, WindfoilGlyphHeader>
+  readonly metaSize: number
+  readonly fontEm: boolean
+  readonly layered: boolean
+  readonly hasOrdinals: boolean
+  readonly allSingleDrawn: boolean
+}
+
+const prevWindfoilCache = new WeakMap<InstancedBufferGeometry, PrevWindfoilBatch>()
 
 const ATTRIBUTES = [
   'sdfRect',
@@ -36,33 +56,6 @@ function recordDirty(slot: number, start: number, end: number): void {
   const base = slot * 2
   if (start < dirtyBounds[base]!) dirtyBounds[base] = start
   if (end > dirtyBounds[base + 1]!) dirtyBounds[base + 1] = end
-}
-
-function flushAttributeUpdate(
-  attribute: InstancedBufferAttribute,
-  dirtyStart: number,
-  dirtyEnd: number,
-): void {
-  if (attribute.version === 0) {
-    attribute.needsUpdate = true
-    return
-  }
-  if (dirtyEnd <= dirtyStart) return
-  let start = dirtyStart
-  let end = dirtyEnd
-  for (const range of attribute.updateRanges) {
-    if (range.count < 0) {
-      start = 0
-      end = attribute.array.length
-      break
-    }
-    if (range.start < start) start = range.start
-    const rangeEnd = range.start + range.count
-    if (rangeEnd > end) end = rangeEnd
-  }
-  attribute.clearUpdateRanges()
-  attribute.addUpdateRange(start, end - start)
-  attribute.needsUpdate = true
 }
 
 function writeFloat4(
@@ -108,6 +101,7 @@ export interface MutableWindfoilAttributes {
   readonly metadata: Float32Array
   /** Components per `sdfMeta` entry; `3` carries the size-switch em. Defaults to `2`. */
   readonly metaSize?: number
+  readonly fontEm?: boolean
   readonly bounds: Float32Array
   readonly bands: Float32Array
   readonly layers?: Float32Array
@@ -139,6 +133,11 @@ export function windfoilGlyphRect(
   return fillWindfoilGlyphRect(glyph, header, bbox, [0, 0, 0, 0])
 }
 
+/** The negative font size feeds tone dilation while keeping the analytic batch selected. */
+export function fixedGlyphEm(glyph: GlyphLayout): number {
+  return glyph.shapeGroup === undefined ? -glyph.fontSize : 0
+}
+
 function writeInstance(
   glyph: GlyphLayout,
   header: WindfoilGlyphHeader,
@@ -150,6 +149,10 @@ function writeInstance(
   c1: number,
   c2: number,
   c3: number,
+  fc0: number,
+  fc1: number,
+  fc2: number,
+  fc3: number,
   glyphRect?: readonly [number, number, number, number],
   trackDirty = false,
 ): void {
@@ -172,8 +175,7 @@ function writeInstance(
     trackDirty,
     SLOT_RECT,
   )
-  const clip = glyph.clip
-  writeFloat4(attributes.clips, offset, clip[0], clip[1], clip[2], clip[3], trackDirty, SLOT_CLIP)
+  writeFloat4(attributes.clips, offset, fc0, fc1, fc2, fc3, trackDirty, SLOT_CLIP)
   const colors = attributes.colors
   if (trackDirty) {
     if (
@@ -196,21 +198,19 @@ function writeInstance(
   }
   const metaSizeValue = attributes.metaSize ?? 2
   const metadata = attributes.metadata
-  if (trackDirty) {
-    const mOffset = index * metaSizeValue
-    const seq = Math.fround(glyph.sequence)
-    const gz = Math.fround(glyph.z)
-    const sw = metaSizeValue === 3 ? Math.fround(glyph.switchEm ?? 0) : 0
-    if (
-      metadata[mOffset] !== seq ||
-      metadata[mOffset + 1] !== gz ||
-      (metaSizeValue === 3 && metadata[mOffset + 2] !== sw)
-    ) {
-      writeMeta(metadata, index, metaSizeValue, glyph)
-      recordDirty(SLOT_META, mOffset, mOffset + metaSizeValue)
-    }
-  } else {
-    writeMeta(metadata, index, metaSizeValue, glyph)
+  const m = index * metaSizeValue
+  let em = 0
+  if (metaSizeValue === 3) em = attributes.fontEm ? fixedGlyphEm(glyph) : (glyph.switchEm ?? 0)
+  if (
+    !trackDirty ||
+    metadata[m] !== Math.fround(glyph.sequence) ||
+    metadata[m + 1] !== Math.fround(glyph.z) ||
+    (metaSizeValue === 3 && metadata[m + 2] !== Math.fround(em))
+  ) {
+    metadata[m] = glyph.sequence
+    metadata[m + 1] = glyph.z
+    if (metaSizeValue === 3) metadata[m + 2] = em
+    if (trackDirty) recordDirty(SLOT_META, m, m + metaSizeValue)
   }
   writeFloat4(attributes.bounds, offset, b0, b1, b2, b3, trackDirty, SLOT_BOUNDS)
   writeFloat4(
@@ -254,6 +254,7 @@ export function writeLayerInstance(
 ): void {
   const paint = 'paintKind' in layer ? layer : null
   const rgb = paint?.paintKind === 1 ? paint.rgba : glyph.color
+  const clip = glyph.clip
   writeInstance(
     glyph,
     header,
@@ -265,6 +266,10 @@ export function writeLayerInstance(
     byte(rgb[1]),
     byte(rgb[2]),
     byte(glyph.color[3] * (paint ? paint.rgba[3] : 1)),
+    clip[0],
+    clip[1],
+    clip[2],
+    clip[3],
     glyphRect,
     trackDirty,
   )
@@ -293,6 +298,7 @@ function writeGeometry(
   attributes: MutableWindfoilAttributes,
   ordinals?: Float32Array,
   trackDirty = false,
+  prev?: PrevWindfoilBatch,
 ): { instances: number; maxSequence: number; minZ: number; maxZ: number } {
   let instance = 0,
     drawable = 0,
@@ -306,12 +312,45 @@ function writeGeometry(
   let pc1 = 0
   let pc2 = 0
   let pc3 = 0
+  let prevClip: GlyphLayout['clip'] | undefined
+  let fc0 = 0
+  let fc1 = 0
+  let fc2 = 0
+  let fc3 = 0
   const glyphList = snapshot.glyphs
+  let canSkip =
+    trackDirty &&
+    prev !== undefined &&
+    prev.allSingleDrawn &&
+    !prev.layered &&
+    !attributes.layers &&
+    prev.glyphsMap === glyphs &&
+    prev.metaSize === (attributes.metaSize ?? 2) &&
+    prev.fontEm === Boolean(attributes.fontEm) &&
+    prev.hasOrdinals === Boolean(ordinals)
+  const prevGlyphs = canSkip ? prev!.glyphs : undefined
   for (let i = 0; i < glyphList.length; i++) {
     const glyph = glyphList[i]!
+    if (
+      canSkip &&
+      instance === i &&
+      drawable === i &&
+      i < prevGlyphs!.length &&
+      glyph === prevGlyphs![i]
+    ) {
+      instance++
+      drawable++
+      if (glyph.sequence > maxSequence) maxSequence = glyph.sequence
+      if (glyph.z < minZ) minZ = glyph.z
+      if (glyph.z > maxZ) maxZ = glyph.z
+      continue
+    }
     const key = glyph.glyphKey
     const header = key === prevKey ? prevHeader : ((prevKey = key), (prevHeader = glyphs.get(key)))
-    if (!header?.monotonePieceCount) continue
+    if (!header?.monotonePieceCount) {
+      canSkip = false
+      continue
+    }
     const ordinal = ordinals?.[i] ?? glyph.motionOrigin?.[2] ?? drawable
     const rect =
       attributes.layers || attributes.glyphRects
@@ -323,6 +362,14 @@ function writeGeometry(
       attributes.glyphRects[rectOffset + 1] = rect[1]
       attributes.glyphRects[rectOffset + 2] = rect[2]
       attributes.glyphRects[rectOffset + 3] = rect[3]
+    }
+    const clip = glyph.clip
+    if (clip !== prevClip) {
+      prevClip = clip
+      fc0 = trackDirty ? Math.fround(clip[0]) : clip[0]
+      fc1 = trackDirty ? Math.fround(clip[1]) : clip[1]
+      fc2 = trackDirty ? Math.fround(clip[2]) : clip[2]
+      fc3 = trackDirty ? Math.fround(clip[3]) : clip[3]
     }
     if (attributes.layers && header.layers) {
       for (const layer of header.layers) {
@@ -344,6 +391,10 @@ function writeGeometry(
           byte(rgb[1]),
           byte(rgb[2]),
           byte(glyph.color[3] * paint.rgba[3]),
+          fc0,
+          fc1,
+          fc2,
+          fc3,
           rect,
           trackDirty,
         )
@@ -367,6 +418,10 @@ function writeGeometry(
           pc1,
           pc2,
           pc3,
+          fc0,
+          fc1,
+          fc2,
+          fc3,
           rect,
           trackDirty,
         )
@@ -388,8 +443,19 @@ export function createWindfoilGlyphGeometry(
   layered = false,
   ordinals?: Float32Array,
 ): { geometry: InstancedBufferGeometry; maxSequence: number } {
+  return createAnalyticGeometry(snapshot, glyphs, motionPadding, layered, ordinals, false)
+}
+
+export function createAnalyticGeometry(
+  snapshot: DomLayoutSnapshot,
+  glyphs: ReadonlyMap<string, WindfoilGlyphHeader>,
+  motionPadding: number,
+  layered: boolean,
+  ordinals: Float32Array | undefined,
+  fontEm: boolean,
+): { geometry: InstancedBufferGeometry; maxSequence: number } {
   layered ||= !!ordinals || snapshot.glyphs.some((glyph) => !!glyph.motionOrigin)
-  const meta = metaSize(snapshot)
+  const meta = fontEm ? 3 : metaSize(snapshot)
   let count: number
   let rects: Float32Array
   let clips: Float32Array
@@ -429,6 +495,7 @@ export function createWindfoilGlyphGeometry(
       colors,
       metadata,
       metaSize: meta,
+      fontEm,
       bounds,
       bands,
       ...(layers && glyphRects ? { layers, glyphRects } : {}),
@@ -463,6 +530,17 @@ export function createWindfoilGlyphGeometry(
   }
   geometry.instanceCount = count
   setBounds(geometry, snapshot.width, snapshot.height, motionPadding, result.minZ, result.maxZ)
+  if (isDomSnapshot(snapshot)) {
+    prevWindfoilCache.set(geometry, {
+      glyphs: snapshot.glyphs,
+      glyphsMap: glyphs,
+      metaSize: meta,
+      fontEm,
+      layered: Boolean(layers),
+      hasOrdinals: Boolean(ordinals),
+      allSingleDrawn: !layers && result.instances === snapshot.glyphs.length,
+    })
+  }
   return { geometry, maxSequence: result.maxSequence }
 }
 
@@ -471,20 +549,40 @@ export function windfoilContentFits(
   snapshot: DomLayoutSnapshot,
   glyphs: ReadonlyMap<string, WindfoilGlyphHeader>,
 ): boolean {
-  const layered =
-    (geometry.getAttribute('windfoilLayer') as InstancedBufferAttribute | undefined) !== undefined
+  return analyticGeometryFits(geometry, snapshot, glyphs, false)
+}
+
+export function analyticGeometryFits(
+  geometry: InstancedBufferGeometry,
+  snapshot: DomLayoutSnapshot,
+  glyphs: ReadonlyMap<string, WindfoilGlyphHeader>,
+  fontEm: boolean,
+): boolean {
+  const attrs = geometry.attributes
+  const layered = attrs['windfoilLayer'] !== undefined
   const names = layered ? LAYERED_ATTRIBUTES : ATTRIBUTES
+  const count = geometry.instanceCount
   for (const name of names) {
-    if (
-      (geometry.getAttribute(name) as InstancedBufferAttribute | undefined)?.count !==
-      geometry.instanceCount
-    )
-      return false
+    if (attrs[name]?.count !== count) return false
   }
+  const metaSizeVal = fontEm ? 3 : metaSize(snapshot)
+  if (attrs['sdfMeta']?.itemSize !== metaSizeVal) return false
   if (
-    (geometry.getAttribute('sdfMeta') as InstancedBufferAttribute).itemSize !== metaSize(snapshot)
-  )
-    return false
+    !layered &&
+    isDomSnapshot(snapshot) &&
+    !needsRunMotion(snapshot) &&
+    snapshot.glyphs.length === count
+  ) {
+    let allPlainSingle = true
+    for (const req of snapshot.requests) {
+      const header = glyphs.get(req.key)
+      if (!header?.monotonePieceCount || (header.layers?.length ?? 1) > 1) {
+        allPlainSingle = false
+        break
+      }
+    }
+    if (allPlainSingle) return true
+  }
   let instances = 0,
     drawable = 0
   for (const glyph of snapshot.glyphs) {
@@ -497,11 +595,87 @@ export function windfoilContentFits(
     }
   }
   return (
-    instances === geometry.instanceCount &&
+    instances === count &&
     (!layered ||
       (geometry.userData['ultraOwnGlyphRects'] as Float32Array | undefined)?.length ===
         drawable * 4)
   )
+}
+
+/** A width change moves single-layer glyphs while keeping their paint and curve data. */
+export function reflowWindfoilGlyphGeometry(
+  geometry: InstancedBufferGeometry,
+  snapshot: DomLayoutSnapshot,
+  backend: {
+    readonly layered: boolean
+    readonly glyphs: ReadonlyMap<string, WindfoilGlyphHeader>
+    updateGeometry(
+      geometry: InstancedBufferGeometry,
+      snapshot: DomLayoutSnapshot,
+      padding: number,
+    ): number | null
+  },
+  padding: number,
+  glyphEm: boolean,
+): number | null {
+  const glyphs = backend.glyphs
+  if (
+    backend.layered ||
+    geometry.hasAttribute('windfoilLayer') ||
+    !analyticGeometryFits(geometry, snapshot, glyphs, glyphEm)
+  )
+    return backend.updateGeometry(geometry, snapshot, padding)
+  prevWindfoilCache.delete(geometry)
+  const rects = geometry.getAttribute('sdfRect') as InstancedBufferAttribute
+  const clips = geometry.getAttribute('sdfClip') as InstancedBufferAttribute
+  const meta = geometry.getAttribute('sdfMeta') as InstancedBufferAttribute
+  let count = 0,
+    maxSequence = 0,
+    minZ = 0,
+    maxZ = 0
+  resetDirtyBounds()
+  for (const glyph of snapshot.glyphs) {
+    const header = glyphs.get(glyph.glyphKey)
+    if (!header?.monotonePieceCount) continue
+    const bbox = header.layers?.[0]?.bbox ?? header.bbox
+    const rect = fillWindfoilGlyphRect(glyph, header, bbox)
+    const offset = count * 4
+    writeFloat4(
+      rects.array as Float32Array,
+      offset,
+      rect[0],
+      rect[1],
+      rect[2],
+      rect[3],
+      true,
+      SLOT_RECT,
+    )
+    const clip = glyph.clip
+    writeFloat4(
+      clips.array as Float32Array,
+      offset,
+      clip[0],
+      clip[1],
+      clip[2],
+      clip[3],
+      true,
+      SLOT_CLIP,
+    )
+    const sequence = Math.fround(glyph.sequence)
+    const m = count++ * meta.itemSize
+    if (meta.array[m] !== sequence) {
+      meta.array[m] = sequence
+      recordDirty(SLOT_META, m, m + 1)
+    }
+    if (glyph.sequence > maxSequence) maxSequence = glyph.sequence
+    if (glyph.z < minZ) minZ = glyph.z
+    if (glyph.z > maxZ) maxZ = glyph.z
+  }
+  flushAttributeUpdate(rects, dirtyBounds[SLOT_RECT * 2]!, dirtyBounds[SLOT_RECT * 2 + 1]!)
+  flushAttributeUpdate(clips, dirtyBounds[SLOT_CLIP * 2]!, dirtyBounds[SLOT_CLIP * 2 + 1]!)
+  flushAttributeUpdate(meta, dirtyBounds[SLOT_META * 2]!, dirtyBounds[SLOT_META * 2 + 1]!)
+  setBounds(geometry, snapshot.width, snapshot.height, padding, minZ, maxZ)
+  return maxSequence
 }
 
 export function updateWindfoilGlyphGeometry(
@@ -512,29 +686,41 @@ export function updateWindfoilGlyphGeometry(
   ordinals?: Float32Array,
   checked = false,
 ): number | null {
-  if (!checked && !windfoilContentFits(geometry, snapshot, glyphs)) return null
-  const array = (name: string): Float32Array => geometry.getAttribute(name).array as Float32Array
-  const layer = geometry.getAttribute('windfoilLayer') as InstancedBufferAttribute | undefined
-  const trackDirty =
-    (geometry.getAttribute('sdfRect') as InstancedBufferAttribute).version > 0 ||
-    (geometry.getAttribute('sdfClip') as InstancedBufferAttribute).version > 0 ||
-    (geometry.getAttribute('sdfColor') as InstancedBufferAttribute).version > 0 ||
-    (geometry.getAttribute('sdfMeta') as InstancedBufferAttribute).version > 0 ||
-    (geometry.getAttribute('windfoilBounds') as InstancedBufferAttribute).version > 0 ||
-    (geometry.getAttribute('windfoilBand') as InstancedBufferAttribute).version > 0 ||
-    (layer?.version ?? 0) > 0
-  if (trackDirty) resetDirtyBounds()
+  return updateAnalyticGeometry(geometry, snapshot, glyphs, motionPadding, ordinals, checked, false)
+}
+
+export function updateAnalyticGeometry(
+  geometry: InstancedBufferGeometry,
+  snapshot: DomLayoutSnapshot,
+  glyphs: ReadonlyMap<string, WindfoilGlyphHeader>,
+  motionPadding: number,
+  ordinals: Float32Array | undefined,
+  checked: boolean,
+  fontEm: boolean,
+): number | null {
+  if (!checked && !analyticGeometryFits(geometry, snapshot, glyphs, fontEm)) return null
+  const rectAttr = geometry.getAttribute('sdfRect') as InstancedBufferAttribute
+  const clipAttr = geometry.getAttribute('sdfClip') as InstancedBufferAttribute
+  const colorAttr = geometry.getAttribute('sdfColor') as InstancedBufferAttribute
+  const metaAttr = geometry.getAttribute('sdfMeta') as InstancedBufferAttribute
+  const boundsAttr = geometry.getAttribute('windfoilBounds') as InstancedBufferAttribute
+  const bandAttr = geometry.getAttribute('windfoilBand') as InstancedBufferAttribute
+  const layer = geometry.attributes['windfoilLayer'] as InstancedBufferAttribute | undefined
+  resetDirtyBounds()
+  const domSnap = isDomSnapshot(snapshot)
+  const metaItemSize = metaAttr.itemSize
   const result = writeGeometry(
     snapshot,
     glyphs,
     {
-      rects: array('sdfRect'),
-      clips: array('sdfClip'),
-      colors: geometry.getAttribute('sdfColor').array as Uint8Array,
-      metadata: array('sdfMeta'),
-      metaSize: geometry.getAttribute('sdfMeta').itemSize,
-      bounds: array('windfoilBounds'),
-      bands: array('windfoilBand'),
+      rects: rectAttr.array as Float32Array,
+      clips: clipAttr.array as Float32Array,
+      colors: colorAttr.array as Uint8Array,
+      metadata: metaAttr.array as Float32Array,
+      metaSize: metaItemSize,
+      fontEm,
+      bounds: boundsAttr.array as Float32Array,
+      bands: bandAttr.array as Float32Array,
       ...(layer
         ? {
             layers: layer.array as Float32Array,
@@ -543,18 +729,26 @@ export function updateWindfoilGlyphGeometry(
         : {}),
     },
     ordinals,
-    trackDirty,
+    true,
+    domSnap ? prevWindfoilCache.get(geometry) : undefined,
   )
-  const list = layer ? LAYERED_ATTRIBUTES : ATTRIBUTES
-  if (trackDirty) {
-    for (let i = 0; i < list.length; i++) {
-      const attribute = geometry.getAttribute(list[i]!) as InstancedBufferAttribute
-      const base = i * 2
-      flushAttributeUpdate(attribute, dirtyBounds[base]!, dirtyBounds[base + 1]!)
-    }
+  if (domSnap) {
+    prevWindfoilCache.set(geometry, {
+      glyphs: snapshot.glyphs,
+      glyphsMap: glyphs,
+      metaSize: metaItemSize,
+      fontEm,
+      layered: Boolean(layer),
+      hasOrdinals: Boolean(ordinals),
+      allSingleDrawn: !layer && result.instances === snapshot.glyphs.length,
+    })
   } else {
-    for (const name of list)
-      (geometry.getAttribute(name) as InstancedBufferAttribute).needsUpdate = true
+    prevWindfoilCache.delete(geometry)
+  }
+  const list = layer ? LAYERED_ATTRIBUTES : ATTRIBUTES
+  for (let i = 0; i < list.length; i++) {
+    const attribute = geometry.getAttribute(list[i]!) as InstancedBufferAttribute
+    flushAttributeUpdate(attribute, dirtyBounds[i * 2]!, dirtyBounds[i * 2 + 1]!)
   }
   setBounds(geometry, snapshot.width, snapshot.height, motionPadding, result.minZ, result.maxZ)
   return result.maxSequence

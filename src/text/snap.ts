@@ -1,7 +1,7 @@
 import type { GlyphLayout } from '../types.js'
 
 /**
- * @internal Moves a glyph onto the pixel grid of `pixelSnap` and records the move. `column`
+ * Moves a glyph onto the pixel grid of `pixelSnap` and records the move. `column`
  * is its origin in quarter device pixels and `row` the bottom of its text box in layout
  * pixels down the page, each counted from any whole one. The box takes the nearest row, a
  * half going down the page, as the browser paints a line. The origin takes the nearest

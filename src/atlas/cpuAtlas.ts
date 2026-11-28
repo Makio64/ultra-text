@@ -8,9 +8,11 @@ import {
 } from 'three/webgpu'
 
 import type { BuildSdfAtlasOptions, RasterAtlas, SdfAtlas } from '../types.js'
-import { encodeSdfFromRgba } from './cpuSdf.js'
 import type { PreparedCpuWorker } from './cpuWorker.js'
 import type { ShapeRows } from './rasterize.js'
+
+/** @internal Overlap the main-thread encoder import with an intentional CPU capture. */
+export const loadCpuEncoder = () => import('./cpuSdf.js')
 
 function readPixels(raster: RasterAtlas): Uint8ClampedArray {
   const context = raster.canvas.getContext('2d', { willReadFrequently: true })
@@ -46,7 +48,11 @@ export async function buildCpuSdfAtlas(
     preparedWorker?.dispose()
   }
   signal?.throwIfAborted()
-  sdf ??= encodeSdfFromRgba(rgba, width, height, pxRange)
+  if (!sdf) {
+    const { encodeSdfFromRgba } = await loadCpuEncoder()
+    signal?.throwIfAborted()
+    sdf = encodeSdfFromRgba(rgba, width, height, pxRange)
+  }
   const texture = new DataTexture(sdf, width, height, RedFormat, UnsignedByteType)
   texture.name = 'ultra-text runtime SDF atlas (CPU EDT)'
   texture.colorSpace = NoColorSpace

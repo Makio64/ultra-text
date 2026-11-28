@@ -1,4 +1,10 @@
+import { packDecorationInstances, updateDecorationInstances } from '../atlas/vanillaExtras.js'
 import { layoutSignatureOf } from '../dom/layoutSignature.js'
+import {
+  SNAPSHOT_FLAG_IMMUTABLE_DOM,
+  SNAPSHOT_FLAG_RUN_MOTION,
+  snapshotFlags,
+} from '../dom/markup.js'
 import { collectDomSnapshot } from '../dom/snapshot.js'
 import { classNames, copyTextOptions, createTextSource, cssDeclarations } from '../dom/textHost.js'
 import { resolveDomTextTone, type ResolvedTextTone } from '../dom/tone.js'
@@ -19,7 +25,6 @@ import type {
   SvgToWindfoilOptions,
   TextClass,
   TextCss,
-  TextDecorationLayout,
   TextToneOptions,
   WindfoilGlyphOutline,
   WindfoilOutlineProvider,
@@ -30,7 +35,10 @@ import type {
   WindfoilLayerHeader,
   WindfoilPreprocessStats,
 } from '../windfoil/outlineValidation.js'
+import { storeOutline, type ResolvedOutline } from '../windfoil/resolveOutline.js'
 import type { TracedOutlines } from '../windfoil/tracedOutlines.js'
+
+export { packDecorationInstances, updateDecorationInstances }
 
 // ============================================================================
 // Structural WebGPU Handles (Zero Three.js, Zero @webgpu/types Required)
@@ -68,9 +76,21 @@ export interface VanillaSlugGpuDevice {
     mappedAtCreation?: boolean
   }): VanillaGpuBuffer
   createShaderModule(descriptor: { label?: string; code: string }): unknown
+  createBindGroupLayout?(descriptor: {
+    label?: string
+    entries: readonly {
+      binding: number
+      visibility: number
+      buffer?: { type: string }
+    }[]
+  }): unknown
+  createPipelineLayout?(descriptor: {
+    label?: string
+    bindGroupLayouts: readonly unknown[]
+  }): unknown
   createRenderPipeline(descriptor: {
     label?: string
-    layout: 'auto'
+    layout: unknown
     vertex: {
       module: unknown
       entryPoint: string
@@ -103,6 +123,41 @@ export interface VanillaSlugGpuDevice {
     }
     multisample?: { count?: number }
   }): { getBindGroupLayout(index: number): unknown }
+  createRenderPipelineAsync?(descriptor: {
+    label?: string
+    layout: unknown
+    vertex: {
+      module: unknown
+      entryPoint: string
+      buffers?: readonly {
+        arrayStride: number
+        stepMode?: 'vertex' | 'instance'
+        attributes: readonly {
+          shaderLocation: number
+          offset: number
+          format: string
+        }[]
+      }[]
+    }
+    fragment: {
+      module: unknown
+      entryPoint: string
+      targets: readonly {
+        format: string
+        blend?: {
+          color: { srcFactor: string; dstFactor: string; operation?: string }
+          alpha: { srcFactor: string; dstFactor: string; operation?: string }
+        }
+      }[]
+    }
+    primitive?: { topology?: string; cullMode?: string }
+    depthStencil?: {
+      format: string
+      depthWriteEnabled?: boolean
+      depthCompare?: string
+    }
+    multisample?: { count?: number }
+  }): Promise<{ getBindGroupLayout(index: number): unknown }>
   createBindGroup(descriptor: {
     label?: string
     layout: unknown
@@ -232,47 +287,48 @@ async function resolveVanillaSlugOutlines(
   requests: readonly GlyphRequest[],
   provider: WindfoilOutlineProvider,
   signal: AbortSignal,
-): Promise<{ request: GlyphRequest; outline: WindfoilGlyphOutline | null }[]> {
-  const resolved = new Array<{ request: GlyphRequest; outline: WindfoilGlyphOutline | null }>(
-    requests.length,
-  )
+): Promise<ResolvedOutline[]> {
+  const resolved = new Array<ResolvedOutline>(requests.length)
   let svgToOutlines:
     | ((paths: readonly GlyphShapePath[], options?: SvgToWindfoilOptions) => WindfoilSvgResult)
     | undefined
   const pending: Promise<void>[] = []
-  for (let i = 0; i < requests.length; i++) {
-    signal.throwIfAborted()
-    const request = requests[i]!
-    if (request.shape) {
-      const shape = request.shape
-      if (shape.bitmap || shape.paths.some((path) => path.stroke ?? path.clip)) {
-        resolved[i] = { request, outline: null }
-      } else {
-        if (!svgToOutlines) {
-          ;({ svgToWindfoilOutlines: svgToOutlines } = await import('../windfoil/svg/convert.js'))
-          signal.throwIfAborted()
+  try {
+    for (let i = 0; i < requests.length; i++) {
+      signal.throwIfAborted()
+      const request = requests[i]!
+      if (request.shape) {
+        const shape = request.shape
+        if (shape.bitmap || shape.paths.some((path) => path.stroke ?? path.clip)) {
+          resolved[i] = { request, outline: null }
+        } else {
+          if (!svgToOutlines) {
+            // Observe earlier provider rejections while the SVG converter loads.
+            if (pending.length) void Promise.allSettled(pending)
+            ;({ svgToWindfoilOutlines: svgToOutlines } = await import('../windfoil/svg/convert.js'))
+            signal.throwIfAborted()
+          }
+          const svg = svgToOutlines(shape.paths, {
+            em: { unitsPerEm: 1000, ascent: shape.box[1], descent: 0, advance: shape.box[0] },
+            viewBox: [0, 0, shape.box[0], shape.box[1]],
+            preserveAspectRatio: 'none',
+          })
+          resolved[i] = {
+            request,
+            outline: svg.warnings.some((w) => w.code === 'evenodd-ambiguous') ? null : svg.outline,
+          }
         }
-        const svg = svgToOutlines(shape.paths, {
-          em: { unitsPerEm: 1000, ascent: shape.box[1], descent: 0, advance: shape.box[0] },
-          viewBox: [0, 0, shape.box[0], shape.box[1]],
-          preserveAspectRatio: 'none',
-        })
-        resolved[i] = {
-          request,
-          outline: svg.warnings.some((w) => w.code === 'evenodd-ambiguous') ? null : svg.outline,
-        }
+        continue
       }
-      continue
+      const wait = storeOutline(resolved, i, request, provider(request, signal))
+      if (wait) pending.push(wait)
     }
-    const index = i
-    pending.push(
-      Promise.resolve(provider(request, signal)).then((out) => {
-        resolved[index] = { request, outline: out }
-      }),
-    )
+    if (pending.length) await Promise.all(pending)
+    signal.throwIfAborted()
+  } catch (error) {
+    if (pending.length) void Promise.allSettled(pending)
+    throw error
   }
-  if (pending.length > 0) await Promise.all(pending)
-  signal.throwIfAborted()
   return resolved
 }
 
@@ -618,10 +674,17 @@ function byte(value: number): number {
   return (value * 255 + 0.5) | 0
 }
 
-function metaSize(snapshot: DomLayoutSnapshot): 2 | 3 {
-  return snapshot.sizeSwitched || snapshot.glyphs.some((glyph) => glyph.switchEm !== undefined)
-    ? 3
-    : 2
+function isVanillaDomSnapshot(snapshot: DomLayoutSnapshot): boolean {
+  return ((snapshotFlags.get(snapshot) ?? 0) & SNAPSHOT_FLAG_IMMUTABLE_DOM) !== 0
+}
+
+function needsVanillaRunMotion(snapshot: DomLayoutSnapshot): boolean {
+  const flags = snapshotFlags.get(snapshot)
+  if (flags !== undefined) return (flags & SNAPSHOT_FLAG_RUN_MOTION) !== 0
+  return (
+    snapshot.textShaping === 'browser' ||
+    snapshot.glyphs.some((glyph) => glyph.motionOrigin !== undefined)
+  )
 }
 
 const scratchSlugRect: [number, number, number, number] = [0, 0, 0, 0]
@@ -714,21 +777,47 @@ function writeSlugLayer(
   }
 }
 
-function countSlugLayout(
+function measureSlugLayout(
   snapshot: DomLayoutSnapshot,
-  glyphs: ReadonlyMap<string, WindfoilGlyphHeader>,
-  layered: boolean,
-): { instances: number; drawable: number } {
-  let instances = 0
-  let drawable = 0
-  for (const glyph of snapshot.glyphs) {
-    const header = glyphs.get(glyph.glyphKey)
-    if (header?.monotonePieceCount) {
-      drawable++
-      instances += layered ? (header.layers?.length ?? 1) : 1
+  atlas: Pick<VanillaSlugAtlas, 'glyphs' | 'layered'>,
+): { count: number; drawable: number; metaItemSize: 2 | 3; layered: boolean } {
+  let layered = atlas.layered
+  let metaItemSize: 2 | 3 = snapshot.sizeSwitched ? 3 : 2
+  if (
+    !layered &&
+    metaItemSize === 2 &&
+    isVanillaDomSnapshot(snapshot) &&
+    !needsVanillaRunMotion(snapshot)
+  ) {
+    let allPlainSingle = true
+    for (const req of snapshot.requests) {
+      const h = atlas.glyphs.get(req.key)
+      if (!h?.monotonePieceCount || (h.layers?.length ?? 1) > 1) {
+        allPlainSingle = false
+        break
+      }
+    }
+    if (allPlainSingle) {
+      const len = snapshot.glyphs.length
+      return { count: len, drawable: len, metaItemSize: 2, layered: false }
     }
   }
-  return { instances, drawable }
+  let layerCount = 0
+  let drawable = 0
+  let prevKey: string | undefined
+  let prevHeader: WindfoilGlyphHeader | undefined
+  for (const glyph of snapshot.glyphs) {
+    if (glyph.motionOrigin) layered = true
+    if (glyph.switchEm !== undefined) metaItemSize = 3
+    const key = glyph.glyphKey
+    const header =
+      key === prevKey ? prevHeader : ((prevKey = key), (prevHeader = atlas.glyphs.get(key)))
+    if (header?.monotonePieceCount) {
+      drawable++
+      layerCount += header.layers?.length ?? 1
+    }
+  }
+  return { count: layered ? layerCount : drawable, drawable, metaItemSize, layered }
 }
 
 function populateSlugInstances(
@@ -741,8 +830,11 @@ function populateSlugInstances(
   let maxSequence = 0
   let minZ = 0
   let maxZ = 0
+  let prevKey: string | undefined
+  let prevHeader: WindfoilGlyphHeader | undefined
   for (const glyph of snapshot.glyphs) {
-    const header = glyphs.get(glyph.glyphKey)
+    const key = glyph.glyphKey
+    const header = key === prevKey ? prevHeader : ((prevKey = key), (prevHeader = glyphs.get(key)))
     if (!header?.monotonePieceCount) continue
     const ordinal = glyph.motionOrigin?.[2] ?? drawable
     const rect = fillSlugGlyphRect(glyph, header, scratchSlugRect)
@@ -772,9 +864,7 @@ export function packSlugGlyphInstances(
   atlas: Pick<VanillaSlugAtlas, 'glyphs' | 'layered'>,
   motionPadding = 0,
 ): VanillaSlugGlyphInstances {
-  const layered = atlas.layered || snapshot.glyphs.some((glyph) => !!glyph.motionOrigin)
-  const { instances: count, drawable } = countSlugLayout(snapshot, atlas.glyphs, layered)
-  const metaItemSize = metaSize(snapshot)
+  const { count, drawable, metaItemSize, layered } = measureSlugLayout(snapshot, atlas)
   const out: VanillaSlugGlyphInstances = {
     count,
     drawableCount: drawable,
@@ -803,10 +893,14 @@ export function updateSlugGlyphInstances(
   atlas: Pick<VanillaSlugAtlas, 'glyphs' | 'layered'>,
   motionPadding = 0,
 ): number | null {
-  const layered = atlas.layered || snapshot.glyphs.some((glyph) => !!glyph.motionOrigin)
-  if (layered !== instances.layered || metaSize(snapshot) !== instances.metaItemSize) return null
-  const { instances: count, drawable } = countSlugLayout(snapshot, atlas.glyphs, layered)
-  if (count !== instances.count || drawable !== instances.drawableCount) return null
+  const { count, drawable, metaItemSize, layered } = measureSlugLayout(snapshot, atlas)
+  if (
+    count !== instances.count ||
+    drawable !== instances.drawableCount ||
+    metaItemSize !== instances.metaItemSize ||
+    layered !== instances.layered
+  )
+    return null
   const { maxSequence, minZ, maxZ } = populateSlugInstances(snapshot, atlas.glyphs, instances)
   instances.maxSequence = maxSequence
   instances.bounds = computeInstanceBounds(
@@ -896,183 +990,6 @@ export function updateRectInstances(
   return true
 }
 
-type DecorationRecord = readonly [
-  stroke: readonly [number, number, number, number],
-  rectIndex: number,
-  motionIndex: number,
-  color: readonly [number, number, number, number],
-  clip: readonly [number, number, number, number],
-  sequence: number,
-  z: number,
-  motionOrigin: readonly [number, number, number] | null,
-]
-
-function sameDecoration(a: TextDecorationLayout, b: TextDecorationLayout): boolean {
-  return (
-    a.line === b.line &&
-    a.offset === b.offset &&
-    a.thickness === b.thickness &&
-    a.color.every((v, i) => v === b.color[i])
-  )
-}
-
-function decorationRecords(
-  snapshot: DomLayoutSnapshot,
-  drawable: (key: string) => boolean,
-): readonly DecorationRecord[] {
-  const glyphs = snapshot.glyphs
-  const records: DecorationRecord[] = []
-  if (!glyphs.some((glyph) => glyph.decorations?.length)) return records
-  let glyphIndex = 0
-  let motionIndex = -1
-  let previousGroup: number | undefined
-  for (let index = 0; index < glyphs.length; index++) {
-    const glyph = glyphs[index]!
-    if (!drawable(glyph.glyphKey)) continue
-    if (glyph.shapeGroup === undefined || glyph.shapeGroup !== previousGroup) motionIndex++
-    previousGroup = glyph.shapeGroup
-    const decorations = glyph.decorations
-    if (decorations) {
-      for (const decoration of decorations) {
-        if (decoration.thickness <= 0 || decoration.color[3] <= 0) continue
-        const next = glyphs[index + 1]
-        let right = glyph.originX + (glyph.decorationWidth ?? Math.abs(glyph.advance))
-        if (
-          next?.block === glyph.block &&
-          next.lineBottom === glyph.lineBottom &&
-          next.decorations?.some((candidate) => sameDecoration(decoration, candidate))
-        ) {
-          right = Math.max(right, next.originX)
-        }
-        const y = glyph.lineBottom + decoration.offset
-        records.push([
-          [glyph.originX, y - decoration.thickness / 2, right, y + decoration.thickness / 2],
-          glyphIndex,
-          glyph.motionOrigin?.[2] ?? motionIndex,
-          decoration.color,
-          glyph.clip,
-          glyph.sequence,
-          glyph.z,
-          glyph.motionOrigin ?? null,
-        ])
-      }
-    }
-    glyphIndex++
-  }
-  return records
-}
-
-function writeDecorationBatch(
-  records: readonly DecorationRecord[],
-  sourceRects: ArrayLike<number>,
-  rects: Float32Array,
-  strokes: Float32Array,
-  indices: Float32Array,
-  colors: Uint8Array,
-  clips: Float32Array,
-  metadata: Float32Array,
-  runMotion: Float32Array | null,
-): [number, number] {
-  let minZ = 0
-  let maxZ = 0
-  for (let index = 0; index < records.length; index++) {
-    const [stroke, rectIndex, motionIndex, color, clip, sequence, z, motionOrigin] = records[index]!
-    const offset = index * 4
-    const srcOffset = rectIndex * 4
-    rects[offset] = sourceRects[srcOffset] ?? 0
-    rects[offset + 1] = sourceRects[srcOffset + 1] ?? 0
-    rects[offset + 2] = sourceRects[srcOffset + 2] ?? 0
-    rects[offset + 3] = sourceRects[srcOffset + 3] ?? 0
-    strokes.set(stroke, offset)
-    clips.set(clip, offset)
-    indices[index] = motionIndex
-    colors[offset] = byte(color[0])
-    colors[offset + 1] = byte(color[1])
-    colors[offset + 2] = byte(color[2])
-    colors[offset + 3] = byte(color[3])
-    metadata[index * 2] = sequence
-    metadata[index * 2 + 1] = z
-    if (runMotion && motionOrigin) runMotion.set(motionOrigin, index * 3)
-    if (z < minZ) minZ = z
-    if (z > maxZ) maxZ = z
-  }
-  return [minZ, maxZ]
-}
-
-export function packDecorationInstances(
-  snapshot: DomLayoutSnapshot,
-  sourceGlyphRects: ArrayLike<number>,
-  drawable: (key: string) => boolean,
-  motionPadding = 0,
-): VanillaDecorationInstances | null {
-  const records = decorationRecords(snapshot, drawable)
-  const count = records.length
-  if (count === 0) return null
-  const rects = new Float32Array(count * 4)
-  const decorationRects = new Float32Array(count * 4)
-  const decorationIndices = new Float32Array(count)
-  const colors = new Uint8Array(count * 4)
-  const clips = new Float32Array(count * 4)
-  const metadata = new Float32Array(count * 2)
-  const runMotion = records.some((record) => record[7] !== null)
-    ? new Float32Array(count * 3)
-    : null
-  const [minZ, maxZ] = writeDecorationBatch(
-    records,
-    sourceGlyphRects,
-    rects,
-    decorationRects,
-    decorationIndices,
-    colors,
-    clips,
-    metadata,
-    runMotion,
-  )
-  return {
-    count,
-    rects,
-    decorationRects,
-    decorationIndices,
-    colors,
-    clips,
-    metadata,
-    runMotion,
-    bounds: computeInstanceBounds(snapshot.width, snapshot.height, motionPadding, minZ, maxZ),
-  }
-}
-
-export function updateDecorationInstances(
-  instances: VanillaDecorationInstances,
-  snapshot: DomLayoutSnapshot,
-  sourceGlyphRects: ArrayLike<number>,
-  drawable: (key: string) => boolean,
-  motionPadding = 0,
-): boolean {
-  const records = decorationRecords(snapshot, drawable)
-  if (records.length === 0 || records.length !== instances.count) return false
-  const wantsRun = records.some((record) => record[7] !== null)
-  if (wantsRun !== (instances.runMotion !== null)) return false
-  const [minZ, maxZ] = writeDecorationBatch(
-    records,
-    sourceGlyphRects,
-    instances.rects,
-    instances.decorationRects,
-    instances.decorationIndices,
-    instances.colors,
-    instances.clips,
-    instances.metadata,
-    instances.runMotion,
-  )
-  instances.bounds = computeInstanceBounds(
-    snapshot.width,
-    snapshot.height,
-    motionPadding,
-    minZ,
-    maxZ,
-  )
-  return true
-}
-
 // ============================================================================
 // Standalone Raw WGSL Dual-Ray Slug Shader & WebGPU Pipeline Helper
 // ============================================================================
@@ -1112,8 +1029,9 @@ struct SlugVSOut {
   @location(1) localPos: vec2f,
   @location(2) @interpolate(flat, either) clip: vec4f,
   @location(3) @interpolate(flat, either) color: vec4f,
-  @location(4) @interpolate(flat, either) band: vec4f,
+  @location(4) @interpolate(flat, either) bandScale: vec4f,
   @location(5) @interpolate(flat, either) bandOrigin: vec4f,
+  @location(6) @interpolate(flat, either) bandRows: vec2u,
 }
 
 fn slug_vertex_skirt(
@@ -1154,7 +1072,7 @@ fn slugVert(
   let skirt = slugUniforms.viewportAndSkirt.z;
   let colX = slugUniforms.mvp[0];
   let colY = slugUniforms.mvp[1];
-  let clip0 = slugUniforms.mvp * vec4f(baseLocal, depth, 1.0);
+  let clip0 = colX * baseLocal.x + colY * baseLocal.y + slugUniforms.mvp[2] * depth + slugUniforms.mvp[3];
   let localOffset = slug_vertex_skirt(colX, colY, clip0, viewport, quad, skirt);
   let expandedLocal = baseLocal + localOffset;
   let localSize = max(rect.zw - rect.xy, vec2f(1e-6));
@@ -1163,20 +1081,23 @@ fn slugVert(
   let packedCounts = u32(rawBand.y);
   let hBandCount = max(packedCounts & 255u, 1u);
   let vBandCount = max(packedCounts >> 8u, 1u);
+  let hRowBase = u32(rawBand.x);
 
   var out: SlugVSOut;
-  out.position = clip0 + colX * localOffset.x + colY * localOffset.y;
+  let emptyClip = clip.x > clip.z || clip.y > clip.w;
+  out.position = select(clip0 + colX * localOffset.x + colY * localOffset.y, vec4f(0.0, 0.0, 2.0, 1.0), emptyClip);
   out.glyphPos = glyphBounds.xy + boundsSize * (quad + localOffset / localSize);
   out.localPos = expandedLocal;
   out.clip = clip;
   out.color = vec4f(color.rgb * slugUniforms.tintAndFlags.rgb, color.a * slugUniforms.viewportAndSkirt.w);
-  out.band = rawBand;
+  out.bandScale = vec4f(rawBand.z, rawBand.w, f32(hBandCount - 1u), f32(vBandCount - 1u));
   out.bandOrigin = vec4f(
     -glyphBounds.y * rawBand.w,
     glyphBounds.z * rawBand.z,
     16.0 / f32(hBandCount),
     16.0 / f32(vBandCount),
   );
+  out.bandRows = vec2u(hRowBase, hRowBase + hBandCount);
   return out;
 }
 
@@ -1192,7 +1113,6 @@ fn slug_band_active(
   packedRow: u32,
   orthoBf: f32,
   orthoHalf: f32,
-  orthoCount: u32,
   orthoScale16: f32,
   flip: bool,
 ) -> bool {
@@ -1200,7 +1120,7 @@ fn slug_band_active(
     return false;
   }
   let lo = (orthoBf + orthoHalf) * orthoScale16;
-  let hi = (f32(orthoCount) - orthoBf + orthoHalf) * orthoScale16;
+  let hi = fma(orthoHalf - orthoBf, orthoScale16, 16.0);
   let qMin = f32((packedRow >> 6u) & 15u);
   let qMax = f32((packedRow >> 10u) & 15u);
   return select(lo > qMin && hi > qMax, hi > qMin && lo > qMax, flip);
@@ -1225,9 +1145,11 @@ fn slug_gather_band(
   packedRow: u32,
   rc: vec2f,
   halfPx: f32,
+  halfPy: f32,
   invDiam: f32,
-) -> vec2f {
+) -> vec3f {
   var cw = vec2f(0.0);
+  var touched = 0.0;
   let count = packedRow & 63u;
   let start = packedRow >> 15u;
   let allLinear = (packedRow & 0x4000u) != 0u;
@@ -1243,6 +1165,7 @@ fn slug_gather_band(
     }
     let dy1 = c1.y - rc.y;
     let dy3 = c3.y - rc.y;
+    touched = select(touched, 1.0, min(abs(dy1), abs(dy3)) <= halfPy);
     let u1 = bitcast<u32>(dy1);
     let u3 = bitcast<u32>(dy3);
     if ((u1 ^ u3) < 0x80000000u) {
@@ -1253,6 +1176,7 @@ fn slug_gather_band(
       cw.x += s;
       continue;
     }
+    touched = 1.0;
     var hit: vec2f;
     if (allLinear) {
       hit = slug_solve_linear_straddle(c1, c3, xLo, dy1, dy3, s, invDiam);
@@ -1264,15 +1188,17 @@ fn slug_gather_band(
     cw.x += hit.x;
     cw.y = max(cw.y, hit.y);
   }
-  return cw;
+  return vec3f(cw, touched);
 }
 
 fn slug_combine_rays(xc: vec2f, yc: vec2f) -> f32 {
   let ax = abs(xc.x);
   let ay = abs(yc.x);
-  let wx = xc.y * xc.y;
-  let wy = yc.y * yc.y;
-  let weighted = fma(ax, wx, ay * wy) / max(wx + wy, 1e-12);
+  let wx2 = xc.y * xc.y;
+  let wy2 = yc.y * yc.y;
+  let wx = wx2 * wx2;
+  let wy = wy2 * wy2;
+  let weighted = fma(ax, wx, ay * wy) / max(wx + wy, 1e-24);
   return saturate(max(weighted, min(ax, ay)));
 }
 
@@ -1287,39 +1213,45 @@ fn slugFrag(input: SlugVSOut) -> @location(0) vec4f {
   var coverage = 0.0;
   if (insideClip) {
     let center = input.glyphPos;
-    let packedCounts = u32(input.band.y);
-    let hBandCount = max(packedCounts & 255u, 1u);
-    let vBandCount = max(packedCounts >> 8u, 1u);
-    let hRowBase = u32(input.band.x);
-    let vRowBase = hRowBase + hBandCount;
-    let totalBands = vec2f(f32(hBandCount), f32(vBandCount));
-    let maxBands = totalBands - vec2f(1.0);
+    let maxBands = input.bandScale.zw;
     let bf = vec2f(
-      fma(center.y, input.band.w, input.bandOrigin.x),
-      input.bandOrigin.y - center.x * input.band.z,
+      fma(center.y, input.bandScale.y, input.bandOrigin.x),
+      fma(-center.x, input.bandScale.x, input.bandOrigin.y),
     );
-    let halfBand = fma(metrics.yx, input.band.wz, vec2f(1e-4));
+    let halfBand = fma(metrics.yx, input.bandScale.yx, vec2f(1e-4));
     let scale16 = input.bandOrigin.zw;
 
     var xc = vec2f(0.0);
     var earlyZero = false;
-    if (bf.x >= -1e-4 && bf.x <= totalBands.x + 1e-4) {
+    if (bf.x >= -1e-4 && bf.x <= maxBands.x + 1.0001) {
       let hBi = u32(clamp(bf.x, 0.0, maxBands.x));
-      let hPackedRow = slugRows[hRowBase + hBi];
-      if (slug_band_active(hPackedRow, bf.y, halfBand.y, vBandCount, scale16.y, true)) {
-        xc = slug_gather_band(hPackedRow, center, metrics.x, metrics.z);
-      } else if (abs((bf.x - f32(hBi)) - 0.5) <= 0.5 - halfBand.x) {
+      let hPackedRow = slugRows[input.bandRows.x + hBi];
+      let hInterior = abs((bf.x - f32(hBi)) - 0.5) <= 0.5 - halfBand.x;
+      if (slug_band_active(hPackedRow, bf.y, halfBand.y, scale16.y, true)) {
+        let hRes = slug_gather_band(hPackedRow, center, metrics.x, metrics.y, metrics.z);
+        xc = hRes.xy;
+        if (hInterior && hRes.z == 0.0 && (hPackedRow & 63u) < 63u) {
+          earlyZero = true;
+          coverage = saturate(abs(xc.x));
+        }
+      } else if (hInterior) {
         earlyZero = true;
       }
     }
 
     if (!earlyZero) {
       var yc = vec2f(0.0);
-      if (bf.y >= -1e-4 && bf.y <= totalBands.y + 1e-4) {
+      if (bf.y >= -1e-4 && bf.y <= maxBands.y + 1.0001) {
         let vBi = u32(clamp(bf.y, 0.0, maxBands.y));
-        let vPackedRow = slugRows[vRowBase + vBi];
-        if (slug_band_active(vPackedRow, bf.x, halfBand.x, hBandCount, scale16.x, false)) {
-          yc = slug_gather_band(vPackedRow, vec2f(center.y, -center.x), metrics.y, metrics.w);
+        let vPackedRow = slugRows[input.bandRows.y + vBi];
+        if (slug_band_active(vPackedRow, bf.x, halfBand.x, scale16.x, false)) {
+          yc = slug_gather_band(
+            vPackedRow,
+            vec2f(center.y, -center.x),
+            metrics.y,
+            0.0,
+            metrics.w,
+          ).xy;
         }
       }
       coverage = slug_combine_rays(xc, yc);
@@ -1340,6 +1272,8 @@ export interface VanillaSlugPipelineOptions {
   sampleCount?: number
   cullMode?: 'none' | 'front' | 'back'
   metaItemSize?: 1 | 2 | 3
+  /** Strip comments and excess whitespace before `createShaderModule`. Defaults to `true`. */
+  minifyWgsl?: boolean
 }
 
 export interface VanillaSlugGpuInstances {
@@ -1394,11 +1328,15 @@ export function uploadSlugGlyphBuffers(
     if (view.byteLength > 0) device.queue.writeBuffer(buffer, 0, view)
     return buffer
   }
+  let metaStaging: Float32Array | null = null
   const expandMeta = (src: VanillaSlugGlyphInstances): Float32Array => {
     if (src.metaItemSize >= 2) return src.metadata
-    const padded = new Float32Array(src.count * 2)
-    for (let i = 0; i < src.count; i++) padded[i * 2] = src.metadata[i] ?? 0
-    return padded
+    const needed = src.count * 2
+    if (!metaStaging || metaStaging.length < needed) {
+      metaStaging = new Float32Array(needed)
+    }
+    for (let i = 0; i < src.count; i++) metaStaging[i * 2] = src.metadata[i] ?? 0
+    return metaStaging.subarray(0, needed)
   }
   const rects = make('ultra-slug-rects', instances.rects)
   const clips = make('ultra-slug-clips', instances.clips)
@@ -1443,51 +1381,102 @@ export function uploadSlugGlyphBuffers(
   }
 }
 
-/** Creates a ready-to-draw premultiplied-alpha WebGPU render pipeline for `SLUG_WGSL`. */
-export function createVanillaSlugPipeline(
+/** Strips line comments and excess whitespace from WGSL while keeping all token boundaries intact. */
+export function minifySlugWgsl(code: string): string {
+  return code
+    .replace(/\/\/[^\n]*/g, '')
+    .replace(/[ \t]+/g, ' ')
+    .replace(/\n[ \t]+/g, '\n')
+    .replace(/\n{2,}/g, '\n')
+    .trim()
+}
+
+const DEFAULT_SHADER_STAGE = { VERTEX: 1, FRAGMENT: 2 }
+const shaderStageOf = (): typeof DEFAULT_SHADER_STAGE =>
+  (globalThis as { GPUShaderStage?: typeof DEFAULT_SHADER_STAGE }).GPUShaderStage ??
+  DEFAULT_SHADER_STAGE
+
+const slugDeviceLayouts = new WeakMap<
+  VanillaSlugGpuDevice,
+  { readonly bindGroupLayout: unknown; readonly pipelineLayout: unknown }
+>()
+
+function getExplicitSlugLayouts(
   device: VanillaSlugGpuDevice,
-  options: VanillaSlugPipelineOptions = {},
-): VanillaSlugPipeline {
-  const usage = bufUsageOf()
+): { readonly bindGroupLayout: unknown; readonly pipelineLayout: unknown } | null {
+  let cached = slugDeviceLayouts.get(device)
+  if (cached) return cached
+  if (
+    typeof device.createBindGroupLayout !== 'function' ||
+    typeof device.createPipelineLayout !== 'function'
+  ) {
+    return null
+  }
+  const stage = shaderStageOf()
+  const bindGroupLayout = device.createBindGroupLayout({
+    label: 'ultra-slug-bind-group-layout',
+    entries: [
+      { binding: 0, visibility: stage.VERTEX | stage.FRAGMENT, buffer: { type: 'uniform' } },
+      { binding: 1, visibility: stage.FRAGMENT, buffer: { type: 'read-only-storage' } },
+      { binding: 2, visibility: stage.FRAGMENT, buffer: { type: 'read-only-storage' } },
+    ],
+  })
+  const pipelineLayout = device.createPipelineLayout({
+    label: 'ultra-slug-pipeline-layout',
+    bindGroupLayouts: [bindGroupLayout],
+  })
+  cached = { bindGroupLayout, pipelineLayout }
+  slugDeviceLayouts.set(device, cached)
+  return cached
+}
+
+function buildSlugPipelineDescriptor(
+  device: VanillaSlugGpuDevice,
+  options: VanillaSlugPipelineOptions,
+) {
   const format = options.format ?? 'bgra8unorm'
   const metaStride = (options.metaItemSize ?? 2) * 4
-  const code = options.depthWriteEnabled ? SLUG_WGSL : SLUG_WGSL.replace(SLUG_WGSL_DISCARD_TAIL, '')
+  const rawCode = options.depthWriteEnabled
+    ? SLUG_WGSL
+    : SLUG_WGSL.replace(SLUG_WGSL_DISCARD_TAIL, '')
+  const code = options.minifyWgsl === false ? rawCode : minifySlugWgsl(rawCode)
   const module = device.createShaderModule({ label: 'ultra-slug-wgsl', code })
-  const pipeline = device.createRenderPipeline({
+  const explicitLayouts = getExplicitSlugLayouts(device)
+  return {
     label: 'ultra-slug-pipeline',
-    layout: 'auto',
+    layout: explicitLayouts ? explicitLayouts.pipelineLayout : ('auto' as const),
     vertex: {
       module,
       entryPoint: 'slugVert',
       buffers: [
         {
           arrayStride: 16,
-          stepMode: 'instance',
+          stepMode: 'instance' as const,
           attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x4' }],
         },
         {
           arrayStride: 16,
-          stepMode: 'instance',
+          stepMode: 'instance' as const,
           attributes: [{ shaderLocation: 1, offset: 0, format: 'float32x4' }],
         },
         {
           arrayStride: 4,
-          stepMode: 'instance',
+          stepMode: 'instance' as const,
           attributes: [{ shaderLocation: 2, offset: 0, format: 'unorm8x4' }],
         },
         {
           arrayStride: 16,
-          stepMode: 'instance',
+          stepMode: 'instance' as const,
           attributes: [{ shaderLocation: 3, offset: 0, format: 'float32x4' }],
         },
         {
           arrayStride: 16,
-          stepMode: 'instance',
+          stepMode: 'instance' as const,
           attributes: [{ shaderLocation: 4, offset: 0, format: 'float32x4' }],
         },
         {
           arrayStride: metaStride,
-          stepMode: 'instance',
+          stepMode: 'instance' as const,
           attributes: [
             {
               shaderLocation: 5,
@@ -1522,8 +1511,14 @@ export function createVanillaSlugPipeline(
         }
       : {}),
     ...(options.sampleCount === undefined ? {} : { multisample: { count: options.sampleCount } }),
-  })
+  }
+}
 
+function wrapVanillaSlugPipeline(
+  device: VanillaSlugGpuDevice,
+  pipeline: { getBindGroupLayout(index: number): unknown },
+): VanillaSlugPipeline {
+  const usage = bufUsageOf()
   const uniformData = new Float32Array(24)
   const uniformBuffer = device.createBuffer({
     label: 'ultra-slug-uniforms',
@@ -1554,9 +1549,11 @@ export function createVanillaSlugPipeline(
           'createVanillaSlugPipeline.createBindGroup: atlas has no GPU storage buffers; pass a GPUDevice to buildVanillaSlugAtlas',
         )
       }
+      const bindGroupLayout =
+        getExplicitSlugLayouts(device)?.bindGroupLayout ?? pipeline.getBindGroupLayout(0)
       return device.createBindGroup({
         label: 'ultra-slug-bind-group',
-        layout: pipeline.getBindGroupLayout(0),
+        layout: bindGroupLayout,
         entries: [
           { binding: 0, resource: { buffer: uniformBuffer } },
           { binding: 1, resource: { buffer: atlas.curvesBuffer } },
@@ -1586,6 +1583,27 @@ export function createVanillaSlugPipeline(
       uniformBuffer.destroy()
     },
   }
+}
+
+/** Creates a ready-to-draw premultiplied-alpha WebGPU render pipeline for `SLUG_WGSL`. */
+export function createVanillaSlugPipeline(
+  device: VanillaSlugGpuDevice,
+  options: VanillaSlugPipelineOptions = {},
+): VanillaSlugPipeline {
+  const pipeline = device.createRenderPipeline(buildSlugPipelineDescriptor(device, options))
+  return wrapVanillaSlugPipeline(device, pipeline)
+}
+
+/** Creates a ready-to-draw premultiplied-alpha WebGPU render pipeline asynchronously when supported. */
+export async function createVanillaSlugPipelineAsync(
+  device: VanillaSlugGpuDevice,
+  options: VanillaSlugPipelineOptions = {},
+): Promise<VanillaSlugPipeline> {
+  const descriptor = buildSlugPipelineDescriptor(device, options)
+  const pipeline = device.createRenderPipelineAsync
+    ? await device.createRenderPipelineAsync(descriptor)
+    : device.createRenderPipeline(descriptor)
+  return wrapVanillaSlugPipeline(device, pipeline)
 }
 
 // ============================================================================
@@ -1709,7 +1727,6 @@ export class VanillaDomSlug {
 
   #a!: VanillaSlugAtlas
   #s: DomLayoutSnapshot | null = null
-  #rw: number | null = null
   #rs: DomLayoutSnapshot | null = null
   #rf: ReflowState | null = null
   #rm: typeof TextReflow | null = null
@@ -1786,10 +1803,9 @@ export class VanillaDomSlug {
   }
 
   get snapshot(): DomLayoutSnapshot | null {
-    const s = this.#s
-    return this.#rw === null || !this.#rm || !s
-      ? s
-      : (this.#rs ??= this.#rm.reflowSnapshot(s, this.#rw))
+    // An observed snapshot must remain stable across later resizes.
+    if (this.#rs) this.#rf = null
+    return this.#rs ?? this.#s
   }
 
   get width(): number {
@@ -1823,38 +1839,47 @@ export class VanillaDomSlug {
       throw new RangeError('VanillaDomSlug.reflow: width must be a positive finite number')
     }
     const geometryStart = nowMs()
-    const nextSnapshot = reflow.reflowSnapshotWithState(
-      this.#s,
-      width,
-      (this.#rf ??= reflow.createReflowState(this.#s)),
-    )
-    const motionPadding = Math.max(0, this.motion.strength)
-    if (updateSlugGlyphInstances(this.glyphs, nextSnapshot, this.#a, motionPadding) === null) {
-      this.glyphs = packSlugGlyphInstances(nextSnapshot, this.#a, motionPadding)
-    }
-    if (this.decorations) {
-      const drawable = (key: string): boolean =>
-        (this.#a.glyphs.get(key)?.monotonePieceCount ?? 0) > 0
-      if (
-        !updateDecorationInstances(
-          this.decorations,
-          nextSnapshot,
-          this.glyphs.glyphRects,
-          drawable,
-          motionPadding,
-        )
-      ) {
-        this.decorations = packDecorationInstances(
-          nextSnapshot,
-          this.glyphs.glyphRects,
-          drawable,
-          motionPadding,
-        )
+    let nextSnapshot: DomLayoutSnapshot
+    try {
+      nextSnapshot = reflow.reflowSnapshotWithState(
+        this.#s,
+        width,
+        (this.#rf ??= reflow.createReflowState(this.#s)),
+      )
+      const motionPadding = Math.max(0, this.motion.strength)
+      if (updateSlugGlyphInstances(this.glyphs, nextSnapshot, this.#a, motionPadding) === null) {
+        this.glyphs = packSlugGlyphInstances(nextSnapshot, this.#a, motionPadding)
       }
+      if (this.decorations) {
+        const drawable = (key: string): boolean =>
+          (this.#a.glyphs.get(key)?.monotonePieceCount ?? 0) > 0
+        if (
+          !updateDecorationInstances(
+            this.decorations,
+            nextSnapshot,
+            this.glyphs.glyphRects,
+            drawable,
+            motionPadding,
+          )
+        ) {
+          this.decorations = packDecorationInstances(
+            nextSnapshot,
+            this.glyphs.glyphRects,
+            drawable,
+            motionPadding,
+          )
+        }
+      }
+    } catch (error) {
+      // A failed pack may have overwritten a previously unobserved snapshot's working glyphs.
+      if (this.#rs && this.#rs.glyphs === this.#rf?.glyphs) {
+        this.#rs = reflow.reflowSnapshot(this.#s, this.#w)
+      }
+      this.#rf = null
+      throw error
     }
     const geometryBuildMs = nowMs() - geometryStart
-    this.#rw = width
-    this.#rs = null
+    this.#rs = nextSnapshot
     this.#w = nextSnapshot.width
     this.#h = nextSnapshot.height
     this.#ls = ''
@@ -1969,7 +1994,7 @@ export class VanillaDomSlug {
 
       const nextLayoutSignature = layoutSignatureOf(snapshot)
       if (this.#ls === '' && this.#s) {
-        this.#ls = layoutSignatureOf(this.snapshot!)
+        this.#ls = layoutSignatureOf(this.#rs ?? this.#s)
       }
       if (
         (canUseSharedAtlas || canReusePrivateAtlas) &&
@@ -1980,7 +2005,6 @@ export class VanillaDomSlug {
         if (version !== this.#rv || this.#d) throw makeAbortError()
         this.tone = nextTone
         this.#s = snapshot
-        this.#rw = null
         this.#rs = null
         this.#rf = null
         this.#w = snapshot.width
@@ -2094,7 +2118,6 @@ export class VanillaDomSlug {
       this.#o = nextOwnsAtlas
       this.tone = nextTone
       this.#s = snapshot
-      this.#rw = null
       this.#rs = null
       this.#rf = null
       this.#w = snapshot.width
@@ -2104,16 +2127,24 @@ export class VanillaDomSlug {
       }
       this.#ls = nextLayoutSignature
       this.#av = version
-      this.#to?.retain(snapshot.requests.map((request) => request.key))
+      if (this.#to) this.#to.retain(snapshot.requests.map((request) => request.key))
 
       let textGlyphs = 0
       let shapes = 0
       let skipped = 0
-      for (const glyph of snapshot.glyphs) {
-        if (glyph.shapeGroup !== undefined) shapes++
-        else {
-          textGlyphs++
-          if (resolvedAtlas.skippedKeys.has(glyph.glyphKey)) skipped++
+      if (
+        isVanillaDomSnapshot(snapshot) &&
+        resolvedAtlas.skippedKeys.size === 0 &&
+        !snapshot.requests.some((request) => request.shape !== undefined)
+      ) {
+        textGlyphs = snapshot.glyphs.length
+      } else {
+        for (const glyph of snapshot.glyphs) {
+          if (glyph.shapeGroup !== undefined) shapes++
+          else {
+            textGlyphs++
+            if (resolvedAtlas.skippedKeys.has(glyph.glyphKey)) skipped++
+          }
         }
       }
       const draws =
@@ -2183,7 +2214,6 @@ export class VanillaDomSlug {
       currentAtlas.dispose()
     }
     this.#s = null
-    this.#rw = null
     this.#rs = null
     this.#rf = null
     this.#w = 0

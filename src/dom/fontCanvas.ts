@@ -35,13 +35,13 @@ function canvasFontStretch(value: string): CanvasFontStretch {
   )[0]
 }
 
-/** @internal Shared atlas compatibility and raster candidacy rule. */
+/** Shared atlas compatibility and raster candidacy rule. */
 export function isColorCandidate(request: GlyphRequest, mode: ColorGlyphMode = 'emoji'): boolean {
   if (request.shape) return request.shape.bitmap === true
   return mode === 'all' || (mode === 'emoji' && isEmojiCandidate(request.character))
 }
 
-/** @internal The bake canvas's font state for a request, shared with the outline tracer. */
+/** The bake canvas's font state for a request, shared with the outline tracer. */
 export function setFontContext(
   context: CanvasRenderingContext2D,
   request: GlyphRequest,
@@ -76,7 +76,7 @@ export function setFontContext(
  * outline itself. Everything else a page would hand down (spacing, font features and
  * variations, direction, language) is cut off, so the mask stays what a detached canvas draws.
  * The caller takes it out of the document again.
- * @internal Shared with the atlas append path and the outline tracer.
+ * Shared with the atlas append path and the outline tracer.
  */
 export function createCanvas(document: Document): HTMLCanvasElement {
   const canvas = document.createElement('canvas')
@@ -114,7 +114,7 @@ export function allFontsLoaded(document: Document): boolean {
   return true
 }
 
-/** @internal Loads every face the text requests draw with; shared with the outline tracer. */
+/** Loads every face the text requests draw with; shared with the outline tracer. */
 export async function waitForFonts(
   document: Document,
   requests: readonly GlyphRequest[],

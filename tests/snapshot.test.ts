@@ -2434,7 +2434,7 @@ describe('emoji cluster capture', () => {
     ])
   })
 
-  it('reuses cached block templates for unchanged blocks and invalidates on coordinates, style, text, and pixelSnap', () => {
+  it('reuses plain block templates only when capture mode, coordinates, style and text allow it', async () => {
     const originalFonts = Object.getOwnPropertyDescriptor(document, 'fonts')
     const originalCanvas2D = Object.getOwnPropertyDescriptor(window, 'CanvasRenderingContext2D')
     const offscreenContext = {
@@ -2490,10 +2490,16 @@ describe('emoji cluster capture', () => {
           value: (): DOMRect => {
             rangeReads++
             const container = range.startContainer as Text
-            const box = container.parentElement!.getBoundingClientRect()
+            const block = container.parentElement!.closest<HTMLElement>('[data-sdf-block]')!
+            const box = block.getBoundingClientRect()
             return domRect({
-              left: box.left + 4 + range.startOffset * 10,
-              top: box.top + 4,
+              left:
+                box.left +
+                4 +
+                (Number.parseFloat(block.style.paddingLeft) || 0) +
+                (Number.parseFloat(block.style.textIndent) || 0) +
+                range.startOffset * 10,
+              top: box.top + 4 + (Number.parseFloat(block.style.paddingTop) || 0),
               width: (range.endOffset - range.startOffset) * 10,
               height: 20,
             })
@@ -2504,6 +2510,16 @@ describe('emoji cluster capture', () => {
 
       const snap1 = collectDomSnapshot(root, { includeRootBackground: false })
       expect(rangeReads).toBe(9) // 5 (Alpha) + 4 (Beta)
+
+      const shaped = { includeRootBackground: false, textShaping: 'browser' } as const
+      for (let i = 0; i < 2; i++) {
+        const runs = await collectDomSnapshot(root, shaped)
+        expect(runs.requests.map((r) => r.character)).toEqual(['Alpha', 'Beta'])
+        expect(runs.requests.every((r) => r.shaping?.direction === 'ltr')).toBe(true)
+      }
+      rangeReads = 0
+      expect(collectDomSnapshot(root, { includeRootBackground: false })).toEqual(snap1)
+      expect(rangeReads).toBe(0)
 
       // Update only blockB text: blockA uses cached template (0 reads), blockB reads 5 chars.
       blockB.firstChild!.nodeValue = 'Gamma'
@@ -2550,6 +2566,20 @@ describe('emoji cluster capture', () => {
       expect(rangeReads).toBe(6)
       expect(retexted.glyphs.length).toBe(11)
 
+      // Nested text uses the Range run cache, even when the block's border box stays fixed.
+      blockA.innerHTML = '<span>Alpha</span>'
+      const beforeInset = collectDomSnapshot(root, { includeRootBackground: false })
+      blockA.style.paddingLeft = '13px'
+      const afterInset = collectDomSnapshot(root, { includeRootBackground: false })
+      expect(afterInset.glyphs[0]!.originX).toBe(beforeInset.glyphs[0]!.originX + 13)
+
+      blockA.style.paddingTop = '8px'
+      const afterTop = collectDomSnapshot(root, { includeRootBackground: false })
+      expect(afterTop.glyphs[0]!.lineBottom).toBe(afterInset.glyphs[0]!.lineBottom - 8)
+      blockA.style.textIndent = '9px'
+      const indented = collectDomSnapshot(root, { includeRootBackground: false })
+      expect(indented.glyphs[0]!.originX).toBe(afterTop.glyphs[0]!.originX + 9)
+
       // 5. pixelSnap toggle invalidates cached non-snapped template and snaps glyphs.
       const snapped = collectDomSnapshot(root, { includeRootBackground: false, pixelSnap: true })
       expect(snapped.snapGrid).toBeDefined()
@@ -2562,5 +2592,39 @@ describe('emoji cluster capture', () => {
       if (originalFonts) Object.defineProperty(document, 'fonts', originalFonts)
       else Reflect.deleteProperty(document, 'fonts')
     }
+  })
+
+  it('does not reuse plain cached block templates when textShaping is "browser"', async () => {
+    const root = document.body.appendChild(document.createElement('div'))
+    root.dataset['sdfBlock'] = ''
+    root.lang = 'ar'
+    root.dir = 'rtl'
+    root.style.cssText = 'width: 400px; font: 24px Arial; color: rgb(255, 255, 255)'
+    root.textContent = 'مرحبا'
+    setBox(root, { left: 0, top: 0, width: 400, height: 40 })
+    const createRange = document.createRange.bind(document)
+    vi.spyOn(document, 'createRange').mockImplementation(() => {
+      const range = createRange()
+      Object.defineProperty(range, 'getBoundingClientRect', {
+        configurable: true,
+        value: (): DOMRect =>
+          domRect({
+            left: range.startOffset * 10,
+            top: 4,
+            width: Math.max(8, (range.endOffset - range.startOffset) * 10),
+            height: 24,
+          }),
+      })
+      return range
+    })
+    const plain = collectDomSnapshot(root)
+    expect(plain.glyphs.length).toBeGreaterThan(1)
+    expect(plain.requests[0]!.shaping).toBeUndefined()
+
+    const shaped = await collectDomSnapshot(root, { textShaping: 'browser' })
+    expect(shaped.textShaping).toBe('browser')
+    expect(shaped.glyphs).toHaveLength(1)
+    expect(shaped.requests).toHaveLength(1)
+    expect(shaped.requests[0]!.shaping).toMatchObject({ direction: 'rtl', language: 'ar' })
   })
 })

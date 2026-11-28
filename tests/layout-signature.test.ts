@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 
 import { layoutSignatureOf } from '../src/dom/layoutSignature.js'
+import { snapshotsEqual } from '../src/dom/snapshotsEqual.js'
 import type { DomLayoutSnapshot } from '../src/types.js'
 
 const snapshot: DomLayoutSnapshot = {
@@ -175,5 +176,79 @@ describe('layoutSignatureOf', () => {
       rects: [shared.rects[0]!, { ...shared.rects[1]!, radius: 5 }],
     }
     expect(layoutSignatureOf(diffRect)).not.toBe(baseHash)
+  })
+
+  it('matches layoutSignatureOf semantics in snapshotsEqual with pointer-equality fast paths', () => {
+    const cloned = structuredClone(snapshot)
+    expect(snapshotsEqual(snapshot, snapshot)).toBe(true)
+    expect(snapshotsEqual(snapshot, cloned)).toBe(true)
+    expect(
+      snapshotsEqual(
+        { ...snapshot, requests: [{ key: 'diff', character: 'X', font: {} as never }] },
+        cloned,
+      ),
+    ).toBe(true)
+    expect(snapshotsEqual({ ...snapshot, width: -0 }, { ...snapshot, width: 0 })).toBe(true)
+    expect(snapshotsEqual(snapshot, { ...cloned, width: 241 })).toBe(false)
+    expect(snapshotsEqual(snapshot, { ...cloned, snapGrid: [1, 1] })).toBe(false)
+    expect(
+      snapshotsEqual(snapshot, {
+        ...cloned,
+        glyphs: [{ ...cloned.glyphs[0]!, originX: 13 }],
+      }),
+    ).toBe(false)
+    expect(
+      snapshotsEqual(snapshot, {
+        ...cloned,
+        blocks: [{ ...cloned.blocks[0]!, width: 200 }],
+      }),
+    ).toBe(false)
+    expect(
+      snapshotsEqual(snapshot, {
+        ...cloned,
+        rects: [{ ...cloned.rects[0]!, receiveShadow: false }],
+      }),
+    ).toBe(false)
+    expect(snapshotsEqual({ ...snapshot, customTag: 1 } as DomLayoutSnapshot, cloned)).toBe(false)
+
+    const rich: DomLayoutSnapshot = {
+      ...snapshot,
+      textShaping: 'browser',
+      sizeSwitched: true,
+      snapGrid: [2, 1],
+      glyphs: snapshot.glyphs.map((glyph) => ({
+        ...glyph,
+        shapeGroup: 0,
+        switchEm: 16,
+        gapBefore: 0,
+        decorationWidth: 4,
+        baselineOffset: 3,
+        snap: [0.25, 0.5],
+        motionOrigin: [10, 20, 0],
+        decorations: [{ line: 'underline', color: [1, 0, 0, 1], offset: 0, thickness: 1 }],
+      })),
+      blocks: snapshot.blocks.map((block) => ({
+        ...block,
+        direction: 'rtl',
+        textAlign: 'right',
+        textAlignLast: 'center',
+      })),
+    }
+    expect(snapshotsEqual(rich, structuredClone(rich))).toBe(true)
+    expect(snapshotsEqual({ ...rich, width: -0 }, { ...rich, width: 0 })).toBe(true)
+    expect(
+      snapshotsEqual(rich, {
+        ...rich,
+        get requests(): DomLayoutSnapshot['requests'] {
+          throw new Error('Atlas requests are checked independently')
+        },
+      }),
+    ).toBe(true)
+    for (const changed of mutations(rich)) {
+      expect(snapshotsEqual(rich, changed as DomLayoutSnapshot)).toBe(false)
+    }
+    for (const key of ['rects', 'glyphs', 'blocks'] as const) {
+      expect(snapshotsEqual(rich, { ...rich, [key]: [] })).toBe(false)
+    }
   })
 })

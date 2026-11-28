@@ -1,8 +1,16 @@
+import { COLOR_BLEED_WGSL } from './jfaWgsl.js'
+
 export const MIN_WORKGROUP_DIMENSION = 8
 export const CORE_WORKGROUP_DIMENSION = 16
 export const SEED_BYTES_PER_TEXEL = 4
-export const COMPUTE_STORAGE_BUFFERS = 2
+export const COMPUTE_STORAGE_BUFFERS = 1
 export const FRAGMENT_STORAGE_BUFFERS = 1
+export const TILED_DEFAULT_PX_RANGE = 12
+export const TILED_MAX_PX_RANGE = 32
+export const TILED_MAX_TEXELS = 450_000
+export const GLOBAL_MAX_EDT_RADIUS = 65
+
+export type AtlasModeKind = 'sep12' | 'tiled12' | 'tiled32' | 'multi'
 
 export type AtlasErrorFilter = 'validation' | 'out-of-memory' | 'internal'
 
@@ -16,7 +24,9 @@ export interface AtlasDeviceLimitsLike {
   readonly maxComputeWorkgroupSizeY?: number
   readonly maxStorageBuffersPerShaderStage?: number
   readonly maxStorageBuffersInFragmentStage?: number
+  readonly maxStorageTexturesPerShaderStage?: number
   readonly maxTextureDimension2D?: number
+  readonly minUniformBufferOffsetAlignment?: number
 }
 
 export interface UsageGlobals {
@@ -44,11 +54,6 @@ export interface CommonTextureLike {
 }
 
 export interface CommonCommandEncoderLike {
-  copyTextureToBuffer(
-    source: { texture: CommonTextureLike },
-    destination: { buffer: CommonBufferLike; bytesPerRow: number; rowsPerImage: number },
-    size: [number, number],
-  ): void
   beginComputePass(): {
     setPipeline(pipeline: CommonPipelineLike): void
     setBindGroup(index: number, bindGroup: unknown): void
@@ -66,6 +71,7 @@ export interface CommonCommandEncoderLike {
 }
 
 export interface CommonJfaDeviceLike {
+  readonly limits?: AtlasDeviceLimitsLike
   createBuffer(descriptor: { size: number; usage: number }): CommonBufferLike
   createTexture(descriptor: {
     size: [number, number]
@@ -73,12 +79,18 @@ export interface CommonJfaDeviceLike {
     format: string
     usage: number
   }): CommonTextureLike
+  createBindGroupLayout?(descriptor: object): unknown
+  createPipelineLayout?(descriptor: { bindGroupLayouts: unknown[] }): unknown
   createBindGroup(descriptor: {
     layout: unknown
     entries: { binding: number; resource: unknown }[]
   }): unknown
   readonly queue: {
-    writeBuffer(buffer: CommonBufferLike, offset: number, data: Int32Array): void
+    writeBuffer(
+      buffer: CommonBufferLike,
+      offset: number,
+      data: BufferSource | ArrayBufferView,
+    ): void
     copyExternalImageToTexture(
       source: { source: HTMLCanvasElement; flipY: boolean },
       destination: { texture: CommonTextureLike; premultipliedAlpha: boolean },
@@ -87,21 +99,81 @@ export interface CommonJfaDeviceLike {
   }
 }
 
+export interface JfaPipelineLayouts {
+  readonly tiledGroup: unknown
+  readonly tiledPipeline: unknown
+  readonly sepHorizGroup: unknown
+  readonly sepHorizPipeline: unknown
+  readonly sepVertStoreGroup: unknown
+  readonly sepVertStorePipeline: unknown
+  readonly resolveGroup: unknown
+  readonly resolvePipeline: unknown
+}
+
 export interface CommonJfaPipelines<
   P extends CommonPipelineLike = CommonPipelineLike,
   R extends CommonPipelineLike = CommonPipelineLike,
 > {
   readonly workgroupDim: 8 | 16
   readonly directStore: boolean
-  readonly seed: P | null
-  readonly jump: P | null
-  readonly jumpStore: P | null
+  readonly layouts?: JfaPipelineLayouts | null
+  readonly sepHoriz: P | null
+  readonly sepVertStore: P | null
+  readonly sepHorizPx12?: P | null
+  readonly sepVertPx12?: P | null
   readonly tiledStore: P | null
+  readonly tiledStoreWide: P | null
   readonly resolve: R | null
 }
 
+export function storageBufferFits(
+  limits: AtlasDeviceLimitsLike | undefined,
+  width: number,
+  height: number,
+): boolean {
+  if (!limits || width <= 0 || height <= 0) return true
+  const bytes = width * height * SEED_BYTES_PER_TEXEL
+  const storageStage = limits.maxStorageBuffersPerShaderStage
+  if (storageStage !== undefined && storageStage < COMPUTE_STORAGE_BUFFERS) return false
+  if (
+    limits.maxStorageBufferBindingSize !== undefined &&
+    bytes > limits.maxStorageBufferBindingSize
+  ) {
+    return false
+  }
+  if (limits.maxBufferSize !== undefined && bytes > limits.maxBufferSize) return false
+  return true
+}
+
 export function prefersTiledJfa(directStore: boolean, pxRange?: number): boolean {
-  return directStore && (pxRange === undefined || (pxRange > 4 && pxRange <= 12))
+  return (
+    directStore && (pxRange === undefined || (pxRange > 0 && pxRange <= TILED_DEFAULT_PX_RANGE))
+  )
+}
+
+export function selectAtlasMode(
+  directStore: boolean,
+  pxRange: number | undefined,
+  limits?: AtlasDeviceLimitsLike,
+  width = 0,
+  height = 0,
+): AtlasModeKind {
+  if (!directStore) return 'multi'
+  const workgroupDim = selectWorkgroupDimension(limits)
+  if (pxRange === undefined || pxRange <= TILED_DEFAULT_PX_RANGE) {
+    if (
+      workgroupDim === CORE_WORKGROUP_DIMENSION &&
+      width * height > TILED_MAX_TEXELS &&
+      storageBufferFits(limits, width, height)
+    ) {
+      return 'sep12'
+    }
+    return 'tiled12'
+  }
+  if (pxRange <= TILED_MAX_PX_RANGE && !storageBufferFits(limits, width, height)) {
+    return 'tiled32'
+  }
+  return 'multi'
 }
 
 const KERNEL_NEEDS = [
@@ -131,17 +203,8 @@ export function supportsDirectStore(features?: { has(name: string): boolean }): 
   )
 }
 
-export function rasterRowBytes(width: number): number {
-  return Math.ceil(width / 64) * 256
-}
-
-export function jfaSteps(pxRange: number): number[] {
-  const radius = Math.ceil(pxRange * 0.5) + 1
-  let step = 1
-  while (step * 2 - 1 < radius) step <<= 1
-  const steps: number[] = []
-  for (; step >= 1; step >>= 1) steps.push(step)
-  return steps
+export function edtRadius(pxRange: number): number {
+  return Math.ceil(pxRange * 0.5) + 1
 }
 
 export function checkCommonAtlasLimits(
@@ -149,15 +212,19 @@ export function checkCommonAtlasLimits(
   limits: AtlasDeviceLimitsLike | undefined,
   width: number,
   height: number,
-  maxStep: number,
+  radius: number,
   directStore: boolean,
   cpuHint = '',
+  mode?: AtlasModeKind,
 ): void {
-  if (maxStep > 64) {
+  if (radius > GLOBAL_MAX_EDT_RADIUS) {
     throw new RangeError(`${caller}: pxRange exceeds fixed-point jump range${cpuHint}`)
   }
   if (!limits) return
-  for (const [name, need] of KERNEL_NEEDS) {
+  const tiledOnly =
+    mode !== undefined ? mode === 'tiled12' || mode === 'tiled32' : directStore && radius <= 7
+  const needs = tiledOnly ? KERNEL_NEEDS.slice(0, 3) : KERNEL_NEEDS
+  for (const [name, need] of needs) {
     const value = limits[name]
     if (value !== undefined && value < need) {
       throw new RangeError(`${caller}: ${name}=${value}, needs ${need}${cpuHint}`)
@@ -177,7 +244,15 @@ export function checkCommonAtlasLimits(
       `${caller}: ${width}×${height} exceeds maxTextureDimension2D=${largest}${cpuHint ? '; lower maxAtlasSize' : ''}`,
     )
   }
-  const bytes = Math.max(width * height * SEED_BYTES_PER_TEXEL, rasterRowBytes(width) * height)
+  if (tiledOnly) {
+    if (limits.maxBufferSize !== undefined && 16 > limits.maxBufferSize) {
+      throw new RangeError(
+        `${caller}: ${width}×${height} exceeds storage-buffer limits${cpuHint ? `${cpuHint} or lower maxAtlasSize` : ''}`,
+      )
+    }
+    return
+  }
+  const bytes = width * height * SEED_BYTES_PER_TEXEL
   if (
     (limits.maxStorageBufferBindingSize !== undefined &&
       bytes > limits.maxStorageBufferBindingSize) ||
@@ -212,6 +287,418 @@ export function openErrorScopes(device: {
   }
 }
 
+const POOL_MAX_PER_CLASS = 2
+const POOL_MAX_IDLE_BYTES = 96 * 1024 * 1024
+export const POOL_IDLE_TRIM_MS = 5000
+export const POOL_RING_BYTES = 4 * 1024
+export const POOL_STAGING_ROUND = 64
+
+export function poolSizeClass(size: number, maxBufferSize = Infinity): number {
+  const need = Math.max(256, Math.ceil(size / 4) * 4)
+  const pow2 = 2 ** Math.ceil(Math.log2(need))
+  let b = pow2 <= maxBufferSize ? pow2 : need
+  if (b >= 512 * 1024) {
+    b = size <= (b * 11) / 16 ? (b * 11) / 16 : size <= (b * 3) / 4 ? (b * 3) / 4 : b
+  }
+  return b
+}
+
+export interface AtlasGpuPoolStats {
+  readonly liveBuffers: number
+  readonly liveTextures: number
+  readonly liveBytes: number
+  readonly idleBytes: number
+  readonly createdBuffers: number
+  readonly createdTextures: number
+  readonly reused: number
+  readonly idle: number
+  readonly live: number
+}
+
+interface PoolIdleItem {
+  readonly resource: CommonBufferLike | CommonTextureLike
+  readonly key: string
+  readonly bytes: number
+  readonly time: number
+}
+
+interface PoolResourceMeta {
+  readonly key: string
+  readonly bytes: number
+  readonly kind: 'Buffers' | 'Textures'
+}
+
+export interface AtlasGpuPool {
+  beginBuild(): boolean
+  endBuild(transient: readonly { destroy(): void }[], retain: boolean, failed?: boolean): void
+  buffer(size: number, usage: number): CommonBufferLike
+  uploadTexture(width: number, height: number, format: string, usage: number): CommonTextureLike
+  ringAlloc(bytes: number, usage: number): { buffer: CommonBufferLike; offset: number }
+  resetRing(): void
+  discardRing(): void
+  give(resource: CommonBufferLike | CommonTextureLike | null | undefined): void
+  discard(resource: CommonBufferLike | CommonTextureLike | null | undefined): void
+  trim(all?: boolean): void
+  stats(): AtlasGpuPoolStats
+  destroy(): void
+}
+
+export function createGpuPool(
+  device: CommonJfaDeviceLike,
+  options: {
+    readonly now?: () => number
+    readonly setTimer?: (fn: () => void, ms: number) => unknown
+    readonly clearTimer?: (id: unknown) => void
+  } = {},
+): AtlasGpuPool {
+  const now = options.now ?? (() => performance.now())
+  const setTimer = options.setTimer ?? ((fn, ms) => setTimeout(fn, ms))
+  const clearTimer =
+    options.clearTimer ?? ((id) => clearTimeout(id as ReturnType<typeof setTimeout>))
+  const maxBuf = device.limits?.maxBufferSize ?? Infinity
+  const maxStorageBuf = device.limits?.maxStorageBufferBindingSize ?? maxBuf
+  const maxDim = device.limits?.maxTextureDimension2D ?? Infinity
+  const ringBytes = Math.min(POOL_RING_BYTES, maxBuf)
+  const align = Math.max(256, device.limits?.minUniformBufferOffsetAlignment ?? 256)
+
+  const idle = new Map<string, PoolIdleItem[]>()
+  const meta = new WeakMap<object, PoolResourceMeta>()
+  const counters = {
+    liveBuffers: 0,
+    liveTextures: 0,
+    liveBytes: 0,
+    idleBytes: 0,
+    createdBuffers: 0,
+    createdTextures: 0,
+    reused: 0,
+  }
+  let ringBuffers: CommonBufferLike[] = []
+  let ringIndex = 0
+  let ringOffset = 0
+  let timer: unknown = null
+  let destroyed = false
+  let builds = 0
+  let activeBuilds = 0
+  let warm = false
+  let lastBuildTime = now()
+
+  const lend = (m: PoolResourceMeta, sign: number): void => {
+    counters[`live${m.kind}`] += sign
+    counters.liveBytes += sign * m.bytes
+  }
+
+  const lendOut = <T extends CommonBufferLike | CommonTextureLike>(
+    key: string,
+    bytes: number,
+    kind: PoolResourceMeta['kind'],
+    make: () => T,
+  ): T => {
+    const list = idle.get(key)
+    const item = list?.pop()
+    let resource: T
+    if (item) {
+      if (!list!.length) idle.delete(key)
+      counters.idleBytes -= item.bytes
+      counters.reused++
+      resource = item.resource as T
+    } else {
+      resource = make()
+      meta.set(resource, { key, bytes, kind })
+      counters[`created${kind}`]++
+    }
+    lend(meta.get(resource)!, 1)
+    return resource
+  }
+
+  const arm = (): void => {
+    if (timer !== null || destroyed || (!idle.size && !warm && builds === 0)) return
+    const id = setTimer(() => {
+      timer = null
+      trim(false)
+    }, POOL_IDLE_TRIM_MS)
+    if (id && typeof (id as { unref?: () => void }).unref === 'function') {
+      ;(id as { unref: () => void }).unref()
+    }
+    timer = id
+  }
+
+  function discardRing(): void {
+    for (const b of ringBuffers) b.destroy()
+    ringBuffers = []
+    ringIndex = 0
+    ringOffset = 0
+  }
+
+  function resetRing(): void {
+    ringIndex = 0
+    ringOffset = 0
+  }
+
+  function give(resource: CommonBufferLike | CommonTextureLike | null | undefined): void {
+    if (!resource) return
+    const m = meta.get(resource)
+    if (m) lend(m, -1)
+    const list = m ? (idle.get(m.key) ?? []) : undefined
+    if (
+      !m ||
+      !list ||
+      destroyed ||
+      list.length >= POOL_MAX_PER_CLASS ||
+      counters.idleBytes + m.bytes > POOL_MAX_IDLE_BYTES
+    ) {
+      meta.delete(resource)
+      resource.destroy()
+      return
+    }
+    list.push({ resource, key: m.key, bytes: m.bytes, time: now() })
+    idle.set(m.key, list)
+    counters.idleBytes += m.bytes
+    arm()
+  }
+
+  function discard(resource: CommonBufferLike | CommonTextureLike | null | undefined): void {
+    if (!resource) return
+    const m = meta.get(resource)
+    if (m) {
+      lend(m, -1)
+      meta.delete(resource)
+    }
+    resource.destroy()
+  }
+
+  function trim(all = true): void {
+    const t = now()
+    for (const [key, list] of idle) {
+      const keep = list.filter((item) => {
+        if (!all && t - item.time < POOL_IDLE_TRIM_MS) return true
+        counters.idleBytes -= item.bytes
+        item.resource.destroy()
+        return false
+      })
+      if (keep.length) idle.set(key, keep)
+      else idle.delete(key)
+    }
+    if (
+      counters.liveBuffers === 0 &&
+      counters.liveTextures === 0 &&
+      idle.size === 0 &&
+      (all || t - lastBuildTime >= POOL_IDLE_TRIM_MS)
+    ) {
+      discardRing()
+      warm = false
+      builds = 0
+    }
+    arm()
+  }
+
+  return {
+    beginBuild() {
+      activeBuilds++
+      lastBuildTime = now()
+      if (builds === 0 && !warm && idle.size === 0) {
+        builds = 1
+        return false
+      }
+      builds++
+      warm = true
+      return true
+    },
+    endBuild(transient, retain, failed = false) {
+      activeBuilds = Math.max(0, activeBuilds - 1)
+      lastBuildTime = now()
+      if (failed || !retain) {
+        for (const resource of transient) discard(resource)
+        if (activeBuilds === 0 && (failed || !warm)) discardRing()
+        else resetRing()
+      } else {
+        for (const resource of transient) give(resource)
+        resetRing()
+      }
+      arm()
+    },
+    buffer(size, usage) {
+      const bufUsage = (globalThis as UsageGlobals).GPUBufferUsage
+      const isStorage = bufUsage ? (usage & bufUsage.STORAGE) !== 0 : (usage & 128) !== 0
+      const limit = isStorage ? Math.min(maxBuf, maxStorageBuf) : maxBuf
+      const bytes =
+        warm || builds === 0 ? poolSizeClass(size, limit) : Math.max(256, Math.ceil(size / 4) * 4)
+      return lendOut(`b|${usage}|${bytes}`, bytes, 'Buffers', () =>
+        device.createBuffer({ size: bytes, usage }),
+      )
+    },
+    uploadTexture(width, height, format, usage) {
+      const round = warm || builds === 0
+      const w = round
+        ? Math.min(maxDim, Math.ceil(width / POOL_STAGING_ROUND) * POOL_STAGING_ROUND)
+        : Math.min(maxDim, width)
+      const h = round
+        ? Math.min(maxDim, Math.ceil(height / POOL_STAGING_ROUND) * POOL_STAGING_ROUND)
+        : Math.min(maxDim, height)
+      return lendOut(`t|${format}|${usage}|${w}|${h}`, w * h * 4, 'Textures', () =>
+        device.createTexture({ size: [w, h], format, usage }),
+      )
+    },
+    ringAlloc(bytes, usage) {
+      const aligned = Math.ceil(bytes / align) * align
+      const size = aligned <= ringBytes || bytes > ringBytes ? aligned : Math.ceil(bytes / 4) * 4
+      if (size > ringBytes) {
+        const buffer = device.createBuffer({ size, usage })
+        ringBuffers.push(buffer)
+        return { buffer, offset: 0 }
+      }
+      if (ringOffset + size > ringBytes) {
+        ringIndex++
+        ringOffset = 0
+      }
+      const buffer = (ringBuffers[ringIndex] ??= device.createBuffer({ size: ringBytes, usage }))
+      const offset = ringOffset
+      ringOffset += size
+      return { buffer, offset }
+    },
+    resetRing,
+    discardRing,
+    give,
+    discard,
+    trim,
+    stats() {
+      let idleCount = 0
+      for (const list of idle.values()) idleCount += list.length
+      return { ...counters, idle: idleCount, live: counters.liveBuffers + counters.liveTextures }
+    },
+    destroy() {
+      if (destroyed) return
+      trim(true)
+      destroyed = true
+      if (timer !== null) clearTimer(timer)
+      timer = null
+      discardRing()
+    },
+  }
+}
+
+const devicePools = new WeakMap<object, AtlasGpuPool>()
+const jfaLayouts = new WeakMap<object, JfaPipelineLayouts>()
+
+export function getDeviceGpuPool(device: CommonJfaDeviceLike): AtlasGpuPool {
+  let pool = devicePools.get(device)
+  if (!pool) devicePools.set(device, (pool = createGpuPool(device)))
+  return pool
+}
+
+/** @internal Trims or destroys pooled GPU resources for a device (used in tests and cleanup). */
+export function trimDeviceGpuPool(device: CommonJfaDeviceLike, all = true): void {
+  devicePools.get(device)?.trim(all)
+}
+
+/** @internal Destroys a device's entire GPU resource pool including its uniform ring. */
+export function destroyDeviceGpuPool(device: CommonJfaDeviceLike): void {
+  const pool = devicePools.get(device)
+  if (!pool) return
+  pool.destroy()
+  devicePools.delete(device)
+}
+
+/** @internal Returns current pool statistics for a device, if a pool exists. */
+export function getGpuPoolStats(device: CommonJfaDeviceLike): AtlasGpuPoolStats | undefined {
+  return devicePools.get(device)?.stats()
+}
+
+export function getJfaLayouts(device: CommonJfaDeviceLike): JfaPipelineLayouts | null {
+  const cached = jfaLayouts.get(device)
+  if (cached) return cached
+  if (
+    typeof device.createBindGroupLayout !== 'function' ||
+    typeof device.createPipelineLayout !== 'function'
+  ) {
+    return null
+  }
+  const createBgl = device.createBindGroupLayout.bind(device)
+  const createPl = device.createPipelineLayout.bind(device)
+  const COMPUTE = 4
+  const FRAGMENT = 2
+  const uniform = (visibility: number) => ({
+    binding: 0,
+    visibility,
+    buffer: { type: 'uniform', minBindingSize: 16 },
+  })
+  let tiledGroup: unknown
+  let tiledPipeline: unknown
+  let sepHorizGroup: unknown
+  let sepHorizPipeline: unknown
+  let sepVertStoreGroup: unknown
+  let sepVertStorePipeline: unknown
+  let resolveGroup: unknown
+  let resolvePipeline: unknown
+
+  const built: JfaPipelineLayouts = {
+    get tiledGroup() {
+      return (tiledGroup ??= createBgl({
+        entries: [
+          uniform(COMPUTE),
+          {
+            binding: 1,
+            visibility: COMPUTE,
+            texture: { sampleType: 'unfilterable-float', viewDimension: '2d' },
+          },
+          {
+            binding: 2,
+            visibility: COMPUTE,
+            storageTexture: { format: 'r8unorm', access: 'write-only', viewDimension: '2d' },
+          },
+        ],
+      }))
+    },
+    get tiledPipeline() {
+      return (tiledPipeline ??= createPl({ bindGroupLayouts: [built.tiledGroup] }))
+    },
+    get sepHorizGroup() {
+      return (sepHorizGroup ??= createBgl({
+        entries: [
+          uniform(COMPUTE),
+          {
+            binding: 1,
+            visibility: COMPUTE,
+            texture: { sampleType: 'unfilterable-float', viewDimension: '2d' },
+          },
+          { binding: 2, visibility: COMPUTE, buffer: { type: 'storage' } },
+        ],
+      }))
+    },
+    get sepHorizPipeline() {
+      return (sepHorizPipeline ??= createPl({ bindGroupLayouts: [built.sepHorizGroup] }))
+    },
+    get sepVertStoreGroup() {
+      return (sepVertStoreGroup ??= createBgl({
+        entries: [
+          uniform(COMPUTE),
+          { binding: 1, visibility: COMPUTE, buffer: { type: 'read-only-storage' } },
+          {
+            binding: 2,
+            visibility: COMPUTE,
+            storageTexture: { format: 'r8unorm', access: 'write-only', viewDimension: '2d' },
+          },
+        ],
+      }))
+    },
+    get sepVertStorePipeline() {
+      return (sepVertStorePipeline ??= createPl({ bindGroupLayouts: [built.sepVertStoreGroup] }))
+    },
+    get resolveGroup() {
+      return (resolveGroup ??= createBgl({
+        entries: [
+          uniform(FRAGMENT),
+          { binding: 1, visibility: FRAGMENT, buffer: { type: 'read-only-storage' } },
+        ],
+      }))
+    },
+    get resolvePipeline() {
+      return (resolvePipeline ??= createPl({ bindGroupLayouts: [built.resolveGroup] }))
+    },
+  }
+  jfaLayouts.set(device, built)
+  return built
+}
+
 export function encodeJfaWork(
   device: CommonJfaDeviceLike,
   encoder: CommonCommandEncoderLike,
@@ -220,68 +707,46 @@ export function encodeJfaWork(
   width: number,
   height: number,
   pxRange: number,
-  steps: readonly number[],
+  radius: number,
   output: CommonTextureLike,
   transient: { destroy(): void }[],
   buffers: { COPY_DST: number; UNIFORM: number; STORAGE: number },
-  textures: { COPY_SRC: number; COPY_DST: number; RENDER_ATTACHMENT: number },
+  textures: { COPY_DST: number; TEXTURE_BINDING: number; RENDER_ATTACHMENT: number },
+  pool: AtlasGpuPool = getDeviceGpuPool(device),
 ): CommonTextureLike {
-  const rowBytes = rasterRowBytes(width)
-  const buffer = (size: number, usage: number): CommonBufferLike => {
-    const created = device.createBuffer({ size, usage })
-    transient.push(created)
-    return created
-  }
-  const upload = device.createTexture({
-    size: [width, height],
-    format: 'rgba8unorm',
-    usage: textures.COPY_SRC | textures.COPY_DST | textures.RENDER_ATTACHMENT,
-  })
+  const upload = pool.uploadTexture(
+    width,
+    height,
+    'rgba8unorm',
+    textures.TEXTURE_BINDING | textures.COPY_DST | textures.RENDER_ATTACHMENT,
+  )
   transient.push(upload)
+  const useSep12 =
+    pipelines.directStore &&
+    radius <= 7 &&
+    Boolean(pipelines.sepHorizPx12) &&
+    Boolean(pipelines.sepVertPx12 ?? pipelines.sepVertStore)
+  const tiledStore =
+    !useSep12 && pipelines.directStore && radius <= 17
+      ? ((radius <= 7 ? pipelines.tiledStore : null) ?? pipelines.tiledStoreWide)
+      : null
   const seedBytes = width * height * SEED_BYTES_PER_TEXEL
-  const tiledStore = pipelines.directStore && steps[0] === 4 ? pipelines.tiledStore : null
-  const useTiled = tiledStore !== null
-  const words = buffer(Math.max(seedBytes, rowBytes * height), buffers.STORAGE | buffers.COPY_DST)
-  const seeds = useTiled ? null : [buffer(seedBytes, buffers.STORAGE), words]
-  const params = buffer(useTiled ? 16 : steps.length * 256 + 16, buffers.UNIFORM | buffers.COPY_DST)
-  const values = new Int32Array(useTiled ? 4 : steps.length * 64 + 4)
-  const invPxRange = 1 / pxRange
-  values.set([width, height, rowBytes / 4])
-  new Float32Array(values.buffer, 12, 1)[0] = invPxRange
-  if (!useTiled) {
-    steps.forEach((step, index) => {
-      const base = (index + 1) * 64
-      values.set([width, height, step], base)
-      new Float32Array(values.buffer, base * 4 + 12, 1)[0] = invPxRange
-    })
-  }
-  device.queue.writeBuffer(params, 0, values)
+  const seed = tiledStore ? null : pool.buffer(seedBytes, buffers.STORAGE)
+  if (seed) transient.push(seed)
+  const paramsSlot = pool.ringAlloc(16, buffers.UNIFORM | buffers.COPY_DST)
+  const values = new Int32Array(4)
+  values.set([width, height, radius])
+  new Float32Array(values.buffer, 12, 1)[0] = 1 / pxRange
+  device.queue.writeBuffer(paramsSlot.buffer, paramsSlot.offset, values)
   device.queue.copyExternalImageToTexture(
     { source: canvas, flipY: false },
     { texture: upload, premultipliedAlpha: false },
     [width, height],
   )
-  encoder.copyTextureToBuffer(
-    { texture: upload },
-    { buffer: words, bytesPerRow: rowBytes, rowsPerImage: height },
-    [width, height],
-  )
+  const uploadView = upload.createView()
+  const paramsBinding = { buffer: paramsSlot.buffer, offset: paramsSlot.offset, size: 16 }
+  const layouts = pipelines.layouts ?? null
 
-  const bind = (
-    pipeline: CommonPipelineLike,
-    offset: number,
-    ...storage: CommonBufferLike[]
-  ): unknown =>
-    device.createBindGroup({
-      layout: pipeline.getBindGroupLayout(0),
-      entries: [
-        { binding: 0, resource: { buffer: params, offset, size: 16 } },
-        ...storage.map((resource, index) => ({
-          binding: index + 1,
-          resource: { buffer: resource },
-        })),
-      ],
-    })
   const groupsX = Math.ceil(width / pipelines.workgroupDim)
   const groupsY = Math.ceil(height / pipelines.workgroupDim)
   const flood = encoder.beginComputePass()
@@ -292,10 +757,10 @@ export function encodeJfaWork(
     flood.setBindGroup(
       0,
       device.createBindGroup({
-        layout: tiledStore.getBindGroupLayout(0),
+        layout: layouts ? layouts.tiledGroup : tiledStore.getBindGroupLayout(0),
         entries: [
-          { binding: 0, resource: { buffer: params, offset: 0, size: 16 } },
-          { binding: 1, resource: { buffer: words } },
+          { binding: 0, resource: paramsBinding },
+          { binding: 1, resource: uploadView },
           { binding: 2, resource: finalView },
         ],
       }),
@@ -305,30 +770,33 @@ export function encodeJfaWork(
     return upload
   }
 
-  const seedPipeline = pipelines.seed!
-  const jumpPipeline = pipelines.jump!
-  flood.setPipeline(seedPipeline)
-  flood.setBindGroup(0, bind(seedPipeline, 0, words, seeds![0]!))
-  flood.dispatchWorkgroups(groupsX, groupsY)
-  if (pipelines.directStore && pipelines.jumpStore) {
-    const midSteps = steps.length - 1
-    if (midSteps > 0) {
-      flood.setPipeline(jumpPipeline)
-      for (let index = 0; index < midSteps; index++) {
-        const into = seeds![(index + 1) % 2]!
-        flood.setBindGroup(0, bind(jumpPipeline, (index + 1) * 256, seeds![index % 2]!, into))
-        flood.dispatchWorkgroups(groupsX, groupsY)
-      }
-    }
+  const sepHoriz = (useSep12 ? pipelines.sepHorizPx12 : pipelines.sepHoriz)!
+  flood.setPipeline(sepHoriz)
+  flood.setBindGroup(
+    0,
+    device.createBindGroup({
+      layout: layouts ? layouts.sepHorizGroup : sepHoriz.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: paramsBinding },
+        { binding: 1, resource: uploadView },
+        { binding: 2, resource: { buffer: seed!, offset: 0, size: seedBytes } },
+      ],
+    }),
+  )
+  flood.dispatchWorkgroups(Math.ceil(width / 64), useSep12 ? Math.ceil(height / 4) : height)
+  const sepVert = useSep12
+    ? (pipelines.sepVertPx12 ?? pipelines.sepVertStore)
+    : pipelines.sepVertStore
+  if (pipelines.directStore && sepVert) {
     const finalView = output.createView({ mipLevelCount: 1 })
-    flood.setPipeline(pipelines.jumpStore)
+    flood.setPipeline(sepVert)
     flood.setBindGroup(
       0,
       device.createBindGroup({
-        layout: pipelines.jumpStore.getBindGroupLayout(0),
+        layout: layouts ? layouts.sepVertStoreGroup : sepVert.getBindGroupLayout(0),
         entries: [
-          { binding: 0, resource: { buffer: params, offset: steps.length * 256, size: 16 } },
-          { binding: 1, resource: { buffer: seeds![midSteps % 2]! } },
+          { binding: 0, resource: paramsBinding },
+          { binding: 1, resource: { buffer: seed!, offset: 0, size: seedBytes } },
           { binding: 2, resource: finalView },
         ],
       }),
@@ -336,12 +804,6 @@ export function encodeJfaWork(
     flood.dispatchWorkgroups(groupsX, groupsY)
     flood.end()
   } else {
-    flood.setPipeline(jumpPipeline)
-    steps.forEach((_, index) => {
-      const into = seeds![(index + 1) % 2]!
-      flood.setBindGroup(0, bind(jumpPipeline, (index + 1) * 256, seeds![index % 2]!, into))
-      flood.dispatchWorkgroups(groupsX, groupsY)
-    })
     flood.end()
     const resolve = encoder.beginRenderPass({
       colorAttachments: [
@@ -349,9 +811,307 @@ export function encodeJfaWork(
       ],
     })
     resolve.setPipeline(pipelines.resolve!)
-    resolve.setBindGroup(0, bind(pipelines.resolve!, 0, seeds![steps.length % 2]!))
+    resolve.setBindGroup(
+      0,
+      device.createBindGroup({
+        layout: layouts ? layouts.resolveGroup : pipelines.resolve!.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: paramsBinding },
+          { binding: 1, resource: { buffer: seed!, offset: 0, size: seedBytes } },
+        ],
+      }),
+    )
     resolve.draw(3)
     resolve.end()
   }
   return upload
+}
+
+/** Deferred CPU dilation payload when GPU color-band bleed will run on the GPU device. */
+export interface DeferredColorBleed {
+  readonly white: Uint8ClampedArray
+  readonly black: Uint8ClampedArray
+  readonly width: number
+  readonly height: number
+  readonly pxRange: number
+  readonly applyCpu: () => void
+}
+
+interface ColorBleedState {
+  readonly bleeds: WeakMap<Uint8Array, DeferredColorBleed>
+  readonly ready: WeakMap<Uint8Array, CommonTextureLike>
+}
+
+const COLOR_BLEED_STATE_KEY = Symbol.for('ultra-text.gpuColorBleed')
+
+function colorBleedState(): ColorBleedState {
+  const g = globalThis as Record<symbol, ColorBleedState | undefined>
+  return (g[COLOR_BLEED_STATE_KEY] ??= {
+    bleeds: new WeakMap(),
+    ready: new WeakMap(),
+  })
+}
+
+export function registerDeferredColorBleed(data: Uint8Array, entry: DeferredColorBleed): void {
+  colorBleedState().bleeds.set(data, entry)
+}
+
+export function peekDeferredColorBleed(data: Uint8Array): DeferredColorBleed | undefined {
+  return colorBleedState().bleeds.get(data)
+}
+
+export function takeDeferredColorBleed(data: Uint8Array): DeferredColorBleed | undefined {
+  const { bleeds } = colorBleedState()
+  const entry = bleeds.get(data)
+  if (entry) bleeds.delete(data)
+  return entry
+}
+
+export function flushDeferredColorBleed(data: Uint8Array): void {
+  takeDeferredColorBleed(data)?.applyCpu()
+}
+
+export function putReadyGpuColorTexture(data: Uint8Array, texture: CommonTextureLike): void {
+  colorBleedState().ready.set(data, texture)
+}
+
+export function takeReadyGpuColorTexture(data: Uint8Array): CommonTextureLike | undefined {
+  const { ready } = colorBleedState()
+  const tex = ready.get(data)
+  if (tex) ready.delete(data)
+  return tex
+}
+
+export interface ColorBleedDeviceLike extends CommonJfaDeviceLike {
+  createShaderModule(descriptor: { label?: string; code: string }): unknown
+  createComputePipeline(descriptor: {
+    layout: unknown
+    compute: { module: unknown; entryPoint: string }
+  }): CommonPipelineLike
+  createRenderPipeline(descriptor: {
+    layout: unknown
+    vertex: { module: unknown; entryPoint: string }
+    fragment: { module: unknown; entryPoint: string; targets: { format: string }[] }
+  }): CommonPipelineLike
+  createCommandEncoder(): CommonCommandEncoderLike & { finish(): unknown }
+  readonly queue: CommonJfaDeviceLike['queue'] & {
+    writeTexture(
+      destination: { texture: CommonTextureLike; mipLevel?: number },
+      data: BufferSource | ArrayBufferView,
+      dataLayout: { offset?: number; bytesPerRow: number; rowsPerImage?: number },
+      size: [number, number],
+    ): void
+    submit(commandBuffers: unknown[]): void
+  }
+}
+
+interface CachedBleedPipelines {
+  readonly classify: CommonPipelineLike
+  readonly horiz: CommonPipelineLike
+  readonly resolve: CommonPipelineLike
+  readonly classifyLayout: unknown
+  readonly horizLayout: unknown
+  readonly resolveLayout: unknown
+}
+
+const bleedPipelineCache = new WeakMap<object, CachedBleedPipelines>()
+
+function getBleedPipelines(device: ColorBleedDeviceLike): CachedBleedPipelines {
+  const existing = bleedPipelineCache.get(device)
+  if (existing) return existing
+  const module = device.createShaderModule({
+    label: 'ultra-text color bleed',
+    code: COLOR_BLEED_WGSL,
+  })
+  let classifyLayout: unknown = 'auto'
+  let horizLayout: unknown = 'auto'
+  let resolveLayout: unknown = 'auto'
+  let classifyPipeLayout: unknown = 'auto'
+  let horizPipeLayout: unknown = 'auto'
+  let resolvePipeLayout: unknown = 'auto'
+  if (
+    typeof device.createBindGroupLayout === 'function' &&
+    typeof device.createPipelineLayout === 'function'
+  ) {
+    const COMPUTE = 4
+    const FRAGMENT = 2
+    const u = (vis: number) => ({
+      binding: 0,
+      visibility: vis,
+      buffer: { type: 'uniform', minBindingSize: 16 },
+    })
+    const tex = (binding: number) => ({
+      binding,
+      visibility: COMPUTE,
+      texture: { sampleType: 'unfilterable-float', viewDimension: '2d' },
+    })
+    classifyLayout = device.createBindGroupLayout({
+      entries: [
+        u(COMPUTE),
+        tex(1),
+        tex(2),
+        { binding: 3, visibility: COMPUTE, buffer: { type: 'storage' } },
+      ],
+    })
+    classifyPipeLayout = device.createPipelineLayout({ bindGroupLayouts: [classifyLayout] })
+    horizLayout = device.createBindGroupLayout({
+      entries: [
+        u(COMPUTE),
+        { binding: 3, visibility: COMPUTE, buffer: { type: 'storage' } },
+        { binding: 4, visibility: COMPUTE, buffer: { type: 'storage' } },
+      ],
+    })
+    horizPipeLayout = device.createPipelineLayout({ bindGroupLayouts: [horizLayout] })
+    resolveLayout = device.createBindGroupLayout({
+      entries: [
+        u(FRAGMENT),
+        { binding: 5, visibility: FRAGMENT, buffer: { type: 'read-only-storage' } },
+        { binding: 6, visibility: FRAGMENT, buffer: { type: 'read-only-storage' } },
+      ],
+    })
+    resolvePipeLayout = device.createPipelineLayout({ bindGroupLayouts: [resolveLayout] })
+  }
+  const classify = device.createComputePipeline({
+    layout: classifyPipeLayout,
+    compute: { module, entryPoint: 'classifyMain' },
+  })
+  const horiz = device.createComputePipeline({
+    layout: horizPipeLayout,
+    compute: { module, entryPoint: 'horizMain' },
+  })
+  const resolve = device.createRenderPipeline({
+    layout: resolvePipeLayout,
+    vertex: { module, entryPoint: 'bleedVert' },
+    fragment: { module, entryPoint: 'bleedResolveFrag', targets: [{ format: 'rgba8unorm-srgb' }] },
+  })
+  const built: CachedBleedPipelines = {
+    classify,
+    horiz,
+    resolve,
+    classifyLayout: classifyLayout === 'auto' ? classify.getBindGroupLayout(0) : classifyLayout,
+    horizLayout: horizLayout === 'auto' ? horiz.getBindGroupLayout(0) : horizLayout,
+    resolveLayout: resolveLayout === 'auto' ? resolve.getBindGroupLayout(0) : resolveLayout,
+  }
+  bleedPipelineCache.set(device, built)
+  return built
+}
+
+export function encodeGpuColorBleed(
+  device: ColorBleedDeviceLike,
+  encoder: CommonCommandEncoderLike,
+  bleed: DeferredColorBleed,
+  mipLevelCount: number,
+  pool: AtlasGpuPool = getDeviceGpuPool(device),
+): { texture: CommonTextureLike; transient: { destroy(): void }[] } {
+  const { width, height, pxRange, white, black } = bleed
+  const globals = globalThis as UsageGlobals
+  const bufUsage = globals.GPUBufferUsage ?? { COPY_DST: 8, UNIFORM: 64, STORAGE: 128 }
+  const texUsage = globals.GPUTextureUsage ?? {
+    COPY_SRC: 1,
+    COPY_DST: 2,
+    TEXTURE_BINDING: 4,
+    RENDER_ATTACHMENT: 16,
+  }
+  const transient: { destroy(): void }[] = []
+  const pipes = getBleedPipelines(device)
+  const wTex = pool.uploadTexture(
+    width,
+    height,
+    'rgba8unorm',
+    texUsage.TEXTURE_BINDING | texUsage.COPY_DST,
+  )
+  transient.push(wTex)
+  const bTex = pool.uploadTexture(
+    width,
+    height,
+    'rgba8unorm',
+    texUsage.TEXTURE_BINDING | texUsage.COPY_DST,
+  )
+  transient.push(bTex)
+  const bytes = width * height * 4
+  const rawBuf = pool.buffer(bytes, bufUsage.STORAGE)
+  transient.push(rawBuf)
+  const hSeedBuf = pool.buffer(bytes, bufUsage.STORAGE)
+  transient.push(hSeedBuf)
+  const slot = pool.ringAlloc(16, bufUsage.UNIFORM | bufUsage.COPY_DST)
+  const radius = Math.max(pxRange * 2, 32)
+  device.queue.writeBuffer(slot.buffer, slot.offset, new Uint32Array([width, height, radius, 0]))
+  device.queue.writeTexture(
+    { texture: wTex },
+    white,
+    { offset: 0, bytesPerRow: width * 4, rowsPerImage: height },
+    [width, height],
+  )
+  device.queue.writeTexture(
+    { texture: bTex },
+    black,
+    { offset: 0, bytesPerRow: width * 4, rowsPerImage: height },
+    [width, height],
+  )
+
+  const texture = device.createTexture({
+    size: [width, height],
+    mipLevelCount,
+    format: 'rgba8unorm-srgb',
+    usage:
+      texUsage.TEXTURE_BINDING | texUsage.COPY_DST | texUsage.COPY_SRC | texUsage.RENDER_ATTACHMENT,
+  })
+  const pBind = { buffer: slot.buffer, offset: slot.offset, size: 16 }
+  const rawBind = { buffer: rawBuf, offset: 0, size: bytes }
+  const seedBind = { buffer: hSeedBuf, offset: 0, size: bytes }
+  const comp = encoder.beginComputePass()
+  const gx = Math.ceil(width / 64)
+  comp.setPipeline(pipes.classify)
+  comp.setBindGroup(
+    0,
+    device.createBindGroup({
+      layout: pipes.classifyLayout,
+      entries: [
+        { binding: 0, resource: pBind },
+        { binding: 1, resource: wTex.createView() },
+        { binding: 2, resource: bTex.createView() },
+        { binding: 3, resource: rawBind },
+      ],
+    }),
+  )
+  comp.dispatchWorkgroups(gx, height)
+  comp.setPipeline(pipes.horiz)
+  comp.setBindGroup(
+    0,
+    device.createBindGroup({
+      layout: pipes.horizLayout,
+      entries: [
+        { binding: 0, resource: pBind },
+        { binding: 3, resource: rawBind },
+        { binding: 4, resource: seedBind },
+      ],
+    }),
+  )
+  comp.dispatchWorkgroups(gx, height)
+  comp.end()
+
+  const ren = encoder.beginRenderPass({
+    colorAttachments: [
+      {
+        view: texture.createView({ baseMipLevel: 0, mipLevelCount: 1 }),
+        loadOp: 'clear',
+        storeOp: 'store',
+      },
+    ],
+  })
+  ren.setPipeline(pipes.resolve)
+  ren.setBindGroup(
+    0,
+    device.createBindGroup({
+      layout: pipes.resolveLayout,
+      entries: [
+        { binding: 0, resource: pBind },
+        { binding: 5, resource: rawBind },
+        { binding: 6, resource: seedBind },
+      ],
+    }),
+  )
+  ren.draw(3)
+  ren.end()
+  return { texture, transient }
 }

@@ -1,5 +1,5 @@
 import { Vector3, type Node, type UniformNode } from 'three/webgpu'
-import { clamp, dot, float, floor, min, uniform, vec3 } from 'three/tsl'
+import { dot, float, floor, min, saturate, uniform, vec3 } from 'three/tsl'
 
 import {
   backdropCurve,
@@ -112,7 +112,7 @@ export class TextTone {
    * for the ink's class. Constant over a glyph, so the vertex stage can compute them.
    */
   inkTerms(ink: Node<'vec3'>): Node<'vec3'> {
-    const luminance = clamp(dot(ink, vec3(...LUMINANCE)), 0, 1).toConst()
+    const luminance = saturate(dot(ink, vec3(...LUMINANCE))).toConst()
     // A native select: a branch here would be hoisted into the wrong stage of a varying.
     const lightness = luminance
       .lessThanEqual(0.0031308)

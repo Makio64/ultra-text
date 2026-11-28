@@ -22,6 +22,7 @@ vi.mock('../src/dom/snapshot.js', () => ({
   collectDomSnapshot: domMocks.snapshot,
 }))
 
+import { createVanillaSlugPipelineAsync, minifySlugWgsl } from '../src/slug/vanillaCore.js'
 import * as slugVanilla from '../src/slug-vanilla.js'
 import {
   buildSlugAtlas,
@@ -265,6 +266,22 @@ describe('buildVanillaSlugAtlas, packers, and createVanillaSlugPipeline', () => 
     const reflowed = reflowSnapshot(snap, 80)
     expect(updateSlugGlyphInstances(glyphs, reflowed, atlas)).toBeGreaterThanOrEqual(0)
 
+    const modified = {
+      ...snap,
+      glyphs: [
+        ...snap.glyphs,
+        { ...snap.glyphs[0]!, glyphKey: 'missing', motionOrigin: [3, 4, 5] as const, switchEm: 16 },
+      ],
+    }
+    // Each captured glyph contributes to the attribute layout, even when it isn't drawable.
+    const packed = packSlugGlyphInstances(modified, atlas)
+    expect(packed.count).toBe(2)
+    expect(packed.metaItemSize).toBe(3)
+    expect(packed.layered).toBe(true)
+    const previous = glyphs.rects.slice()
+    expect(updateSlugGlyphInstances(glyphs, modified, atlas)).toBeNull()
+    expect(glyphs.rects).toEqual(previous)
+
     const rects = packRectInstances(snap, false)
     expect(rects?.count).toBe(1)
     const decos = packDecorationInstances(
@@ -340,6 +357,15 @@ describe('buildVanillaSlugAtlas, packers, and createVanillaSlugPipeline', () => 
     expect(shaders[0]!.indexOf('slug_pixel_metrics_auto(input.glyphPos)')).toBeLessThan(
       shaders[0]!.indexOf('let insideClip'),
     )
+    expect(shaders[0]).toContain('bandRows: vec2u')
+    expect(shaders[0]).toContain('bandScale: vec4f')
+    expect(shaders[0]).toContain('min(abs(dy1), abs(dy3)) <= halfPy')
+    expect(shaders[0]).toContain('(hPackedRow & 63u) < 63u')
+    expect(shaders[0]).toContain('coverage = saturate(abs(xc.x));')
+    expect(shaders[0]).toContain('fma(orthoHalf - orthoBf, orthoScale16, 16.0)')
+    expect(shaders[0]).not.toMatch(/clamp\([^)]*,\s*0\.0,\s*1\.0\)/)
+    const fragBody = shaders[0]!.slice(shaders[0]!.indexOf('fn slugFrag'))
+    expect(fragBody).not.toContain('packedCounts')
     expect(shaders[1]).toContain('discard;')
     expect(shaders[1]).toContain('if (alpha < 0.001953125)')
     expect(shaders[1]!.indexOf('discard;')).toBeGreaterThan(
@@ -347,6 +373,111 @@ describe('buildVanillaSlugAtlas, packers, and createVanillaSlugPipeline', () => 
     )
     blendPipeline.dispose()
     depthPipeline.dispose()
+  })
+
+  it('supports createVanillaSlugPipelineAsync and WGSL minification', async () => {
+    const { device, shaders } = makeFakeDevice()
+    const asyncSpy = vi.fn((descriptor: Parameters<typeof device.createRenderPipeline>[0]) =>
+      Promise.resolve(device.createRenderPipeline(descriptor)),
+    )
+    device.createRenderPipelineAsync = asyncSpy
+    const asyncPipeline = await createVanillaSlugPipelineAsync(device, { format: 'bgra8unorm' })
+    expect(asyncSpy).toHaveBeenCalledTimes(1)
+    expect(shaders[0]!.length).toBeLessThan(SLUG_WGSL.length)
+    expect(shaders[0]).not.toContain('//')
+    // Sync fallback when createRenderPipelineAsync is absent and minifyWgsl: false preserves raw WGSL
+    delete device.createRenderPipelineAsync
+    const fallbackPipeline = await createVanillaSlugPipelineAsync(device, { minifyWgsl: false })
+    expect(shaders[0]).toBe(minifySlugWgsl(shaders[1]!))
+    expect(shaders[1]!.length).toBeGreaterThan(shaders[0]!.length)
+    asyncPipeline.dispose()
+    fallbackPipeline.dispose()
+  })
+
+  it('caches explicit bind-group/pipeline layouts per device and reuses uploadSlugGlyphBuffers staging on update', async () => {
+    const { device, buffers } = makeFakeDevice()
+    const explicitBgl = { tag: 'explicit-bgl' }
+    const explicitPl = { tag: 'explicit-pl' }
+    const createBindGroupLayout = vi.fn(() => explicitBgl)
+    const createPipelineLayout = vi.fn(() => explicitPl)
+    const origCreateRenderPipeline = (
+      descriptor: Parameters<typeof device.createRenderPipeline>[0],
+    ) => ({
+      descriptor,
+      getBindGroupLayout(index: number) {
+        return { index }
+      },
+    })
+    const createRenderPipeline = vi.fn(origCreateRenderPipeline)
+    const createBindGroup = vi.fn((descriptor: Parameters<typeof device.createBindGroup>[0]) => ({
+      layout: descriptor.layout,
+      entries: descriptor.entries,
+    }))
+    const writtenMeta: number[] = []
+    const writeBuffer = vi.fn(
+      (buffer: VanillaGpuBuffer, _bufferOffset: number, data: ArrayBufferView) => {
+        const tracked = buffer as VanillaGpuBuffer & { writes?: number }
+        tracked.writes = (tracked.writes ?? 0) + 1
+        if (buffer.label === 'ultra-slug-meta' && data instanceof Float32Array) {
+          writtenMeta.length = 0
+          for (const v of data) writtenMeta.push(v)
+        }
+      },
+    )
+
+    device.createBindGroupLayout = createBindGroupLayout
+    device.createPipelineLayout = createPipelineLayout
+    device.createRenderPipeline = createRenderPipeline
+    device.createBindGroup = createBindGroup
+    device.queue.writeBuffer = writeBuffer
+
+    const snap = makeSnapshot(['A', 'B'])
+    const atlas = await buildVanillaSlugAtlas(device, snap.requests, {
+      outlineProvider: createTrueTypeOutlineProvider(latinBuffer),
+    })
+
+    const pipelineA = createVanillaSlugPipeline(device, { format: 'bgra8unorm' })
+    const pipelineB = createVanillaSlugPipeline(device, {
+      format: 'bgra8unorm',
+      depthFormat: 'depth24plus',
+      depthWriteEnabled: true,
+    })
+
+    expect(createBindGroupLayout).toHaveBeenCalledTimes(1)
+    expect(createPipelineLayout).toHaveBeenCalledTimes(1)
+    expect(createRenderPipeline.mock.calls[0]?.[0].layout).toBe(explicitPl)
+    expect(createRenderPipeline.mock.calls[1]?.[0].layout).toBe(explicitPl)
+
+    pipelineA.createBindGroup(atlas)
+    expect(createBindGroup).toHaveBeenCalledTimes(1)
+    expect(createBindGroup.mock.calls[0]?.[0].layout).toBe(explicitBgl)
+
+    const packed = packSlugGlyphInstances(snap, atlas)
+    const meta1Glyphs = {
+      ...packed,
+      metaItemSize: 1 as unknown as 2,
+      metadata: new Float32Array([3, 7]),
+    }
+    const buffersBeforeUpload = buffers.length
+    const gpuGlyphs = uploadSlugGlyphBuffers(device, meta1Glyphs)
+    expect(buffers.length).toBe(buffersBeforeUpload + 6)
+    const writesAfterInit = writeBuffer.mock.calls.length
+
+    gpuGlyphs.update({
+      ...packed,
+      metaItemSize: 1 as unknown as 2,
+      metadata: new Float32Array([11, 19]),
+    })
+    expect(buffers.length).toBe(buffersBeforeUpload + 6)
+    const lastMetaWrite = writeBuffer.mock.calls.at(-1)
+    expect(lastMetaWrite?.[0]).toBe(gpuGlyphs.metadata)
+    expect(writtenMeta).toEqual([11, 0, 19, 0])
+    expect(writeBuffer.mock.calls.length).toBe(writesAfterInit + 6)
+
+    gpuGlyphs.dispose()
+    pipelineA.dispose()
+    pipelineB.dispose()
+    atlas.dispose()
   })
 })
 
@@ -365,6 +496,23 @@ describe('VanillaDomSlug and VanillaSlugText lifecycle', () => {
   afterEach(() => {
     vi.restoreAllMocks()
     document.body.innerHTML = ''
+  })
+
+  it('compares an exposed snapshot against the geometry already packed for drawing', async () => {
+    const { device } = makeFakeDevice()
+    const snapshot = makeSnapshot(['A'])
+    domMocks.snapshot.mockImplementation(() => snapshot)
+    const root = document.body.appendChild(document.createElement('div'))
+    const instance = await DomText.create(root, device, {
+      observe: false,
+      outlineProvider: createTrueTypeOutlineProvider(latinBuffer),
+    })
+    const originalX = instance.glyphs.rects[0]!
+    const exposed = instance.snapshot!
+    Object.assign(exposed.glyphs[0]!, { originX: exposed.glyphs[0]!.originX + 17 })
+    await instance.rebuild()
+    expect(instance.glyphs.rects[0]).toBeCloseTo(originalX + 17)
+    instance.dispose()
   })
 
   it('manages retained VanillaDomSlug updates, sharedAtlas ownership, reflow, and disposal', async () => {
@@ -397,9 +545,28 @@ describe('VanillaDomSlug and VanillaSlugText lifecycle', () => {
     expect(instance.glyphs.count).toBe(2)
     expect(instance.stats.textBackend).toBe('slug')
 
+    const expected = reflowSnapshot(initialSnap, 100)
+    const staticReflow = vi.spyOn(await import('../src/text/reflow.js'), 'reflowSnapshot')
     instance.reflow(100)
     expect(events).toEqual(['create', 'reflow'])
     expect(instance.width).toBe(100)
+    const observed = instance.snapshot
+    expect(observed).toEqual(expected)
+    expect(instance.snapshot).toBe(observed)
+    instance.reflow(35)
+    expect(instance.snapshot?.width).toBe(35)
+    expect(observed).toEqual(expected)
+    expect(staticReflow).not.toHaveBeenCalled()
+
+    instance.reflow(100)
+    vi.spyOn(shared.glyphs, 'get').mockImplementationOnce(() => {
+      throw new Error('atlas lookup failed')
+    })
+    expect(() => instance.reflow(25)).toThrow('atlas lookup failed')
+    expect(instance.width).toBe(100)
+    expect(instance.snapshot).toEqual(expected)
+    instance.reflow(25)
+    expect(instance.snapshot).toEqual(reflowSnapshot(initialSnap, 25))
 
     instance.dispose()
     // sharedAtlas belongs to caller and must NOT be destroyed by consumer dispose()
@@ -442,21 +609,24 @@ describe('VanillaDomSlug and VanillaSlugText lifecycle', () => {
     expect(SLUG_WGSL).not.toContain('struct SlugVSIn')
     expect(SLUG_WGSL).toContain('& 15u')
     expect(SLUG_WGSL).toContain('16.0')
+    expect(SLUG_WGSL).toContain('let wx = wx2 * wx2;')
+    expect(SLUG_WGSL).toContain('let emptyClip = clip.x > clip.z || clip.y > clip.w;')
+    expect(SLUG_WGSL).not.toContain('slugUniforms.mvp * vec4f')
     expect(SLUG_WGSL).not.toContain('* 4.0')
 
     const latinOutline = createTrueTypeOutlineProvider(latinBuffer)
     const { device } = makeFakeDevice()
     const resolvers: (() => void)[] = []
     const requested: string[] = []
-    const provider = vi.fn(
-      (req: GlyphRequest, signal: AbortSignal) =>
-        new Promise<Awaited<ReturnType<typeof latinOutline>>>((resolve) => {
-          requested.push(req.character)
-          resolvers.push(() => {
-            resolve(latinOutline(req, signal))
-          })
-        }),
-    )
+    const provider = vi.fn((req: GlyphRequest, signal: AbortSignal) => {
+      requested.push(req.character)
+      if (req.character === 'B') return latinOutline(req, signal)
+      return new Promise<Awaited<ReturnType<typeof latinOutline>>>((resolve) => {
+        resolvers.push(() => {
+          resolve(latinOutline(req, signal))
+        })
+      })
+    })
     const reqs: GlyphRequest[] = ['A', 'B', 'C'].map((ch) => ({
       key: `face\u0000${ch}`,
       character: ch,
@@ -465,9 +635,9 @@ describe('VanillaDomSlug and VanillaSlugText lifecycle', () => {
 
     const promise = buildVanillaSlugAtlas(device, reqs, { outlineProvider: provider })
     expect(requested).toEqual(['A', 'B', 'C'])
-    for (const resolve of resolvers) resolve()
+    for (const resolve of resolvers.reverse()) resolve()
     const atlas = await promise
-    expect(atlas.glyphs.size).toBe(3)
+    expect([...atlas.glyphs.keys()]).toEqual(reqs.map((r) => r.key))
     atlas.dispose()
   })
 

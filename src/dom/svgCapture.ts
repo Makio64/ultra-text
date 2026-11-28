@@ -233,6 +233,24 @@ function reference(element: Element, href: string): Element | null {
   return href.startsWith('#') ? tree.getElementById(href.slice(1)) : null
 }
 
+const IGNORED_SVG_TAGS = new Set([
+  'defs',
+  'symbol',
+  'clipPath',
+  'mask',
+  'marker',
+  'pattern',
+  'linearGradient',
+  'radialGradient',
+  'title',
+  'desc',
+  'metadata',
+  'style',
+  'script',
+])
+const UNSUPPORTED_SVG_TAGS = new Set(['image', 'text', 'foreignObject', 'filter'])
+const UNSUPPORTED_STYLE_PROPS = ['filter', 'mask', 'mix-blend-mode'] as const
+
 function keyOf(
   paths: readonly GlyphShapePath[],
   box: readonly [number, number],
@@ -332,7 +350,10 @@ export function captureSvg(
       previous &&
       previous.clip === clip &&
       color[3] === 1 &&
-      previous.color.every((v, i) => v === color[i])
+      previous.color[0] === color[0] &&
+      previous.color[1] === color[1] &&
+      previous.color[2] === color[2] &&
+      previous.color[3] === color[3]
     ) {
       previous.paths.push(path)
       previous.bounds = [
@@ -372,30 +393,12 @@ export function captureSvg(
       alpha === undefined
         ? context.opacity(element)
         : alpha * Number.parseFloat(computed.opacity || '1')
-    if (
-      [
-        'defs',
-        'symbol',
-        'clipPath',
-        'mask',
-        'marker',
-        'pattern',
-        'linearGradient',
-        'radialGradient',
-        'title',
-        'desc',
-        'metadata',
-        'style',
-        'script',
-      ].includes(name) &&
-      !override
-    )
-      return
-    if (['image', 'text', 'foreignObject', 'filter'].includes(name)) {
+    if (IGNORED_SVG_TAGS.has(name) && !override) return
+    if (UNSUPPORTED_SVG_TAGS.has(name)) {
       policy(element, context, 'unsupported content')
       return
     }
-    for (const property of ['filter', 'mask', 'mix-blend-mode']) {
+    for (const property of UNSUPPORTED_STYLE_PROPS) {
       const value = s.getPropertyValue(property)
       if (value && !['none', 'normal'].includes(value)) {
         policy(element, context, `unsupported ${property}`)

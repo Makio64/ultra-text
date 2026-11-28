@@ -21,7 +21,7 @@ async function withColorLayer(
   if (!raster.colorBand) return atlas
   let colorLayer: SdfAtlas['colorLayer']
   try {
-    const { createColorLayer } = await import('./colorGlyphs.js')
+    const { createColorLayer } = await import('./colorTexture.js')
     options.signal?.throwIfAborted()
     colorLayer = createColorLayer(
       raster.colorBand,

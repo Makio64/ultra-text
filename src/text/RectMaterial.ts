@@ -22,6 +22,7 @@ import {
   positionGeometry,
   smoothstep,
   uniform,
+  varying,
   varyingProperty,
   vec3,
   vec4,
@@ -104,20 +105,26 @@ export function createRectMaterial(lit: boolean, shadowFloor = 0.24): NodeMateri
   const radius = attribute<'float'>('sdfRadius', 'float')
   const z = attribute<'float'>('sdfZ', 'float')
   const localUv = varyingProperty('vec2', 'vUltraRectUv')
-  const sizeVarying = varyingProperty('vec2', 'vUltraRectSize')
-  const colorVarying = varyingProperty('vec4', 'vUltraRectColor')
-  const radiusVarying = varyingProperty('float', 'vUltraRectRadius')
+  const sizeExpr = rect.zw.sub(rect.xy).toConst()
+  const halfSizeExpr = sizeExpr.mul(0.5).toConst()
+  const clampedRadiusExpr = min(radius, min(halfSizeExpr.x, halfSizeExpr.y)).toConst()
+  const sizeVarying = varying(
+    halfSizeExpr.sub(clampedRadiusExpr),
+    'vUltraRectSize',
+  ).setInterpolation('flat', 'either')
+  const colorVarying = varying(
+    vec4(srgbAttributeToWorking(vec3(color.rgb)), color.a),
+    'vUltraRectColor',
+  ).setInterpolation('flat', 'either')
+  const radiusVarying = varying(clampedRadiusExpr, 'vUltraRectRadius').setInterpolation(
+    'flat',
+    'either',
+  )
 
   material.positionNode = Fn<Node<'vec3'>>((): Node<'vec3'> => {
     const quad = positionGeometry.xy
     const size = rect.zw.sub(rect.xy).toConst()
-    const halfSize = size.mul(0.5).toConst()
-    const linearRgb = srgbAttributeToWorking(vec3(color.rgb)).toConst()
-    const clampedRadius = min(radius, min(halfSize.x, halfSize.y)).toConst()
     localUv.assign(quad.sub(0.5).mul(size))
-    sizeVarying.assign(halfSize.sub(clampedRadius))
-    colorVarying.assign(vec4(linearRgb, color.a))
-    radiusVarying.assign(clampedRadius)
     const transformed = rect.xy.add(size.mul(quad))
     return vec3(transformed, z)
   })()

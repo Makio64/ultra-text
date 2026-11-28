@@ -10,6 +10,8 @@ const strings = new Map<string, number>()
 let count = 0
 let h1 = 0
 let h2 = 0
+let h3 = 0
+let h4 = 0
 
 // Markers for what is not a number; values this large never occur in a capture.
 const STRING = -1e300
@@ -21,15 +23,22 @@ const CLOSE = -6e300
 const OTHER = -7e300
 
 function flush(): void {
-  let a = h1
-  let b = h2
-  for (let index = 0, end = count * 2; index < end; index++) {
-    const value = bits[index]!
-    a = Math.imul(a ^ value, 16777619)
-    b = Math.imul(b ^ value, 1597334677)
+  let a0 = h1
+  let b0 = h2
+  let a1 = h3
+  let b1 = h4
+  for (let index = 0, end = count * 2; index < end; index += 2) {
+    const v0 = bits[index]!
+    const v1 = bits[index + 1]!
+    a0 = Math.imul(a0 ^ v0, 16777619)
+    b0 = Math.imul(b0 ^ v0, 1597334677)
+    a1 = Math.imul(a1 ^ v1, 16777619)
+    b1 = Math.imul(b1 ^ v1, 1597334677)
   }
-  h1 = a
-  h2 = b
+  h1 = a0
+  h2 = b0
+  h3 = a1
+  h4 = b1
   count = 0
 }
 
@@ -44,15 +53,24 @@ function walkString(value: string): number {
     id = strings.size
     strings.set(value, id)
     const len = value.length
+    const packed = (len + 1) >> 1
     if (len < 128) {
-      if (count + 2 + len > WORDS) flush()
+      if (count + 2 + packed > WORDS) flush()
       words[count++] = STRING
       words[count++] = len
-      for (let index = 0; index < len; index++) words[count++] = value.charCodeAt(index)
+      let index = 0
+      for (; index + 1 < len; index += 2) {
+        words[count++] = value.charCodeAt(index) + value.charCodeAt(index + 1) * 65536
+      }
+      if (index < len) words[count++] = value.charCodeAt(index)
     } else {
       push(STRING)
       push(len)
-      for (let index = 0; index < len; index++) push(value.charCodeAt(index))
+      let index = 0
+      for (; index + 1 < len; index += 2) {
+        push(value.charCodeAt(index) + value.charCodeAt(index + 1) * 65536)
+      }
+      if (index < len) push(value.charCodeAt(index))
     }
   } else {
     if (count > WORDS - 2) flush()
@@ -95,6 +113,8 @@ function walk(value: unknown): void {
 export function layoutSignatureOf(snapshot: DomLayoutSnapshot): string {
   h1 = 0x811c9dc5
   h2 = 0x811c9dc5 ^ 0x5bd1e995
+  h3 = 0x9e3779b9 | 0
+  h4 = 0x85ebca6b | 0
   count = 0
   strings.clear()
   const glyphs = snapshot.glyphs
@@ -266,5 +286,7 @@ export function layoutSignatureOf(snapshot: DomLayoutSnapshot): string {
   }
   flush()
   strings.clear()
-  return `${h1}:${h2}`
+  const out1 = (h1 ^ Math.imul(h3, 0x85ebca6b)) >>> 0
+  const out2 = (h2 ^ Math.imul(h4, 0xc2b2ae35)) >>> 0
+  return `${out1}:${out2}`
 }

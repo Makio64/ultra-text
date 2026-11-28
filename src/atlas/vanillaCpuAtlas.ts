@@ -3,11 +3,8 @@ import type { PreparedCpuWorker } from './cpuWorker.js'
 import type { ShapeRows } from './rasterize.js'
 import {
   createGpuColorLayer,
-  encodeMipmapChain,
-  getDeviceMipPipeline,
-  mipCount,
   resolveGpuDevice,
-  texUsageOf,
+  uploadAtlasTexture,
   type VanillaGpuDeviceSource,
   type VanillaGpuTexture,
   type VanillaSdfAtlas,
@@ -62,63 +59,47 @@ export async function buildVanillaCpuSdfAtlas(
   let gpuTexture: VanillaGpuTexture | undefined
   let colorLayer: VanillaSdfColorLayer | undefined
 
-  if (device) {
-    const texUsage = texUsageOf()
-    const mipLevelCount = mipCount(raster.width, raster.height, mipmaps)
-    gpuTexture = device.createTexture({
-      size: [raster.width, raster.height],
-      mipLevelCount,
-      format: 'r8unorm',
-      usage:
-        texUsage.TEXTURE_BINDING |
-        texUsage.COPY_DST |
-        texUsage.COPY_SRC |
-        (mipLevelCount > 1 ? texUsage.RENDER_ATTACHMENT : 0),
-    })
-    device.queue.writeTexture(
-      { texture: gpuTexture, mipLevel: 0 },
-      sdf,
-      { offset: 0, bytesPerRow: raster.width, rowsPerImage: raster.height },
-      [raster.width, raster.height],
-    )
-    if (mipLevelCount > 1) {
-      const mip = getDeviceMipPipeline(device, 'r8unorm')
-      const encoder = device.createCommandEncoder()
-      encodeMipmapChain(device, encoder, gpuTexture, mipLevelCount, mip.pipeline, mip.sampler)
-      device.queue.submit([encoder.finish()])
-    }
-    if (raster.colorBand) {
-      colorLayer = createGpuColorLayer(device, raster.width, raster.colorBand, mipmaps)
-    }
-  } else if (raster.colorBand) {
-    colorLayer = {
-      data: raster.colorBand.data,
-      width: raster.width,
-      top: raster.colorBand.top,
-      height: raster.colorBand.height,
-    }
+  let disposed = false
+  function dispose(): void {
+    if (disposed) return
+    disposed = true
+    colorLayer?.gpuTexture?.destroy()
+    gpuTexture?.destroy()
   }
 
-  let disposed = false
-  const { shapeTop } = raster as RasterAtlas & ShapeRows
-  return {
-    ...(shapeTop === undefined ? {} : { shapeTop }),
-    ...(colorLayer ? { colorLayer } : {}),
-    ...(gpuTexture ? { gpuTexture } : {}),
-    data: sdf,
-    width: raster.width,
-    height: raster.height,
-    pxRange: raster.pxRange,
-    bakeSize: raster.bakeSize,
-    glyphs: raster.glyphs,
-    mode: 'cpu',
-    mipmaps,
-    anisotropy: mipmaps ? Math.max(1, options.anisotropy ?? 1) : 1,
-    dispose(): void {
-      if (disposed) return
-      disposed = true
-      colorLayer?.gpuTexture?.destroy()
-      gpuTexture?.destroy()
-    },
+  try {
+    if (device) {
+      gpuTexture = uploadAtlasTexture(device, raster.width, raster.height, sdf, 'r8unorm', mipmaps)
+      if (raster.colorBand) {
+        colorLayer = createGpuColorLayer(device, raster.width, raster.colorBand, mipmaps)
+      }
+    } else if (raster.colorBand) {
+      colorLayer = {
+        data: raster.colorBand.data,
+        width: raster.width,
+        top: raster.colorBand.top,
+        height: raster.colorBand.height,
+      }
+    }
+
+    const { shapeTop } = raster as RasterAtlas & ShapeRows
+    return {
+      ...(shapeTop === undefined ? {} : { shapeTop }),
+      ...(colorLayer ? { colorLayer } : {}),
+      ...(gpuTexture ? { gpuTexture } : {}),
+      data: sdf,
+      width: raster.width,
+      height: raster.height,
+      pxRange: raster.pxRange,
+      bakeSize: raster.bakeSize,
+      glyphs: raster.glyphs,
+      mode: 'cpu',
+      mipmaps,
+      anisotropy: mipmaps ? Math.max(1, options.anisotropy ?? 1) : 1,
+      dispose,
+    }
+  } catch (error) {
+    dispose()
+    throw error
   }
 }

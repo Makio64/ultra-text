@@ -107,6 +107,8 @@ export interface SdfOutlineOptions {
   readonly color?: ColorRepresentation
   /** Opacity from 0 to 1. Defaults to `1`. */
   readonly opacity?: number
+  /** Outer edge blur/softness radius in local units (non-negative). Defaults to `0`. */
+  readonly blur?: number
 }
 
 export interface SdfDropShadowOptions {
@@ -117,6 +119,8 @@ export interface SdfDropShadowOptions {
   readonly color?: ColorRepresentation
   /** Opacity from 0 to 1. Defaults to `0.5`. */
   readonly opacity?: number
+  /** Blur/softness radius in local units (non-negative). Defaults to `0`. */
+  readonly blur?: number
 }
 
 /**
@@ -138,8 +142,12 @@ export type SdfTextQuality = 'standard' | 'high'
  * Canvas-measured Pretext engine loaded lazily on first use.
  */
 export type DomTextLayoutEngine = 'range' | 'pretext'
-/** Retained text coverage implementation. Windfoil and Slug are WebGPU-only and analytic. */
-export type DomTextBackend = 'sdf' | 'windfoil' | 'slug'
+/**
+ * Retained text coverage implementation. Windfoil and Slug are WebGPU-only and analytic;
+ * `'auto'` uses hybrid Slug + SDF size-switching on WebGPU and falls back to `'sdf'` on
+ * non-WebGPU backends.
+ */
+export type DomTextBackend = 'sdf' | 'windfoil' | 'slug' | 'auto'
 
 /**
  * Per-glyph motion mode: static (`none`), pulsing (`opacity`, `scale`,
@@ -541,6 +549,10 @@ export interface DomLayoutSnapshot {
    * captured or stored snapshots.
    */
   readonly sizeSwitched?: true
+  /** Resolved CSS `-webkit-text-stroke` when captured with `outline: 'css'`. */
+  readonly outline?: SdfOutlineOptions
+  /** Resolved CSS `text-shadow` when captured with `dropShadow: 'css'`. */
+  readonly dropShadow?: SdfDropShadowOptions
 }
 
 export interface DomSdfStats {
@@ -611,13 +623,15 @@ export interface DomSdfOptions {
    * opacity draws and bakes nothing. Limits: magnified, see-through ink shows the background
    * in a concave corner that the field rounds and the analytic fill leaves open; the colour
    * and fallback parts of separate texts sort by render order, not by depth.
+   * Pass `'css'` to auto-capture the source element's computed `-webkit-text-stroke`.
    */
-  outline?: SdfOutlineOptions
+  outline?: SdfOutlineOptions | 'css'
   /**
-   * Hard drop shadow in the text plane, for every text backend; on Windfoil and Slug the SDF
+   * Drop shadow in the text plane, for every text backend; on Windfoil and Slug the SDF
    * underlay of `outline` draws it. A zero opacity draws and bakes nothing.
+   * Pass `'css'` to auto-capture the source element's computed `text-shadow`.
    */
-  dropShadow?: SdfDropShadowOptions
+  dropShadow?: SdfDropShadowOptions | 'css'
   /**
    * Text layout implementation. `range` reads the browser's rendered glyph
    * boxes for maximum CSS fidelity. `pretext` measures and wraps through
@@ -633,8 +647,10 @@ export interface DomSdfOptions {
   /**
    * Retained text coverage implementation. `'sdf'` is the default. Windfoil and
    * Slug evaluate quadratic outlines analytically and require WebGPU (see
-   * `WindfoilOptions.fallback`). Their outlines come from `windfoil.outlineProvider`
-   * (or `slug.outlineProvider`) below, or are traced from the captured fonts.
+   * `WindfoilOptions.fallback`). `'auto'` resolves to hybrid Slug + SDF size-switching on
+   * WebGPU and cleanly falls back to `'sdf'` on non-WebGPU backends. Their outlines come from
+   * `windfoil.outlineProvider` (or `slug.outlineProvider`) below, or are traced from the
+   * captured fonts.
    */
   textBackend?: DomTextBackend
   /** Configuration used only when `textBackend` is `'windfoil'` (or as fallback for `'slug'`). */

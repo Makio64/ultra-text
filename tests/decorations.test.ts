@@ -137,6 +137,45 @@ describe('solid decoration geometry', () => {
     movedSource.dispose()
   })
 
+  it('checks the current drawable glyphs before rewriting a retained batch', () => {
+    const layout = {
+      ...snapshot,
+      glyphs: [glyph, { ...snapshot.glyphs[1]!, glyphKey: 'B', z: 3 }],
+    }
+    const source = sourceGeometry()
+    const keys = new Set(['A'])
+    const drawable = (key: string) => keys.has(key)
+    const geometry = createDecorationGeometry(layout, source, drawable, 0)!
+    expect(geometry.instanceCount).toBe(1)
+    keys.add('B')
+    expect(updateDecorationGeometry(geometry, layout, source, drawable, 0)).toBe(false)
+    expect([...geometry.getAttribute('sdfMeta').array]).toEqual([0, 1])
+    keys.delete('A')
+    expect(updateDecorationGeometry(geometry, layout, source, drawable, 0)).toBe(true)
+    expect([...geometry.getAttribute('sdfMeta').array]).toEqual([1, 3])
+    expect([...geometry.getAttribute('sdfRect').array]).toEqual([0, 20, 20, 40])
+    geometry.dispose()
+    source.dispose()
+  })
+
+  it('clears the previous motion origin when a different decoration gains one', () => {
+    const origin = [11, 22, 33] as const
+    const source = sourceGeometry()
+    const initial = {
+      ...snapshot,
+      glyphs: [{ ...glyph, motionOrigin: origin }, snapshot.glyphs[1]!],
+    }
+    const moved = {
+      ...snapshot,
+      glyphs: [glyph, { ...snapshot.glyphs[1]!, motionOrigin: origin }],
+    }
+    const geometry = createDecorationGeometry(initial, source, () => true, 0)!
+    expect(updateDecorationGeometry(geometry, moved, source, () => true, 0)).toBe(true)
+    expect([...geometry.getAttribute('sdfRunMotion').array]).toEqual([0, 0, 0, ...origin])
+    geometry.dispose()
+    source.dispose()
+  })
+
   it('omits invisible, absent, and non-drawable decorations', () => {
     const source = sourceGeometry()
     expect(createDecorationGeometry(snapshot, source, () => false, 18)).toBeNull()

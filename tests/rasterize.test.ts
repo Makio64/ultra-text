@@ -749,15 +749,28 @@ describe('rasterizeGlyphAtlas', () => {
     expect(x(support.u1)).toBeCloseTo(Math.ceil(14.5 + reach), 9)
     expect(y(support.v1)).toBeCloseTo(Math.floor(50.5 - reach), 9)
     expect(y(support.v0)).toBeCloseTo(Math.ceil(70 + reach), 9)
-    // Inside the sampled window, and much smaller than it.
+    // Inside the sampled window, and the slot itself is vertically trimmed to the tight ink bounds
+    // (rather than the 96px font box), while keeping slot.descent for baseline placement.
     expect(support.u0).toBeGreaterThanOrEqual(slot.u0)
     expect(support.u1).toBeLessThanOrEqual(slot.u1)
     expect(support.v0).toBeGreaterThanOrEqual(slot.v0)
     expect(support.v1).toBeLessThanOrEqual(slot.v1)
-    expect((support.v1 - support.v0) / (slot.v1 - slot.v0)).toBeLessThan(0.4)
+    expect(slot.planeY1 - slot.planeY0).toBeLessThan(76 + 20)
+    expect(slot.descent).toBe(20)
     // Tiles of a shaped line and colour candidates (even drawn as text) keep whole slots.
     expect(atlas.glyphs.get('tile')!.support).toBeUndefined()
     expect(atlas.glyphs.get('emoji')!.support).toBeUndefined()
+
+    // A jsdom/mock without finite actualBoundingBox* falls back safely to the font box bounds.
+    measureText.mockImplementation(() => ({
+      width: 30,
+      fontBoundingBoxAscent: 76,
+      fontBoundingBoxDescent: 20,
+    }))
+    const fallback = await rasterizeGlyphAtlas(document, [request], { bakeSize: 96, padding })
+    const fbSlot = fallback.glyphs.get(request.key)!
+    expect(fbSlot.planeY0).toBe(-20 - padding + 0.5)
+    expect(fbSlot.planeY1).toBe(76 + padding - 0.5)
 
     // Where the range's half and filtering reach past a narrow padding, the slot bounds it.
     measureText.mockImplementation(() => ({
@@ -812,9 +825,16 @@ describe('rasterizeGlyphAtlas', () => {
       character: 'سلام',
       shaping: { direction: 'rtl', language: 'ar', letterSpacing: 0.125, wordSpacing: 0.25 },
     }
-    await rasterizeGlyphAtlas(document, [shaped, { ...request, key: 'z-plain' }], { bakeSize: 32 })
+    const writeLanguage = vi.spyOn(context.canvas, 'lang', 'set')
+    await rasterizeGlyphAtlas(
+      document,
+      [shaped, { ...shaped, key: 'b-run', character: 'دار' }, { ...request, key: 'z-plain' }],
+      { bakeSize: 32 },
+    )
+    expect(writeLanguage.mock.calls).toEqual([['ar'], [''], ['ar'], ['']])
     expect(draws).toEqual([
       { text: 'سلام', direction: 'rtl', language: 'ar', letter: '4px', word: '8px' },
+      { text: 'دار', direction: 'rtl', language: 'ar', letter: '4px', word: '8px' },
       { text: 'A', direction: 'inherit', language: '', letter: '0px', word: '0px' },
     ])
   })
@@ -919,6 +939,32 @@ describe('rasterizeGlyphAtlas', () => {
     // The old first-success 64px shelf was 64x40; stacking is 15.6% smaller.
     expect([atlas.width, atlas.height]).toEqual([36, 60])
   })
+
+  it.each([
+    { widths: [13, 13, 13], rows: [9, 9, 9, 9], atlasWidth: 120 },
+    { widths: [17, 13, 9], rows: [7, 8, 9, 12], atlasWidth: 124 },
+  ])(
+    'retains every shelf slot for repeated widths $widths',
+    async ({ widths, rows, atlasWidth }) => {
+      const { requests, sizes } = mockSlotSizes(
+        Array.from({ length: 36 }, (_, i) => [
+          String.fromCharCode(65 + i),
+          [widths[Math.floor(i / 12)]!, 15],
+        ]),
+      )
+      const atlas = await rasterizeGlyphAtlas(document, requests, { padding: 2, maxAtlasSize: 128 })
+      expect([atlas.width, atlas.height]).toEqual([atlasWidth, 60])
+      const slots = slotRects(atlas, sizes)
+      let i = 0
+      for (const [row, length] of rows.entries()) {
+        let x = 0
+        for (let column = 0; column < length; column++) {
+          expect(slots[i]).toMatchObject({ key: requests[i]!.key, x, y: row * 15 })
+          x += slots[i++]!.w
+        }
+      }
+    },
+  )
 
   it('validates options, aborts, and reports masks that exceed the atlas', async () => {
     await expect(rasterizeGlyphAtlas(document, [request], { bakeSize: 8 })).rejects.toThrow(

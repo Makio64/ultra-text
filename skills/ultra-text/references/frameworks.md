@@ -15,6 +15,50 @@ Starter components are **copy-once consumer source files** licensed under **MIT*
 
 Canonical integration guide for coding agents: `https://ultra-text.makio.io/integrations/AGENTS.md`
 
+## Declarative & HTML-capture usage
+
+All copy-once starters support **both** declarative string text (`Text`) and live DOM capture (`DomText`):
+
+- **R3F (`UltraText.tsx` / `v10/UltraText.tsx`)**:
+  ```tsx
+  <UltraTextCanvas>
+    <UltraText css={{ fontSize: 48, color: '#ffffff', width: 400, textAlign: 'center' }}>
+      Hello WebGPU
+    </UltraText>
+    <UltraText source={sourceEl} />
+  </UltraTextCanvas>
+  ```
+- **TresJS (`UltraText.vue` / `UltraTextCanvas.vue`)**:
+  ```vue
+  <UltraTextCanvas>
+    <UltraText text="Hello WebGPU" :css="{ fontSize: 48, color: '#ffffff' }" />
+    <UltraText :source="sourceEl" />
+  </UltraTextCanvas>
+  ```
+- **Mini3 (`UltraText.ts`)**:
+  ```ts
+  const label = await UltraText.createText(renderer, 'Hello WebGPU', {
+    css: { fontSize: 48, color: '#ffffff' },
+  })
+  const card = await UltraText.create(renderer, sourceEl)
+  ```
+
+## Migrating from `troika-three-text` / `@react-three/drei <Text>`
+
+With the starters' default `pixelsPerUnit: 100`, `1` world unit = `100` CSS px:
+
+| `troika` / `drei <Text>`            | `ultra-text` equivalent                                                      |
+| ----------------------------------- | ---------------------------------------------------------------------------- |
+| `fontSize={0.48}`                   | `css={{ fontSize: 48 }}`                                                     |
+| `color="#ff5500"`                   | `css={{ color: '#ff5500' }}`                                                 |
+| `maxWidth={4}`                      | `css={{ width: 400 }}` (add `options={{ reflowable: true }}` for `reflow()`) |
+| `textAlign="center"`                | `css={{ textAlign: 'center' }}`                                              |
+| `outlineWidth={0.02}`               | `options={{ outline: { width: 2 }, padding: 24 }}`                           |
+| `outlineColor="#000"`               | `options={{ outline: { color: '#000', opacity: 1 } }}`                       |
+| `outlineBlur`                       | `options={{ outline: { width: 2, blur: 1, color: '#000' }, padding: 24 }}`   |
+| `anchorX="center" anchorY="middle"` | `center={true}` (default on starters) or `position.set(-w * ax, -h * ay, 0)` |
+| `onSync={fn}`                       | `await text.ready` / `await DomText.create(...)` / `await text.rebuild()`    |
+
 ## Lifecycle & correctness rules for frameworks
 
 1. **Keep source HTML outside the canvas**: render normal semantic HTML (`<article ref={setSource}>`) in the DOM, mark blocks with `data-text-block` (or `data-sdf-block`), and never apply `hidden` or `display: none`.

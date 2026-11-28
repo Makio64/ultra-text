@@ -98,6 +98,45 @@ let poolSegAx = new Float64Array(64),
   poolSegOrder = new Int32Array(64),
   poolSegActive = new Int32Array(64)
 
+function sortSegOrder(order: Int32Array, keys: Float64Array, lo: number, hi: number): void {
+  if (hi - lo <= 24) {
+    for (let i = lo + 1; i <= hi; i++) {
+      const keyIdx = order[i]!
+      const keyVal = keys[keyIdx]!
+      let j = i - 1
+      while (j >= lo && keys[order[j]!]! > keyVal) {
+        order[j + 1] = order[j]!
+        j--
+      }
+      order[j + 1] = keyIdx
+    }
+    return
+  }
+  const mid = (lo + hi) >> 1
+  const a = order[lo]!,
+    b = order[mid]!,
+    c = order[hi]!
+  const ka = keys[a]!,
+    kb = keys[b]!,
+    kc = keys[c]!
+  const pivotVal = ka < kb ? (kb < kc ? kb : ka < kc ? kc : ka) : ka < kc ? ka : kb < kc ? kc : kb
+  let i = lo,
+    j = hi
+  while (i <= j) {
+    while (keys[order[i]!]! < pivotVal) i++
+    while (keys[order[j]!]! > pivotVal) j--
+    if (i <= j) {
+      const tmp = order[i]!
+      order[i] = order[j]!
+      order[j] = tmp
+      i++
+      j--
+    }
+  }
+  if (lo < j) sortSegOrder(order, keys, lo, j)
+  if (i < hi) sortSegOrder(order, keys, i, hi)
+}
+
 function ensureSegPools(totalSegs: number): void {
   if (poolSegAx.length >= totalSegs) return
   const cap = Math.max(poolSegAx.length * 2, totalSegs)
@@ -217,20 +256,7 @@ export function contoursIntersect(contours: readonly (readonly Point[])[]): bool
       }
     }
   }
-  if (totalSegs <= 32) {
-    for (let i = 1; i < totalSegs; i++) {
-      const key = order[i]!,
-        keyY = segMinY[key]!
-      let j = i - 1
-      while (j >= 0 && segMinY[order[j]!]! > keyY) {
-        order[j + 1] = order[j]!
-        j--
-      }
-      order[j + 1] = key
-    }
-  } else {
-    order.subarray(0, totalSegs).sort((a, b) => segMinY[a]! - segMinY[b]!)
-  }
+  sortSegOrder(order, segMinY, 0, totalSegs - 1)
   let activeLen = 0
   for (let k = 0; k < totalSegs; k++) {
     const s = order[k]!,
@@ -480,20 +506,7 @@ function contoursIntersectFlat(count: number, totalSegs: number): boolean {
       }
     }
   }
-  if (totalSegs <= 32) {
-    for (let i = 1; i < totalSegs; i++) {
-      const key = order[i]!,
-        keyY = segMinY[key]!
-      let j = i - 1
-      while (j >= 0 && segMinY[order[j]!]! > keyY) {
-        order[j + 1] = order[j]!
-        j--
-      }
-      order[j + 1] = key
-    }
-  } else {
-    order.subarray(0, totalSegs).sort((a, b) => segMinY[a]! - segMinY[b]!)
-  }
+  sortSegOrder(order, segMinY, 0, totalSegs - 1)
   let activeLen = 0
   for (let k = 0; k < totalSegs; k++) {
     const s = order[k]!,

@@ -174,6 +174,44 @@ const SEED_COST = Float32Array.from({ length: 256 }, (_, coverage) => {
   return coverage < 128 ? sq : -sq
 })
 
+let narrowRange = 0
+const narrowBytes = new Uint8Array(256)
+
+/** At ranges up to two, a seed in another texel is at least one pixel away and saturates. */
+function encodeNarrowSdf(
+  pixels: AlphaPixels,
+  encoded: Uint8Array,
+  stride: 1 | 4,
+  pxRange: number,
+  startPixel: number,
+): Uint8Array {
+  if (pxRange !== narrowRange) {
+    const scale = 255 / pxRange
+    for (let alpha = 1; alpha < 255; alpha++) {
+      const cost = SEED_COST[alpha]!
+      const distance = Math.sqrt(Math.abs(cost)) * scale
+      narrowBytes[alpha] = Math.max(0, Math.min(255, cost < 0 ? 128 + distance : 128 - distance))
+    }
+    narrowBytes[255] = 255
+    narrowRange = pxRange
+  }
+  let index = 0
+  let at = startPixel * stride + stride - 1
+  for (; index + 4 <= encoded.length; index += 4, at += 4 * stride) {
+    const a = pixels[at]!
+    const b = pixels[at + stride]!
+    const c = pixels[at + 2 * stride]!
+    const d = pixels[at + 3 * stride]!
+    if ((a | b | c | d) === 0) continue
+    encoded[index] = narrowBytes[a]!
+    encoded[index + 1] = narrowBytes[b]!
+    encoded[index + 2] = narrowBytes[c]!
+    encoded[index + 3] = narrowBytes[d]!
+  }
+  for (; index < encoded.length; index++, at += stride) encoded[index] = narrowBytes[pixels[at]!]!
+  return encoded
+}
+
 let scratchDistances = new Float32Array(0)
 let scratchParabolaIndices = new Int32Array(0)
 let scratchParabolaCosts = new Float32Array(0)
@@ -182,6 +220,7 @@ let scratchBoundaries = new Float64Array(0)
 let scratchInside = new Float32Array(0)
 let scratchOutside = new Float32Array(0)
 let scratchActiveRows = new Int32Array(0)
+let scratchFirstInk = new Int32Array(0)
 
 /**
  * Alpha seeds cost less than 0.25. A closer seed therefore always beats a
@@ -342,6 +381,8 @@ function encodeSdf(
   height: number,
   pxRange: number,
   stride: 1 | 4,
+  outYStart = 0,
+  outYEnd = height,
 ): Uint8Array {
   const pixelCount = assertInputs(
     pixels,
@@ -351,19 +392,37 @@ function encodeSdf(
     stride,
     stride === 1 ? 'encodeSdfFromAlpha' : 'encodeSdfFromRgba',
   )
+  if (
+    !Number.isInteger(outYStart) ||
+    !Number.isInteger(outYEnd) ||
+    outYStart < 0 ||
+    outYEnd > height ||
+    outYStart >= outYEnd
+  ) {
+    throw new RangeError('encodeSdf: invalid strip row bounds')
+  }
   const isRgba = stride === 4
-  const encoded = new Uint8Array(pixelCount)
+  const encoded = new Uint8Array(
+    outYStart === 0 && outYEnd === height ? pixelCount : width * (outYEnd - outYStart),
+  )
   const scale255 = 255 / pxRange
   const clampSqDist = 0.25 * pxRange * pxRange * (1 + 1e-6)
+  // Keep the general encoder's behavior if the squared range underflows to zero.
+  if (pxRange <= 2 && clampSqDist > 0) {
+    return encodeNarrowSdf(pixels, encoded, stride, pxRange, outYStart * width)
+  }
   const skipEmptyRows = clampSqDist <= FAR_DISTANCE_SQUARED
-  const maxRadius = skipEmptyRows ? Math.ceil(0.5 * pxRange + 1) : width > height ? width : height
+  // At half the range or farther the encoded byte already reaches its endpoint.
+  const maxRadius = skipEmptyRows
+    ? Math.max(1, Math.ceil(0.5 * pxRange) - 1)
+    : Math.max(width, height)
+  const searchHalo = skipEmptyRows ? Math.ceil(0.5 * pxRange + 1) : height
   // Pad power-of-two widths by one 64-byte cache line (16 floats) so vertical
   // column gathers do not alias onto the same L1 cache set on every row.
   const distStride = (width & 63) === 0 ? width + 16 : width
-  const requiredDistances = distStride * height
-  if (scratchDistances.length < requiredDistances) {
-    scratchDistances = new Float32Array(requiredDistances)
-  }
+  const effectiveStartY = skipEmptyRows && outYStart > searchHalo ? outYStart - searchHalo : 0
+  const effectiveEndY =
+    skipEmptyRows && outYEnd + searchHalo < height ? outYEnd + searchHalo : height
   if (scratchParabolaIndices.length < height) {
     scratchParabolaIndices = new Int32Array(height)
     scratchParabolaCosts = new Float32Array(height)
@@ -372,8 +431,8 @@ function encodeSdf(
     scratchInside = new Float32Array(height)
     scratchOutside = new Float32Array(height)
     scratchActiveRows = new Int32Array(height)
+    scratchFirstInk = new Int32Array(height)
   }
-  const distances = scratchDistances
   const activeRows = scratchActiveRows
   const inside = scratchInside
   const outside = scratchOutside
@@ -386,17 +445,19 @@ function encodeSdf(
       ? new Uint32Array(pixels.buffer, pixels.byteOffset, pixels.byteLength >>> 2)
       : null
 
+  const rgbaWords = isRgba ? u32 : null
+  const byteRowDistances = isRgba ? horizontalRgbaRowDistances : horizontalRowDistances
+
   let anyNonZero = false
-  let scanY = 0
-  while (scanY < height) {
+  let scanY = effectiveStartY
+  while (scanY < effectiveEndY) {
     let bandCount = 0
     let bandMinX = width
     let bandMaxX = -1
     let lastActiveY = -1
-    for (; scanY < height; scanY++) {
+    for (; scanY < effectiveEndY; scanY++) {
       const pixelRow = scanY * width
       let firstNonZero = 0
-      let lastNonZero = -1
       if (!isRgba) {
         if (u32 !== null && (pixelRow & 3) === 0) {
           const wStart = pixelRow >>> 2
@@ -406,23 +467,17 @@ function encodeSdf(
           firstNonZero = (w - wStart) << 2
         }
         while (firstNonZero < width && pixels[pixelRow + firstNonZero] === 0) firstNonZero++
-        if (firstNonZero < width) {
-          anyNonZero = true
-          lastNonZero = horizontalRowDistances(
-            pixels,
-            pixelRow,
-            distances,
-            bandCount * distStride,
-            width,
-            firstNonZero,
-            maxRadius,
-          )
-        }
       } else {
         const rgbaRowBase = pixelRow << 2
         if (u32 !== null) {
           const pEnd = pixelRow + width
           let p = pixelRow
+          while (
+            p + 4 <= pEnd &&
+            (u32[p]! | u32[p + 1]! | u32[p + 2]! | u32[p + 3]!) >>> 24 === 0
+          ) {
+            p += 4
+          }
           while (p < pEnd && u32[p]! >>> 24 === 0) p++
           firstNonZero = p - pixelRow
         } else {
@@ -430,34 +485,10 @@ function encodeSdf(
             firstNonZero++
           }
         }
-        if (firstNonZero < width) {
-          anyNonZero = true
-          lastNonZero =
-            u32 !== null
-              ? horizontalRgbaRowDistancesU32(
-                  u32,
-                  pixelRow,
-                  distances,
-                  bandCount * distStride,
-                  width,
-                  firstNonZero,
-                  maxRadius,
-                )
-              : horizontalRgbaRowDistances(
-                  pixels,
-                  rgbaRowBase,
-                  distances,
-                  bandCount * distStride,
-                  width,
-                  firstNonZero,
-                  maxRadius,
-                )
-        }
       }
       if (firstNonZero === width) {
         if (!skipEmptyRows) {
-          const distRow = bandCount * distStride
-          distances.fill(FAR_DISTANCE_SQUARED, distRow, distRow + width)
+          scratchFirstInk[bandCount] = width
           activeRows[bandCount++] = scanY
           lastActiveY = scanY
         } else if (bandCount > 0 && scanY - lastActiveY >= 2 * maxRadius) {
@@ -466,10 +497,11 @@ function encodeSdf(
         }
         continue
       }
+      anyNonZero = true
+      scratchFirstInk[bandCount] = firstNonZero
       activeRows[bandCount++] = scanY
       lastActiveY = scanY
       if (firstNonZero < bandMinX) bandMinX = firstNonZero
-      if (lastNonZero > bandMaxX) bandMaxX = lastNonZero
     }
 
     if (bandCount === 0) break
@@ -489,6 +521,34 @@ function encodeSdf(
         ? lastActiveY + maxRadius
         : lastRow
       : lastRow
+    if (bandMaxY < outYStart || bandMinY >= outYEnd) continue
+
+    // Horizontal distances are consumed one band at a time, including every row
+    // for ranges where the finite missing-seed distance can affect the output.
+    const needed = distStride * bandCount
+    if (scratchDistances.length < needed) scratchDistances = new Float32Array(needed)
+    const distances = scratchDistances
+    for (let r = 0; r < bandCount; r++) {
+      const distRow = r * distStride
+      const pixelRow = activeRows[r]! * width
+      const first = scratchFirstInk[r]!
+      if (first === width) {
+        distances.fill(FAR_DISTANCE_SQUARED, distRow, distRow + width)
+        continue
+      }
+      const last = rgbaWords
+        ? horizontalRgbaRowDistancesU32(
+            rgbaWords,
+            pixelRow,
+            distances,
+            distRow,
+            width,
+            first,
+            maxRadius,
+          )
+        : byteRowDistances(pixels, pixelRow * stride, distances, distRow, width, first, maxRadius)
+      if (last > bandMaxX) bandMaxX = last
+    }
     const bandHeight = bandMaxY - bandMinY + 1
     const colStart = skipEmptyRows ? (bandMinX > maxRadius ? bandMinX - maxRadius : 0) : 0
     const colEnd = skipEmptyRows
@@ -496,6 +556,7 @@ function encodeSdf(
         ? bandMaxX + maxRadius
         : width - 1
       : width - 1
+    const outLastY = outYEnd - 1
 
     for (let x = colStart; x <= colEnd; x++) {
       let r = 0
@@ -551,13 +612,8 @@ function encodeSdf(
         yStart = edtMinOut
         yEnd = edtMaxOut
       }
-      const pureInEnd = firstNeg < 0 ? yEnd : firstNeg - 1
-      let y = yStart
-      let idx = y * width + x
-      for (; y <= pureInEnd; y++, idx += width) {
-        const inSq = inside[y]!
-        if (inSq < clampSqDist) encoded[idx] = (128 - Math.sqrt(inSq) * scale255) | 0
-      }
+      const qStart = yStart > outYStart ? yStart : outYStart
+      const qEnd = yEnd < outLastY ? yEnd : outLastY
       if (firstNeg >= 0) {
         edt1d(
           outside,
@@ -568,19 +624,38 @@ function encodeSdf(
           clampSqDist,
           maxRadius,
         )
-        for (; y <= lastNeg; y++, idx += width) {
-          const inSq = inside[y]!
-          if (inSq > 0) {
+      }
+      if (qStart <= qEnd) {
+        let y = qStart
+        let idx = (y - outYStart) * width + x
+        if (firstNeg < 0) {
+          for (; y <= qEnd; y++, idx += width) {
+            const inSq = inside[y]!
             if (inSq < clampSqDist) encoded[idx] = (128 - Math.sqrt(inSq) * scale255) | 0
-          } else {
-            const outSq = outside[y]!
-            encoded[idx] = outSq >= clampSqDist ? 255 : (128 + Math.sqrt(outSq) * scale255) | 0
+          }
+        } else {
+          const pureInEnd = firstNeg - 1 < qEnd ? firstNeg - 1 : qEnd
+          for (; y <= pureInEnd; y++, idx += width) {
+            const inSq = inside[y]!
+            if (inSq < clampSqDist) encoded[idx] = (128 - Math.sqrt(inSq) * scale255) | 0
+          }
+          const negEnd = lastNeg < qEnd ? lastNeg : qEnd
+          for (; y <= negEnd; y++, idx += width) {
+            const inSq = inside[y]!
+            if (inSq > 0) {
+              if (inSq < clampSqDist) encoded[idx] = (128 - Math.sqrt(inSq) * scale255) | 0
+            } else {
+              const outSq = outside[y]!
+              encoded[idx] = outSq >= clampSqDist ? 255 : (128 + Math.sqrt(outSq) * scale255) | 0
+            }
+          }
+          for (; y <= qEnd; y++, idx += width) {
+            const inSq = inside[y]!
+            if (inSq < clampSqDist) encoded[idx] = (128 - Math.sqrt(inSq) * scale255) | 0
           }
         }
-        for (; y <= yEnd; y++, idx += width) {
-          const inSq = inside[y]!
-          if (inSq < clampSqDist) encoded[idx] = (128 - Math.sqrt(inSq) * scale255) | 0
-        }
+      }
+      if (firstNeg >= 0) {
         if (lastNeg - firstNeg < 16) {
           for (let c = firstNeg; c <= lastNeg; c++) outside[c] = 0
         } else {
@@ -611,7 +686,7 @@ function encodeSdf(
  *
  * Fractional source alpha is retained as a sub-pixel seed cost rather than
  * thresholded away. The two exact Euclidean distance transforms are O(width *
- * height); temporary storage is one grid plus O(height) scratch.
+ * height); temporary storage is one active row band plus O(height) scratch.
  */
 export function encodeSdfFromAlpha(
   alpha: AlphaPixels,
@@ -631,6 +706,8 @@ export function encodeSdfFromRgba(
   width: number,
   height: number,
   pxRange: number,
+  outYStart?: number,
+  outYEnd?: number,
 ): Uint8Array {
-  return encodeSdf(rgba, width, height, pxRange, 4)
+  return encodeSdf(rgba, width, height, pxRange, 4, outYStart, outYEnd)
 }

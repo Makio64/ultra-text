@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { encodeSdfFromAlpha } from '../src/atlas/cpuSdf.js'
+import { encodeSdfFromAlpha, encodeSdfFromRgba } from '../src/atlas/cpuSdf.js'
 
 function at(values: Uint8Array, index: number): number {
   const value = values[index]
@@ -66,6 +66,38 @@ describe('encodeSdfFromAlpha', () => {
           )
         }
       }
+    }
+  })
+
+  it('matches the reference through the narrow-range cutoff with unaligned RGBA views and tails', () => {
+    const samples = [0, 1, 64, 127, 128, 191, 254, 255]
+    for (const length of [17, 18, 19, 20]) {
+      const alpha = Uint8Array.from({ length }, (_, i) => samples[i % samples.length]!)
+      const rgba = new Uint8ClampedArray(length * 4 + 1).subarray(1).fill(255)
+      alpha.forEach((coverage, i) => {
+        rgba[i * 4 + 3] = coverage
+      })
+      for (const range of [0.25, 2, 2.001, 0.75, 2]) {
+        const expected = bruteForceSdf(alpha, length, 1, range)
+        expect(encodeSdfFromAlpha(alpha, length, 1, range)).toEqual(expected)
+        expect(encodeSdfFromRgba(rgba, length, 1, range)).toEqual(expected)
+      }
+    }
+  })
+
+  it('preserves distances across growing, separated row bands and a one-row gap', () => {
+    const width = 4
+    const height = 83
+    const alpha = new Uint8Array(width * height)
+    for (let y = 0; y < height; y++) {
+      if (y < 3 || (y >= 12 && y < 32) || (y >= 41 && y !== 55)) {
+        alpha[y * width + (y % width)] = y % 3 === 0 ? 255 : 119
+      }
+    }
+    for (const range of [4, 5.25, 12, 1e12]) {
+      expect(encodeSdfFromAlpha(alpha, width, height, range)).toEqual(
+        bruteForceSdf(alpha, width, height, range),
+      )
     }
   })
 
@@ -206,5 +238,49 @@ describe('encodeSdfFromAlpha', () => {
     expect([...encodeSdfFromAlpha(new Uint8ClampedArray(6), 3, 2, 4)]).toEqual(
       new Array<number>(6).fill(0),
     )
+  })
+
+  it('encodes horizontal strips with maxRadius halo byte-identically to the full image', () => {
+    let seed = 1337
+    const width = 37
+    const height = 97
+    const pxRange = 12
+    const halo = Math.ceil(0.5 * pxRange + 1)
+    const rgba = Uint8ClampedArray.from({ length: width * height * 4 }, () => {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0
+      return seed >>> 24
+    })
+    const full = encodeSdfFromRgba(rgba, width, height, pxRange)
+    const assembled = new Uint8Array(width * height)
+    const strips = 4
+    for (let i = 0; i < strips; i++) {
+      const outY0 = Math.floor((i * height) / strips)
+      const outY1 = Math.floor(((i + 1) * height) / strips)
+      const srcY0 = Math.max(0, outY0 - halo)
+      const srcY1 = Math.min(height, outY1 + halo)
+      const stripRgba = rgba.subarray(srcY0 * width * 4, srcY1 * width * 4)
+      const part = encodeSdfFromRgba(
+        stripRgba,
+        width,
+        srcY1 - srcY0,
+        pxRange,
+        outY0 - srcY0,
+        outY1 - srcY0,
+      )
+      assembled.set(part, outY0 * width)
+    }
+    expect(assembled).toEqual(full)
+
+    // Unsliced full-buffer strip calls crop scanY strictly around [outY0 - maxRadius, outY1 + maxRadius).
+    const fullStripAssembled = new Uint8Array(width * height)
+    for (let i = 0; i < strips; i++) {
+      const outY0 = Math.floor((i * height) / strips)
+      const outY1 = Math.floor(((i + 1) * height) / strips)
+      fullStripAssembled.set(
+        encodeSdfFromRgba(rgba, width, height, pxRange, outY0, outY1),
+        outY0 * width,
+      )
+    }
+    expect(fullStripAssembled).toEqual(full)
   })
 })

@@ -1,4 +1,4 @@
-/** @internal Pre-spawned CPU SDF module worker overlapped with DOM capture and rasterization. */
+/** Pre-spawned CPU SDF module worker overlapped with DOM capture and rasterization. */
 export interface PreparedCpuWorker {
   readonly error: unknown
   take(): Worker | null
@@ -6,6 +6,8 @@ export interface PreparedCpuWorker {
 }
 
 const IDLE_TIMEOUT_MS = 10_000
+const MAX_WARM_WORKERS = 6
+const STRIP_MIN_PIXELS = 262_144
 
 interface PooledWorker {
   readonly worker: Worker
@@ -13,12 +15,9 @@ interface PooledWorker {
   timer: ReturnType<typeof setTimeout> | null
 }
 
-let warm: PooledWorker | null = null
+const warmPool: PooledWorker[] = []
 
-function clearWarm(terminate: boolean): void {
-  const entry = warm
-  if (!entry) return
-  warm = null
+function disposeEntry(entry: PooledWorker, terminate: boolean): void {
   if (entry.timer !== null) {
     clearTimeout(entry.timer)
     entry.timer = null
@@ -30,39 +29,50 @@ function clearWarm(terminate: boolean): void {
 }
 
 function takeWarm(): Worker | null {
-  const entry = warm
-  if (!entry) return null
-  if (typeof Worker === 'undefined' || entry.ctor !== Worker) {
-    clearWarm(true)
-    return null
+  while (warmPool.length > 0) {
+    const entry = warmPool.pop()!
+    if (typeof Worker === 'undefined' || entry.ctor !== Worker) {
+      disposeEntry(entry, true)
+      continue
+    }
+    disposeEntry(entry, false)
+    return entry.worker
   }
-  clearWarm(false)
-  return entry.worker
+  return null
 }
 
 function releaseWarm(worker: Worker, ctor: typeof Worker): void {
   worker.onmessage = null
   worker.onmessageerror = null
-  if (warm !== null || typeof Worker === 'undefined' || ctor !== Worker) {
+  if (warmPool.length >= MAX_WARM_WORKERS || typeof Worker === 'undefined' || ctor !== Worker) {
     worker.onerror = null
     worker.terminate()
     return
   }
+  const entry: PooledWorker = { worker, ctor, timer: null }
   const timer = setTimeout(() => {
-    if (warm?.worker === worker) clearWarm(true)
+    const idx = warmPool.indexOf(entry)
+    if (idx >= 0) {
+      warmPool.splice(idx, 1)
+      disposeEntry(entry, true)
+    }
   }, IDLE_TIMEOUT_MS)
   ;(timer as { unref?: () => void }).unref?.()
-  const entry: PooledWorker = { worker, ctor, timer }
+  entry.timer = timer
   worker.onerror = (event) => {
     event.preventDefault()
-    if (warm?.worker === worker) clearWarm(true)
+    const idx = warmPool.indexOf(entry)
+    if (idx >= 0) {
+      warmPool.splice(idx, 1)
+      disposeEntry(entry, true)
+    }
   }
-  warm = entry
+  warmPool.push(entry)
 }
 
-/** @internal Terminates any idle pooled CPU SDF worker. */
+/** @internal Terminates all idle pooled CPU SDF workers. */
 export function disposeCpuWorkerPool(): void {
-  clearWarm(true)
+  while (warmPool.length > 0) disposeEntry(warmPool.pop()!, true)
 }
 
 function spawnWorker(): Worker {
@@ -103,35 +113,21 @@ export function prepareCpuWorker(): PreparedCpuWorker | null {
   }
 }
 
-/**
- * Encodes an SDF atlas in a dedicated worker, keeping one warm idle-timed worker across
- * sequential bakes while spawning a separate worker when busy and terminating on error or abort.
- * The canvas's RGBA pixels are transferred, so the caller no longer owns them; the worker takes
- * their alpha.
- */
-export function encodeInWorker(
-  rgba: Uint8ClampedArray,
-  width: number,
-  height: number,
-  pxRange: number,
+function runWorkerTask(
+  worker: Worker,
+  workerCtor: typeof Worker,
+  payload: {
+    rgba: Uint8ClampedArray
+    width: number
+    height: number
+    pxRange: number
+    outStart?: number
+    outEnd?: number
+  },
+  expectedLength: number,
   signal?: AbortSignal,
-  prepared?: PreparedCpuWorker | null,
 ): Promise<Uint8Array> {
-  signal?.throwIfAborted()
-  if (prepared?.error !== undefined) {
-    const earlyError = prepared.error
-    prepared.dispose()
-    return Promise.reject(
-      earlyError instanceof Error ? earlyError : new Error('CPU SDF worker failed'),
-    )
-  }
-  const owned = prepared?.take() ?? null
-  const ctor = typeof Worker !== 'undefined' ? Worker : null
-  if (!ctor && !owned) return Promise.reject(new Error('Worker is unavailable'))
-  const pooled = owned ?? takeWarm()
   return new Promise((resolve, reject) => {
-    const workerCtor = ctor ?? (owned!.constructor as typeof Worker)
-    const worker = pooled ?? spawnWorker()
     let settled = false
     const finish = (error?: unknown, result?: Uint8Array): void => {
       if (settled) return
@@ -154,7 +150,7 @@ export function encodeInWorker(
     signal?.addEventListener('abort', abort, { once: true })
     worker.onmessage = (event: MessageEvent<unknown>) => {
       const result = event.data
-      if (!(result instanceof Uint8Array) || result.length !== width * height) {
+      if (!(result instanceof Uint8Array) || result.length !== expectedLength) {
         finish(new Error('Invalid CPU SDF worker result'))
       } else finish(undefined, result)
     }
@@ -164,9 +160,106 @@ export function encodeInWorker(
     }
     worker.onmessageerror = () => finish(new Error('CPU SDF worker transfer failed'))
     try {
-      worker.postMessage({ rgba, width, height, pxRange }, [rgba.buffer as ArrayBuffer])
+      worker.postMessage(payload, [payload.rgba.buffer as ArrayBuffer])
     } catch (error) {
       finish(error)
     }
   })
+}
+
+function stripCountFor(width: number, height: number, pxRange: number): number {
+  const pixelCount = width * height
+  if (pixelCount < STRIP_MIN_PIXELS || 0.25 * pxRange * pxRange * (1 + 1e-6) > 1e20) return 1
+  const hw =
+    typeof navigator !== 'undefined' && Number.isFinite(navigator.hardwareConcurrency)
+      ? navigator.hardwareConcurrency
+      : 4
+  const maxBySize = pixelCount >= 4_194_304 ? 6 : pixelCount >= 1_048_576 ? 4 : 2
+  const count = Math.min(MAX_WARM_WORKERS, maxBySize, Math.max(1, hw | 0))
+  return height >= count * 32 ? count : 1
+}
+
+/**
+ * Encodes an SDF atlas in dedicated worker(s), splitting large atlases into horizontal strips
+ * with `maxRadius` halo overlap across pooled workers and keeping up to 4 warm idle-timed
+ * workers across sequential bakes. The canvas's RGBA pixels are transferred, so the caller no
+ * longer owns them.
+ */
+export function encodeInWorker(
+  rgba: Uint8ClampedArray,
+  width: number,
+  height: number,
+  pxRange: number,
+  signal?: AbortSignal,
+  prepared?: PreparedCpuWorker | null,
+): Promise<Uint8Array> {
+  signal?.throwIfAborted()
+  if (prepared?.error !== undefined) {
+    const earlyError = prepared.error
+    prepared.dispose()
+    return Promise.reject(
+      earlyError instanceof Error ? earlyError : new Error('CPU SDF worker failed'),
+    )
+  }
+  const owned = prepared?.take() ?? null
+  const ctor = typeof Worker !== 'undefined' ? Worker : null
+  if (!ctor && !owned) return Promise.reject(new Error('Worker is unavailable'))
+  const workerCtor = ctor ?? (owned!.constructor as typeof Worker)
+  const strips = ctor ? stripCountFor(width, height, pxRange) : 1
+
+  if (strips <= 1) {
+    const worker = owned ?? takeWarm() ?? spawnWorker()
+    return runWorkerTask(
+      worker,
+      workerCtor,
+      { rgba, width, height, pxRange },
+      width * height,
+      signal,
+    )
+  }
+
+  const halo = Math.ceil(0.5 * pxRange + 1)
+  const rowBytes = width * 4
+  const workers: Worker[] = []
+  try {
+    for (let i = 0; i < strips; i++) {
+      workers.push((i === 0 ? owned : null) ?? takeWarm() ?? spawnWorker())
+    }
+  } catch (error) {
+    for (const w of workers) releaseWarm(w, workerCtor)
+    // eslint-disable-next-line @typescript-eslint/prefer-promise-reject-errors
+    return Promise.reject(error)
+  }
+
+  const out = new Uint8Array(width * height)
+  const tasks = new Array<Promise<void>>(strips)
+  for (let i = 0; i < strips; i++) {
+    const outY0 = Math.floor((i * height) / strips)
+    const outY1 = Math.floor(((i + 1) * height) / strips)
+    const srcY0 = Math.max(0, outY0 - halo)
+    const srcY1 = Math.min(height, outY1 + halo)
+    const srcHeight = srcY1 - srcY0
+    const isLast = i === strips - 1
+    const stripRgba = isLast
+      ? new Uint8ClampedArray(rgba.buffer, rgba.byteOffset + srcY0 * rowBytes, srcHeight * rowBytes)
+      : rgba.slice(srcY0 * rowBytes, srcY1 * rowBytes)
+    const expectedLength = (outY1 - outY0) * width
+    tasks[i] = runWorkerTask(
+      workers[i]!,
+      workerCtor,
+      {
+        rgba: stripRgba,
+        width,
+        height: srcHeight,
+        pxRange,
+        outStart: outY0 - srcY0,
+        outEnd: outY1 - srcY0,
+      },
+      expectedLength,
+      signal,
+    ).then((stripSdf) => {
+      out.set(stripSdf, outY0 * width)
+    })
+  }
+  return Promise.all(tasks).then(() => out)
 }

@@ -99,7 +99,7 @@ export type GlyphVertexExtension = (
 /** Per-glyph keep test for the size switch; see `GlyphTextMaterialOptions.keepGlyph`. */
 export type GlyphKeepHook = (anchor: Node<'vec2'>, meta: Node<'vec3'>) => Node<'bool'>
 
-/** @internal Fragment paint hook, evaluated before the caller's custom fill. */
+/** Fragment paint hook, evaluated before the caller's custom fill. */
 export type GlyphPaintExtension = (cssColor: Node<'vec3'>) => {
   readonly rgb: Node<'vec3'>
   readonly weight: Node<'float'>
@@ -140,7 +140,11 @@ class PassNode extends Node {
 
   // generateNodeType, not getNodeType: three caches the result per builder.
   override generateNodeType(builder: NodeBuilder): string {
-    return this.beautyNode.getNodeType(builder)
+    return (
+      (builder.material as { isShadowPassMaterial?: boolean }).isShadowPassMaterial
+        ? this.shadowNode
+        : this.beautyNode
+    ).getNodeType(builder)
   }
 
   override setup(builder: NodeBuilder): Node {
@@ -341,6 +345,7 @@ export class GlyphTextMaterial extends MeshBasicNodeMaterial {
       position: Node<'vec2'>,
       motionScale: Node<'float'>,
       glyphIndex?: Node<'float'>,
+      builder?: NodeBuilder,
     ): Node<'vec3'> => {
       const uv = fillUv ?? (options.vertex ? vec2(quad).toVar() : null)
       const extendedPosition =
@@ -351,7 +356,7 @@ export class GlyphTextMaterial extends MeshBasicNodeMaterial {
       const drawnPosition = keep
         ? vec2(keep.select(extendedPosition, center)).toConst()
         : extendedPosition
-      localVarying.assign(drawnPosition)
+      if (!builder || this.needsLocalVarying(builder)) localVarying.assign(drawnPosition)
       const localPosition = vec3(drawnPosition, glyphMeta.y)
       if (!options.vertex) return localPosition
       const displaced = options.vertex({
@@ -368,16 +373,16 @@ export class GlyphTextMaterial extends MeshBasicNodeMaterial {
 
     // Static text: the motion graph's disabled branch alone, without its clock, waves and
     // slide timeline. Only the size switch or a custom vertex hook reads the anchor.
-    const staticPosition = (): Node<'vec3'> => {
+    const staticPosition = (builder?: NodeBuilder): Node<'vec3'> => {
       const quad = positionGeometry.xy
       fillUv?.assign(quad)
       const center = keepGlyph || options.vertex ? motionCenter() : null
-      return finishVertex(quad, center, basePositionOf(quad), float(1))
+      return finishVertex(quad, center, basePositionOf(quad), float(1), undefined, builder)
     }
     // Reused expressions need shader locals as well as shared JavaScript nodes;
     // otherwise the motion/clip expressions expand repeatedly in generated WGSL.
     // Immutable intermediates use toConst(); only the accumulated position mutates.
-    const animatedPosition = (): Node<'vec3'> => {
+    const animatedPosition = (builder?: NodeBuilder): Node<'vec3'> => {
       const quad = positionGeometry.xy
       fillUv?.assign(quad)
       const center = motionCenter()
@@ -478,7 +483,14 @@ export class GlyphTextMaterial extends MeshBasicNodeMaterial {
       )
 
       const motionScale = animationEnabled.select(scale, 1)
-      const drawnPosition = finishVertex(quad, center, finalPosition, motionScale, glyphIndex)
+      const drawnPosition = finishVertex(
+        quad,
+        center,
+        finalPosition,
+        motionScale,
+        glyphIndex,
+        builder,
+      )
       this.#av.assign(animationEnabled.select(animatedAlpha, 1))
       return drawnPosition
     }
@@ -509,6 +521,11 @@ export class GlyphTextMaterial extends MeshBasicNodeMaterial {
       () => bool(true),
     )
     if (options.motion !== false) this.setMotion(options.motion ?? {})
+  }
+
+  /** @internal Whether the vertex stage needs to emit `vUltraTextLocal` for this build. */
+  protected needsLocalVarying(_builder: NodeBuilder): boolean {
+    return true
   }
 
   /** @internal The ink's alpha: the CSS colour's, times the motion's for animated text. */

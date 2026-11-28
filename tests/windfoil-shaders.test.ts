@@ -79,6 +79,7 @@ async function generate(
   tone?: TextToneOptions | false,
   // Whether each instance carries its font size, as a size-switch layout does.
   sized = false,
+  depthWrite = false,
 ) {
   vi.stubGlobal('GPUShaderStage', { VERTEX: 1, FRAGMENT: 2, COMPUTE: 4 })
   const renderer = readyForShaderGeneration(
@@ -139,6 +140,7 @@ async function generate(
       ...(tone === undefined ? {} : { tone }),
     })
   const material = clone ? source.clone() : source
+  if (depthWrite) material.depthWrite = true
   const shadowMaterial = new MeshBasicNodeMaterial()
   if (shadow === 'pass') {
     const nodes = (
@@ -199,16 +201,40 @@ describe('Windfoil shader graphs', () => {
     // integral, entry-point locals; that integral reads a full-width stretch's rise from the
     // window's bounds.
     // A piece that only passes beside the pixel must add the window's own height: the difference
-    // of two roots left magnified interiors a few percent short.
+    // of two roots left magnified interiors a few percent short (e2e/windfoil-band-seams.spec.js).
     expect(shader.fragment).toContain(
-      'let yq = select(select(q1.y + (a2.y * tq + 2.0 * b1.y) * tq, V.y, tq >= T.y), V.x, tq <= T.x);',
+      'let yq = select(select(fma(fma(a2.y, tq, 2.0 * b1.y), tq, q1.y), V.y, tq >= T.y), V.x, tq <= T.x);',
     )
+    expect(shader.fragment).toContain('fn windfoil_integrate_linear')
     expect(shader.fragment).not.toContain('windfoil_integrate_inside')
+    expect(shader.fragment).not.toContain('discard')
+    expect(shader.fragment).toMatch(/select\( 0\.0, .*, .*vUltraTextLocal\.x >= vUltraTextClip\.x/)
+    // Beauty pass uses WindfoilClipSpaceNode (colX * offset.x + colY * offset.y + clip0) with 1 mat4*vec4.
+    expect(shader.vertex).toContain('fn windfoil_vertex_skirt')
+    expect(shader.vertex).not.toContain('vec4<f32>( positionLocal, 1.0 )')
     expect(
       createHash('sha256')
         .update(shader.vertex + '\0' + shader.fragment)
         .digest('hex'),
-    ).toBe('96b031d498eabdf42c669753e165166b69b69744ab3d487d1d58bd9a1a3772a3')
+    ).toBe('b0cac396d482786a0f83b845f07011f33d10466df854772b427ef50e210ba8f6')
+    // Depth-writing passes retain the pre-discard-removal shader graph verbatim.
+    const depthShader = await generate(
+      false,
+      'layers',
+      false,
+      false,
+      false,
+      false,
+      undefined,
+      false,
+      true,
+    )
+    expect(depthShader.fragment).toContain('discard;')
+    expect(
+      createHash('sha256')
+        .update(depthShader.vertex + '\0' + depthShader.fragment)
+        .digest('hex'),
+    ).toBe('005409750da2ff50d3077cc20a9c86da8f8f6e017edd56840e8f7ca8779c6d98')
   })
   it('adds just one layer attribute and evaluates gradients with integer storage indices', async () => {
     const shader = await generate(true)
@@ -216,7 +242,23 @@ describe('Windfoil shader graphs', () => {
     expect(shader.attributes.length).toBeLessThanOrEqual(8)
     expect(shader.fragment).toContain('ultraWindfoilPaints')
     expect(shader.fragment).toContain('unpack4x8unorm')
-    expect(shader.fragment.indexOf('discard;')).toBeLessThan(shader.fragment.indexOf('for ('))
+    expect(shader.fragment).not.toContain('discard')
+    expect(shader.fragment).toMatch(/select\( 0\.0, .*, .*vUltraTextLocal\.x >= vUltraTextClip\.x/)
+    const depthShader = await generate(
+      true,
+      'layers',
+      false,
+      false,
+      false,
+      false,
+      undefined,
+      false,
+      true,
+    )
+    expect(depthShader.fragment.indexOf('discard;')).toBeGreaterThan(-1)
+    expect(depthShader.fragment.indexOf('discard;')).toBeLessThan(
+      depthShader.fragment.indexOf('for ('),
+    )
   })
   it('reads every per-glyph integer through a flat varying', async () => {
     // Rows, band counts, layer lists and paints are integers per instance. Interpolated, a
@@ -275,7 +317,23 @@ describe('Windfoil shader graphs', () => {
     expect(shader.fragment).toContain('windfoilGrid')
     expect(shader.fragment).toContain('windfoilCell')
     expect(shader.fragment).toContain('0.998')
-    expect(shader.fragment.indexOf('discard;')).toBeLessThan(shader.fragment.indexOf('for ('))
+    expect(shader.fragment).not.toContain('discard')
+    expect(shader.fragment).toMatch(/select\( 0\.0, .*, .*vUltraTextLocal\.x >= vUltraTextClip\.x/)
+    const depthShader = await generate(
+      true,
+      'shader',
+      false,
+      false,
+      false,
+      false,
+      undefined,
+      false,
+      true,
+    )
+    expect(depthShader.fragment.indexOf('discard;')).toBeGreaterThan(-1)
+    expect(depthShader.fragment.indexOf('discard;')).toBeLessThan(
+      depthShader.fragment.indexOf('for ('),
+    )
   })
   it('omits gradient code and stop bindings for solid/foreground composite resources', async () => {
     const shader = await generate(true, 'shader', false, true, true, true)
@@ -284,7 +342,8 @@ describe('Windfoil shader graphs', () => {
     expect(shader.fragment).toContain('unpack4x8unorm')
     expect(shader.fragment).not.toContain('ultraWindfoilStops')
     expect(shader.fragment).not.toContain('atan2(')
-    expect(shader.fragment.indexOf('discard;')).toBeLessThan(shader.fragment.indexOf('for ('))
+    expect(shader.fragment).not.toContain('discard')
+    expect(shader.fragment).toMatch(/select\( 0\.0, .*, .*vUltraTextLocal\.x >= vUltraTextClip\.x/)
   })
   it('keeps shadow loops clipped and independent of paint tables with foreground fill and cloning', async () => {
     const shadow = await generate(true, 'shader', true, true, true)
@@ -292,6 +351,7 @@ describe('Windfoil shader graphs', () => {
     expect(shadow.fragment).toContain('windfoilCell')
     expect(shadow.fragment).not.toContain('ultraWindfoilPaints')
     expect(shadow.fragment).not.toContain('ultraWindfoilStops')
+    expect(shadow.fragment.indexOf('discard;')).toBeGreaterThan(-1)
     expect(shadow.fragment.indexOf('discard;')).toBeLessThan(shadow.fragment.indexOf('for ('))
     expect(shadow.attributes.length).toBeLessThanOrEqual(7)
     const beauty = await generate(true, 'layers', false, true, true)
@@ -301,8 +361,6 @@ describe('Windfoil shader graphs', () => {
   it('pads the quad by the pass skirt along each glyph axis', async () => {
     // |screenY| and |screenX| over the determinant: the lengths of the two glyph-axis gradients.
     // Their scale is the skirt of the pass being drawn, never a literal fixed at compile time.
-    const padding =
-      /vec2<f32>\( length\( (\w+) \), length\( (\w+) \) \) \* vec2<f32>\( \( render\.ultraWindfoilSkirt \/ max\( abs\( \( \( \2\.x \* \1\.y \) - \( \2\.y \* \1\.x \) \) \), 1e-12 \) \) \)/
     // Text, its shadow mask, layered glyphs and the colour composite share the one extension.
     for (const shader of [
       await generate(false),
@@ -311,7 +369,11 @@ describe('Windfoil shader graphs', () => {
       await generate(true, 'shader'),
       await generate(true, 'shader', true),
     ]) {
-      expect(shader.vertex).toMatch(padding)
+      expect(shader.vertex).toContain('fn windfoil_vertex_skirt')
+      expect(shader.vertex).toContain(
+        'vec2f(length(sy), length(sx)) * (skirt * 2.0 * safeW * safeW)',
+      )
+      expect(shader.vertex).toContain('windfoil_vertex_skirt(')
       expect(shader.vertex.split('ultraWindfoilSkirt : f32').length - 1).toBe(1)
       expect(shader.vertex).not.toMatch(/0\.5625|0\.9375/)
       expect(shader.fragment).not.toContain('ultraWindfoilSkirt')
@@ -350,12 +412,29 @@ describe('Windfoil shader graphs', () => {
   })
   it('leaves no trace of the tone in the graph with tone: false', async () => {
     const shader = await generate(false, 'layers', false, false, false, false, false)
-    // The analytic shader as it was before the tone existed (its skirt is since a uniform).
+    // The analytic shader as it was before the tone existed (beauty discard-free).
+    expect(shader.fragment).not.toContain('discard')
     expect(
       createHash('sha256')
         .update(shader.vertex + '\0' + shader.fragment)
         .digest('hex'),
-    ).toBe('c735a2258676632dad71dce2d2f12092ec509877d34690ca4680ad01d58ef5eb')
+    ).toBe('3e865911ba87a7b3bd1819e9c21a8723cd84ff0f2ed77da7ddb22324e1684ce9')
+    const depthShader = await generate(
+      false,
+      'layers',
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+    )
+    expect(
+      createHash('sha256')
+        .update(depthShader.vertex + '\0' + depthShader.fragment)
+        .digest('hex'),
+    ).toBe('55fc53fe91b7c0c08f9d4d265525d29e0fdedd4a225477bbf13e08a8ba7ab9bc')
     expect(shader.vertex + shader.fragment).not.toContain('vUltraTextTone')
   })
   it('tones text ink by default and never in a shadow mask', async () => {
@@ -442,12 +521,12 @@ describe('Windfoil shader graphs', () => {
 
     // d = min(ems x pixels per em, pixel limit), below zero from half a pixel under the size
     // where the model stops; the quad grows by d over the skirt of the pass.
-    const law =
-      /let (\w+) = mix\( -1\.0, min\( \( (\w+) \* object\.(\w+)\.x \), object\.\3\.y \), step\( \2, \( object\.\3\.z - 0\.5 \) \) \);\n\tvaryings\.vUltraWindfoilDilation = \1;\n\tlet (\w+) = max\( \1, 0\.0 \);/.exec(
-        shader.vertex,
-      )
-    expect(law).not.toBeNull()
-    expect(shader.vertex).toContain(`( render.ultraWindfoilSkirt + ${law![4]} )`)
+    expect(shader.vertex).toContain('fn windfoil_vertex_dilated')
+    expect(shader.vertex).toContain(
+      'let signed = select(-1.0, min(emPixels * law.x, law.y), emPixels <= law.z - 0.5);',
+    )
+    expect(shader.vertex).toContain('len * (skirt + amount)')
+    expect(shader.vertex).toMatch(/varyings\.vUltraWindfoilDilation = \w+\.z;/)
     expect(shader.vertex).not.toMatch(/0\.5625|0\.9375/)
 
     // The fragment integrates a box 2d larger, sampled d lower on screen, and divides by one
@@ -528,6 +607,6 @@ describe('Windfoil shader graphs', () => {
       createHash('sha256')
         .update(shadow.vertex + '\0' + shadow.fragment)
         .digest('hex'),
-    ).toBe('347a72de3296465194c995f5c0010551f714345f76dafebb88021b86a0ccc88b')
+    ).toBe('b85b4fa7bc6ca670ba07242f8d619adf7d0337f8113bb87dda3c033fa4187f16')
   })
 })

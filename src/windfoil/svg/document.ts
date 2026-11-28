@@ -145,6 +145,17 @@ export function walkSvg(
       throw new TypeError(`Unsupported SVG length ${value}`)
     return value.endsWith('%') ? (parseFloat(value) * base) / 100 : parseFloat(value)
   }
+  let idMap: Map<string, Element> | null = null
+  const resolveById = (id: string): Element | null => {
+    if (!idMap) {
+      idMap = new Map<string, Element>()
+      if (root.id) idMap.set(root.id, root)
+      for (const node of root.querySelectorAll('[id]')) {
+        if (!idMap.has(node.id)) idMap.set(node.id, node)
+      }
+    }
+    return idMap.get(id) ?? null
+  }
   const visit = (
     element: Element,
     parentMatrix: WindfoilAffine,
@@ -277,9 +288,7 @@ export function walkSvg(
           warn('external-reference', 'Only same-document SVG references are supported', source)
           return
         }
-        const target =
-          Array.from(root.querySelectorAll('[id]')).find((e) => e.id === href.slice(1)) ??
-          (root.id === href.slice(1) ? root : null)
+        const target = resolveById(href.slice(1))
         if (!target) {
           warn('external-reference', `Missing SVG reference ${href}`, source)
           return

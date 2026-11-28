@@ -18,6 +18,7 @@ import {
   max,
   min,
   mix,
+  saturate,
   smoothstep,
   step,
   texture,
@@ -46,8 +47,8 @@ import {
 export interface SdfTextMaterialOptions extends GlyphTextMaterialOptions {
   /** Companion colour band from SdfAtlas; omitted keeps the original shader graph. */
   colorLayer?: SdfColorLayer
-  outline?: SdfOutlineOptions
-  dropShadow?: SdfDropShadowOptions
+  outline?: SdfOutlineOptions | undefined
+  dropShadow?: SdfDropShadowOptions | undefined
   /** The single-channel distance-field texture, from `SdfAtlas.texture`. */
   atlas: Texture
   /** Atlas width in texels, from `SdfAtlas.width`. */
@@ -103,7 +104,7 @@ class GeometryProbeNode extends Node {
 
   constructor(
     readonly positionNode: Node,
-    readonly probe: (geometry: GlyphGeometry) => void,
+    readonly probe: (geometry: GlyphGeometry, builder: NodeBuilder) => void,
   ) {
     super()
   }
@@ -113,7 +114,7 @@ class GeometryProbeNode extends Node {
   }
 
   override setup(builder: NodeBuilder): Node {
-    this.probe((builder as { geometry?: GlyphGeometry }).geometry ?? null)
+    this.probe((builder as { geometry?: GlyphGeometry }).geometry ?? null, builder)
     return this.positionNode
   }
 }
@@ -124,6 +125,8 @@ export class SdfTextMaterial extends GlyphTextMaterial {
   readonly #sc: UniformNode<'float', number> = uniform(0.5)
   readonly #sd: UniformNode<'float', number> = uniform(0)
   readonly #ur: UniformNode<'vec2', Vector2> = uniform(new Vector2())
+  readonly #vc: boolean
+  readonly #rl: boolean
   readonly quality: SdfTextQuality
 
   get threshold(): UniformNode<'float', number> {
@@ -146,6 +149,56 @@ export class SdfTextMaterial extends GlyphTextMaterial {
     target.stemDarkening.value = this.#sd.value
   }
 
+  #isBeautyPass(builder: NodeBuilder): boolean {
+    const mat = builder.material as {
+      depthWrite?: boolean
+      wireframe?: boolean
+      transparent?: boolean
+      isShadowPassMaterial?: boolean
+    }
+    return (
+      mat.transparent !== false &&
+      !mat.depthWrite &&
+      !mat.wireframe &&
+      !mat.isShadowPassMaterial &&
+      this.maskNode !== this.maskShadowNode
+    )
+  }
+
+  /** @internal Skips `vUltraTextLocal` when vertex clipping covers the clip and fills do not read it. */
+  protected override needsLocalVarying(builder: NodeBuilder): boolean {
+    return !(this.#vc && !this.#rl && this.#isBeautyPass(builder))
+  }
+
+  /**
+   * Keeps beauty alpha-blended draws discard-free on TBDR GPUs (`insideClip` gates `colorNode.a`
+   * to 0 unless already clipped in vertex), while depth-writing, wireframe, and shadow passes
+   * keep `maskNode` early discard.
+   */
+  override setupDiffuseColor(builder: NodeBuilder): void {
+    const dropMask = this.#isBeautyPass(builder)
+    const savedMask = dropMask ? this.maskNode : null
+    const savedColor = dropMask ? this.colorNode : null
+    if (dropMask) {
+      this.maskNode = null
+      if (savedColor && !this.#vc) {
+        const color = savedColor as Node<'vec4'>
+        this.colorNode = vec4(
+          color.rgb,
+          this.insideClip.select(color.a, 0).context({ uniformFlow: true }),
+        )
+      }
+    }
+    try {
+      super.setupDiffuseColor(builder)
+    } finally {
+      if (dropMask) {
+        this.maskNode = savedMask
+        this.colorNode = savedColor
+      }
+    }
+  }
+
   constructor(options: SdfTextMaterialOptions) {
     const outline = options.outline
     const shadow = options.dropShadow
@@ -154,12 +207,18 @@ export class SdfTextMaterial extends GlyphTextMaterial {
     const offsetY = shadow ? (shadow.offsetY ?? -2) : 0
     const outlineOpacity = outline?.opacity ?? 1
     const shadowOpacity = shadow?.opacity ?? 0.5
+    const outlineBlur = outline ? (outline.blur ?? 0) : 0
+    const shadowBlur = shadow ? (shadow.blur ?? 0) : 0
     if (
-      ![width, offsetX, offsetY, outlineOpacity, shadowOpacity].every(Number.isFinite) ||
-      width < 0
+      ![width, offsetX, offsetY, outlineOpacity, shadowOpacity, outlineBlur, shadowBlur].every(
+        Number.isFinite,
+      ) ||
+      width < 0 ||
+      outlineBlur < 0 ||
+      shadowBlur < 0
     ) {
       throw new RangeError(
-        'SdfTextMaterial: effects require finite values and a non-negative outline width',
+        'SdfTextMaterial: effects require finite values and non-negative outline width and blur',
       )
     }
     const effects = outline !== undefined || shadow !== undefined
@@ -218,7 +277,12 @@ export class SdfTextMaterial extends GlyphTextMaterial {
         }
       : undefined
     // Set once constructed and per build, before the vertex extension below runs.
-    const built: { material?: SdfTextMaterial; geometry?: GlyphGeometry; cast?: boolean } = {}
+    const built: {
+      material?: SdfTextMaterial
+      geometry?: GlyphGeometry
+      cast?: boolean
+      clipInVertex?: boolean
+    } = {}
     super(
       options,
       (quad, rect, position, _depth, motionScale, fillUv) => {
@@ -226,7 +290,11 @@ export class SdfTextMaterial extends GlyphTextMaterial {
         const uvSpan = glyphUvRect.zw.sub(glyphUvRect.xy)
         if (uvBounds && uvPerLocal) {
           const size = rect.zw.sub(rect.xy).max(1e-6)
-          const padding = vec2(width + Math.abs(offsetX), width + Math.abs(offsetY))
+          const blurPad = Math.max(outlineBlur, shadowBlur)
+          const padding = vec2(
+            width + blurPad + Math.abs(offsetX),
+            width + blurPad + Math.abs(offsetY),
+          )
           const extra = quad.mul(2).sub(1).mul(padding)
           uvPerLocal.assign(uvSpan.div(size))
           uvBounds.assign(
@@ -238,37 +306,68 @@ export class SdfTextMaterial extends GlyphTextMaterial {
           return position.add(options.motion === false ? extra : extra.mul(motionScale))
         }
         const material = built.material
-        if (material && built.geometry?.hasAttribute('sdfTrim') && !blurred(options.atlas)) {
-          // Most of a glyph's quad is empty field, which every fragment there samples to no
-          // coverage. `sdfTrim` is the slot's support box in the order and units of the UV
-          // rect, the macOS rise included: the quad shrinks to it, in quad units. A box outside
-          // this instance's slot (a UV rect rewritten to another glyph) leaves the whole quad.
-          // 'high' samples a quarter pixel around each fragment: half the field's range more
-          // covers that down to about 6 pixels per em at the default bake.
-          const trim = attribute<'vec4'>('sdfTrim', 'vec4')
-          const span = uvSpan.toConst()
-          const bounds = trim.sub(glyphUvRect.xyxy).div(vec4(span, span)).toConst()
-          const sum = bounds.xy.add(bounds.zw).sub(1).abs().toConst()
-          const inside = max(sum.x, sum.y).lessThan(1)
-          const reach =
-            !built.cast && material.quality === 'high'
-              ? material.unitRange.mul(0.5).div(span.abs()).toConst()
-              : null
-          const limits = clamp(
-            reach ? bounds.add(vec4(reach.negate(), reach)) : bounds,
-            0,
-            1,
-          ).toConst()
-          const trimmed = inside
-            .select(mix(limits.xy, limits.zw, quad), quad)
-            .context({ uniformFlow: true })
-            .toConst()
+        const hasTrim = !!(
+          material &&
+          built.geometry?.hasAttribute('sdfTrim') &&
+          !blurred(options.atlas)
+        )
+        const clipInVertex = built.clipInVertex === true
+        if (hasTrim || clipInVertex) {
+          const span = hasTrim ? uvSpan.toConst() : uvSpan
+          let trimLimits: Node<'vec4'> | null = null
+          let inside: Node<'bool'> | null = null
+          if (hasTrim) {
+            // Most of a glyph's quad is empty field, which every fragment there samples to no
+            // coverage. `sdfTrim` is the slot's support box in the order and units of the UV
+            // rect, the macOS rise included: the quad shrinks to it, in quad units. A box outside
+            // this instance's slot (a UV rect rewritten to another glyph) leaves the whole quad.
+            // 'high' samples a quarter pixel around each fragment: half the field's range more
+            // covers that down to about 6 pixels per em at the default bake.
+            const trim = attribute<'vec4'>('sdfTrim', 'vec4')
+            const bounds = trim.sub(glyphUvRect.xyxy).div(vec4(span, span)).toConst()
+            const sum = bounds.xy.add(bounds.zw).sub(1).abs().toConst()
+            inside = max(sum.x, sum.y).lessThan(1)
+            const reach =
+              !built.cast && material.quality === 'high'
+                ? material.unitRange.mul(0.5).div(span.abs()).toConst()
+                : null
+            trimLimits = saturate(
+              reach ? bounds.add(vec4(reach.negate(), reach)) : bounds,
+            ).toConst()
+          }
+          const rectSpan = clipInVertex ? rect.zw.sub(rect.xy).toConst() : rect.zw.sub(rect.xy)
+          let trimmed: Node<'vec2'>
+          if (clipInVertex) {
+            const safeRectSpan = rectSpan.max(1e-6).toConst()
+            const clipBounds = attribute<'vec4'>('sdfClip', 'vec4')
+              .sub(rect.xyxy)
+              .div(vec4(safeRectSpan, safeRectSpan))
+              .toConst()
+            const effTrim =
+              trimLimits && inside
+                ? inside
+                    .select(trimLimits, vec4(0, 0, 1, 1))
+                    .context({ uniformFlow: true })
+                    .toConst()
+                : null
+            const lo = saturate(effTrim ? max(effTrim.xy, clipBounds.xy) : clipBounds.xy).toConst()
+            const hi = max(
+              lo,
+              saturate(effTrim ? min(effTrim.zw, clipBounds.zw) : clipBounds.zw),
+            ).toConst()
+            trimmed = mix(lo, hi, quad).context({ uniformFlow: true }).toConst()
+          } else {
+            trimmed = inside!
+              .select(mix(trimLimits!.xy, trimLimits!.zw, quad), quad)
+              .context({ uniformFlow: true })
+              .toConst()
+          }
           fillUv?.assign(trimmed)
           uvVarying.assign(glyphUvRect.xy.add(span.mul(trimmed)))
           // The quad's own size times the motion's scale: exact for every motion mode, whose
           // centre stays the untrimmed rect's.
-          if (options.motion === false) return rect.xy.add(rect.zw.sub(rect.xy).mul(trimmed))
-          const step = rect.zw.sub(rect.xy).mul(trimmed.sub(quad))
+          if (options.motion === false) return rect.xy.add(rectSpan.mul(trimmed))
+          const step = rectSpan.mul(trimmed.sub(quad))
           return position.add(step.mul(motionScale))
         }
         uvVarying.assign(glyphUvRect.xy.add(uvSpan.mul(quad)))
@@ -277,19 +376,27 @@ export class SdfTextMaterial extends GlyphTextMaterial {
       paint,
     )
     built.material = this
+    this.#vc = options.motion === false && !effects && !options.vertex
+    let readsLocal = false
+    this.fillNode?.traverse((node) => {
+      if ('name' in node && node.name === 'vUltraTextLocal') readsLocal = true
+    })
+    this.#rl = readsLocal
     // Where quads may be trimmed, the geometry decides: a custom geometry without `sdfTrim`
     // keeps the whole quads and the vertex stage it always had. Glyph geometry with run motion
     // has none. A shadow map samples each fragment's own UV, so its quads keep to the support
     // box itself.
-    if (trimmable) {
+    if (trimmable || this.#vc) {
       const graph = this.positionNode!
-      this.positionNode = new GeometryProbeNode(graph, (geometry) => {
+      this.positionNode = new GeometryProbeNode(graph, (geometry, builder) => {
         built.geometry = geometry
         built.cast = false
+        built.clipInVertex = this.#vc && this.#isBeautyPass(builder)
       })
       this.castShadowPositionNode = new GeometryProbeNode(graph, (geometry) => {
         built.geometry = geometry
         built.cast = true
+        built.clipInVertex = false
       })
     }
     this.name = 'ultra-text TSL runtime SDF text'
@@ -311,6 +418,8 @@ export class SdfTextMaterial extends GlyphTextMaterial {
     // The floor only guards a zero footprint. A larger one, such as 1e-5 on the gradient, capped
     // the range once a texel spanned more than 1e5 / atlasWidth pixels and blurred magnified
     // edges over several pixels, unevenly on a non-square atlas.
+    const uvDxFull = uvBounds ? dFdx(uvVarying).toConst() : null
+    const uvDyFull = uvBounds ? dFdy(uvVarying).toConst() : null
     const squared = (derivative: typeof dFdx) => derivative(uvVarying).mul(derivative(uvVarying))
     const screenTextureSize = squared(dFdx).add(squared(dFdy)).max(1e-18).inverseSqrt()
     // Effect contours revisit shared coverage nodes in several conditional branches.
@@ -318,7 +427,7 @@ export class SdfTextMaterial extends GlyphTextMaterial {
     // locals hoist that shared calculation. Keep the ordinary text graph unchanged.
     const local = (node: Node<'float'>): Node<'float'> => (effects ? node.toVar() : node.toConst())
     const screenPxRange = local(max(dot(this.unitRange, screenTextureSize).mul(0.5), 1))
-    const rawStemBoost = this.stemDarkening.mul(clamp(float(2).sub(screenPxRange), 0, 1))
+    const rawStemBoost = this.stemDarkening.mul(saturate(float(2).sub(screenPxRange)))
     const stemBoost = local(inBand ? rawStemBoost.mul(inBand.oneMinus()) : rawStemBoost)
     // Colour glyphs sit a little inside the default contour; an explicit threshold moves both.
     const contour = inBand
@@ -355,16 +464,48 @@ export class SdfTextMaterial extends GlyphTextMaterial {
     // few pixels tall lifted its whole quad to ~3% alpha through stem darkening, and an outline
     // near the range limit to over a third; the mask then kept every fragment of the quad.
     // `lift` moves the contour outwards by that many screen pixels.
+    const rawTapScale: number | Node<'float'> =
+      this.quality === 'high'
+        ? local(
+            max(
+              clamp(
+                min(
+                  this.unitRange.x.mul(screenTextureSize.x),
+                  this.unitRange.y.mul(screenTextureSize.y),
+                )
+                  .sub(2.9)
+                  .mul(10),
+                0,
+                1,
+              ),
+              clamp(float(3.2).sub(screenPxRange).mul(0.8), 0, 1),
+            ).add(1),
+          )
+        : 1
+    const tapScale: number | Node<'float'> =
+      typeof rawTapScale === 'number'
+        ? rawTapScale
+        : colour
+          ? local(mix(rawTapScale, float(1), colour))
+          : rawTapScale
     const rampAtEmptyField = (
       edge: Node<'float'>,
       lift: Node<'float'> = stemBoost,
       steep?: Node<'float'>,
+      scale: number | Node<'float'> = 1,
     ) =>
       local(
         min(
-          steep
-            ? steep.mul(lift.sub(screenPxRange.mul(edge))).add(0.5)
-            : lift.add(0.5).sub(screenPxRange.mul(edge)),
+          scale === 1
+            ? steep
+              ? steep.mul(lift.sub(screenPxRange.mul(edge))).add(0.5)
+              : lift.add(0.5).sub(screenPxRange.mul(edge))
+            : steep
+              ? steep
+                  .mul(lift.sub(screenPxRange.mul(edge)))
+                  .mul(scale)
+                  .add(0.5)
+              : lift.sub(screenPxRange.mul(edge)).mul(scale).add(0.5),
           0,
         ),
       )
@@ -378,15 +519,30 @@ export class SdfTextMaterial extends GlyphTextMaterial {
       ? local(float(1).div(clamp(screenPxRange.sub(rise.mul(2)), 0.25, 1)))
       : undefined
     const inkSlope = invClamp ? local(screenPxRange.mul(invClamp)) : undefined
+    const beautySlope =
+      tapScale === 1
+        ? (inkSlope ?? screenPxRange)
+        : local((inkSlope ?? screenPxRange).mul(tapScale))
     const castRamp = rampAtEmptyField(contour)
-    const fillRamp = rise || colour ? rampAtEmptyField(inkContour, lift, invClamp) : castRamp
+    const fillRamp =
+      rise || colour || tapScale !== 1
+        ? rampAtEmptyField(inkContour, lift, invClamp, tapScale)
+        : castRamp
+    const uvDx =
+      this.quality === 'high'
+        ? (uvDxFull ? uvDxFull.mul(0.125) : dFdx(uvVarying).mul(0.125)).toConst()
+        : null
+    const uvDy =
+      this.quality === 'high'
+        ? (uvDyFull ? uvDyFull.mul(0.125) : dFdy(uvVarying).mul(0.125)).toConst()
+        : null
     // The rise samples the field that many pixels lower on screen.
-    const inkUv = rise ? uvVarying.sub(dFdy(uvVarying).mul(rise)) : uvVarying
+    const inkUv = rise ? uvVarying.sub((uvDyFull ?? dFdy(uvVarying)).mul(rise)) : uvVarying
     const coverageAt = (sampleUv: Node<'vec2'>): Node<'float'> => {
-      return distanceCoverage(sampleUv, castRamp, inBand, screenPxRange)
+      return distanceCoverage(sampleUv, castRamp, inBand, screenPxRange, false)
     }
     // The atlas texel under one sample, read with the glyph's own footprint.
-    const fieldAt = (sampleUv: Node<'vec2'>): Node<'float'> => {
+    const fieldAt = (sampleUv: Node<'vec2'>, useHoistedGrad = true): Node<'float'> => {
       const halfTexel = vec2(0.5 / options.atlasWidth, 0.5 / options.atlasHeight)
       const safeUv = uvBounds
         ? clamp(sampleUv, uvBounds.xy.add(halfTexel), uvBounds.zw.sub(halfTexel))
@@ -394,7 +550,13 @@ export class SdfTextMaterial extends GlyphTextMaterial {
       const sample = texture(options.atlas, safeUv)
       // Clamping changes the implicit derivatives at a cell boundary. Preserve
       // the original footprint so mip/anisotropic filtering cannot form seams.
-      return (uvBounds ? sample.grad(dFdx(uvVarying), dFdy(uvVarying)) : sample).r
+      return (
+        useHoistedGrad && uvDxFull && uvDyFull
+          ? sample.grad(uvDxFull, uvDyFull)
+          : uvBounds
+            ? sample.grad(dFdx(uvVarying), dFdy(uvVarying))
+            : sample
+      ).r
     }
     // One pixel of linear ramp across the contour: the coverage of a straight edge. Colour
     // glyphs keep the eased ramp, whose shorter foot hides the ink colour around their texels.
@@ -402,10 +564,10 @@ export class SdfTextMaterial extends GlyphTextMaterial {
       field: Node<'float'>,
       ramp: Node<'float'> = fillRamp,
       eased: Node<'float'> | null = colour ?? inBand,
-      slope: Node<'float'> = inkSlope ?? screenPxRange,
+      slope: Node<'float'> = beautySlope,
     ): Node<'float'> => {
       const across = slope.mul(field).add(ramp)
-      const linear = clamp(across, 0, 1)
+      const linear = saturate(across)
       return eased ? mix(linear, smoothstep(0, 1, across), eased) : linear
     }
     // Effect quads reach past the glyph's cell; samples there read nothing.
@@ -420,12 +582,11 @@ export class SdfTextMaterial extends GlyphTextMaterial {
       ramp?: Node<'float'>,
       eased: Node<'float'> | null = colour ?? inBand,
       slope?: Node<'float'>,
+      useHoistedGrad = true,
     ): Node<'float'> => {
-      const alpha = contourAt(fieldAt(sampleUv), ramp, eased, slope)
+      const alpha = contourAt(fieldAt(sampleUv, useHoistedGrad), ramp, eased, slope)
       return uvBounds ? insideCell(sampleUv, uvBounds).select(alpha, 0) : alpha
     }
-    const uvDx = this.quality === 'high' ? dFdx(uvVarying).mul(0.125).toConst() : null
-    const uvDy = this.quality === 'high' ? dFdy(uvVarying).mul(0.125).toConst() : null
     // 'high' filters a contour over a 4-rook rotated grid (±1/8, ±3/8 px) so horizontal,
     // vertical and diagonal strokes each see four distinct subpixel strata instead of two.
     const tapsAround = (sampleUv: Node<'vec2'>): Node<'vec2'>[] =>
@@ -454,13 +615,29 @@ export class SdfTextMaterial extends GlyphTextMaterial {
     // The field encodes only half of pxRange outside the contour. Clamp the
     // requested expansion so the outline's contour stays inside it; its ramp
     // is capped at the empty field like the fill's.
+    const blurRamp = (edge: Node<'float'>, blurLocal: number) => {
+      const halfBlur = local(
+        min(
+          uvPerLocal!.x.abs().mul((options.atlasWidth * blurLocal) / options.pxRange),
+          max(edge.sub(0.01), 0),
+        ),
+      )
+      const slope = local(min(inkSlope ?? screenPxRange, float(0.5).div(max(halfBlur, 1e-6))))
+      const ramp = local(min(float(0.5).sub(slope.mul(edge)), 0))
+      return [slope, ramp] as const
+    }
     const expansion =
       outline && uvPerLocal
         ? min(uvPerLocal.x.abs().mul((options.atlasWidth * width) / options.pxRange), 0.49)
         : null
-    const outlineRamp = expansion
-      ? rampAtEmptyField(inkContour.sub(expansion), lift, invClamp)
-      : fillRamp
+    const outlineEdge = expansion ? inkContour.sub(expansion) : inkContour
+    const softOutline =
+      outline && uvPerLocal && outlineBlur > 0 ? blurRamp(outlineEdge, outlineBlur) : null
+    const outlineRamp = softOutline
+      ? softOutline[1]
+      : expansion
+        ? rampAtEmptyField(outlineEdge, lift, invClamp, tapScale)
+        : fillRamp
     let coverage: Node<'float'>
     let outlined: Node<'float'> | null = null
     if (expansion && uvBounds) {
@@ -470,10 +647,10 @@ export class SdfTextMaterial extends GlyphTextMaterial {
       // filteredCoverage, in the same order.
       const pairs = tapsAround(inkUv).map((tap) => {
         const field = fieldAt(tap)
-        return insideCell(tap, uvBounds).select(
-          vec2(contourAt(field), contourAt(field, outlineRamp)),
-          vec2(0),
-        )
+        const out = softOutline
+          ? smoothstep(0, 1, softOutline[0].mul(field).add(softOutline[1]))
+          : contourAt(field, outlineRamp)
+        return insideCell(tap, uvBounds).select(vec2(contourAt(field), out), vec2(0))
       })
       const sums = (
         pairs.length === 1 ? pairs[0]! : pairs.reduce((sum, pair) => sum.add(pair)).mul(0.25)
@@ -485,7 +662,7 @@ export class SdfTextMaterial extends GlyphTextMaterial {
     if (effects && uvPerLocal) {
       coverage = coverage.toConst()
       const inked = tone ? ink(coverage, false).toConst() : coverage
-      const fillOpacity = this.fillNode ? clamp(this.fillNode.a, 0, 1) : float(1)
+      const fillOpacity = this.fillNode ? saturate(this.fillNode.a) : float(1)
       const fillAlpha = inked.mul(fillOpacity).toConst()
       const fillColor = this.fillNode?.rgb ?? this.baseColor
       const silhouette = outlined ? outlined.toConst() : inked
@@ -506,13 +683,30 @@ export class SdfTextMaterial extends GlyphTextMaterial {
         : null
       const flood = rest?.lessThan(1e-3)
       if (flood) ring = flood.select(outline ? silhouette.mul(ringOpacity) : 0, ring).toConst()
-      const shadowAlpha = (
-        shadow
-          ? filteredCoverage(inkUv.sub(uvPerLocal.mul(vec2(offsetX, offsetY))))
-              .mul(Math.min(1, Math.max(0, shadowOpacity)))
-              .mul(float(1).sub(flood ? flood.select(ring, glyphAlpha) : glyphAlpha))
-          : float(0)
-      ).toConst()
+      let shadowAlpha: Node<'float'>
+      if (shadow) {
+        const shadowUv = inkUv.sub(uvPerLocal.mul(vec2(offsetX, offsetY)))
+        let shadowCov: Node<'float'>
+        if (shadowBlur > 0 && uvBounds) {
+          const [shadowSlope, shadowRamp] = blurRamp(inkContour, shadowBlur)
+          const taps = tapsAround(shadowUv).map((tap) =>
+            insideCell(tap, uvBounds).select(
+              smoothstep(0, 1, shadowSlope.mul(fieldAt(tap)).add(shadowRamp)),
+              0,
+            ),
+          )
+          shadowCov =
+            taps.length === 1 ? taps[0]! : taps.reduce((sum, tap) => sum.add(tap)).mul(0.25)
+        } else {
+          shadowCov = filteredCoverage(shadowUv)
+        }
+        shadowAlpha = shadowCov
+          .mul(Math.min(1, Math.max(0, shadowOpacity)))
+          .mul(float(1).sub(flood ? flood.select(ring, glyphAlpha) : glyphAlpha))
+          .toConst()
+      } else {
+        shadowAlpha = float(0).toConst()
+      }
       const alpha = (flood ? ring : glyphAlpha).add(shadowAlpha).toConst()
       const outlineInk = uniform(new Color(outline?.color ?? 0x000000)).mul(ring)
       const rgb = (flood ? outlineInk : fillColor.mul(fillAlpha).add(outlineInk))
@@ -520,10 +714,14 @@ export class SdfTextMaterial extends GlyphTextMaterial {
         .div(max(alpha, 1e-6))
       const shadowFill = coverageAt(uvVarying).toConst()
       const castOutlineRamp =
-        expansion && (rise || colour) ? rampAtEmptyField(contour.sub(expansion)) : outlineRamp
+        expansion && (softOutline || rise || colour || tapScale !== 1)
+          ? rampAtEmptyField(contour.sub(expansion))
+          : outlineRamp
       const shadowRing = outline
         ? max(
-            distanceCoverage(uvVarying, castOutlineRamp, inBand, screenPxRange).sub(shadowFill),
+            distanceCoverage(uvVarying, castOutlineRamp, inBand, screenPxRange, false).sub(
+              shadowFill,
+            ),
             0,
           ).mul(ringOpacity)
         : float(0)

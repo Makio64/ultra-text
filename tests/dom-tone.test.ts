@@ -558,6 +558,16 @@ describe('resolveDomTextTone', () => {
       expect(backdrop(block(), [heading, ...small(5)], rects)).toBe(0)
     })
 
+    it.each([32, 33, 64, 65])('distinguishes the first and last of %i paint layers', (count) => {
+      const rects = Array.from({ length: count }, () => box([0, 0, 1, 1], [1, 1, 1, 1]))
+      rects[0] = box(LEFT, [0, 0, 0, 1])
+      rects[count - 1] = box(RIGHT, [1, 1, 1, 1])
+      const left = glyphAt(20, 60)
+      const right = glyphAt(180, 60)
+      expect(backdrop(block(), [left, right, right], rects)).toBe(1)
+      expect(backdrop(block(), [right, left, left], rects)).toBe(0)
+    })
+
     it('takes the middle lightness when three backgrounds share the text', () => {
       const rects = [
         box([0, 0, 80, 120], [0, 0, 0, 1]),
@@ -1082,6 +1092,7 @@ describe('the tone option of DomSdf and Text', () => {
         duplication: 1,
       },
       createGeometry: () => ({ geometry: new InstancedBufferGeometry(), maxSequence: 0 }),
+      reflowGeometry: () => 0,
       updateGeometry: () => 0,
       setGlyphEm,
       createMaterial,

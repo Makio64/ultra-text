@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { LinearFilter, LinearMipmapLinearFilter, RGBAFormat, SRGBColorSpace } from 'three/webgpu'
-import { createColorLayer, encodeColorBand } from '../src/atlas/colorGlyphs.js'
+import { encodeColorBand, slotHasColor } from '../src/atlas/colorGlyphs.js'
+import { createColorLayer } from '../src/atlas/colorTexture.js'
 import { encodeColorBand as referenceColorBand } from './helpers/color-band-reference.js'
 
 const pixels = (...values: number[][]) => new Uint8ClampedArray(values.flat())
@@ -9,6 +10,40 @@ const white = [255, 255, 255, 255]
 const black = [0, 0, 0, 255]
 const empty = [0, 0, 0, 0]
 const slot = (x: number, width = 1) => ({ x, y: 0, width, height: 1 })
+
+it('probes only the requested slot using the same ink thresholds as the full colour band', () => {
+  const W = pixels(
+    color,
+    empty,
+    color,
+    white,
+    [255, 255, 255, 127],
+    white,
+    empty,
+    white,
+    [255, 255, 255, 128],
+  )
+  const B = pixels(
+    color,
+    empty,
+    color,
+    black,
+    color,
+    black,
+    empty,
+    [127, 127, 127, 255],
+    [127, 128, 127, 255],
+  )
+  const slots = [
+    { x: 0, y: 0, width: 1, height: 3 },
+    { x: 1, y: 0, width: 1, height: 3 },
+    { x: 1, y: 1, width: 2, height: 1 },
+    { x: 1, y: 1, width: 2, height: 2 },
+  ]
+  const flags = slots.map((slot) => slotHasColor(W, B, 3, slot))
+  expect(flags).toEqual([true, false, false, true])
+  expect(flags).toEqual(referenceColorBand(W, B, 3, 3, 0, slots).colored)
+})
 
 describe('encodeColorBand', () => {
   it('matches the full-queue reference across seeded noisy bands and ranges', () => {
@@ -21,10 +56,13 @@ describe('encodeColorBand', () => {
       const black = Uint8ClampedArray.from(white, (value, index) =>
         index % 4 === 3 ? value : random() % 3 ? value : 0,
       )
-      const slots = [{ x: 0, y: 0, width, height }]
-      expect(encodeColorBand(white, black, width, height, trial % 41, slots)).toEqual(
-        referenceColorBand(white, black, width, height, trial % 41, slots),
-      )
+      const slots = [
+        { x: 0, y: 0, width, height },
+        { x: random() % width, y: random() % height, width: 1, height: 1 },
+      ]
+      const expected = referenceColorBand(white, black, width, height, trial % 41, slots)
+      expect(encodeColorBand(white, black, width, height, trial % 41, slots)).toEqual(expected)
+      expect(slots.map((slot) => slotHasColor(white, black, width, slot))).toEqual(expected.colored)
     }
   })
   it('distinguishes foreground ink from chromatic, white, black and grayscale colour ink', () => {
@@ -89,12 +127,42 @@ describe('encodeColorBand', () => {
     expect(ink.colored).toEqual([false])
     expect([...ink.data]).toEqual([...empty, ...empty])
   })
-  it('preserves raster-order nearest-colour ties after removing interior seeds', () => {
+  it('prefers the left seed when two colours are equally far away in one row', () => {
     const red = [250, 20, 10, 255],
       blue = [10, 20, 250, 255]
     const source = pixels(red, red, empty, blue, blue)
     const result = encodeColorBand(source, source, 5, 1, 8, [slot(0, 5)])
     expect([...result.data]).toEqual([...red, ...red, ...red, ...blue, ...blue])
+  })
+  it('prefers the upper seed at a two-dimensional tie, including when that seed is foreground', () => {
+    const width = 7
+    const height = 9
+    const slot = { x: 0, y: 0, width, height }
+    const red = [220, 30, 40, 255]
+    const blue = [30, 70, 240, 255]
+    for (const foreground of [false, true]) {
+      const W = new Uint8ClampedArray(width * height * 4 + 1).subarray(1)
+      const B = new Uint8ClampedArray(width * height * 4 + 2).subarray(2)
+      const top = (2 * width + 4) * 4
+      const bottom = (4 * width + 2) * 4
+      W.set(foreground ? white : red, top)
+      B.set(foreground ? black : red, top)
+      W.set(blue, bottom)
+      B.set(blue, bottom)
+      const actual = encodeColorBand(W, B, width, height, 12, [slot])
+      expect(actual).toEqual(referenceColorBand(W, B, width, height, 12, [slot]))
+      const tie = (3 * width + 3) * 4
+      expect([...actual.data.subarray(tie, tie + 4)]).toEqual(foreground ? empty : red)
+    }
+  })
+
+  it('keeps the nearest colour beyond the range of a 16-bit distance', () => {
+    const width = 65539
+    const W = new Uint8ClampedArray(width * 4)
+    W.set(color)
+    const result = encodeColorBand(W, W, width, 1, 8, [slot(0), slot(width - 1)])
+    expect(result.colored).toEqual([true, false])
+    expect([...result.data.subarray(-4)]).toEqual(color)
   })
   it('does not wrap dilation distance for ranges exceeding one byte', () => {
     const source = new Uint8ClampedArray(300 * 4)

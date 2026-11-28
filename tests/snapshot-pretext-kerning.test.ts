@@ -88,6 +88,37 @@ describe('Pretext capture of kerned pairs', () => {
     expect(rounded(glyphs, 'advance')).toEqual([213.3, 141.3, 174.3, 207.6, 196.5])
   })
 
+  it('resets fractional pair metrics and emoji corrections after font eviction', async () => {
+    const root = title('', 60000, 0)
+    const heading = root.firstElementChild!
+    const ids = [...Array.from({ length: 64 }, (_, i) => i), 0, 64, 1, 65]
+    for (const id of ids) {
+      const span = document.createElement('span')
+      span.style.fontFamily = `CacheFace${id}`
+      span.textContent = 'LT😀'
+      heading.append(span)
+    }
+    const measure = context.measureText.bind(context)
+    vi.spyOn(context, 'measureText').mockImplementation((text) => {
+      const metrics = measure(text)
+      const id = Number(/CacheFace(\d+)/.exec(context.font)?.[1] ?? 0)
+      return Object.assign(metrics, {
+        width:
+          metrics.width -
+          (text === 'LT' ? id * 0.000123456789 : 0) +
+          (text.includes('😀') ? id * 0.125 : 0),
+      })
+    })
+
+    const glyphs = await capture(root)
+    expect(glyphs).toHaveLength(ids.length * 3)
+    for (const [i, id] of ids.entries()) {
+      const distance = glyphs[i * 3 + 1]!.originX - glyphs[i * 3]!.originX
+      expect(distance).toBeCloseTo(ADVANCES['L']! - id * 0.000123456789, 9)
+    }
+    expect(glyphs.at(-1)!.advance).toBeCloseTo(300, 9)
+  })
+
   it('leaves unkerned text where it was', async () => {
     const glyphs = await capture(title('ULTRA'))
     expect(rounded(glyphs, 'originX')).toEqual([0, 213.3, 382.2, 556.5, 764.1])

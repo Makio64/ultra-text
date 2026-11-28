@@ -1,6 +1,6 @@
 {
   "name": "ultra-text",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "description": "Real HTML & CSS rendered as live 3D WebGPU text in 1 draw call (SDF & analytic Slug) for Three.js TSL, R3F, TresJS, Mini3, and vanilla WebGPU.",
   "keywords": [
     "three",
@@ -135,16 +135,18 @@
     {
       "name": "public entry",
       "path": "dist/index.js",
-      "limit": "46 kB",
+      "limit": "57 kB",
       "ignore": [
         "three",
         "@chenglou/pretext",
         "./dist/atlas/cpuAtlas.js",
         "./dist/dom/browserShaping.js",
+        "./dist/dom/cssEffects.js",
         "./dist/dom/pretextLayout.js",
         "./dist/windfoil/runtime.js",
         "./dist/slug/runtime.js",
         "./dist/atlas/colorGlyphs.js",
+        "./dist/atlas/colorTexture.js",
         "./dist/windfoil/shapes.js",
         "./dist/windfoil/svg/convert.js",
         "./dist/dom/svgCapture.js",
@@ -164,10 +166,11 @@
     {
       "name": "vanilla entry (Three-free)",
       "path": "dist/vanilla.js",
-      "limit": "37 kB",
+      "limit": "47 kB",
       "ignore": [
         "@chenglou/pretext",
         "./dist/dom/browserShaping.js",
+        "./dist/dom/cssEffects.js",
         "./dist/dom/pretextLayout.js",
         "./dist/atlas/colorGlyphs.js",
         "./dist/windfoil/svg/convert.js",
@@ -179,11 +182,12 @@
     {
       "name": "slug entry (Three.js)",
       "path": "dist/slug.js",
-      "limit": "52.5 kB",
+      "limit": "67 kB",
       "ignore": [
         "three",
         "@chenglou/pretext",
         "./dist/dom/browserShaping.js",
+        "./dist/dom/cssEffects.js",
         "./dist/dom/pretextLayout.js",
         "./dist/dom/svgCapture.js",
         "./dist/atlas/colorGlyphs.js",
@@ -199,10 +203,11 @@
     {
       "name": "slug-vanilla entry (Three-free)",
       "path": "dist/slug-vanilla.js",
-      "limit": "45 kB",
+      "limit": "56.5 kB",
       "ignore": [
         "@chenglou/pretext",
         "./dist/dom/browserShaping.js",
+        "./dist/dom/cssEffects.js",
         "./dist/dom/pretextLayout.js",
         "./dist/dom/svgCapture.js",
         "./dist/atlas/colorGlyphs.js",
@@ -217,7 +222,7 @@
     {
       "name": "optional Pretext layout",
       "path": "dist/dom/pretextLayout.js",
-      "limit": "4 kB",
+      "limit": "3.5 kB",
       "ignore": [
         "@chenglou/pretext",
         "./dist/dom/clusters.js",
@@ -227,12 +232,17 @@
     {
       "name": "optional browser shaping",
       "path": "dist/dom/browserShaping.js",
-      "limit": "4.5 kB"
+      "limit": "3.6 kB"
+    },
+    {
+      "name": "optional CSS text effects",
+      "path": "dist/dom/cssEffects.js",
+      "limit": "1 kB"
     },
     {
       "name": "optional Windfoil backend",
       "path": "dist/windfoil/runtime.js",
-      "limit": "19 kB",
+      "limit": "20.5 kB",
       "ignore": [
         "three",
         "@chenglou/pretext",
@@ -247,7 +257,7 @@
     {
       "name": "optional Slug backend",
       "path": "dist/slug/runtime.js",
-      "limit": "19.5 kB",
+      "limit": "20.5 kB",
       "ignore": [
         "three",
         "@chenglou/pretext",
@@ -262,7 +272,7 @@
     {
       "name": "optional CPU fallback",
       "path": "dist/atlas/cpuAtlas.js",
-      "limit": "4.5 kB",
+      "limit": "4.8 kB",
       "ignore": [
         "three"
       ]
@@ -270,12 +280,15 @@
     {
       "name": "CPU worker asset",
       "path": "dist/assets/cpuSdf.worker-*.js",
-      "limit": "2.5 kB"
+      "limit": "2.8 kB"
     },
     {
       "name": "optional colour glyphs",
-      "path": "dist/atlas/colorGlyphs.js",
-      "limit": "2.5 kB",
+      "path": [
+        "dist/atlas/colorGlyphs.js",
+        "dist/atlas/colorTexture.js"
+      ],
+      "limit": "1.6 kB",
       "ignore": [
         "three"
       ]
@@ -283,7 +296,7 @@
     {
       "name": "optional Windfoil shapes",
       "path": "dist/windfoil/shapes.js",
-      "limit": "18.5 kB",
+      "limit": "21 kB",
       "ignore": [
         "three",
         "@chenglou/pretext",
@@ -293,7 +306,7 @@
     {
       "name": "complete SVG converter",
       "path": "dist/windfoil/svg/convert.js",
-      "limit": "14.5 kB",
+      "limit": "12 kB",
       "ignore": [
         "three"
       ]
@@ -301,19 +314,19 @@
     {
       "name": "optional SVG capture",
       "path": "dist/dom/svgCapture.js",
-      "limit": "8.5 kB",
+      "limit": "5.6 kB",
       "ignore": []
     },
     {
       "name": "optional SVG raster",
       "path": "dist/atlas/shapeRaster.js",
-      "limit": "2.5 kB",
+      "limit": "1.1 kB",
       "ignore": []
     },
     {
       "name": "optional Windfoil colour",
       "path": "dist/windfoil/color.js",
-      "limit": "12.5 kB",
+      "limit": "11.5 kB",
       "ignore": [
         "three",
         "@chenglou/pretext",
@@ -325,7 +338,7 @@
     {
       "name": "optional SVG emoji provider",
       "path": "dist/windfoil/emoji.js",
-      "limit": "2 kB",
+      "limit": "1.2 kB",
       "ignore": [
         "./dist/windfoil/svg/convert.js",
         "./dist/windfoil/emojiMetrics.js"
@@ -334,7 +347,7 @@
     {
       "name": "optional mixed text parts",
       "path": "dist/windfoil/mixed.js",
-      "limit": "4 kB",
+      "limit": "4.7 kB",
       "ignore": [
         "three",
         "./dist/text/geometry.js",
@@ -346,7 +359,7 @@
     {
       "name": "optional Windfoil size switch",
       "path": "dist/windfoil/sizeSwitch.js",
-      "limit": "2 kB",
+      "limit": "1.3 kB",
       "ignore": [
         "three",
         "./dist/dom/clusters.js",
@@ -358,7 +371,7 @@
     {
       "name": "DOM-free SVG path converter",
       "path": "dist/windfoil/svg/pathConverter.js",
-      "limit": "9 kB",
+      "limit": "7.8 kB",
       "ignore": [
         "three"
       ]
@@ -366,7 +379,7 @@
     {
       "name": "SVG document adapter increment",
       "path": "dist/windfoil/svg/convert.js",
-      "limit": "8.5 kB",
+      "limit": "5.8 kB",
       "ignore": [
         "three",
         "./dist/windfoil/svg/pathConverter.js"
@@ -375,7 +388,7 @@
     {
       "name": "optional Windfoil request handling",
       "path": "dist/windfoil/requests.js",
-      "limit": "2.5 kB",
+      "limit": "1.2 kB",
       "ignore": [
         "three",
         "./dist/windfoil/svg/convert.js",
@@ -386,7 +399,7 @@
     {
       "name": "optional Windfoil layer validation",
       "path": "dist/windfoil/layerNormalization.js",
-      "limit": "2.5 kB",
+      "limit": "1.6 kB",
       "ignore": [
         "./dist/windfoil/preprocessCore.js"
       ]
@@ -394,7 +407,7 @@
     {
       "name": "optional SVG emoji metrics",
       "path": "dist/windfoil/emojiMetrics.js",
-      "limit": "2 kB",
+      "limit": "1.4 kB",
       "ignore": [
         "./dist/windfoil/svg/convert.js",
         "./dist/windfoil/svg/pathConverter.js",
@@ -404,7 +417,7 @@
     {
       "name": "optional atlas append",
       "path": "dist/atlas/appendAtlas.js",
-      "limit": "5.5 kB",
+      "limit": "5.6 kB",
       "ignore": [
         "three",
         "./dist/atlas/rasterize.js",
@@ -416,12 +429,17 @@
     {
       "name": "optional traced outlines",
       "path": "dist/windfoil/tracedOutlines.js",
-      "limit": "12 kB",
+      "limit": "15.6 kB",
       "ignore": [
         "three",
         "./dist/atlas/rasterize.js",
         "./dist/atlas/colorGlyphs.js"
       ]
+    },
+    {
+      "name": "trace worker asset",
+      "path": "dist/assets/traceOutline.worker-*.js",
+      "limit": "9.8 kB"
     }
   ]
 }

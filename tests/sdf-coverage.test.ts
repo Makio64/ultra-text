@@ -753,9 +753,14 @@ describe('SDF tone', () => {
         })
         for (const pair of pairs) {
           const [fill, silhouette] = (pair as Node & { ifNode: { nodes: Node[] } }).ifNode.nodes
+          // High quality doubles the tap ramp slope so 4 rook taps do not compound blur across ±3/8 px.
+          const scale = quality === 'high' ? 2 : 1
           // The fill's contour, and the silhouette's, moved out by the outline's expansion.
-          expect(sample(fill!).coverage).toBeCloseTo(clamp01(3 * (field - 0.5) + 0.5), 12)
-          expect(sample(silhouette!).coverage).toBeCloseTo(clamp01(3 * (field - 0.3) + 0.5), 12)
+          expect(sample(fill!).coverage).toBeCloseTo(clamp01(3 * scale * (field - 0.5) + 0.5), 12)
+          expect(sample(silhouette!).coverage).toBeCloseTo(
+            clamp01(3 * scale * (field - 0.3) + 0.5),
+            12,
+          )
         }
       }
     }

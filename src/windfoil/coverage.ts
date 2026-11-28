@@ -1,4 +1,4 @@
-import type { Node } from 'three/webgpu'
+import { Node, type StorageBufferNode } from 'three/webgpu'
 import {
   Break,
   Continue,
@@ -11,15 +11,12 @@ import {
   clamp,
   dFdx,
   dFdy,
-  dot,
   float,
   floor,
   length,
   max,
   min,
-  mix,
   modelViewMatrix,
-  step,
   uint,
   vec2,
   vec4,
@@ -32,6 +29,94 @@ import { windfoilKernelSkirt, type WindfoilDilation } from './skirt.js'
 import type { WindfoilStorage } from './WindfoilMaterial.js'
 
 export { windfoilKernelSkirt, type WindfoilDilation }
+
+export interface WindfoilVertexClip {
+  readonly clip0: Node<'vec4'>
+  readonly colX: Node<'vec4'>
+  readonly colY: Node<'vec4'>
+  readonly offset: Node<'vec2'>
+}
+
+const vertexSkirt = wgslFn<{
+  colX: Node<'vec4'>
+  colY: Node<'vec4'>
+  clip: Node<'vec4'>
+  viewport: Node<'vec2'>
+  quad: Node<'vec2'>
+  skirt: Node<'float'>
+}>(
+  'fn windfoil_vertex_skirt(colX: vec4f, colY: vec4f, clip: vec4f, viewport: vec2f, quad: vec2f, skirt: f32) -> vec2f {' +
+    'let safeW = max(clip.w, 1e-6);' +
+    'let sx = (colX.xy * safeW - clip.xy * colX.w) * viewport;' +
+    'let sy = (colY.xy * safeW - clip.xy * colY.w) * viewport;' +
+    'let absDet = max(abs(fma(sx.x, sy.y, -sx.y * sy.x)), 1e-20);' +
+    'let u = fma(quad, vec2f(2.0), vec2f(-1.0)) * vec2f(length(sy), length(sx)) * (skirt * 2.0 * safeW * safeW);' +
+    'let mult = max(clip.w, 0.0) / max(fma(-u.x, colX.w, fma(-u.y, colY.w, absDet * clip.w)), absDet * safeW * 0.0625);' +
+    'return u * mult;}',
+)
+
+const vertexDilated = wgslFn<{
+  colX: Node<'vec4'>
+  colY: Node<'vec4'>
+  clip: Node<'vec4'>
+  viewport: Node<'vec2'>
+  quad: Node<'vec2'>
+  skirt: Node<'float'>
+  em: Node<'float'>
+  law: Node<'vec3'>
+}>(
+  'fn windfoil_vertex_dilated(colX: vec4f, colY: vec4f, clip: vec4f, viewport: vec2f, quad: vec2f, skirt: f32, em: f32, law: vec3f) -> vec3f {' +
+    'let safeW = max(clip.w, 1e-6);' +
+    'let sx = (colX.xy * safeW - clip.xy * colX.w) * viewport;' +
+    'let sy = (colY.xy * safeW - clip.xy * colY.w) * viewport;' +
+    'let det = fma(sx.x, sy.y, -sx.y * sy.x);' +
+    'let absDet = max(abs(det), 1e-20);' +
+    'let twoW2 = 2.0 * safeW * safeW;' +
+    'let len = vec2f(length(sy), length(sx));' +
+    'let emPixels = (em * absDet) / max(twoW2 * max(len.x, len.y), 1e-20);' +
+    'let signed = select(-1.0, min(emPixels * law.x, law.y), emPixels <= law.z - 0.5);' +
+    'let amount = max(signed, 0.0);' +
+    'let signedAmount = select(-amount, amount, det >= 0.0);' +
+    'let u = (fma(quad, vec2f(2.0), vec2f(-1.0)) * len * (skirt + amount) + vec2f(-sy.x, sx.x) * signedAmount) * twoW2;' +
+    'let mult = max(clip.w, 0.0) / max(fma(-u.x, colX.w, fma(-u.y, colY.w, absDet * clip.w)), absDet * safeW * 0.0625);' +
+    'return vec3f(u * mult, signed);}',
+)
+
+const selectQ2 = wgslFn<{
+  q2Pair: Node<'vec4'>
+  idx: Node<'uint'>
+}>(
+  'fn windfoil_select_q2(q2Pair: vec4f, idx: u32) -> vec2f {return select(q2Pair.xy, q2Pair.zw, (idx & 1u) != 0u);}',
+)
+
+const integrateLinear = wgslFn<{
+  q1: Node<'vec2'>
+  q3: Node<'vec2'>
+  lo: Node<'float'>
+  hi: Node<'float'>
+  hx: Node<'float'>
+}>(`
+fn windfoil_integrate_linear(q1: vec2f, q3: vec2f, lo: f32, hi: f32, hx: f32) -> f32 {
+  let d = q3 - q1;
+  let y_rising = d.y >= 0.0;
+  let x_rising = d.x >= 0.0;
+  let V = vec4f(
+    select(vec2f(hi, lo), vec2f(lo, hi), y_rising),
+    select(vec2f(hx, -hx), vec2f(-hx, hx), x_rising)
+  );
+  let T = saturate((V - q1.yyxx) / d.yyxx);
+  if (T.y <= T.x) { return 0.0; }
+  let tc = clamp(T.zw, T.xx, T.yy);
+  let t1 = tc.x;
+  let t2 = max(tc.y, t1);
+  let dt = t2 - t1;
+  let x_mid = fma(d.x, 0.5 * (t1 + t2), q1.x + hx);
+  var acc = dt * x_mid * d.y;
+  let tq = select(t1, t2, x_rising);
+  let yq = select(select(fma(d.y, tq, q1.y), V.y, tq >= T.y), V.x, tq <= T.x);
+  return fma(select(yq - V.x, V.y - yq, x_rising), hx * 2.0, acc);
+}
+`)
 
 /*
  * Adapted from texel-org/windfoil's Apache-2.0 reference implementation,
@@ -52,8 +137,8 @@ const integratePiece = wgslFn<{
   hx: Node<'float'>
 }>(`
 fn windfoil_integrate_piece(q1: vec2f, q2: vec2f, q3: vec2f, lo: f32, hi: f32, hx: f32) -> f32 {
-  let a2 = q1 - 2.0 * q2 + q3;
   let b1 = q2 - q1;
+  let a2 = (q3 - q2) - b1;
   let y_rising = q3.y >= q1.y;
   let x_rising = q3.x >= q1.x;
   let A2 = a2.yyxx;
@@ -66,9 +151,9 @@ fn windfoil_integrate_piece(q1: vec2f, q2: vec2f, q3: vec2f, lo: f32, hi: f32, h
   let C = q1.yyxx - V;
   let sat0 = select(C <= vec4f(0.0), C >= vec4f(0.0), R);
   let sat1 = select(q3.yyxx >= V, q3.yyxx <= V, R);
-  let sq = sqrt(max(B1 * B1 - A2 * C, vec4f(0.0)));
+  let sq = sqrt(max(fma(-A2, C, B1 * B1), vec4f(0.0)));
   let den = B1 + select(-sq, sq, R);
-  let raw = clamp(select(vec4f(0.0), -C / den, den != vec4f(0.0)), vec4f(0.0), vec4f(1.0));
+  let raw = saturate(select(vec4f(0.0), -C / den, den != vec4f(0.0)));
   let T = select(select(raw, vec4f(1.0), sat1), vec4f(0.0), sat0);
   if (T.y <= T.x) { return 0.0; }
   let tc = clamp(T.zw, T.xx, T.yy);
@@ -78,9 +163,9 @@ fn windfoil_integrate_piece(q1: vec2f, q2: vec2f, q3: vec2f, lo: f32, hi: f32, h
   let dt = t2 - t1;
   if (dt > 0.0) {
     let tm = 0.5 * (t1 + t2);
-    let hmid = a2 * tm + b1;
-    let x_mid = (hmid.x + b1.x) * tm + q1.x + hx;
-    acc = dt * (x_mid * hmid.y + (dt * dt * (1.0 / 12.0)) * (a2.x * hmid.y + 2.0 * a2.y * hmid.x));
+    let hmid = fma(a2, vec2f(tm), b1);
+    let x_mid = fma(hmid.x + b1.x, tm, q1.x + hx);
+    acc = dt * fma(x_mid, hmid.y, (dt * dt * (1.0 / 12.0)) * fma(a2.x, hmid.y, 2.0 * a2.y * hmid.x));
   }
   // The stretch right of the pixel spans its full width, times its rise: from the window's
   // start to the crossing of the pixel's right side on a piece moving right, from that crossing
@@ -89,8 +174,8 @@ fn windfoil_integrate_piece(q1: vec2f, q2: vec2f, q3: vec2f, lo: f32, hi: f32, h
   // what the full-width shortcut would, and one on the far side exactly nothing. The difference
   // of two roots loses that under magnification, where it is a few units in their last place.
   let tq = select(t1, t2, x_rising);
-  let yq = select(select(q1.y + (a2.y * tq + 2.0 * b1.y) * tq, V.y, tq >= T.y), V.x, tq <= T.x);
-  acc += select(yq - V.x, V.y - yq, x_rising) * hx;
+  let yq = select(select(fma(fma(a2.y, tq, 2.0 * b1.y), tq, q1.y), V.y, tq >= T.y), V.x, tq <= T.x);
+  acc = fma(select(yq - V.x, V.y - yq, x_rising), hx, acc);
   return acc + acc;
 }
 `)
@@ -131,107 +216,59 @@ fn windfoil_band_window(origin: f32, halfY: f32, height: f32, count: u32, band: 
 `)
 
 const ROW_STRIDE = 6
-const SKIRT_MAX_SCALE = 16
 
 export function windfoilVertexExtension(
   bounds: Node<'vec4'>,
   glyphPosition: Node<'vec2'>,
   dilation?: WindfoilDilation,
+  onClip?: (clip: WindfoilVertexClip) => void,
 ): GlyphVertexExtension {
-  const modelViewProjection = cameraProjectionMatrix.mul(modelViewMatrix)
+  const mv = modelViewMatrix as unknown as Node<'mat4'> & { element(i: number): Node<'vec4'> }
   return (quad, rect, position, depth, motionScale) => {
-    const clipAt = (point: Node<'vec2'>): Node<'vec4'> =>
-      modelViewProjection.mul(vec4(point, depth, 1))
-    // Vertices behind the camera get no skirt below, so only the positive side of w matters.
-    const toPixels = (clip: Node<'vec4'>): Node<'vec2'> =>
-      clip.xy.div(max(clip.w, 1e-6)).mul(viewportSize).mul(0.5)
-    const clip = clipAt(position)
-    const clipX = clipAt(position.add(vec2(1, 0)))
-    const clipY = clipAt(position.add(vec2(0, 1)))
-    const projected = toPixels(clip)
-    const screenX = toPixels(clipX).sub(projected)
-    const screenY = toPixels(clipY).sub(projected)
-    const determinant = screenX.x.mul(screenY.y).sub(screenX.y.mul(screenY.x))
+    const colX = cameraProjectionMatrix.mul(mv.element(0)).toConst()
+    const colY = cameraProjectionMatrix.mul(mv.element(1)).toConst()
+    const clip0 = colX
+      .mul(position.x)
+      .add(colY.mul(position.y))
+      .add(cameraProjectionMatrix.mul(mv.element(2).mul(depth).add(mv.element(3))))
+      .toConst()
+    const boundsSize = bounds.zw.sub(bounds.xy)
+    const rectSize = rect.zw.sub(rect.xy).max(vec2(1e-6))
+    const localSize =
+      (motionScale as { value?: unknown }).value === 1
+        ? rectSize
+        : rectSize.mul(max(motionScale, 1e-4))
+    let local: Node<'vec2'>
     if (dilation) {
-      // The same quad as below, for fragments that integrate a box 2d pixels larger and sample
-      // it d pixels lower on screen: the skirt grows by d, and the quad moves by the local
-      // vector whose screen image is d pixels up. Each corner still carries the outline
-      // coordinate of where it lands, so a pass that ignores d draws the glyph unmoved.
-      const pixel = vec2(length(screenY), length(screenX))
-        .div(max(abs(determinant), 1e-12))
-        .toConst()
-      const emPixels = dilation.em.div(max(pixel.x, pixel.y)).toConst()
-      // The step sits half a pixel early: text laid out at exactly the limit must not
-      // straddle it through the rounding of the screen differences above. A glyph of unknown
-      // size reads as one of no size: no dilation, and still below the limit.
-      const signed = mix(
-        float(-1),
-        min(emPixels.mul(dilation.law.x), dilation.law.y),
-        step(emPixels, dilation.law.z.sub(0.5)),
+      const out = (
+        vertexDilated({
+          colX,
+          colY,
+          clip: clip0,
+          viewport: viewportSize,
+          quad,
+          skirt: windfoilKernelSkirt(),
+          em: dilation.em,
+          law: dilation.law,
+        }) as unknown as Node<'vec3'>
       ).toConst()
-      dilation.amount.assign(signed)
-      const amount = max(signed, 0).toConst()
-      const rise = vec2(screenY.x.negate(), screenX.x).mul(
-        amount.mul(determinant).div(max(determinant.mul(determinant), 1e-24)),
-      )
-      const linear = quad
-        .mul(2)
-        .sub(1)
-        .mul(pixel)
-        .mul(windfoilKernelSkirt().add(amount))
-        .add(rise)
-        .toConst()
-      const deltaW = dot(linear, vec2(clipX.w, clipY.w).sub(clip.w))
-      const local = linear
-        .mul(max(clip.w, 0).div(max(clip.w.sub(deltaW), max(clip.w, 1e-6).div(SKIRT_MAX_SCALE))))
-        .toConst()
-      const size = bounds.zw.sub(bounds.xy)
-      glyphPosition.assign(
-        bounds.xy
-          .add(size.mul(quad))
-          .add(
-            local.mul(size.div(rect.zw.sub(rect.xy).max(vec2(1e-6)).mul(max(motionScale, 1e-4)))),
-          ),
-      )
-      return position.add(local)
+      dilation.amount.assign(out.z)
+      local = out.xy.toConst()
+    } else {
+      local = (
+        vertexSkirt({
+          colX,
+          colY,
+          clip: clip0,
+          viewport: viewportSize,
+          quad,
+          skirt: windfoilKernelSkirt(),
+        }) as unknown as Node<'vec2'>
+      ).toConst()
     }
-    // A fragment integrates a glyph-space box whose sides are the lengths of
-    // each glyph axis's screen gradient (windfoilPixelBox), so it can hold ink
-    // only within half that box of the ink bbox. Per pixel those gradients are
-    // |screenY| / |det| local units along x and |screenX| / |det| along y, the
-    // rows of the inverse 2x2 screen Jacobian. Padding by that skirt keeps
-    // rotated, sheared, perspective, beauty, and shadow passes from clipping
-    // the partly covered pixels just outside the bbox. The rows' absolute sums
-    // would bound a screen-aligned pixel instead, up to √2 further than the box
-    // reaches on rotated text.
-    const inverseDeterminant = windfoilKernelSkirt().div(max(abs(determinant), 1e-12))
-    const linearPadding = vec2(length(screenY), length(screenX)).mul(inverseDeterminant)
-    // That Jacobian is local to the vertex, but moving the vertex changes its
-    // screen scale by w / w'. Unscaled, a distant glyph seen at a grazing angle
-    // pushed its near corners past the camera and drew its quad across dozens of
-    // screens of zero-coverage fragments. clip.w is affine in local position, so
-    // the differences above are its exact gradient, and scaling the move by
-    // w / (w - Δw) lands the corner exactly on the linear screen offset; moving
-    // toward the camera, w' = w² / (w - Δw) stays positive. An offset beyond the
-    // plane's horizon has no solution, so moves away are capped. Vertices behind
-    // the camera are never visible and their edges are clipped at the near plane,
-    // so max(w, 0) gives them no skirt; the branch-free form keeps the startup
-    // vertex shader small.
-    const direction = quad.mul(2).sub(1)
-    const deltaW = dot(direction.mul(linearPadding), vec2(clipX.w, clipY.w).sub(clip.w))
-    const localPadding = linearPadding.mul(
-      max(clip.w, 0).div(max(clip.w.sub(deltaW), max(clip.w, 1e-6).div(SKIRT_MAX_SCALE))),
-    )
-    const outlinePerLocal = bounds.zw
-      .sub(bounds.xy)
-      .div(rect.zw.sub(rect.xy).max(vec2(1e-6)).mul(max(motionScale, 1e-4)))
-    const outlinePadding = localPadding.mul(outlinePerLocal)
-    glyphPosition.assign(
-      bounds.xy
-        .sub(outlinePadding)
-        .add(bounds.zw.sub(bounds.xy).add(outlinePadding.mul(2)).mul(quad)),
-    )
-    return position.add(direction.mul(localPadding))
+    onClip?.({ clip0, colX, colY, offset: local })
+    glyphPosition.assign(bounds.xy.add(boundsSize.mul(quad.add(local.div(localSize)))))
+    return position.add(local)
   }
 }
 
@@ -241,6 +278,11 @@ type AssignableNode<T extends string> = Node<T> & {
 
 export function createWindfoilCoverage(storage: WindfoilStorage) {
   const { curves, rows } = storage
+  const isVec2 =
+    (curves as { readonly bufferType?: string; readonly nodeType?: string }).bufferType ===
+      'vec2' || (curves as { readonly nodeType?: string }).nodeType === 'vec2'
+  const vec2Curves = isVec2 ? (curves as StorageBufferNode<'vec2'>) : null
+  const vec4Curves = isVec2 ? null : (curves as StorageBufferNode<'vec4'>)
   const localVar = <T extends string>(node: Node<T>, name?: string): Node<T> =>
     (node as AssignableNode<T>).toVar(name).setAssignable(true)
   const overlap = Fn<[Node<'float'>, Node<'float'>, Node<'float'>, Node<'float'>], Node<'float'>>(
@@ -289,25 +331,46 @@ export function createWindfoilCoverage(storage: WindfoilStorage) {
         Continue()
       })
       const row = rowBase.add(i).mul(ROW_STRIDE).toConst()
-      const pieceCount = uint(rows.element(row.add(1))).toConst()
+      const rawCount = uint(rows.element(row.add(1))).toConst()
+      const pieceCount = (vec2Curves ? rawCount : rawCount.bitAnd(uint(0x7fffffff))).toConst()
+      const allLinear = vec2Curves
+        ? null
+        : rawCount.bitAnd(uint(0x80000000)).notEqual(uint(0)).toConst()
       const split = (
         bitcast(rows.element(row.add(5)), 'float') as unknown as Node<'float'>
       ).toConst()
       const leftward = center.x.lessThan(split).toConst()
       const leftF = float(leftward).toConst()
-      const listStart = uint(rows.element(row))
-        .add(uint(leftward).mul(pieceCount))
-        .mul(uint(3))
-        .toConst()
-      const q2Base = listStart.add(pieceCount.shiftLeft(uint(1))).toConst()
+      const listStart = (
+        vec2Curves
+          ? uint(rows.element(row)).add(uint(leftward).mul(pieceCount)).mul(uint(3))
+          : uint(rows.element(row)).add(
+              uint(leftward).mul(
+                pieceCount.add(
+                  allLinear!.select(uint(0), pieceCount.add(uint(1)).shiftRight(uint(1))),
+                ),
+              ),
+            )
+      ).toConst()
+      const q2Base = (
+        vec2Curves ? listStart.add(pieceCount.shiftLeft(uint(1))) : listStart.add(pieceCount)
+      ).toConst()
       const direction = float(1).sub(leftF.mul(2)).toConst()
       const bandAcc = localVar(float(0))
       Loop({ start: uint(0), end: pieceCount, type: 'uint' }, ({ i: k }) => {
-        const base = listStart.add(k.shiftLeft(uint(1))).toConst()
-        const q1 = vec2(curves.element(base)).sub(center).toConst()
-        const q3 = vec2(curves.element(base.add(uint(1))))
-          .sub(center)
-          .toConst()
+        let q1: Node<'vec2'>
+        let q3: Node<'vec2'>
+        if (vec2Curves) {
+          const base = listStart.add(k.shiftLeft(uint(1))).toConst()
+          q1 = vec2(vec2Curves.element(base)).sub(center).toConst()
+          q3 = vec2(vec2Curves.element(base.add(uint(1))))
+            .sub(center)
+            .toConst()
+        } else {
+          const curve = vec4(vec4Curves!.element(listStart.add(k))).toConst()
+          q1 = curve.xy.sub(center).toConst()
+          q3 = curve.zw.sub(center).toConst()
+        }
         const sx1 = q1.x.mul(direction).toConst()
         const sx3 = q3.x.mul(direction).toConst()
         If(max(sx1, sx3).lessThanEqual(halfX.negate()), () => {
@@ -333,19 +396,48 @@ export function createWindfoilCoverage(storage: WindfoilStorage) {
           )
           Continue()
         })
-        const q2 = vec2(curves.element(q2Base.add(k)))
-          .sub(center)
-          .toConst()
-        bandAcc.addAssign(
-          integratePiece({
-            q1: vec2(sx1, q1.y),
-            q2: vec2(q2.x.mul(direction), q2.y),
-            q3: vec2(sx3, q3.y),
-            lo: low,
-            hi: high,
-            hx: halfX,
-          }) as Node<'float'>,
-        )
+        if (allLinear) {
+          If(allLinear, () => {
+            bandAcc.addAssign(
+              integrateLinear({
+                q1: vec2(sx1, q1.y),
+                q3: vec2(sx3, q3.y),
+                lo: low,
+                hi: high,
+                hx: halfX,
+              }) as Node<'float'>,
+            )
+          }).Else(() => {
+            const q2Pair = vec4(vec4Curves!.element(q2Base.add(k.shiftRight(uint(1))))).toConst()
+            const q2 = (selectQ2({ q2Pair, idx: k }) as unknown as Node<'vec2'>)
+              .sub(center)
+              .toConst()
+            bandAcc.addAssign(
+              integratePiece({
+                q1: vec2(sx1, q1.y),
+                q2: vec2(q2.x.mul(direction), q2.y),
+                q3: vec2(sx3, q3.y),
+                lo: low,
+                hi: high,
+                hx: halfX,
+              }) as Node<'float'>,
+            )
+          })
+        } else {
+          const q2 = vec2(vec2Curves!.element(q2Base.add(k)))
+            .sub(center)
+            .toConst()
+          bandAcc.addAssign(
+            integratePiece({
+              q1: vec2(sx1, q1.y),
+              q2: vec2(q2.x.mul(direction), q2.y),
+              q3: vec2(sx3, q3.y),
+              lo: low,
+              hi: high,
+              hx: halfX,
+            }) as Node<'float'>,
+          )
+        }
       })
       accumulated.addAssign(direction.mul(bandAcc))
     })
@@ -388,4 +480,32 @@ export function windfoilPixelBox(
 ): Node<'vec2'> {
   const dx = dFdx(glyphPosition)
   return vec2(length(vec2(dx.x, dy.x)), length(vec2(dx.y, dy.y))).max(vec2(1e-9))
+}
+
+class LazyFloatNode extends Node {
+  static readonly type = 'UltraTextLazyFloatNode'
+  readonly #m: () => Node<'float'>
+  #b: Node<'float'> | null = null
+
+  constructor(make: () => Node<'float'>) {
+    super()
+    this.#m = make
+  }
+
+  override generateNodeType(): string {
+    return 'float'
+  }
+
+  override setup(): Node<'float'> {
+    return (this.#b ??= this.#m())
+  }
+
+  override getChildren(): Node[] {
+    return this.#b ? [this.#b] : []
+  }
+}
+
+/** Defers constructing a float subgraph (e.g. shadow coverage) until a builder actually evaluates it. */
+export function lazyFloat(make: () => Node<'float'>): Node<'float'> {
+  return new LazyFloatNode(make) as unknown as Node<'float'>
 }

@@ -1,8 +1,10 @@
 import type { InstancedBufferAttribute } from 'three/webgpu'
 import { describe, expect, it } from 'vitest'
 
+import { SNAPSHOT_FLAG_IMMUTABLE_DOM, snapshotFlags } from '../src/dom/markup.js'
 import {
   createWindfoilGlyphGeometry,
+  reflowWindfoilGlyphGeometry,
   updateWindfoilGlyphGeometry,
 } from '../src/windfoil/geometry.js'
 import type { WindfoilGlyphHeader } from '../src/windfoil/preprocess.js'
@@ -205,6 +207,66 @@ describe('Windfoil instanced geometry', () => {
     geometry.dispose()
   })
 
+  it.each([false, true])('reflows single-layer geometry with glyph em %s', (glyphEm) => {
+    const withEm = (layout: DomLayoutSnapshot): DomLayoutSnapshot =>
+      glyphEm
+        ? {
+            ...layout,
+            sizeSwitched: true,
+            glyphs: layout.glyphs.map((glyph) => ({ ...glyph, switchEm: -glyph.fontSize })),
+          }
+        : layout
+    const { geometry } = createWindfoilGlyphGeometry(withEm(snapshot), glyphs, 12)
+    const backend = {
+      layered: false,
+      glyphs,
+      updateGeometry: () => {
+        throw new Error('unexpected content rebuild')
+      },
+    }
+    for (const width of [50, 89, 220]) {
+      const moved: DomLayoutSnapshot = {
+        ...snapshot,
+        width,
+        glyphs: snapshot.glyphs.map((glyph, index) => ({
+          ...glyph,
+          originX: (glyph.originX + index) % width,
+          lineBottom: glyph.lineBottom + width / 7,
+          clip: [0, 0, width, 100],
+          sequence: width % (index + 1),
+        })),
+      }
+      const fresh = createWindfoilGlyphGeometry(withEm(moved), glyphs, 12)
+      expect(reflowWindfoilGlyphGeometry(geometry, moved, backend, 12, glyphEm)).toBe(
+        fresh.maxSequence,
+      )
+      for (const name of Object.keys(fresh.geometry.attributes)) {
+        expect(geometry.getAttribute(name).array).toEqual(fresh.geometry.getAttribute(name).array)
+      }
+      expect(geometry.boundingBox).toEqual(fresh.geometry.boundingBox)
+      expect(geometry.boundingSphere).toEqual(fresh.geometry.boundingSphere)
+      for (const name of ['sdfColor', 'windfoilBand', 'windfoilBounds']) {
+        expect((geometry.getAttribute(name) as InstancedBufferAttribute).version).toBe(0)
+      }
+      fresh.geometry.dispose()
+    }
+    geometry.dispose()
+  })
+
+  it('keeps the first of two edits made before a draw', () => {
+    const glyph = snapshot.glyphs[0]!
+    const base = { ...snapshot, glyphs: [glyph, glyph, glyph] }
+    const first = { ...base, glyphs: [{ ...glyph, originX: 50 }, glyph, glyph] }
+    const last = { ...base, glyphs: [first.glyphs[0]!, glyph, { ...glyph, originX: 90 }] }
+    const { geometry } = createWindfoilGlyphGeometry(base, glyphs, 0)
+    const rect = geometry.getAttribute('sdfRect') as InstancedBufferAttribute
+    expect(updateWindfoilGlyphGeometry(geometry, first, glyphs, 0)).not.toBeNull()
+    expect(rect.updateRanges).toEqual([{ start: 0, count: 4 }])
+    expect(updateWindfoilGlyphGeometry(geometry, last, glyphs, 0)).not.toBeNull()
+    expect(rect.updateRanges).toEqual([{ start: 0, count: 12 }])
+    geometry.dispose()
+  })
+
   it('keeps unrounded shared motion centers and explicit origins across layered updates', () => {
     const header: WindfoilGlyphHeader = {
       ...primaryHeader,
@@ -275,6 +337,38 @@ describe('Windfoil instanced geometry', () => {
       23,
       1,
     ])
+    geometry.dispose()
+  })
+
+  it('skips unchanged DOM glyph pointers in updateWindfoilGlyphGeometry and resets on non-DOM updates', () => {
+    const base: DomLayoutSnapshot = {
+      ...snapshot,
+      glyphs: [firstGlyph, snapshot.glyphs[2]!],
+    }
+    snapshotFlags.set(base, SNAPSHOT_FLAG_IMMUTABLE_DOM)
+    const { geometry } = createWindfoilGlyphGeometry(base, glyphs, 0)
+    const rectAttr = geometry.getAttribute('sdfRect') as InstancedBufferAttribute
+    expect(updateWindfoilGlyphGeometry(geometry, base, glyphs, 0)).toBe(6)
+    expect(rectAttr.version).toBe(0)
+
+    const nextDom: DomLayoutSnapshot = {
+      ...base,
+      glyphs: [base.glyphs[0]!, { ...base.glyphs[1]!, originX: 120 }],
+    }
+    snapshotFlags.set(nextDom, SNAPSHOT_FLAG_IMMUTABLE_DOM)
+    expect(updateWindfoilGlyphGeometry(geometry, nextDom, glyphs, 0)).toBe(6)
+    expect(rectAttr.version).toBe(1)
+    expect(rectAttr.updateRanges).toEqual([{ start: 4, count: 4 }])
+
+    const manual: DomLayoutSnapshot = {
+      ...nextDom,
+      glyphs: [{ ...base.glyphs[0]!, originX: 60 }, nextDom.glyphs[1]!],
+    }
+    expect(updateWindfoilGlyphGeometry(geometry, manual, glyphs, 0)).toBe(6)
+    expect(rectAttr.array[0]).toBeCloseTo(60 + primaryHeader.bbox[0] * 0.05, 4)
+
+    expect(updateWindfoilGlyphGeometry(geometry, nextDom, glyphs, 0)).toBe(6)
+    expect(rectAttr.array[0]).toBeCloseTo(firstGlyph.originX + primaryHeader.bbox[0] * 0.05, 4)
     geometry.dispose()
   })
 })

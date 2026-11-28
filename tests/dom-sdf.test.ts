@@ -210,6 +210,7 @@ function windfoilBackend(): WindfoilBackend & {
       duplication: 1,
     },
     createGeometry,
+    reflowGeometry: updateGeometry,
     updateGeometry,
     setGlyphEm: () => undefined,
     createMaterial: ({ maxSequence, motion, shadowCutoff, side }) =>
@@ -1798,6 +1799,51 @@ describe('DomSdf atlas appends', () => {
     return DomSdf.create(renderer, source, options)
   }
 
+  it.each(['gpu', 'worker', 'main'] as const)(
+    'prepares the %s atlas path only when the shared atlas lacks glyphs',
+    async (path) => {
+      domMocks.prepare.mockClear()
+      vi.stubGlobal('Worker', vi.fn())
+      const worker = vi
+        .spyOn(await import('../src/atlas/cpuWorker.js'), 'prepareCpuWorker')
+        .mockReturnValue(null)
+      const encoder = vi.spyOn(await import('../src/atlas/cpuAtlas.js'), 'loadCpuEncoder')
+      const gpu = {
+        initialized: true,
+        backend: { isWebGPUBackend: true },
+      } as unknown as WebGPURenderer
+      const sharedAtlas = atlasWith('A')
+      const options: DomSdfOptions = {
+        sharedAtlas,
+        observe: false,
+        atlasMode: path === 'gpu' ? 'gpu' : 'cpu',
+        cpuWorker: path === 'worker',
+      }
+      const source = document.body.appendChild(document.createElement('article'))
+
+      domMocks.snapshot.mockReturnValue(textSnapshot('A'))
+      const hit = await DomSdf.create(gpu, source, options)
+      await vi.dynamicImportSettled()
+      expect(hit.atlasTexture).toBe(sharedAtlas.texture)
+      expect(domMocks.prepare).not.toHaveBeenCalled()
+      expect(worker).not.toHaveBeenCalled()
+      expect(encoder).not.toHaveBeenCalled()
+      hit.dispose()
+
+      domMocks.snapshot.mockReturnValue(textSnapshot('AB'))
+      domMocks.rasterize.mockResolvedValue(raster())
+      const privateAtlas = atlasWith('AB')
+      domMocks.buildAtlas.mockResolvedValue(privateAtlas)
+      const miss = await DomSdf.create(gpu, source, options)
+      await vi.dynamicImportSettled()
+      expect(miss.atlasTexture).toBe(privateAtlas.texture)
+      expect(domMocks.prepare).toHaveBeenCalledTimes(path === 'gpu' ? 1 : 0)
+      expect(worker).toHaveBeenCalledTimes(path === 'worker' ? 1 : 0)
+      expect(encoder).toHaveBeenCalledTimes(path === 'main' ? 1 : 0)
+      miss.dispose()
+    },
+  )
+
   it('patches new text glyphs into the live atlas, keeping its texture and materials', async () => {
     const live = atlasWith('AB')
     const domSdf = await createWith(live, 'AB')
@@ -2093,6 +2139,7 @@ describe('DomSdf atlas appends', () => {
     try {
       // Windfoil with fallback: 'sdf-glyphs' may build companion SDFs, so prewarm GPU passes and CPU worker.
       const gpuCompanion = await DomSdf.create(gpu, source, {
+        sharedAtlas: atlas(),
         textBackend: 'windfoil',
         windfoil: { fallback: 'sdf-glyphs', outlineProvider: () => null },
         observe: false,
@@ -2101,6 +2148,7 @@ describe('DomSdf atlas appends', () => {
       gpuCompanion.dispose()
 
       const cpuCompanion = await DomSdf.create(renderer, source, {
+        sharedAtlas: atlas(),
         textBackend: 'windfoil',
         atlasMode: 'cpu',
         windfoil: { fallback: 'sdf-glyphs', outlineProvider: () => null },

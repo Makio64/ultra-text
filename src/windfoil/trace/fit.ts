@@ -30,7 +30,9 @@ interface SpanFit {
   readonly worst: number
 }
 
-const mod = (a: number, n: number): number => ((a % n) + n) % n
+// Corner windows and spans can cross the seam at most once.
+const wrapIndex = (index: number, length: number): number =>
+  index < 0 ? index + length : index >= length ? index - length : index
 const grow = (buf: Float64Array, need: number): Float64Array =>
   buf.length < need ? new Float64Array(Math.max(buf.length * 2, need)) : buf
 const growPreserve = (buf: Float64Array, len: number, need: number): Float64Array => {
@@ -40,41 +42,147 @@ const growPreserve = (buf: Float64Array, len: number, need: number): Float64Arra
   return grown
 }
 
+/** Resamples a closed polyline at uniform arc-length steps (`STEP`) for corner detection and fitting. */
 function resampleClosed(
-  points: ArrayLike<number>,
+  pts: ArrayLike<number>,
+  n: number,
   scratch: TraceScratch,
 ): {
   samples: Float64Array
+  uAll: Float64Array | null
   count: number
   length: number
   spacing: number
 } {
-  const n = points.length >>> 1
-  const cumulative = (scratch.matrix = grow(scratch.matrix, n + 1))
-  cumulative[0] = 0
-  for (let i = 0; i < n; i++) {
-    const j = i + 1 < n ? i + 1 : 0
-    const dx = points[2 * j]! - points[2 * i]!
-    const dy = points[2 * j + 1]! - points[2 * i + 1]!
-    cumulative[i + 1] = cumulative[i]! + Math.sqrt(dx * dx + dy * dy)
+  const segLens = (scratch.matrix = grow(scratch.matrix, n + 1))
+  let length = 0
+  let straightExcess = 0
+  for (let i = 0, p = 0; i < n; i++, p += 2) {
+    const j = i + 1 < n ? p + 2 : 0
+    const dx = pts[j]! - pts[p]!
+    const dy = pts[j + 1]! - pts[p + 1]!
+    const segLen = dx === 0 ? Math.abs(dy) : dy === 0 ? Math.abs(dx) : Math.sqrt(dx * dx + dy * dy)
+    segLens[i] = segLen
+    length += segLen
+    if (segLen > 20) straightExcess += segLen - 14
   }
-  const length = cumulative[n]!
-  const count = Math.max(8, Math.round(length / STEP))
-  const out = (scratch.work = grow(scratch.work, count * 5))
-  const spacing = length / count
-  let segment = 0
-  for (let k = 0; k < count; k++) {
-    const target = k * spacing
-    while (segment < n - 1 && cumulative[segment + 1]! <= target) segment++
-    const span = cumulative[segment + 1]! - cumulative[segment]!
-    const t = span > 0 ? (target - cumulative[segment]!) / span : 0
-    const j = segment + 1 < n ? segment + 1 : 0
-    const x0 = points[2 * segment]!
-    const y0 = points[2 * segment + 1]!
-    out[2 * k] = x0 + (points[2 * j]! - x0) * t
-    out[2 * k + 1] = y0 + (points[2 * j + 1]! - y0) * t
+  if (!(length > 1e-6)) {
+    return { samples: scratch.work, uAll: null, count: 0, length, spacing: STEP }
   }
-  return { samples: out, count, length, spacing }
+  if (straightExcess <= 24 || length <= 48) {
+    const count = Math.max(8, Math.round(length / STEP))
+    const out = (scratch.work = grow(scratch.work, count * 5))
+    const spacing = length / count
+    let cum = 0
+    let segment = 0
+    for (let k = 0, d = 0; k < count; k++, d += 2) {
+      const target = k * spacing
+      while (segment < n - 1 && cum + segLens[segment]! <= target) {
+        cum += segLens[segment]!
+        segment++
+      }
+      const span = segLens[segment]!
+      const t = span > 0 ? (target - cum) / span : 0
+      const s = segment * 2
+      const j = segment + 1 < n ? s + 2 : 0
+      const x0 = pts[s]!
+      const y0 = pts[s + 1]!
+      out[d] = x0 + (pts[j]! - x0) * t
+      out[d + 1] = y0 + (pts[j + 1]! - y0) * t
+    }
+    return { samples: out, uAll: null, count, length, spacing }
+  }
+  // Keep 0.5px uniform spacing across curved runs and within 5px caps of >20px straight
+  // edges while spacing long straight interiors every <=12px so corners stay exact.
+  let count = 0
+  let i = 0
+  while (i < n) {
+    const segLen = segLens[i]!
+    if (segLen > 20) {
+      count += 20 + Math.max(0, Math.floor((segLen - 10) / 12))
+      i++
+    } else {
+      let runLen = segLen
+      i++
+      while (i < n && segLens[i]! <= 20) runLen += segLens[i++]!
+      count += Math.max(1, Math.round(runLen / STEP))
+    }
+  }
+  const buf = (scratch.work = grow(scratch.work, count * 6))
+  const uAll = buf.subarray(5 * count, 6 * count)
+  let at = 0
+  let cum = 0
+  i = 0
+  while (i < n) {
+    const segLen = segLens[i]!
+    if (segLen > 20) {
+      const s = i * 2
+      const j = i + 1 < n ? s + 2 : 0
+      const x0 = pts[s]!
+      const y0 = pts[s + 1]!
+      const dx = pts[j]! - x0
+      const dy = pts[j + 1]! - y0
+      const invL = 1 / segLen
+      const stepT = 0.5 * invL
+      for (let k = 0; k <= 10; k++) {
+        const t = k * stepT
+        const d = at * 2
+        buf[d] = x0 + dx * t
+        buf[d + 1] = y0 + dy * t
+        uAll[at++] = cum + segLen * t
+      }
+      const midSpan = segLen - 10
+      const midCount = Math.max(0, Math.floor(midSpan / 12))
+      if (midCount > 0) {
+        const midDiv = midCount + 1
+        for (let k = 1; k <= midCount; k++) {
+          const ds = 5 + (midSpan * k) / midDiv
+          const t = ds * invL
+          const d = at * 2
+          buf[d] = x0 + dx * t
+          buf[d + 1] = y0 + dy * t
+          uAll[at++] = cum + ds
+        }
+      }
+      for (let k = 9; k >= 1; k--) {
+        const t = 1 - k * stepT
+        const d = at * 2
+        buf[d] = x0 + dx * t
+        buf[d + 1] = y0 + dy * t
+        uAll[at++] = cum + segLen * t
+      }
+      cum += segLen
+      i++
+    } else {
+      const runStart = i
+      let runLen = segLen
+      i++
+      while (i < n && segLens[i]! <= 20) runLen += segLens[i++]!
+      const sub = Math.max(1, Math.round(runLen / STEP))
+      const runSp = runLen / sub
+      let seg = runStart
+      let segCum = 0
+      for (let k = 0; k < sub; k++) {
+        const tgt = k * runSp
+        while (seg < i - 1 && segCum + segLens[seg]! <= tgt) {
+          segCum += segLens[seg]!
+          seg++
+        }
+        const sp = segLens[seg]!
+        const t = sp > 0 ? (tgt - segCum) / sp : 0
+        const ss = seg * 2
+        const jj = seg + 1 < n ? ss + 2 : 0
+        const x0 = pts[ss]!
+        const y0 = pts[ss + 1]!
+        const d = at * 2
+        buf[d] = x0 + (pts[jj]! - x0) * t
+        buf[d + 1] = y0 + (pts[jj + 1]! - y0) * t
+        uAll[at++] = cum + tgt
+      }
+      cum += runLen
+    }
+  }
+  return { samples: buf, uAll, count, length, spacing: STEP }
 }
 
 function turnAt(
@@ -95,27 +203,36 @@ function turnAt(
   return dot > 0 && cross * cross <= minTanSq * dot * dot ? 0 : Math.abs(Math.atan2(cross, dot))
 }
 
-function fitLine(
+function fitLineInto(
   q: Float64Array,
   count: number,
   start: number,
   steps: number,
   dir: number,
-): [number, number, number, number] {
-  let mx = 0,
-    my = 0,
-    sxx = 0,
-    sxy = 0,
-    syy = 0
+  out: Float64Array,
+  off: number,
+): void {
+  let mx = 0
+  let my = 0
+  let sxx = 0
+  let sxy = 0
+  let syy = 0
   for (let k = 0; k <= steps; k++) {
-    const i = mod(start + dir * k, count) * 2
+    let idx = start + dir * k
+    while (idx < 0) idx += count
+    while (idx >= count) idx -= count
+    const i = idx * 2
     mx += q[i]!
     my += q[i + 1]!
   }
-  mx /= steps + 1
-  my /= steps + 1
+  const invN = 1 / (steps + 1)
+  mx *= invN
+  my *= invN
   for (let k = 0; k <= steps; k++) {
-    const i = mod(start + dir * k, count) * 2
+    let idx = start + dir * k
+    while (idx < 0) idx += count
+    while (idx >= count) idx -= count
+    const i = idx * 2
     const dx = q[i]! - mx
     const dy = q[i + 1]! - my
     sxx += dx * dx
@@ -123,67 +240,124 @@ function fitLine(
     syy += dy * dy
   }
   const angle = 0.5 * Math.atan2(2 * sxy, sxx - syy)
-  return [mx, my, Math.cos(angle), Math.sin(angle)]
+  out[off] = mx
+  out[off + 1] = my
+  out[off + 2] = Math.cos(angle)
+  out[off + 3] = Math.sin(angle)
 }
 
 function findCorners(
   q: Float64Array,
   count: number,
+  length: number,
   spacing: number,
   scratch: TraceScratch,
 ): Corner[] {
-  const window = Math.min(CORNER_WINDOW, (count * spacing) / 8)
+  const window = Math.min(CORNER_WINDOW, length / 8)
   const reach = Math.max(2, Math.round(window / spacing))
   // Check outside 1 px AA bevels so sharp 90° inner corners pass while circular bends still fail (< 0.72).
   const half = Math.min(reach - 1, Math.max(1, Math.round(reach / 2)) + 1)
   if (count < 4 * reach) return []
   const turn = scratch.work.subarray(2 * count, 3 * count)
-  for (let i = 0; i < count; i++) turn[i] = turnAt(q, count, i, reach, TAN_CORNER_SQ)
+  for (let i = 0; i < reach; i++) turn[i] = turnAt(q, count, i, reach, TAN_CORNER_SQ)
+  for (let i = reach, end = count - reach; i < end; i++) {
+    const a = (i - reach) * 2
+    const c = i * 2
+    const b = (i + reach) * 2
+    const cx = q[c]!
+    const cy = q[c + 1]!
+    const ux = cx - q[a]!
+    const uy = cy - q[a + 1]!
+    const vx = q[b]! - cx
+    const vy = q[b + 1]! - cy
+    const dot = ux * vx + uy * vy
+    const cross = ux * vy - uy * vx
+    turn[i] =
+      dot > 0 && cross * cross <= TAN_CORNER_SQ * dot * dot ? 0 : Math.abs(Math.atan2(cross, dot))
+  }
+  for (let i = count - reach; i < count; i++) turn[i] = turnAt(q, count, i, reach, TAN_CORNER_SQ)
   const corners: number[] = []
   for (let i = 0; i < count; i++) {
     const ti = turn[i]!
     if (ti < CORNER_ANGLE) continue
     let peak = true
-    for (let k = 1; k <= reach; k++) {
-      if (
-        turn[i + k < count ? i + k : i + k - count]! > ti ||
-        turn[i >= k ? i - k : i - k + count]! >= ti
-      ) {
-        peak = false
-        break
+    if (i >= reach && i + reach < count) {
+      for (let k = 1; k <= reach; k++) {
+        if (turn[i + k]! > ti || turn[i - k]! >= ti) {
+          peak = false
+          break
+        }
+      }
+    } else {
+      for (let k = 1; k <= reach; k++) {
+        if (
+          turn[i + k < count ? i + k : i + k - count]! > ti ||
+          turn[i >= k ? i - k : i - k + count]! >= ti
+        ) {
+          peak = false
+          break
+        }
       }
     }
     if (peak && turnAt(q, count, i, half, 0) >= CORNER_SHARPNESS * ti) corners.push(i)
   }
   if (!corners.length) return []
   const skip = Math.max(1, Math.round(CORNER_TRIM / spacing))
-  return corners.map((i, index) => {
-    const previous = corners[mod(index - 1, corners.length)]!
-    const following = corners[(index + 1) % corners.length]!
-    const room = (a: number, b: number): number =>
-      corners.length === 1 ? count : mod(b - a, count)
-    const before = Math.min(reach + skip, Math.floor(room(previous, i) / 2)) - skip
-    const after = Math.min(reach + skip, Math.floor(room(i, following) / 2)) - skip
+  const acuteSkip = Math.max(skip, Math.round(2.5 / spacing))
+  const acuteReach = Math.max(reach, Math.round(4 / spacing))
+  const cCount = corners.length
+  const lineBuf = (scratch.ratio = grow(scratch.ratio, 8))
+  const out = new Array<Corner>(cCount)
+  for (let index = 0; index < cCount; index++) {
+    const i = corners[index]!
+    const ti = turn[i]!
+    const ultraAcute = ti > 2.65
+    const cSkip = ultraAcute ? acuteSkip : skip
+    const cReach = ultraAcute ? acuteReach : reach
+    const previous = corners[index > 0 ? index - 1 : cCount - 1]!
+    const following = corners[index + 1 < cCount ? index + 1 : 0]!
+    const roomPrev = cCount === 1 ? count : i >= previous ? i - previous : i - previous + count
+    const roomNext = cCount === 1 ? count : following >= i ? following - i : following - i + count
+    const before = Math.min(cReach + cSkip, roomPrev >> 1) - cSkip
+    const after = Math.min(cReach + cSkip, roomNext >> 1) - cSkip
     let x = q[2 * i]!
     let y = q[2 * i + 1]!
     if (before >= 2 && after >= 2) {
-      const a = fitLine(q, count, i - skip, before, -1)
-      const b = fitLine(q, count, i + skip, after, 1)
-      const det = a[2] * b[3] - a[3] * b[2]
+      fitLineInto(q, count, i - cSkip, before, -1, lineBuf, 0)
+      fitLineInto(q, count, i + cSkip, after, 1, lineBuf, 4)
+      const ax = lineBuf[0]!
+      const ay = lineBuf[1]!
+      const adx = lineBuf[2]!
+      const ady = lineBuf[3]!
+      const bx = lineBuf[4]!
+      const by = lineBuf[5]!
+      const bdx = lineBuf[6]!
+      const bdy = lineBuf[7]!
+      const det = adx * bdy - ady * bdx
       if (Math.abs(det) > 0.2) {
-        const t = ((b[0] - a[0]) * b[3] - (b[1] - a[1]) * b[2]) / det
-        const px = a[0] + a[2] * t
-        const py = a[1] + a[3] * t
+        const t = ((bx - ax) * bdy - (by - ay) * bdx) / det
+        const px = ax + adx * t
+        const py = ay + ady * t
         const dx = px - x
         const dy = py - y
-        if (dx * dx + dy * dy <= CORNER_REACH_SQ) {
-          x = px
-          y = py
+        const d2 = dx * dx + dy * dy
+        const acceptR2 = ultraAcute ? 2.5 * 2.5 : CORNER_REACH_SQ
+        if (d2 <= acceptR2) {
+          const maxR = ultraAcute ? 2.2 : ti > 2.44 ? CORNER_REACH : 0.75
+          if (d2 <= maxR * maxR) {
+            x = px
+            y = py
+          } else {
+            const sc = maxR / Math.sqrt(d2)
+            x += dx * sc
+            y += dy * sc
+          }
         }
       }
     }
-    return { index: i, x, y }
-  })
+    out[index] = { index: i, x, y }
+  }
+  return out
 }
 
 function toPoly(q: Float64Array, qo: number, p: Float64Array, po: number): void {
@@ -219,7 +393,7 @@ function refineNearQuadraticSq(
     if (!(slope > 1e-12)) return dSq
     let next = t - (ex * dx + ey * dy) / slope
     next = next < 0 ? 0 : next > 1 ? 1 : next
-    if (next === t) return dSq
+    if (Math.abs(next - t) < 1e-4) return dSq
     t = next
     ex = (ax * t + bx) * t + dx0
     ey = (ay * t + by) * t + dy0
@@ -384,34 +558,86 @@ function fitSpline(
     let mCN = 0
     let mNN = 0
     const start = i
-    for (; i < uLen; i++) {
-      const ui = u[i]!
-      if (piece < m - 1 && ui >= k1) break
-      let s = (ui - k0) * invSpan
-      s = s < 0 ? 0 : s > 1 ? 1 : s
-      const u0 = 1 - s
-      const b0 = u0 * u0
-      const b1 = 2 * s * u0
-      const b2 = s * s
-      const x = data[2 * i]! - b0 * fxW - b2 * lxW
-      const y = data[2 * i + 1]! - b0 * fyW - b2 * lyW
-      const wP = b0 * r0
-      const wC = b1 + b0 * omR0 + b2 * r1
-      const wN = b2 * omR1
-      rxP += wP * x
-      ryP += wP * y
-      rxC += wC * x
-      ryC += wC * y
-      rxN += wN * x
-      ryN += wN * y
-      mPP += wP * wP
-      mPC += wP * wC
-      mPN += wP * wN
-      mCC += wC * wC
-      mCN += wC * wN
-      mNN += wN * wN
+    if (hasPrev && hasNext) {
+      let sX = 0
+      let sY = 0
+      let sB0 = 0
+      let sB2 = 0
+      let sB0x = 0
+      let sB0y = 0
+      let sB2x = 0
+      let sB2y = 0
+      let sB00 = 0
+      let sB02 = 0
+      let sB22 = 0
+      for (let d = i * 2; i < uLen; i++, d += 2) {
+        const ui = u[i]!
+        if (piece < m - 1 && ui >= k1) break
+        let s = (ui - k0) * invSpan
+        s = s < 0 ? 0 : s > 1 ? 1 : s
+        const u0 = 1 - s
+        const b0 = u0 * u0
+        const b2 = s * s
+        const x = data[d]!
+        const y = data[d + 1]!
+        sX += x
+        sY += y
+        sB0 += b0
+        sB2 += b2
+        sB0x += b0 * x
+        sB0y += b0 * y
+        sB2x += b2 * x
+        sB2y += b2 * y
+        sB00 += b0 * b0
+        sB02 += b0 * b2
+        sB22 += b2 * b2
+      }
+      if (i === start) continue
+      const cnt = i - start
+      rxP = r0 * sB0x
+      ryP = r0 * sB0y
+      rxN = omR1 * sB2x
+      ryN = omR1 * sB2y
+      rxC = sX - rxP - rxN
+      ryC = sY - ryP - ryN
+      const sumWP = r0 * sB0
+      const sumWN = omR1 * sB2
+      mPP = r0 * r0 * sB00
+      mPN = r0 * omR1 * sB02
+      mNN = omR1 * omR1 * sB22
+      mPC = sumWP - mPP - mPN
+      mCN = sumWN - mPN - mNN
+      mCC = cnt - 2 * (sumWP + sumWN) + mPP + 2 * mPN + mNN
+    } else {
+      for (let d = i * 2; i < uLen; i++, d += 2) {
+        const ui = u[i]!
+        if (piece < m - 1 && ui >= k1) break
+        let s = (ui - k0) * invSpan
+        s = s < 0 ? 0 : s > 1 ? 1 : s
+        const u0 = 1 - s
+        const b0 = u0 * u0
+        const b1 = 2 * s * u0
+        const b2 = s * s
+        const x = data[d]! - b0 * fxW - b2 * lxW
+        const y = data[d + 1]! - b0 * fyW - b2 * lyW
+        const wP = b0 * r0
+        const wC = b1 + b0 * omR0 + b2 * r1
+        const wN = b2 * omR1
+        rxP += wP * x
+        ryP += wP * y
+        rxC += wC * x
+        ryC += wC * y
+        rxN += wN * x
+        ryN += wN * y
+        mPP += wP * wP
+        mPC += wP * wC
+        mPN += wP * wN
+        mCC += wC * wC
+        mCN += wC * wN
+        mNN += wN * wN
+      }
+      if (i === start) continue
     }
-    if (i === start) continue
     rhs[piece]! += rxC
     rhs[stride + piece]! += ryC
     if (periodic) {
@@ -581,111 +807,131 @@ function evaluateSpan(
   for (let k = 0; k < m; k++) toPoly(quads, k * 6, poly, k * 6)
   const error = (scratch.error = grow(scratch.error, m))
   error.fill(0, 0, m)
-  let piece = -1
   let worst = 0
   let willSplit = false
   const halfTolSq = (tolerance * 0.5) ** 2
   const tolSq = tolerance * tolerance
-  let k0 = 0
-  let k1 = 0
-  let invSpan = 0
-  let splittable = false
-  let skipPiece = false
-  let useTolCutoff = false
-  let x0 = 0
-  let y0 = 0
-  let bx = 0
-  let by = 0
-  let ax = 0
-  let ay = 0
-  for (let i = 0; i < uLen; i++) {
-    const ui = u[i]!
-    while (piece < 0 || (piece < m - 1 && ui >= k1)) {
-      piece++
-      k0 = knots[piece]!
-      k1 = knots[piece + 1]!
-      invSpan = 1 / (k1 - k0)
-      splittable = canEarlySplit && k1 - k0 >= 2 * MIN_PIECE
-      skipPiece = willSplit && !splittable
-      if (skipPiece) continue
-      useTolCutoff = splittable && (willSplit || !measureError)
-      const po = piece * 6
-      x0 = poly[po]!
-      y0 = poly[po + 1]!
-      bx = poly[po + 2]!
-      by = poly[po + 3]!
-      ax = poly[po + 4]!
-      ay = poly[po + 5]!
-    }
-    if (skipPiece) {
+  for (let piece = 0, i = 0; piece < m; piece++) {
+    const k0 = knots[piece]!
+    const k1 = knots[piece + 1]!
+    const splittable = canEarlySplit && k1 - k0 >= 2 * MIN_PIECE
+    if (willSplit && !splittable) {
       if (piece < m - 1) {
-        while (i + 1 < uLen && u[i + 1]! < k1) i++
+        while (i < uLen && u[i]! < k1) i++
         continue
       }
       break
     }
-    const px = data[2 * i]!
-    const py = data[2 * i + 1]!
-    const curErr = error[piece]!
-    let t = (ui - k0) * invSpan
-    if (t < 0) t = 0
-    else if (t > 1) t = 1
-    const dx0 = x0 - px
-    const dy0 = y0 - py
-    const gx = (ax * t + bx) * t + dx0
-    const gy = (ay * t + by) * t + dy0
-    const guessSq = gx * gx + gy * gy
-    const skipSq = useTolCutoff ? (curErr > tolSq ? curErr : tolSq) : curErr
-    if (guessSq <= skipSq) continue
-    let dSq = refineNearQuadraticSq(dx0, dy0, bx, by, ax, ay, t, gx, gy, guessSq, skipSq)
-    if (dSq > skipSq) {
-      if (dSq > halfTolSq) {
-        if (piece > 0 || periodic) {
-          const po = (piece > 0 ? piece - 1 : m - 1) * 6
-          const prevSq = nearQuadraticSq(
-            px,
-            py,
-            poly[po]!,
-            poly[po + 1]!,
-            poly[po + 2]!,
-            poly[po + 3]!,
-            poly[po + 4]!,
-            poly[po + 5]!,
-            1,
-            skipSq,
-          )
-          if (prevSq < dSq) dSq = prevSq
-        }
-        if (dSq > skipSq && (piece < m - 1 || periodic)) {
-          const po = (piece + 1 < m ? piece + 1 : 0) * 6
-          const nextSq = nearQuadraticSq(
-            px,
-            py,
-            poly[po]!,
-            poly[po + 1]!,
-            poly[po + 2]!,
-            poly[po + 3]!,
-            poly[po + 4]!,
-            poly[po + 5]!,
-            0,
-            skipSq,
-          )
-          if (nextSq < dSq) dSq = nextSq
-        }
-      }
+    const invSpan = 1 / (k1 - k0)
+    const useTolCutoff = splittable && (willSplit || !measureError)
+    const po = piece * 6
+    const x0 = poly[po]!
+    const y0 = poly[po + 1]!
+    const bx = poly[po + 2]!
+    const by = poly[po + 3]!
+    const ax = poly[po + 4]!
+    const ay = poly[po + 5]!
+    const hasPrev = piece > 0 || periodic
+    const hasNext = piece < m - 1 || periodic
+    const poPrev = (piece > 0 ? piece - 1 : m - 1) * 6
+    const poNext = (piece + 1 < m ? piece + 1 : 0) * 6
+    const limit = piece < m - 1 ? k1 : Infinity
+    let curErr = 0
+    let skipSq = useTolCutoff ? tolSq : 0
+    const qPrevOff = (piece > 0 ? piece - 1 : m - 1) * 6
+    const qNextOff = (piece + 1 < m ? piece + 1 : 0) * 6
+    for (let d = i * 2; i < uLen; i++, d += 2) {
+      const ui = u[i]!
+      if (ui >= limit) break
+      let t = (ui - k0) * invSpan
+      if (t < 0) t = 0
+      else if (t > 1) t = 1
+      const dx0 = x0 - data[d]!
+      const dy0 = y0 - data[d + 1]!
+      const gx = (ax * t + bx) * t + dx0
+      const gy = (ay * t + by) * t + dy0
+      const guessSq = gx * gx + gy * gy
+      if (guessSq <= skipSq) continue
+      let dSq = refineNearQuadraticSq(dx0, dy0, bx, by, ax, ay, t, gx, gy, guessSq, skipSq)
       if (dSq > skipSq) {
-        error[piece] = dSq
-        if (splittable && dSq > tolSq) {
-          willSplit = true
-          useTolCutoff = true
-          if (piece < m - 1) {
-            while (i + 1 < uLen && u[i + 1]! < k1) i++
-          } else {
+        if (dSq > halfTolSq) {
+          const px = x0 - dx0
+          const py = y0 - dy0
+          const pad = Math.sqrt(dSq)
+          if (hasPrev && t < 0.35) {
+            const p0x = quads[qPrevOff]!
+            const pcx = quads[qPrevOff + 2]!
+            const p1x = quads[qPrevOff + 4]!
+            const p0y = quads[qPrevOff + 1]!
+            const pcy = quads[qPrevOff + 3]!
+            const p1y = quads[qPrevOff + 5]!
+            if (
+              px >= Math.min(p0x, pcx, p1x) - pad &&
+              px <= Math.max(p0x, pcx, p1x) + pad &&
+              py >= Math.min(p0y, pcy, p1y) - pad &&
+              py <= Math.max(p0y, pcy, p1y) + pad
+            ) {
+              const prevSq = nearQuadraticSq(
+                px,
+                py,
+                poly[poPrev]!,
+                poly[poPrev + 1]!,
+                poly[poPrev + 2]!,
+                poly[poPrev + 3]!,
+                poly[poPrev + 4]!,
+                poly[poPrev + 5]!,
+                1,
+                skipSq,
+              )
+              if (prevSq < dSq) dSq = prevSq
+            }
+          }
+          if (dSq > skipSq && hasNext && t > 0.65) {
+            const n0x = quads[qNextOff]!
+            const ncx = quads[qNextOff + 2]!
+            const n1x = quads[qNextOff + 4]!
+            const n0y = quads[qNextOff + 1]!
+            const ncy = quads[qNextOff + 3]!
+            const n1y = quads[qNextOff + 5]!
+            if (
+              px >= Math.min(n0x, ncx, n1x) - pad &&
+              px <= Math.max(n0x, ncx, n1x) + pad &&
+              py >= Math.min(n0y, ncy, n1y) - pad &&
+              py <= Math.max(n0y, ncy, n1y) + pad
+            ) {
+              const nextSq = nearQuadraticSq(
+                px,
+                py,
+                poly[poNext]!,
+                poly[poNext + 1]!,
+                poly[poNext + 2]!,
+                poly[poNext + 3]!,
+                poly[poNext + 4]!,
+                poly[poNext + 5]!,
+                0,
+                skipSq,
+              )
+              if (nextSq < dSq) dSq = nextSq
+            }
+          }
+        }
+        if (dSq > skipSq) {
+          curErr = dSq
+          skipSq = dSq
+          if (splittable && dSq > tolSq) {
+            willSplit = true
+            if (piece < m - 1) {
+              i++
+              while (i < uLen && u[i]! < limit) i++
+              break
+            }
+            i = uLen
             break
           }
         }
       }
     }
+    error[piece] = curErr
   }
   for (let k = 0; k < m; k++) {
     const d = Math.sqrt(error[k]!)
@@ -708,7 +954,7 @@ function tryMergePair(quads: Float64Array, a: number, b: number, out: Float64Arr
   const ry = by1 - ay0
   const chordSq = rx * rx + ry * ry
   if (!(chordSq > 1e-18)) return 0
-  const chord = Math.sqrt(chordSq)
+  const maxArmsSq = 9 * chordSq
   const det = d1x * d2y - d1y * d2x
   out[0] = ax0
   out[1] = ay0
@@ -724,10 +970,10 @@ function tryMergePair(quads: Float64Array, a: number, b: number, out: Float64Arr
       const cd1y = cy - ay0
       const cd2x = cx - bx1
       const cd2y = cy - by1
-      if (
-        Math.sqrt(cd1x * cd1x + cd1y * cd1y) + Math.sqrt(cd2x * cd2x + cd2y * cd2y) <=
-        3 * chord
-      ) {
+      const aSq = cd1x * cd1x + cd1y * cd1y
+      const bSq = cd2x * cd2x + cd2y * cd2y
+      const rem = maxArmsSq - aSq - bSq
+      if (rem >= 0 && 4 * aSq * bSq <= rem * rem) {
         out[2] = cx
         out[3] = cy
         return 1
@@ -800,47 +1046,41 @@ function fitSpan(
   tolerance: number,
   measureError: boolean,
   scratch: TraceScratch,
+  mergeScale = 1,
 ): { quads: Float64Array; error: number } {
-  if (first !== null && last !== null) {
-    const fx = first[0]
-    const fy = first[1]
-    const lx = last[0]
-    const ly = last[1]
-    const dx = lx - fx
-    const dy = ly - fy
-    const lenSq = dx * dx + dy * dy
-    if (lenSq > 1e-10 && Math.abs(dx) + Math.abs(dy) >= 1e-6) {
-      const invLenSq = 1 / lenSq
-      const tolSq = tolerance * tolerance
-      let maxDistSq = 0
-      for (let i = 0; i < uLen; i++) {
-        const px = data[2 * i]! - fx
-        const py = data[2 * i + 1]! - fy
-        let t = (px * dx + py * dy) * invLenSq
-        if (t < 0) t = 0
-        else if (t > 1) t = 1
-        const ex = px - t * dx
-        const ey = py - t * dy
-        const dSq = ex * ex + ey * ey
-        if (dSq > maxDistSq) {
-          maxDistSq = dSq
-          if (maxDistSq > tolSq) break
-        }
-      }
-      if (maxDistSq <= tolSq) {
-        const quads = (scratch.quads = grow(scratch.quads, 6))
-        quads[0] = fx
-        quads[1] = fy
-        quads[2] = 0.5 * (fx + lx)
-        quads[3] = 0.5 * (fy + ly)
-        quads[4] = lx
-        quads[5] = ly
-        return { quads: quads.subarray(0, 6), error: Math.sqrt(maxDistSq) }
-      }
-    }
-  }
   const minimum = first === null ? 4 : 1
   let m = Math.max(minimum, Math.round(range / INITIAL_PIECE))
+  if (range > 32 && uLen >= 8) {
+    const step = Math.max(1, uLen >> 3)
+    let turnSum = 0
+    let pAx = data[0]!
+    let pAy = data[1]!
+    let prevDx = 0
+    let prevDy = 0
+    let prevOk = false
+    for (let i = step; i < uLen; i += step) {
+      const idx = i + step >= uLen ? uLen - 1 : i
+      const bx = data[2 * idx]!
+      const by = data[2 * idx + 1]!
+      const dx = bx - pAx
+      const dy = by - pAy
+      const lenSq = dx * dx + dy * dy
+      if (lenSq > 1e-6) {
+        const inv = 1 / Math.sqrt(lenSq)
+        const ndx = dx * inv
+        const ndy = dy * inv
+        if (prevOk) turnSum += Math.sqrt(Math.max(0, 2 * (1 - (prevDx * ndx + prevDy * ndy))))
+        prevDx = ndx
+        prevDy = ndy
+        prevOk = true
+      }
+      pAx = bx
+      pAy = by
+      if (idx === uLen - 1) break
+    }
+    const mCurv = Math.round(turnSum * 1.45)
+    if (mCurv > m) m = Math.min(MAX_PIECES, mCurv)
+  }
   let knots = (scratch.knots = grow(scratch.knots, m + 1))
   for (let k = 0; k <= m; k++) knots[k] = (k * range) / m
   let fitted = evaluateSpan(
@@ -861,12 +1101,33 @@ function fitSpan(
     let nextLen = 0
     next[nextLen++] = knots[0]!
     let split = false
+    let uStart = 0
     for (let k = 0; k < m; k++) {
-      if (fitted.error[k]! > tolerance && knots[k + 1]! - knots[k]! >= 2 * MIN_PIECE) {
-        next[nextLen++] = 0.5 * (knots[k]! + knots[k + 1]!)
-        split = true
+      const k0 = knots[k]!
+      const k1 = knots[k + 1]!
+      let uEnd = uStart
+      if (k < m - 1) {
+        while (uEnd < uLen && u[uEnd]! < k1) uEnd++
+      } else {
+        uEnd = uLen
       }
-      next[nextLen++] = knots[k + 1]!
+      if (fitted.error[k]! > tolerance && k1 - k0 >= 2 * MIN_PIECE && uEnd - uStart >= 3) {
+        const mid = 0.5 * (k0 + k1)
+        let leftCount = 0
+        for (let idx = uStart; idx < uEnd && u[idx]! < mid; idx++) leftCount++
+        if (leftCount >= 2 && uEnd - uStart - leftCount >= 2) {
+          next[nextLen++] = mid
+          split = true
+        } else if (uEnd - uStart >= 4) {
+          const uMid = u[uStart + ((uEnd - uStart) >> 1)]!
+          if (uMid - k0 >= MIN_PIECE && k1 - uMid >= MIN_PIECE) {
+            next[nextLen++] = uMid
+            split = true
+          }
+        }
+      }
+      uStart = uEnd
+      next[nextLen++] = k1
     }
     const nextM = nextLen - 1
     if (!split || nextM > MAX_PIECES) break
@@ -892,7 +1153,7 @@ function fitSpan(
   const quads = fitted.quads
   const numPieces = quads.length / 6
   const bounds = knots
-  const budget = Math.max(tolerance, fitted.worst)
+  const budget = Math.max(tolerance * mergeScale, fitted.worst)
   const budgetSq = budget * budget
   let worst = fitted.worst
   let low = 0
@@ -935,26 +1196,41 @@ function fitSpan(
         0,
       )
       if (errorSq > budgetSq && mergeKind === 1) {
-        cand[2] = 0.5 * (c0x + cand[4]!)
-        cand[3] = 0.5 * (c0y + cand[5]!)
-        cbx = 2 * (cand[2] - c0x)
-        cby = 2 * (cand[3] - c0y)
-        errorSq = spanSliceErrorSq(
-          data,
-          u,
-          low,
-          high,
-          b0,
-          invSpan,
-          c0x,
-          c0y,
-          cbx,
-          cby,
-          0,
-          0,
-          budgetSq,
-          0,
-        )
+        const lx = cand[4]!
+        const ly = cand[5]!
+        const sdx = lx - c0x
+        const sdy = ly - c0y
+        const sLenSq = sdx * sdx + sdy * sdy
+        const midI = (low + high) >> 1
+        const mpx = data[2 * midI]! - c0x
+        const mpy = data[2 * midI + 1]! - c0y
+        let mt = sLenSq > 1e-18 ? (mpx * sdx + mpy * sdy) / sLenSq : 0
+        if (mt < 0) mt = 0
+        else if (mt > 1) mt = 1
+        const mex = mpx - mt * sdx
+        const mey = mpy - mt * sdy
+        if (mex * mex + mey * mey <= budgetSq) {
+          cand[2] = 0.5 * (c0x + lx)
+          cand[3] = 0.5 * (c0y + ly)
+          cbx = 2 * (cand[2] - c0x)
+          cby = 2 * (cand[3] - c0y)
+          errorSq = spanSliceErrorSq(
+            data,
+            u,
+            low,
+            high,
+            b0,
+            invSpan,
+            c0x,
+            c0y,
+            cbx,
+            cby,
+            0,
+            0,
+            budgetSq,
+            0,
+          )
+        }
       }
       if (errorSq <= budgetSq) {
         quads[wOff] = cand[0]!
@@ -1068,17 +1344,50 @@ function fitClosedPolylineInternal(
   ownResult: boolean,
 ): FittedOutline | null {
   if (points.length < 6) return null
-  const { samples: q, count, length, spacing } = resampleClosed(points, scratch)
+  const {
+    samples: q,
+    uAll,
+    count,
+    length,
+    spacing,
+  } = resampleClosed(points, points.length >>> 1, scratch)
   if (!(length > 1e-6)) return null
-  const corners = findCorners(q, count, spacing, scratch)
+  const corners = findCorners(q, count, length, spacing, scratch)
   let quadratics: Float64Array
   let maxError = 0
   if (!corners.length) {
-    const u = scratch.work.subarray(2 * count, 3 * count)
-    for (let i = 0; i < count; i++) u[i] = i * spacing
-    const fitted = fitSpan(q, u, count, length, null, null, tolerance, measureError, scratch)
-    maxError = fitted.error
-    quadratics = fitted.quads.slice()
+    if (count > 128) {
+      const u = scratch.work.subarray(2 * count, 3 * count)
+      const dataBuf = scratch.work.subarray(3 * count, 5 * count)
+      let fitLen = 0
+      for (let i = 0, d = 0; i < count; i += 2, d += 2) {
+        const qi = i * 2
+        dataBuf[d] = q[qi]!
+        dataBuf[d + 1] = q[qi + 1]!
+        u[fitLen++] = uAll ? uAll[i]! : i * spacing
+      }
+      const fitted = fitSpan(
+        dataBuf,
+        u,
+        fitLen,
+        length,
+        null,
+        null,
+        tolerance,
+        measureError,
+        scratch,
+        1.02,
+      )
+      maxError = fitted.error
+      quadratics = ownResult ? fitted.quads.slice() : fitted.quads
+    } else {
+      const u = scratch.work.subarray(2 * count, 3 * count)
+      if (uAll) u.set(uAll)
+      else for (let i = 0; i < count; i++) u[i] = i * spacing
+      const fitted = fitSpan(q, u, count, length, null, null, tolerance, measureError, scratch)
+      maxError = fitted.error
+      quadratics = ownResult ? fitted.quads.slice() : fitted.quads
+    }
   } else {
     const trim = Math.max(1, Math.round(CORNER_TRIM / spacing))
     let outQuads = scratch.outQuads
@@ -1087,9 +1396,13 @@ function fitClosedPolylineInternal(
     const dataBuf = scratch.work.subarray(3 * count, 5 * count)
     for (let c = 0; c < corners.length; c++) {
       const from = corners[c]!
-      const to = corners[(c + 1) % corners.length]!
-      const steps = corners.length === 1 ? count : mod(to.index - from.index, count)
-      const range = steps * spacing
+      const to = corners[wrapIndex(c + 1, corners.length)]!
+      const steps = corners.length === 1 ? count : wrapIndex(to.index - from.index, count)
+      let range = steps * spacing
+      if (uAll) {
+        const r = corners.length === 1 ? length : uAll[to.index]! - uAll[from.index]!
+        range = r >= 0 ? r : r + length
+      }
       const spanLen = steps - 2 * trim + 1
       if (spanLen < 2) {
         outQuads = scratch.outQuads = growPreserve(outQuads, outLen, outLen + 6)
@@ -1100,22 +1413,100 @@ function fitClosedPolylineInternal(
         outQuads[outLen++] = to.x
         outQuads[outLen++] = to.y
       } else {
-        for (let idx = 0, k = trim; idx < spanLen; idx++, k++) {
-          const i = (from.index + k) % count
-          dataBuf[2 * idx] = q[2 * i]!
-          dataBuf[2 * idx + 1] = q[2 * i + 1]!
-          uBuf[idx] = k * spacing
+        // Direct straight-line check (midpoint first) on q before copying or fitting.
+        const fx = from.x
+        const fy = from.y
+        const lx = to.x
+        const ly = to.y
+        const sdx = lx - fx
+        const sdy = ly - fy
+        const sLenSq = sdx * sdx + sdy * sdy
+        if (sLenSq > 1e-10 && Math.abs(sdx) + Math.abs(sdy) >= 1e-6) {
+          const invLenSq = 1 / sLenSq
+          const tolSq = tolerance * tolerance
+          const midQ = ((from.index + trim + (spanLen >> 1)) % count) * 2
+          const mpx = q[midQ]! - fx
+          const mpy = q[midQ + 1]! - fy
+          let mt = (mpx * sdx + mpy * sdy) * invLenSq
+          if (mt < 0) mt = 0
+          else if (mt > 1) mt = 1
+          const mex = mpx - mt * sdx
+          const mey = mpy - mt * sdy
+          let maxDistSq = mex * mex + mey * mey
+          if (maxDistSq <= tolSq) {
+            let qIdx = (from.index + trim) % count
+            for (let idx = 0; idx < spanLen; idx++) {
+              const qi = qIdx * 2
+              const px = q[qi]! - fx
+              const py = q[qi + 1]! - fy
+              let t = (px * sdx + py * sdy) * invLenSq
+              if (t < 0) t = 0
+              else if (t > 1) t = 1
+              const ex = px - t * sdx
+              const ey = py - t * sdy
+              const dSq = ex * ex + ey * ey
+              if (dSq > maxDistSq) {
+                maxDistSq = dSq
+                if (maxDistSq > tolSq) break
+              }
+              if (++qIdx === count) qIdx = 0
+            }
+          }
+          if (maxDistSq <= tolSq) {
+            const err = Math.sqrt(maxDistSq)
+            if (err > maxError) maxError = err
+            outQuads = scratch.outQuads = growPreserve(outQuads, outLen, outLen + 6)
+            outQuads[outLen++] = fx
+            outQuads[outLen++] = fy
+            outQuads[outLen++] = 0.5 * (fx + lx)
+            outQuads[outLen++] = 0.5 * (fy + ly)
+            outQuads[outLen++] = lx
+            outQuads[outLen++] = ly
+            continue
+          }
+        }
+        const stride = spanLen > 80 ? 2 : 1
+        let qIdx = (from.index + trim) % count
+        let fitLen = 0
+        const uFrom = uAll ? uAll[from.index]! : 0
+        for (let idx = 0, d = 0, k = trim; idx < spanLen; idx += stride, d += 2, k += stride) {
+          const qi = qIdx * 2
+          dataBuf[d] = q[qi]!
+          dataBuf[d + 1] = q[qi + 1]!
+          if (uAll) {
+            let du = uAll[qIdx]! - uFrom
+            if (du < 0) du += length
+            uBuf[fitLen++] = du
+          } else {
+            uBuf[fitLen++] = k * spacing
+          }
+          qIdx += stride
+          if (qIdx >= count) qIdx -= count
+        }
+        if (stride > 1 && (spanLen - 1) % stride !== 0) {
+          const lastIdx = (from.index + trim + spanLen - 1) % count
+          const qi = lastIdx * 2
+          dataBuf[fitLen * 2] = q[qi]!
+          dataBuf[fitLen * 2 + 1] = q[qi + 1]!
+          if (uAll) {
+            let du = uAll[lastIdx]! - uFrom
+            if (du < 0) du += length
+            uBuf[fitLen++] = du
+          } else {
+            uBuf[fitLen++] = (trim + spanLen - 1) * spacing
+          }
         }
         const fitted = fitSpan(
           dataBuf,
           uBuf,
-          spanLen,
+          fitLen,
           range,
           [from.x, from.y],
           [to.x, to.y],
           tolerance,
           measureError,
           scratch,
+          stride > 1 ? 1.02 : 1,
         )
         if (fitted.error > maxError) maxError = fitted.error
         const fq = fitted.quads

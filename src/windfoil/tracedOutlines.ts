@@ -13,6 +13,12 @@ import type {
   WindfoilOutlineProvider,
 } from '../types.js'
 import { createTraceScratch, traceCoverage } from './trace/outline.js'
+import {
+  prepareTraceWorker,
+  traceSheetInWorker,
+  type PreparedTraceWorker,
+  type TraceWorkerTile,
+} from './trace/traceWorker.js'
 
 /** Options of the built-in Canvas 2D outline tracer. */
 export interface TracedOutlineOptions {
@@ -22,6 +28,8 @@ export interface TracedOutlineOptions {
   readonly tolerance?: number
   /** Which glyphs to test for colour ink, as `DomSdfOptions.colorGlyphs`. Defaults to `'emoji'`. */
   readonly colorGlyphs?: ColorGlyphMode
+  /** Run contour tracing and quadratic fitting in Web Workers when available. Defaults to `true`. */
+  readonly worker?: boolean
 }
 
 /** A `WindfoilOutlineProvider` that traces the browser's own glyphs, and its cache. */
@@ -97,13 +105,41 @@ function boxOf(
 }
 
 /** Whether any texel on the edge of a `width` x `height` RGBA read holds ink. */
+const ALPHA_MASK_U32 =
+  new Uint8Array(new Uint32Array([0x01020304]).buffer)[0] === 0x04 ? 0xff000000 : 0x000000ff
+
 function touchesEdge(
   rgba: Uint8ClampedArray,
   width: number,
   height: number,
   rowStride = width * 4,
   baseOffset = 0,
+  pixels32?: Uint32Array,
 ): boolean {
+  if (pixels32) {
+    const rowWords = rowStride >>> 2
+    const baseWord = baseOffset >>> 2
+    const bottomWord = baseWord + (height - 1) * rowWords
+    for (let x = 0; x < width; x++) {
+      if (
+        (pixels32[baseWord + x]! & ALPHA_MASK_U32) !== 0 ||
+        (pixels32[bottomWord + x]! & ALPHA_MASK_U32) !== 0
+      ) {
+        return true
+      }
+    }
+    const rightCol = width - 1
+    for (let y = 0; y < height; y++) {
+      const row = baseWord + y * rowWords
+      if (
+        (pixels32[row]! & ALPHA_MASK_U32) !== 0 ||
+        (pixels32[row + rightCol]! & ALPHA_MASK_U32) !== 0
+      ) {
+        return true
+      }
+    }
+    return false
+  }
   for (let x = 0; x < width; x++) {
     if (
       rgba[baseOffset + x * 4 + 3]! > 0 ||
@@ -120,7 +156,7 @@ function touchesEdge(
 }
 
 const MAX_SHEET = 2048
-const SHEET_GAP = 1
+const SHEET_GAP = 0
 
 /**
  * The outline provider `DomSdf` and `DomSlug` use for Windfoil and Slug text when the caller gives
@@ -147,6 +183,7 @@ export function createTracedOutlineProvider(
   const size = options.size ?? 256
   const tolerance = options.tolerance ?? 0.25
   const colorGlyphs = options.colorGlyphs ?? 'emoji'
+  const workerEnabled = options.worker ?? true
   const cache = new Map<string, WindfoilGlyphOutline | null>()
   let epoch = 0
   let cachedCanvas: HTMLCanvasElement | null = null
@@ -253,13 +290,23 @@ export function createTracedOutlineProvider(
         }
         // The SDF slot's metrics, measured at the captured font's own size.
         const scale = size / bake
-        const slots = list.map((request) => {
-          const slot = context.measureText(request.character)
-          return [
-            Math.max(1, slot.fontBoundingBoxAscent || slot.actualBoundingBoxAscent) * scale,
-            Math.max(1, slot.fontBoundingBoxDescent || slot.actualBoundingBoxDescent) * scale,
-          ] as const
-        })
+        const firstSlot = list.length > 0 ? context.measureText(list[0]!.character) : null
+        const sharedSlot =
+          firstSlot && firstSlot.fontBoundingBoxAscent > 0 && firstSlot.fontBoundingBoxDescent > 0
+            ? ([
+                Math.max(1, firstSlot.fontBoundingBoxAscent) * scale,
+                Math.max(1, firstSlot.fontBoundingBoxDescent) * scale,
+              ] as const)
+            : null
+        const slots = sharedSlot
+          ? list.map(() => sharedSlot)
+          : list.map((request) => {
+              const slot = context.measureText(request.character)
+              return [
+                Math.max(1, slot.fontBoundingBoxAscent || slot.actualBoundingBoxAscent) * scale,
+                Math.max(1, slot.fontBoundingBoxDescent || slot.actualBoundingBoxDescent) * scale,
+              ] as const
+            })
         if (!use(tracedList[0]!)) {
           for (const request of list) keep(request, null)
           continue
@@ -324,6 +371,68 @@ export function createTracedOutlineProvider(
             ?.value as object | undefined)
         : undefined
       const mockedCanvas = !getContextFn || 'mock' in getContextFn
+      // Candidates drawn entirely in the fill colour can be traced as monochrome outlines.
+      const hasColor = (glyph: Measured, box: ReturnType<typeof boxOf>): boolean => {
+        if (!colorModule || !isColorCandidate(glyph.request, colorGlyphs)) return false
+        const [, , width, height] = box
+        return colorModule.slotHasColor(
+          draw(glyph, box, '#fff', 'auto'),
+          draw(glyph, box, '#000', 'auto'),
+          width,
+          { x: 0, y: 0, width, height },
+        )
+      }
+      const useWorker = workerEnabled && !mockedCanvas && typeof Worker !== 'undefined'
+      const preparedWorkers: PreparedTraceWorker[] = []
+      const cropRetryRgba = (
+        rgba: Uint8ClampedArray,
+        box: readonly [number, number, number, number],
+      ): {
+        alpha: Uint8ClampedArray
+        width: number
+        height: number
+        rowStride: number
+        offset: number
+        originX: number
+        baselineY: number
+      } | null => {
+        const w = box[2]
+        const h = box[3]
+        const words = new Int32Array(rgba.buffer, rgba.byteOffset, rgba.byteLength >>> 2)
+        let minX = w
+        let maxX = -1
+        let minY = h
+        let maxY = -1
+        for (let y = 0, row = 0; y < h; y++, row += w) {
+          let rowHasInk = false
+          for (let x = 0; x < w; x++) {
+            if (words[row + x]! < 0) {
+              if (!rowHasInk) {
+                rowHasInk = true
+                if (y < minY) minY = y
+                maxY = y
+              }
+              if (x < minX) minX = x
+              if (x > maxX) maxX = x
+            }
+          }
+        }
+        if (maxX < minX || maxY < minY) return null
+        const pad = 2
+        const x0 = Math.max(0, minX - pad)
+        const y0 = Math.max(0, minY - pad)
+        const x1 = Math.min(w, maxX + pad + 1)
+        const y1 = Math.min(h, maxY + pad + 1)
+        return {
+          alpha: rgba,
+          width: x1 - x0,
+          height: y1 - y0,
+          rowStride: w * 4,
+          offset: (y0 * w + x0) * 4 + 3,
+          originX: box[0] - x0,
+          baselineY: box[1] - y0,
+        }
+      }
       const finishGlyph = async (
         glyph: Measured,
         box: ReturnType<typeof boxOf>,
@@ -338,20 +447,33 @@ export function createTracedOutlineProvider(
           currentBox = boxOf(glyph.reach, margin + size / 2)
           rgba = draw(glyph, currentBox, '#606060', 'geometricPrecision')
           clipped = touchesEdge(rgba, currentBox[2], currentBox[3])
+          retried = true
         }
         // Ink past even that room would trace clipped: the SDF companion draws the glyph.
         let outline: WindfoilGlyphOutline | null = null
         if (!clipped) {
+          const cropped = !mockedCanvas && retried ? cropRetryRgba(rgba, currentBox) : null
           const { quadratics, bbox } = traceCoverage(
-            {
-              alpha: rgba,
-              width: currentBox[2],
-              height: currentBox[3],
-              stride: 4,
-              offset: 3,
-              originX: currentBox[0],
-              baselineY: currentBox[1],
-            },
+            cropped
+              ? {
+                  alpha: cropped.alpha,
+                  width: cropped.width,
+                  height: cropped.height,
+                  stride: 4,
+                  offset: cropped.offset,
+                  rowStride: cropped.rowStride,
+                  originX: cropped.originX,
+                  baselineY: cropped.baselineY,
+                }
+              : {
+                  alpha: rgba,
+                  width: currentBox[2],
+                  height: currentBox[3],
+                  stride: 4,
+                  offset: 3,
+                  originX: currentBox[0],
+                  baselineY: currentBox[1],
+                },
             tolerance,
             scratch,
           )
@@ -375,21 +497,7 @@ export function createTracedOutlineProvider(
         for (const glyph of measured) {
           throwIfAborted(signal)
           const box = boxOf(glyph.reach, margin)
-          const [, , width, height] = box
-          // A candidate the font draws in the fill colour alone is text, as in the SDF bake:
-          // only ink that ignores the fill goes to the companion.
-          const colored =
-            colorModule !== null &&
-            isColorCandidate(glyph.request, colorGlyphs) &&
-            colorModule.encodeColorBand(
-              draw(glyph, box, '#fff', 'auto'),
-              draw(glyph, box, '#000', 'auto'),
-              width,
-              height,
-              0,
-              [{ x: 0, y: 0, width, height }],
-            ).colored[0] === true
-          if (colored) {
+          if (hasColor(glyph, box)) {
             keep(requests.get(glyph.request.key)!, null)
             if (performance.now() - sliceStart > SLICE_MS) {
               await nextTask()
@@ -410,22 +518,12 @@ export function createTracedOutlineProvider(
         const plain: { readonly glyph: Measured; readonly box: ReturnType<typeof boxOf> }[] = []
         const oversized: { readonly glyph: Measured; readonly box: ReturnType<typeof boxOf> }[] = []
         const retries: Measured[] = []
+        const sheetMargin = Math.max(2, Math.round(size / 128))
         for (const glyph of measured) {
           throwIfAborted(signal)
-          const box = boxOf(glyph.reach, margin)
+          const box = boxOf(glyph.reach, sheetMargin)
           const [, , width, height] = box
-          const colored =
-            colorModule !== null &&
-            isColorCandidate(glyph.request, colorGlyphs) &&
-            colorModule.encodeColorBand(
-              draw(glyph, box, '#fff', 'auto'),
-              draw(glyph, box, '#000', 'auto'),
-              width,
-              height,
-              0,
-              [{ x: 0, y: 0, width, height }],
-            ).colored[0] === true
-          if (colored) {
+          if (hasColor(glyph, box)) {
             keep(requests.get(glyph.request.key)!, null)
             continue
           }
@@ -433,7 +531,24 @@ export function createTracedOutlineProvider(
           else plain.push({ glyph, box })
         }
 
-        const flushSheet = async (sheet: Tile[], sheetW: number, sheetH: number): Promise<void> => {
+        const hw = typeof navigator !== 'undefined' ? navigator.hardwareConcurrency || 2 : 2
+        const maxShards = useWorker ? Math.max(1, Math.min(4, hw)) : 1
+        const shardCount =
+          useWorker && plain.length >= 12 && maxShards > 1
+            ? Math.min(maxShards, Math.floor(plain.length / 6))
+            : 1
+        if (useWorker && plain.length >= 2) {
+          for (let i = 0; i < shardCount; i++) {
+            const worker = prepareTraceWorker()
+            if (worker) preparedWorkers.push(worker)
+          }
+        }
+
+        const drawSheet = (
+          sheet: readonly Tile[],
+          sheetW: number,
+          sheetH: number,
+        ): Uint8ClampedArray => {
           const resized = resize(sheetW, sheetH)
           if (!resized) context.clearRect(0, 0, sheetW, sheetH)
           context.fillStyle = '#606060'
@@ -447,16 +562,18 @@ export function createTracedOutlineProvider(
               item.y + item.box[1],
             )
           }
-          const rgba = context.getImageData(0, 0, sheetW, sheetH).data
-          const rowStride = sheetW * 4
-          for (const item of sheet) {
+          return context.getImageData(0, 0, sheetW, sheetH).data
+        }
+
+        const traceSheetMain = async (
+          tiles: readonly Tile[],
+          rgba: Uint8ClampedArray,
+          rowStride: number,
+        ): Promise<void> => {
+          for (const item of tiles) {
             throwIfAborted(signal)
             const [originX, baselineY, width, height] = item.box
-            const tileOffset = (item.y * sheetW + item.x) * 4
-            if (touchesEdge(rgba, width, height, rowStride, tileOffset)) {
-              retries.push(item.glyph)
-              continue
-            }
+            const tileOffset = (item.y * (rowStride >>> 2) + item.x) * 4
             const { quadratics, bbox } = traceCoverage(
               {
                 alpha: rgba,
@@ -486,52 +603,256 @@ export function createTracedOutlineProvider(
           }
         }
 
-        if (plain.length < 2) {
-          for (const item of plain) {
+        const inFlight: Promise<void>[] = []
+
+        const flushSheet = async (sheet: Tile[], sheetW: number, sheetH: number): Promise<void> => {
+          const rgba = drawSheet(sheet, sheetW, sheetH)
+          const rowStride = sheetW * 4
+          const pixels32 =
+            (rgba.byteOffset & 3) === 0 && (rgba.byteLength & 3) === 0 && (rowStride & 3) === 0
+              ? new Uint32Array(rgba.buffer, rgba.byteOffset, rgba.byteLength >>> 2)
+              : undefined
+          const validTiles: Tile[] = []
+          const workerTiles: TraceWorkerTile[] = []
+          for (const item of sheet) {
+            throwIfAborted(signal)
+            const [originX, baselineY, width, height] = item.box
+            const tileOffset = (item.y * sheetW + item.x) * 4
+            if (touchesEdge(rgba, width, height, rowStride, tileOffset, pixels32)) {
+              retries.push(item.glyph)
+              continue
+            }
+            validTiles.push(item)
+            if (useWorker) {
+              workerTiles.push({ x: item.x, y: item.y, originX, baselineY, width, height })
+            }
+          }
+          if (validTiles.length === 0) return
+
+          if (!useWorker) {
+            await traceSheetMain(validTiles, rgba, rowStride)
+            return
+          }
+
+          const transferRgba =
+            rgba.byteOffset === 0 && rgba.byteLength === rgba.buffer.byteLength
+              ? rgba
+              : rgba.slice()
+          const ownedPrepared = preparedWorkers.shift() ?? null
+          inFlight.push(
+            (async () => {
+              try {
+                const traced = await traceSheetInWorker(
+                  { rgba: transferRgba, rowStride, tolerance, tiles: workerTiles },
+                  signal,
+                  ownedPrepared,
+                )
+                throwIfAborted(signal)
+                for (let i = 0; i < validTiles.length; i++) {
+                  const item = validTiles[i]!
+                  const result = traced[i]!
+                  keep(requests.get(item.glyph.request.key)!, {
+                    unitsPerEm: size,
+                    ascent: item.glyph.ascent,
+                    descent: -item.glyph.descent,
+                    bbox: result.bbox,
+                    quadratics: result.quadratics,
+                  })
+                }
+              } catch (error) {
+                if (signal.aborted) throw error
+                const fallbackRgba =
+                  transferRgba.byteLength > 0 ? transferRgba : drawSheet(validTiles, sheetW, sheetH)
+                await traceSheetMain(validTiles, fallbackRgba, rowStride)
+              }
+            })(),
+          )
+        }
+
+        interface PackedSheet {
+          readonly tiles: Tile[]
+          readonly sheetW: number
+          readonly sheetH: number
+        }
+        const packSkyline = (
+          items: readonly { readonly glyph: Measured; readonly box: ReturnType<typeof boxOf> }[],
+        ): PackedSheet[] => {
+          let totalArea = 0
+          let maxItemW = 0
+          for (const { box } of items) {
+            totalArea += box[2] * box[3]
+            if (box[2] > maxItemW) maxItemW = box[2]
+          }
+          const packWithWidth = (targetW: number): PackedSheet[] => {
+            const sheets: PackedSheet[] = []
+            let sky: { x: number; y: number; w: number }[] = [{ x: 0, y: 0, w: targetW }]
+            let tiles: Tile[] = []
+            let sheetW = 0
+            let sheetH = 0
+            const placeItem = (
+              glyph: Measured,
+              box: ReturnType<typeof boxOf>,
+              limitW: number,
+            ): boolean => {
+              const width = box[2]
+              const height = box[3]
+              const bw = width + SHEET_GAP
+              const bh = height + SHEET_GAP
+              let bestY = Infinity
+              let bestIdx = -1
+              let bestX = 0
+              for (let i = 0; i < sky.length; i++) {
+                const sx = sky[i]!.x
+                if (sx + width > limitW) break
+                let maxY = 0
+                let rem = bw
+                let j = i
+                while (j < sky.length && rem > 0) {
+                  if (sky[j]!.y > maxY) maxY = sky[j]!.y
+                  rem -= sky[j]!.w
+                  j++
+                }
+                if (maxY + height <= MAX_SHEET && maxY < bestY) {
+                  bestY = maxY
+                  bestIdx = i
+                  bestX = sx
+                }
+              }
+              if (bestIdx === -1) return false
+              tiles.push({ glyph, box, x: bestX, y: bestY })
+              sheetW = Math.max(sheetW, bestX + width)
+              sheetH = Math.max(sheetH, bestY + height)
+              const newW = Math.min(bw, limitW - bestX)
+              const nEnd = bestX + newW
+              const next: { x: number; y: number; w: number }[] = []
+              for (const seg of sky) {
+                const sEnd = seg.x + seg.w
+                if (sEnd <= bestX || seg.x >= nEnd) {
+                  next.push(seg)
+                } else {
+                  if (seg.x < bestX) next.push({ x: seg.x, y: seg.y, w: bestX - seg.x })
+                  if (sEnd > nEnd) next.push({ x: nEnd, y: seg.y, w: sEnd - nEnd })
+                }
+              }
+              next.push({ x: bestX, y: bestY + bh, w: newW })
+              next.sort((a, b) => a.x - b.x)
+              sky = [next[0]!]
+              for (let i = 1; i < next.length; i++) {
+                const seg = next[i]!
+                const prev = sky[sky.length - 1]!
+                if (seg.y === prev.y) prev.w += seg.w
+                else sky.push(seg)
+              }
+              return true
+            }
+            for (const { glyph, box } of items) {
+              if (!placeItem(glyph, box, targetW)) {
+                if (tiles.length > 0) sheets.push({ tiles, sheetW, sheetH })
+                sky = [{ x: 0, y: 0, w: targetW }]
+                tiles = []
+                sheetW = 0
+                sheetH = 0
+                placeItem(glyph, box, targetW)
+              }
+            }
+            if (tiles.length > 0) sheets.push({ tiles, sheetW, sheetH })
+            return sheets
+          }
+          const areaOf = (sheets: PackedSheet[]): number => {
+            let sum = 0
+            for (const s of sheets) sum += s.sheetW * s.sheetH
+            return sum
+          }
+          const w1 = Math.min(MAX_SHEET, Math.max(maxItemW, Math.ceil(Math.sqrt(totalArea * 0.96))))
+          const best = packWithWidth(w1)
+          const w2 = Math.min(MAX_SHEET, Math.max(maxItemW, Math.ceil(Math.sqrt(totalArea * 1.12))))
+          if (w2 !== w1) {
+            const cand = packWithWidth(w2)
+            if (areaOf(cand) < areaOf(best)) return cand
+          }
+          return best
+        }
+
+        try {
+          if (plain.length < 2) {
+            for (const item of plain) {
+              throwIfAborted(signal)
+              await finishGlyph(item.glyph, item.box, false)
+            }
+          } else {
+            plain.sort((a, b) => b.box[3] - a.box[3] || b.box[2] - a.box[2])
+            const packedSheets: PackedSheet[] = []
+            if (shardCount === 1) {
+              packedSheets.push(...packSkyline(plain))
+            } else {
+              // Front-load earlier shards (draw+post serially feeds workers 0..k-1), weighting
+              // tile complexity by box perimeter so every worker finishes near the last sheet's draw.
+              const shards = Array.from(
+                { length: shardCount },
+                () => [] as { readonly glyph: Measured; readonly box: ReturnType<typeof boxOf> }[],
+              )
+              const load = new Float64Array(shardCount)
+              let totalWeight = 0
+              for (const item of plain) totalWeight += item.box[2] + item.box[3]
+              const target = new Float64Array(shardCount)
+              let norm = 0
+              for (let s = 0; s < shardCount; s++) {
+                const w = 1 + (shardCount - 1 - s) * 0.25
+                target[s] = w
+                norm += w
+              }
+              for (let s = 0; s < shardCount; s++) {
+                target[s] = Math.max(1, (target[s]! / norm) * totalWeight)
+              }
+              let cursor = 0
+              for (const item of plain) {
+                const weight = item.box[2] + item.box[3]
+                // Rotate starting check round-robin so tall heavy glyphs spread evenly, while
+                // keeping earlier shards slightly fuller to overlap with later draws.
+                let best = cursor % shardCount
+                let bestRatio = load[best]! / target[best]!
+                for (let off = 1; off < shardCount; off++) {
+                  const s = (cursor + off) % shardCount
+                  const ratio = load[s]! / target[s]!
+                  if (ratio < bestRatio) {
+                    bestRatio = ratio
+                    best = s
+                  }
+                }
+                cursor = best + 1
+                shards[best]!.push(item)
+                load[best]! += weight
+              }
+              for (const shard of shards) {
+                if (shard.length > 0) packedSheets.push(...packSkyline(shard))
+              }
+            }
+            let maxW = 0
+            let maxH = 0
+            for (const sheet of packedSheets) {
+              if (sheet.sheetW > maxW) maxW = sheet.sheetW
+              if (sheet.sheetH > maxH) maxH = sheet.sheetH
+            }
+            if (maxW > 0 && maxH > 0) resize(maxW, maxH)
+            for (const sheet of packedSheets) {
+              await flushSheet(sheet.tiles, sheet.sheetW, sheet.sheetH)
+            }
+          }
+          for (const item of oversized) {
             throwIfAborted(signal)
             await finishGlyph(item.glyph, item.box, false)
           }
-        } else {
-          plain.sort((a, b) => b.box[3] - a.box[3] || b.box[2] - a.box[2])
-          let sheet: Tile[] = []
-          let packX = 0
-          let packY = 0
-          let rowH = 0
-          let sheetW = 0
-          let sheetH = 0
-          for (const { glyph, box } of plain) {
-            const width = box[2]
-            const height = box[3]
-            if (packX > 0 && packX + width > MAX_SHEET) {
-              packX = 0
-              packY += rowH + SHEET_GAP
-              rowH = 0
-            }
-            if (packY + height > MAX_SHEET) {
-              await flushSheet(sheet, sheetW, sheetH)
-              sheet = []
-              packX = 0
-              packY = 0
-              rowH = 0
-              sheetW = 0
-              sheetH = 0
-            }
-            sheet.push({ glyph, box, x: packX, y: packY })
-            sheetW = Math.max(sheetW, packX + width)
-            sheetH = Math.max(sheetH, packY + height)
-            packX += width + SHEET_GAP
-            rowH = Math.max(rowH, height)
+          for (const glyph of retries) {
+            throwIfAborted(signal)
+            await finishGlyph(glyph, boxOf(glyph.reach, margin + size / 2), true)
           }
-          if (sheet.length > 0) await flushSheet(sheet, sheetW, sheetH)
+        } catch (error) {
+          for (const worker of preparedWorkers) worker.dispose()
+          if (inFlight.length > 0) await Promise.allSettled(inFlight)
+          throw error
         }
-        for (const item of oversized) {
-          throwIfAborted(signal)
-          await finishGlyph(item.glyph, item.box, false)
-        }
-        for (const glyph of retries) {
-          throwIfAborted(signal)
-          await finishGlyph(glyph, boxOf(glyph.reach, margin + size / 2), true)
-        }
+        for (const worker of preparedWorkers) worker.dispose()
+        if (inFlight.length > 0) await Promise.all(inFlight)
       }
       return results
     } finally {

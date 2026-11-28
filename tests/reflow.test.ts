@@ -261,6 +261,31 @@ describe('reflowSnapshot', () => {
     expect(captured).toEqual(before)
   })
 
+  it('reuses captured block boundaries across retained width changes', () => {
+    const base = capture(['alpha', 'beta', 'gamma'], 100)
+    let blockReads = 0
+    const captured: DomLayoutSnapshot = {
+      ...base,
+      glyphs: base.glyphs.map((glyph, i) => ({
+        ...glyph,
+        get block() {
+          blockReads++
+          return i < 9 ? 0 : 1
+        },
+      })),
+      blocks: [base.blocks[0]!, { ...base.blocks[0]!, linePitch: 0 }],
+    }
+    const state = createReflowState(captured)
+    reflowSnapshotWithState(captured, 70, state)
+    for (const width of [50, 100, 200]) {
+      const expected = reflowSnapshot(captured, width)
+      blockReads = 0
+      const next = reflowSnapshotWithState(captured, width, state)
+      expect(blockReads).toBeLessThanOrEqual(captured.blocks.length)
+      expect(next).toEqual(expected)
+    }
+  })
+
   it('wraps CJK characters across lines without artificial space gaps', () => {
     const glyphs: GlyphLayout[] = ['東', '京', '日', '本'].map((c, i) => ({
       glyphKey: `face\u0000${c}`,

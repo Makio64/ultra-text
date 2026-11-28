@@ -7,6 +7,11 @@ import {
   Uint16BufferAttribute,
 } from 'three/webgpu'
 
+import {
+  SNAPSHOT_FLAG_IMMUTABLE_DOM,
+  SNAPSHOT_FLAG_RUN_MOTION,
+  snapshotFlags,
+} from '../dom/markup.js'
 import type { DomLayoutSnapshot, GlyphLayout } from '../types.js'
 
 /** Four element stores: V8 inlines this, where `TypedArray.set` from a tuple is ~2x slower per item. */
@@ -23,6 +28,26 @@ export const attrOf = <T extends Float32Array | Uint16Array | Uint8Array>(
 ): (InstancedBufferAttribute & { array: T }) | undefined =>
   geometry.getAttribute(name) as (InstancedBufferAttribute & { array: T }) | undefined
 
+export function writeDirty4(
+  arr: Float32Array | Uint16Array | Uint8Array,
+  o: number,
+  a: number,
+  b: number,
+  c: number,
+  d: number,
+  dirty: Int32Array,
+  slot: number,
+): void {
+  if (arr[o] !== a || arr[o + 1] !== b || arr[o + 2] !== c || arr[o + 3] !== d) {
+    arr[o] = a
+    arr[o + 1] = b
+    arr[o + 2] = c
+    arr[o + 3] = d
+    if (dirty[slot + 1]! < 0) dirty[slot] = o
+    dirty[slot + 1] = o + 4
+  }
+}
+
 export function instanceAttribute(
   geometry: InstancedBufferGeometry,
   name: string,
@@ -34,14 +59,27 @@ export function instanceAttribute(
 
 /** Whether a snapshot needs shared animation centres and drawable ordinals. */
 export function needsRunMotion(snapshot: DomLayoutSnapshot): boolean {
-  return (
-    snapshot.textShaping === 'browser' ||
-    snapshot.glyphs.some((glyph) => glyph.motionOrigin !== undefined)
-  )
+  const flags = snapshotFlags.get(snapshot)
+  if (flags !== undefined) return (flags & SNAPSHOT_FLAG_RUN_MOTION) !== 0
+  if (snapshot.textShaping === 'browser') return true
+  const glyphs = snapshot.glyphs
+  for (let i = 0, len = glyphs.length; i < len; i++) {
+    if (glyphs[i]!.motionOrigin !== undefined) return true
+  }
+  return false
 }
+
+/** Whether a snapshot came unmodified from `collectDomSnapshotSync` (safe for pointer-skip caches). */
+export function isDomSnapshot(snapshot: DomLayoutSnapshot): boolean {
+  return ((snapshotFlags.get(snapshot) ?? 0) & SNAPSHOT_FLAG_IMMUTABLE_DOM) !== 0
+}
+
+const SNAPSHOT_FLAG_NO_DECORATIONS = 4
 
 /** Whether any glyph in a snapshot carries inline text decorations. */
 export function hasDecorations(snapshot: DomLayoutSnapshot): boolean {
+  const flags = snapshotFlags.get(snapshot)
+  if (flags !== undefined && (flags & SNAPSHOT_FLAG_NO_DECORATIONS) !== 0) return false
   for (const glyph of snapshot.glyphs) {
     if (glyph.decorations && glyph.decorations.length > 0) return true
   }
@@ -71,9 +109,13 @@ export function byte(value: number): number {
  * built over a two-wide empty batch would outlive the batch it is later updated with.
  */
 export function metaSize(snapshot: DomLayoutSnapshot): 2 | 3 {
-  return snapshot.sizeSwitched || snapshot.glyphs.some((glyph) => glyph.switchEm !== undefined)
-    ? 3
-    : 2
+  if (snapshot.sizeSwitched) return 3
+  if (isDomSnapshot(snapshot)) return 2
+  const glyphs = snapshot.glyphs
+  for (let i = 0, len = glyphs.length; i < len; i++) {
+    if (glyphs[i]!.switchEm !== undefined) return 3
+  }
+  return 2
 }
 
 export function writeMeta(
@@ -100,4 +142,47 @@ export function setBounds(
   box.min.set(-padding, -padding, minZ - padding)
   box.max.set(width + padding, height + padding, maxZ + padding)
   box.getBoundingSphere((geometry.boundingSphere ??= new Sphere()))
+}
+
+const lastRangeVersion = new WeakMap<InstancedBufferAttribute, number>()
+
+/** Uploads only the coalesced dirty element span, preserving the first and subsequent edits before draw. */
+export function flushAttributeUpdate(
+  attribute: InstancedBufferAttribute | undefined,
+  dirtyStart: number,
+  dirtyEnd: number,
+): void {
+  // Version zero can already be on the GPU. Preserve the first dirty span as well as
+  // subsequent ones when several edits happen between draws.
+  if (!attribute) return
+  let start = dirtyStart
+  let end = dirtyEnd
+  const callerUpdated =
+    attribute.version > 0 && attribute.version !== lastRangeVersion.get(attribute)
+  if (dirtyEnd <= dirtyStart) {
+    if (callerUpdated) {
+      // Keep a pending full upload explicit if the caller adds a partial range before drawing.
+      if (attribute.updateRanges.length === 0) attribute.addUpdateRange(0, attribute.array.length)
+      lastRangeVersion.set(attribute, attribute.version)
+    }
+    return
+  }
+  if (callerUpdated && attribute.updateRanges.length === 0) {
+    start = 0
+    end = attribute.array.length
+  }
+  for (const range of attribute.updateRanges) {
+    if (range.count < 0) {
+      start = 0
+      end = attribute.array.length
+      break
+    }
+    if (range.start < start) start = range.start
+    const rangeEnd = range.start + range.count
+    if (rangeEnd > end) end = rangeEnd
+  }
+  attribute.clearUpdateRanges()
+  attribute.addUpdateRange(start, end - start)
+  attribute.needsUpdate = true
+  lastRangeVersion.set(attribute, attribute.version)
 }

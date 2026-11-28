@@ -9,8 +9,21 @@ import {
 } from 'three/webgpu'
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest'
 
+import { encodeColorBand } from '../src/atlas/colorGlyphs.js'
+import { createColorLayer } from '../src/atlas/colorTexture.js'
 import { buildSdfAtlas } from '../src/atlas/buildAtlas.js'
 import { buildGpuSdfAtlas, encodeGpuSdf, prepareAtlasPasses } from '../src/atlas/gpuAtlas.js'
+import {
+  createGpuPool,
+  destroyDeviceGpuPool,
+  getDeviceGpuPool,
+  getGpuPoolStats,
+  POOL_IDLE_TRIM_MS,
+  POOL_RING_BYTES,
+  poolSizeClass,
+  registerDeferredColorBleed,
+  trimDeviceGpuPool,
+} from '../src/atlas/gpuCommon.js'
 import { buildJfaWgsl, JFA_WGSL } from '../src/atlas/jfaWgsl.js'
 import type { ShapeRows } from '../src/atlas/rasterize.js'
 import type { RasterAtlas, SdfAtlas } from '../src/types.js'
@@ -185,19 +198,15 @@ const output = (h: ReturnType<typeof rendererHarness>) =>
   h.textures.find((texture) => texture.format === 'r8unorm')!
 
 describe('buildGpuSdfAtlas', () => {
-  it('dispatches the passes as 8x8 workgroups with partial-tile coverage', async () => {
+  it('dispatches the 2-pass separable passes on compat limits with partial-tile coverage', async () => {
     const h = rendererHarness()
     const atlas = await buildGpuSdfAtlas(h.renderer, raster(17, 33))
-    // The seeds, then the two steps of a pxRange 4 ladder.
-    expect(h.dispatches).toEqual([
-      [3, 5],
-      [3, 5],
-      [3, 5],
-    ])
+    // sepHorizMain dispatches 64x1 workgroups per row: [ceil(17 / 64), 33], then fullscreen resolveFrag.
+    expect(h.dispatches).toEqual([[1, 33]])
     atlas.dispose()
   })
 
-  it('uploads, copies, floods and resolves in one submission, then releases the transients', async () => {
+  it('uploads, runs horizontal separable pass and resolves in one submission, then releases transients', async () => {
     const h = rendererHarness()
     const input = raster(17, 33)
     const atlas = await buildGpuSdfAtlas(h.renderer, input)
@@ -207,13 +216,10 @@ describe('buildGpuSdfAtlas', () => {
       { texture: upload, premultipliedAlpha: false },
       [17, 33],
     )
-    expect(h.events.slice(h.events.indexOf('copy to buffer'))).toEqual([
-      'copy to buffer',
+    expect(h.events.slice(h.events.indexOf('upload'))).toEqual([
+      'upload',
       'compute pass',
-      'seedMain',
-      'dispatch',
-      'jumpMain',
-      'dispatch',
+      'sepHorizMain',
       'dispatch',
       'end',
       'render pass',
@@ -227,59 +233,59 @@ describe('buildGpuSdfAtlas', () => {
       'destroy rgba8unorm',
       'destroy buffer',
       'destroy buffer',
-      'destroy buffer',
     ])
+    expect(h.events).not.toContain('copy to buffer')
     expect(h.device.queue.submit).toHaveBeenCalledOnce()
-    // The raster words (aliased as the second u32 seed buffer), first seed buffer and parameters.
+    // First (cold) build uses exact upload dimensions and destroys all transients immediately.
     expect(h.buffers.map((buffer) => [buffer.size, buffer.usage])).toEqual([
-      [256 * 33, BUFFER_USAGE.STORAGE | BUFFER_USAGE.COPY_DST],
       [17 * 33 * 4, BUFFER_USAGE.STORAGE],
-      [2 * 256 + 16, BUFFER_USAGE.UNIFORM | BUFFER_USAGE.COPY_DST],
+      [POOL_RING_BYTES, BUFFER_USAGE.UNIFORM | BUFFER_USAGE.COPY_DST],
     ])
+    expect(upload.size).toEqual([17, 33])
+    expect(upload.usage).toBe(
+      TEXTURE_USAGE.TEXTURE_BINDING | TEXTURE_USAGE.COPY_DST | TEXTURE_USAGE.RENDER_ATTACHMENT,
+    )
     expect(output(h).destroy).not.toHaveBeenCalled()
+    expect(upload.destroy).toHaveBeenCalledOnce()
+    for (const buffer of h.buffers) expect(buffer.destroy).toHaveBeenCalledOnce()
+    expect(getGpuPoolStats(h.device)).toMatchObject({ live: 0, idle: 0 })
+    destroyDeviceGpuPool(h.device)
     atlas.dispose()
   })
 
-  it.each([
-    [1, 256],
-    [64, 256],
-    [65, 512],
-    [2048, 8192],
-  ])('pads a %i-texel raster row to %i bytes', async (width, bytesPerRow) => {
-    const h = rendererHarness()
-    const atlas = await buildGpuSdfAtlas(h.renderer, raster(width, 3))
-    expect(h.buffers[0]!.size).toBe(bytesPerRow * 3)
-    const params = h.device.queue.writeBuffer.mock.calls[0]![2]
-    // width, height, row stride in words, then 1 / pxRange as f32.
-    expect([...params.subarray(0, 3)]).toEqual([width, 3, bytesPerRow / 4])
-    expect(new Float32Array(params.buffer, 12, 1)[0]).toBe(0.25)
-    atlas.dispose()
-  })
+  it.each([1, 64, 65, 2048])(
+    'allocates exact seed buffer for %i-texel width on cold build without row padding or texture copy',
+    async (width) => {
+      const h = rendererHarness()
+      const atlas = await buildGpuSdfAtlas(h.renderer, raster(width, 3))
+      expect(h.events).not.toContain('copy to buffer')
+      expect(h.buffers[0]!.size).toBe(Math.max(256, width * 3 * 4))
+      expect(h.buffers[0]!.size).toBeGreaterThanOrEqual(width * 3 * 4)
+      expect(h.buffers[1]!.size).toBe(POOL_RING_BYTES)
+      const params = h.device.queue.writeBuffer.mock.calls[0]![2]
+      // width, height, radius (ceil(4 * 0.5) + 1 = 3), then 1 / pxRange as f32.
+      expect([...params.subarray(0, 3)]).toEqual([width, 3, 3])
+      expect(new Float32Array(params.buffer, 12, 1)[0]).toBe(0.25)
+      for (const buffer of h.buffers) expect(buffer.destroy).toHaveBeenCalledOnce()
+      destroyDeviceGpuPool(h.device)
+      atlas.dispose()
+    },
+  )
 
-  it('walks the jump ladder between both seed buffers and resolves the last one written', async () => {
+  it('wires the single intermediate seed buffer slice between sepHorizMain and resolveFrag', async () => {
     const h = rendererHarness()
     const atlas = await buildGpuSdfAtlas(h.renderer, raster(40, 20, 32))
     const params = h.device.queue.writeBuffer.mock.calls[0]![2]
-    const steps = [16, 8, 4, 2, 1]
-    steps.forEach((step, index) => {
-      expect([...params.subarray((index + 1) * 64, (index + 1) * 64 + 3)]).toEqual([40, 20, step])
-    })
-    const [words, seedA, uniforms] = h.buffers
-    const seedB = words
-    const storage = (group: FakeBindGroup) =>
-      group.entries.slice(1).map((entry) => (entry.resource as { buffer: unknown }).buffer)
-    const [seed, ...rest] = h.bindGroups
-    expect(storage(seed!)).toEqual([words, seedA])
-    rest.slice(0, steps.length).forEach((group, index) => {
-      expect(group.entries[0]!.resource).toEqual({
-        buffer: uniforms,
-        offset: (index + 1) * 256,
-        size: 16,
-      })
-      expect(storage(group)).toEqual(index % 2 ? [seedB, seedA] : [seedA, seedB])
-    })
-    // Five steps end in seedB.
-    expect(storage(rest[steps.length]!)).toEqual([seedB])
+    expect([...params.subarray(0, 3)]).toEqual([40, 20, 17])
+    expect(new Float32Array(params.buffer, 12, 1)[0]).toBe(1 / 32)
+    const [seed, uniforms] = h.buffers
+    const [horiz, resolve] = h.bindGroups
+    expect(horiz!.entries[0]!.resource).toEqual({ buffer: uniforms, offset: 0, size: 16 })
+    expect(horiz!.entries[1]!.resource).toEqual({ texture: 'rgba8unorm' })
+    expect(horiz!.entries[2]!.resource).toEqual({ buffer: seed, offset: 0, size: 40 * 20 * 4 })
+    expect(resolve!.entries[0]!.resource).toEqual({ buffer: uniforms, offset: 0, size: 16 })
+    expect(resolve!.entries[1]!.resource).toEqual({ buffer: seed, offset: 0, size: 40 * 20 * 4 })
+    destroyDeviceGpuPool(h.device)
     atlas.dispose()
   })
 
@@ -292,7 +298,7 @@ describe('buildGpuSdfAtlas', () => {
     atlases.push(await buildGpuSdfAtlas(h.renderer, raster(5, 7, 12)))
     expect(h.device.createShaderModule).toHaveBeenCalledOnce()
     expect(h.device.createShaderModule.mock.calls[0]![0].code).toBe(JFA_WGSL)
-    expect(h.device.createComputePipeline).toHaveBeenCalledTimes(2)
+    expect(h.device.createComputePipeline).toHaveBeenCalledTimes(1)
     expect(h.device.createRenderPipeline).toHaveBeenCalledOnce()
     for (const atlas of atlases) atlas.dispose()
     const other = rendererHarness()
@@ -373,6 +379,8 @@ describe('buildGpuSdfAtlas', () => {
       )
       expect(texture).toBeInstanceOf(ExternalTexture)
       expect(disposed).toHaveBeenCalledOnce()
+      expect(output(h).destroy).toHaveBeenCalledOnce()
+      destroyDeviceGpuPool(h.device)
       for (const made of [...h.buffers, ...h.textures]) expect(made.destroy).toHaveBeenCalledOnce()
     },
   )
@@ -386,6 +394,8 @@ describe('buildGpuSdfAtlas', () => {
       'mip pass failed',
     )
     expect(h.scopes).toEqual([])
+    expect(output(h).destroy).toHaveBeenCalledOnce()
+    destroyDeviceGpuPool(h.device)
     for (const made of [...h.buffers, ...h.textures]) expect(made.destroy).toHaveBeenCalledOnce()
   })
 
@@ -404,7 +414,29 @@ describe('buildGpuSdfAtlas', () => {
     atlas.dispose()
   })
 
-  it('upgrades to 16x16 workgroups and single-dispatch tiledStoreMain when direct store and pxRange <= 12 apply', async () => {
+  it('uses only a uniform buffer for the tiled path on devices with small storage limits', async () => {
+    vi.stubGlobal('GPUTextureUsage', { ...TEXTURE_USAGE, STORAGE_BINDING: 8 })
+    const h = rendererHarness()
+    h.device.limits = {
+      ...compatLimits,
+      maxBufferSize: 16,
+      maxStorageBufferBindingSize: 16,
+      maxStorageBuffersPerShaderStage: 0,
+    }
+    Object.assign(h.device, { features: new Set(['texture-formats-tier1']) })
+    const atlas = await buildGpuSdfAtlas(h.renderer, raster(129, 65, 12))
+    expect(h.buffers.map((buffer) => buffer.size)).toEqual([16])
+    atlas.dispose()
+    const wide = await buildGpuSdfAtlas(h.renderer, raster(129, 65, 24))
+    expect(h.buffers.map((buffer) => buffer.size)).toEqual([16, 16])
+    wide.dispose()
+    destroyDeviceGpuPool(h.device)
+    await expect(buildGpuSdfAtlas(h.renderer, raster(129, 65, 40))).rejects.toThrow(
+      'maxStorageBuffersPerShaderStage',
+    )
+  })
+
+  it('upgrades to 16x16 workgroups and single-dispatch tiledStoreMain when direct store and pxRange <= 32 apply', async () => {
     vi.stubGlobal('GPUTextureUsage', { ...TEXTURE_USAGE, STORAGE_BINDING: 8 })
     const h = rendererHarness()
     h.device.limits = {
@@ -416,19 +448,20 @@ describe('buildGpuSdfAtlas', () => {
     Object.assign(h.device, {
       features: tier1Features,
     })
+    // Small/medium tier-1 pxRange <= 12 uses single-dispatch tiledStoreMain with zero storage buffer.
     const atlas = await buildGpuSdfAtlas(h.renderer, raster(17, 33, 12))
     expect(h.dispatches).toEqual([[2, 3]])
     expect(h.buffers.map((buffer) => [buffer.size, buffer.usage])).toEqual([
-      [256 * 33, BUFFER_USAGE.STORAGE | BUFFER_USAGE.COPY_DST],
-      [16, BUFFER_USAGE.UNIFORM | BUFFER_USAGE.COPY_DST],
+      [POOL_RING_BYTES, BUFFER_USAGE.UNIFORM | BUFFER_USAGE.COPY_DST],
     ])
+    expect(h.bindGroups[0]!.entries[1]!.resource).toEqual({ texture: 'rgba8unorm' })
+    expect(h.events).not.toContain('copy to buffer')
     expect(h.device.createComputePipeline).toHaveBeenCalledTimes(1)
     expect(
       h.device.createComputePipeline.mock.calls.map(([desc]) => desc.compute.entryPoint),
     ).toEqual(['tiledStoreMain'])
     expect(h.device.createRenderPipeline).not.toHaveBeenCalled()
     expect(h.events).toContain('tiledStoreMain')
-    expect(h.events).not.toContain('jumpStoreMain')
     expect(h.events).not.toContain('render pass')
     expect(output(h).usage).toBe(
       TEXTURE_USAGE.RENDER_ATTACHMENT |
@@ -439,59 +472,103 @@ describe('buildGpuSdfAtlas', () => {
     )
     atlas.dispose()
 
-    // Promoting the same tier-1 device to a wide pxRange compiles multi-pass lazily on the same module.
-    const atlasSameDeviceWide = await buildGpuSdfAtlas(h.renderer, raster(17, 33, 32))
+    // pxRange = 4 small atlas reuses tiledStoreMain.
+    const a4 = await buildGpuSdfAtlas(h.renderer, raster(17, 33, 4))
+    a4.dispose()
+    expect(h.device.createComputePipeline).toHaveBeenCalledTimes(1)
+
+    // Large tier-1 pxRange <= 12 (> 450k texels) upgrades to 2-pass sepHorizPx12 + sepVertPx12.
+    const aLarge = await buildGpuSdfAtlas(h.renderer, raster(1024, 512, 12))
+    expect(h.dispatches.slice(-2)).toEqual([
+      [16, 128],
+      [64, 32],
+    ])
+    aLarge.dispose()
+
+    // pxRange = 24..40 uses the 2-pass wide separable pipelines on tier-1 when storage fits.
+    for (const range of [24, 32, 40]) {
+      const a = await buildGpuSdfAtlas(h.renderer, raster(17, 33, range))
+      a.dispose()
+    }
     expect(h.device.createShaderModule).toHaveBeenCalledOnce()
     expect(
       h.device.createComputePipeline.mock.calls.map(([desc]) => desc.compute.entryPoint),
-    ).toEqual(['tiledStoreMain', 'seedMain', 'jumpMain', 'jumpStoreMain'])
-    expect(h.events).toContain('jumpStoreMain')
-    atlasSameDeviceWide.dispose()
+    ).toEqual(['tiledStoreMain', 'sepHorizPx12', 'sepVertPx12', 'sepHorizMain', 'sepVertStoreMain'])
+    expect(h.events).toContain('sepVertStoreMain')
 
-    // pxRange = 4 keeps multi-pass jumpStoreMain (3 buffers: words, seedA, params); pxRange > 12 uses full ladder.
-    const hSmall = rendererHarness()
-    hSmall.device.limits = h.device.limits
-    Object.assign(hSmall.device, { features: tier1Features })
-    const atlas4 = await buildGpuSdfAtlas(hSmall.renderer, raster(17, 33, 4))
-    expect(hSmall.dispatches).toEqual([
-      [2, 3],
-      [2, 3],
-      [2, 3],
+    // When storage buffer limits are tighter than the atlas buffer, <= 12 uses single-pass tiledStoreMain and <= 32 uses tiledStoreWideMain.
+    const hTightStorage = rendererHarness()
+    hTightStorage.device.limits = { ...h.device.limits, maxStorageBufferBindingSize: 1024 }
+    Object.assign(hTightStorage.device, { features: tier1Features })
+    ;(await buildGpuSdfAtlas(hTightStorage.renderer, raster(17, 33, 12))).dispose()
+    expect(hTightStorage.buffers[0]!.destroy).toHaveBeenCalledOnce()
+    const atlasWideTiled = await buildGpuSdfAtlas(hTightStorage.renderer, raster(17, 33, 32))
+    expect(hTightStorage.buffers.map((buffer) => [buffer.size, buffer.usage])).toEqual([
+      [POOL_RING_BYTES, BUFFER_USAGE.UNIFORM | BUFFER_USAGE.COPY_DST],
+      [POOL_RING_BYTES, BUFFER_USAGE.UNIFORM | BUFFER_USAGE.COPY_DST],
     ])
-    expect(hSmall.buffers).toHaveLength(3)
     expect(
-      hSmall.device.createComputePipeline.mock.calls.map(([desc]) => desc.compute.entryPoint),
-    ).toEqual(['seedMain', 'jumpMain', 'jumpStoreMain'])
-    expect(hSmall.events).toContain('jumpStoreMain')
-    atlas4.dispose()
+      hTightStorage.device.createComputePipeline.mock.calls.map(
+        ([desc]) => desc.compute.entryPoint,
+      ),
+    ).toEqual(['tiledStoreMain', 'tiledStoreWideMain'])
+    atlasWideTiled.dispose()
 
     const hWide = rendererHarness()
     hWide.device.limits = h.device.limits
     Object.assign(hWide.device, { features: tier1Features })
-    const atlas32 = await buildGpuSdfAtlas(hWide.renderer, raster(17, 33, 32))
+    const atlas40 = await buildGpuSdfAtlas(hWide.renderer, raster(17, 33, 40))
     expect(hWide.dispatches).toEqual([
-      [2, 3],
-      [2, 3],
-      [2, 3],
-      [2, 3],
-      [2, 3],
+      [1, 33],
       [2, 3],
     ])
-    expect(hWide.buffers).toHaveLength(3)
+    expect(hWide.buffers).toHaveLength(2)
     expect(
       hWide.device.createComputePipeline.mock.calls.map(([desc]) => desc.compute.entryPoint),
-    ).toEqual(['seedMain', 'jumpMain', 'jumpStoreMain'])
-    expect(hWide.events).toContain('jumpStoreMain')
-    atlas32.dispose()
+    ).toEqual(['sepHorizMain', 'sepVertStoreMain'])
+    expect(hWide.events).toContain('sepVertStoreMain')
+    atlas40.dispose()
   })
 
-  it('keeps tiledStoreMain bit-identical to global [4, 2, 1] JFA across partial edge tiles and 8x8/16x16 workgroups', () => {
+  it('unpacks seeds without a shift-pair sign extension, which Mali-G715 compiles to 0', () => {
+    for (const dim of [8, 16] as const) {
+      for (const directStore of [true, false]) {
+        const wgsl = buildJfaWgsl(dim, directStore)
+        expect(wgsl).not.toMatch(/<<\s*\d+u?\s*\)\s*>>/)
+        expect(wgsl).toContain('^0x4000)-0x4000')
+      }
+    }
+    // mask, xor and subtract read the same 15-bit signed x as the shift pair did
+    for (let low = 0; low < 0x10000; low++) {
+      expect((((low >> 1) & 0x7fff) ^ 0x4000) - 0x4000).toBe((low << 16) >> 17)
+    }
+  })
+
+  it('runs exact separable Gustavson EDT identically across 8x8/16x16 tiled and 2-pass modes under 16 KiB shared memory', () => {
     for (const dim of [8, 16] as const) {
       const wgsl = buildJfaWgsl(dim, true)
-      expect(wgsl).toContain('fn jumpStoreMain(')
+      expect(wgsl).toContain('fn sepHorizMain(')
+      expect(wgsl).toContain('fn sepVertStoreMain(')
       expect(wgsl).toContain('fn tiledStoreMain(')
       expect(wgsl).toMatch(/texture_storage_2d<r8unorm, write>/)
-      expect(wgsl).not.toMatch(/texture_2d|textureLoad|textureSample/)
+      expect(wgsl).toMatch(/var rt:texture_2d<f32>/)
+      expect(wgsl).toContain('textureLoad(rt,')
+      expect(wgsl).not.toMatch(/textureSample|var<storage,read> rw/)
+      // Verify workgroup storage stays under the 16 KiB WebGPU minimum for all tiled kernels.
+      const arrSize = (name: string): number =>
+        Number(new RegExp(`var<workgroup>\\s+${name}:array<u32,(\\d+)>`).exec(wgsl)![1])
+      const tiled12Bytes = (arrSize('wb12') + arrSize('ws12')) * 4 + 192
+      const tiled32Bytes = (arrSize('wb32') + arrSize('ws32')) * 4 + 16
+      expect(tiled12Bytes).toBeLessThanOrEqual(8000)
+      expect(tiled32Bytes).toBeLessThanOrEqual(16384)
+      if (dim === 16) {
+        const sepVertBytes = arrSize('vs') * 4 + 128
+        const sepHoriz12Bytes = (arrSize('ha12') + arrSize('hs12')) * 4 + 16
+        const sepVert12Bytes = arrSize('vs12') * 4 + 64
+        expect(sepVertBytes).toBeLessThanOrEqual(4096)
+        expect(sepHoriz12Bytes).toBeLessThanOrEqual(4096)
+        expect(sepVert12Bytes).toBeLessThanOrEqual(4096)
+      }
     }
 
     const UNSEEDED_OUT = 0x7ffffffe
@@ -500,127 +577,122 @@ describe('buildGpuSdfAtlas', () => {
       (((qy & 0xffff) << 16) | ((qx & 0x7fff) << 1) | (inside ? 1 : 0)) >>> 0
     const decodeSigned15 = (raw: number): [number, number] => {
       const rs = raw | 0
-      return [(rs << 16) >> 17, rs >> 16]
+      return [(((rs >> 1) & 0x7fff) ^ 0x4000) - 0x4000, rs >> 16]
     }
     const fmaClamp = (dist: number, invPxRange: number, inside: boolean): number => {
       const scale = invPxRange * (inside ? 0.0078125 : -0.0078125)
       const encoded = Math.min(1, Math.max(0, dist * scale + 0.5))
       return Math.round(encoded * 255)
     }
+    const gustavsonDf = (a: number, gx: number, gy: number): number => {
+      let ax = Math.abs(gx)
+      let ay = Math.abs(gy)
+      const l = Math.hypot(ax, ay)
+      if (l < 1e-6) return 0.5 - a
+      ax /= l
+      ay /= l
+      if (ax < ay) [ax, ay] = [ay, ax]
+      const a1 = (0.5 * ay) / ax
+      if (a < a1) return 0.5 * (ax + ay) - Math.sqrt(Math.max(0, 2 * ax * ay * a))
+      if (a < 1 - a1) return (0.5 - a) * ax
+      return -0.5 * (ax + ay) + Math.sqrt(Math.max(0, 2 * ax * ay * (1 - a)))
+    }
+    const mkSeed = (
+      u: number,
+      u00: number,
+      u10: number,
+      u20: number,
+      u01: number,
+      u21: number,
+      u02: number,
+      u12: number,
+      u22: number,
+    ): number => {
+      if (u === 0) return UNSEEDED_OUT
+      const ins = u >= 128
+      const neighbors = [u00, u10, u20, u01, u21, u02, u12, u22]
+      const hasAA = neighbors.some((n) => n > 0 && n < 255)
+      const hasZero = neighbors.some((n) => n < 128)
+      const hasOne = neighbors.some((n) => n >= 128)
+      const gx = u20 - u00 + u22 - u02 + Math.SQRT2 * (u21 - u01)
+      const gy = u02 - u00 + u22 - u20 + Math.SQRT2 * (u12 - u10)
+      const l = Math.hypot(gx, gy)
+      if (u === 255) {
+        if (!hasZero || hasAA) return UNSEEDED_IN
+        if (l < 1e-6) return packSeed(0, 0, true)
+        const s = -64 / l
+        return packSeed(Math.round(gx * s), Math.round(gy * s), true)
+      }
+      if (ins ? !hasZero : !hasOne) return ins ? UNSEEDED_IN : UNSEEDED_OUT
+      if (l >= 102) {
+        const s = (gustavsonDf(u / 255, gx, gy) * 128) / l
+        return packSeed(Math.round(gx * s), Math.round(gy * s), ins)
+      }
+      if (ins && !hasAA) return packSeed(0, 0, true)
+      return ins ? UNSEEDED_IN : UNSEEDED_OUT
+    }
 
-    const runGlobal = (alpha: Uint8Array, w: number, h: number, pxRange: number): Uint8Array => {
-      const n = w * h
-      let cur = new Uint32Array(n)
-      let nxt = new Uint32Array(n)
+    const run2Pass = (alpha: Uint8Array, w: number, h: number, pxRange: number): Uint8Array => {
+      const r = Math.ceil(pxRange * 0.5) + 1
+      const getU = (x: number, y: number) =>
+        alpha[Math.max(0, Math.min(h - 1, y)) * w + Math.max(0, Math.min(w - 1, x))]!
+      const horiz = new Uint32Array(w * h)
       for (let y = 0; y < h; y++) {
+        const rowSeeds = new Uint32Array(w)
         for (let x = 0; x < w; x++) {
-          const i = y * w + x
-          const here = alpha[i]!
-          if (here < 128) {
-            cur[i] = UNSEEDED_OUT
-            continue
-          }
-          const excess = here - 127.5
-          let sx = 0
-          let sy = 0
-          let count = 0
-          for (let dy = -1; dy <= 1; dy++) {
-            const ny = y + dy
-            if (ny < 0 || ny >= h) continue
-            for (let dx = -1; dx <= 1; dx++) {
-              const nx = x + dx
-              if ((dx === 0 && dy === 0) || nx < 0 || nx >= w) continue
-              const na = alpha[ny * w + nx]!
-              if (na < 128) {
-                const c = Math.fround(excess / (here - na))
-                sx = Math.fround(sx + Math.fround(c * dx))
-                sy = Math.fround(sy + Math.fround(c * dy))
-                count++
+          rowSeeds[x] = mkSeed(
+            getU(x, y),
+            getU(x - 1, y - 1),
+            getU(x, y - 1),
+            getU(x + 1, y - 1),
+            getU(x - 1, y),
+            getU(x + 1, y),
+            getU(x - 1, y + 1),
+            getU(x, y + 1),
+            getU(x + 1, y + 1),
+          )
+        }
+        for (let x = 0; x < w; x++) {
+          const ins = (rowSeeds[x]! & 1) !== 0
+          let bd = 0x7fffffff
+          let best = ins ? UNSEEDED_IN : UNSEEDED_OUT
+          for (let d = -r; d <= r; d++) {
+            const nx = x + d
+            if (nx < 0 || nx >= w) continue
+            const raw = rowSeeds[nx]!
+            if ((raw | 1) !== UNSEEDED_IN) {
+              const [svx, svy] = decodeSigned15(raw)
+              const vx = d * 128 + svx
+              const d2 = vx * vx + svy * svy
+              if (d2 < bd) {
+                bd = d2
+                best = packSeed(vx, svy, ins)
               }
             }
           }
-          if (count > 0) {
-            const scale = Math.fround(128 / count)
-            cur[i] = packSeed(
-              Math.round(Math.fround(sx * scale)),
-              Math.round(Math.fround(sy * scale)),
-              true,
-            )
-          } else {
-            cur[i] = UNSEEDED_IN
-          }
+          horiz[y * w + x] = best
         }
       }
-      for (const step of [4, 2]) {
-        const off = step << 7
-        for (let y = 0; y < h; y++) {
-          for (let x = 0; x < w; x++) {
-            const idx = y * w + x
-            const here = cur[idx]!
-            const inside = (here & 1) !== 0
-            let bx = 0
-            let by = 0
-            let bd = 0xffffffff
-            if ((here | 1) !== UNSEEDED_IN) {
-              ;[bx, by] = decodeSigned15(here)
-              bd = (bx * bx + by * by) >>> 0
-            }
-            for (let dy = -1; dy <= 1; dy++) {
-              const ny = y + step * dy
-              if (ny < 0 || ny >= h) continue
-              for (let dx = -1; dx <= 1; dx++) {
-                const nx = x + step * dx
-                if ((dx === 0 && dy === 0) || nx < 0 || nx >= w) continue
-                const raw = cur[ny * w + nx]!
-                if ((raw | 1) !== UNSEEDED_IN) {
-                  const [rx, ry] = decodeSigned15(raw)
-                  const cx = rx + dx * off
-                  const cy = ry + dy * off
-                  const d = (cx * cx + cy * cy) >>> 0
-                  if (d < bd) {
-                    bd = d
-                    bx = cx
-                    by = cy
-                  }
-                }
-              }
-            }
-            nxt[idx] =
-              bd === 0xffffffff ? (inside ? UNSEEDED_IN : UNSEEDED_OUT) : packSeed(bx, by, inside)
-          }
-        }
-        ;[cur, nxt] = [nxt, cur]
-      }
-      const out = new Uint8Array(n)
-      const invPxRange = Math.fround(1 / pxRange)
+      const out = new Uint8Array(w * h)
+      const invPxRange = 1 / pxRange
       for (let y = 0; y < h; y++) {
         for (let x = 0; x < w; x++) {
-          const idx = y * w + x
-          const here = cur[idx]!
-          const inside = (here & 1) !== 0
+          const raw0 = horiz[y * w + x]!
+          const ins = (raw0 & 1) !== 0
           let bd = 0xffffffff
-          if ((here | 1) !== UNSEEDED_IN) {
-            const [bx, by] = decodeSigned15(here)
-            bd = (bx * bx + by * by) >>> 0
-          }
-          for (let dy = -1; dy <= 1; dy++) {
-            const ny = y + dy
+          for (let d = -r; d <= r; d++) {
+            const ny = y + d
             if (ny < 0 || ny >= h) continue
-            for (let dx = -1; dx <= 1; dx++) {
-              const nx = x + dx
-              if ((dx === 0 && dy === 0) || nx < 0 || nx >= w) continue
-              const raw = cur[ny * w + nx]!
-              if ((raw | 1) !== UNSEEDED_IN) {
-                const [rx, ry] = decodeSigned15(raw)
-                const cx = rx + dx * 128
-                const cy = ry + dy * 128
-                const d = (cx * cx + cy * cy) >>> 0
-                if (d < bd) bd = d
-              }
+            const raw = horiz[ny * w + x]!
+            if ((raw | 1) !== UNSEEDED_IN) {
+              const [hvx, hvy] = decodeSigned15(raw)
+              const vy = d * 128 + hvy
+              const d2 = (hvx * hvx + vy * vy) >>> 0
+              if (d2 < bd) bd = d2
             }
           }
-          out[idx] =
-            bd === 0xffffffff ? (inside ? 255 : 0) : fmaClamp(Math.sqrt(bd), invPxRange, inside)
+          out[y * w + x] =
+            bd === 0xffffffff ? (ins ? 255 : 0) : fmaClamp(Math.sqrt(bd), invPxRange, ins)
         }
       }
       return out
@@ -633,156 +705,108 @@ describe('buildGpuSdfAtlas', () => {
       pxRange: number,
       wg: 8 | 16,
     ): Uint8Array => {
-      const aw = wg + 16
-      const sw = wg + 14
-      const w4 = wg + 6
-      const w2 = wg + 2
-      const wgA = new Uint32Array(aw * aw)
-      const wgB = new Uint32Array(sw * sw)
+      const r = Math.min(Math.ceil(pxRange * 0.5) + 1, 17)
+      const pad = r + 1
+      const sw = wg + 2 * r
+      const aw = wg + 2 * pad
+      const awWords = (aw + 3) >> 2
+      const wb = new Uint32Array(Math.max(awWords * aw, wg * sw))
+      const ws = new Uint32Array(sw * sw)
       const out = new Uint8Array(w * h)
-      const invPxRange = Math.fround(1 / pxRange)
+      const invPxRange = 1 / pxRange
+      const rwg = (lx: number, ly: number) =>
+        (wb[ly * awWords + (lx >> 2)]! >>> ((lx & 3) * 8)) & 0xff
       for (let wy = 0; wy * wg < h; wy++) {
         for (let wx = 0; wx * wg < w; wx++) {
-          const baseX = wx * wg
-          const baseY = wy * wg
-          let flags = 0
+          const bx = wx * wg
+          const by = wy * wg
+          let lf = 0
           for (let ly = 0; ly < aw; ly++) {
-            for (let lx = 0; lx < aw; lx++) {
-              const gx = baseX + lx - 8
-              const gy = baseY + ly - 8
-              let val = 0x180
-              if (gx >= 0 && gx < w && gy >= 0 && gy < h) {
-                val = alpha[gy * w + gx]!
-                flags |= val >= 128 ? 1 : 2
+            const gy = by + ly - pad
+            const cy = Math.max(0, Math.min(h - 1, gy))
+            const inY = gy >= 0 && gy < h && ly >= 1 && ly < aw - 1
+            for (let wordX = 0; wordX < awWords; wordX++) {
+              let packed = 0
+              for (let k = 0; k < 4; k++) {
+                const ax = wordX * 4 + k
+                if (ax < aw) {
+                  const gx = bx + ax - pad
+                  const a = alpha[cy * w + Math.max(0, Math.min(w - 1, gx))]!
+                  packed |= a << (k * 8)
+                  if (inY && ax >= 1 && ax < aw - 1 && gx >= 0 && gx < w) {
+                    lf |= a >= 128 ? 1 : 2
+                  }
+                }
               }
-              wgA[ly * aw + lx] = val
+              wb[ly * awWords + wordX] = packed >>> 0
             }
           }
-          if (flags !== 3) {
-            const v = flags === 1 ? 255 : 0
-            for (let ly = 0; ly < wg && baseY + ly < h; ly++) {
-              for (let lx = 0; lx < wg && baseX + lx < w; lx++) {
-                out[(baseY + ly) * w + baseX + lx] = v
+          if (lf !== 3) {
+            const v = lf === 1 ? 255 : 0
+            for (let ty = 0; ty < wg && by + ty < h; ty++) {
+              for (let tx = 0; tx < wg && bx + tx < w; tx++) {
+                out[(by + ty) * w + bx + tx] = v
               }
             }
             continue
           }
           for (let sy = 0; sy < sw; sy++) {
             for (let sx = 0; sx < sw; sx++) {
-              const idx = sy * sw + sx
-              const aIdx = (sy + 1) * aw + sx + 1
-              const here = wgA[aIdx]!
-              if ((here ^ 128) >= 128) {
-                wgB[idx] = UNSEEDED_OUT
+              const gx = bx + sx - r
+              const gy = by + sy - r
+              if (gx < 0 || gx >= w || gy < 0 || gy >= h) {
+                ws[sy * sw + sx] = UNSEEDED_OUT
                 continue
               }
-              let sumX = 0
-              let sumY = 0
-              let count = 0
-              for (let dy = -1; dy <= 1; dy++) {
-                for (let dx = -1; dx <= 1; dx++) {
-                  if (dx === 0 && dy === 0) continue
-                  const nw = wgA[aIdx + dy * aw + dx]!
-                  if (nw < 128) {
-                    const c = Math.fround((here - 127.5) / (here - nw))
-                    sumX = Math.fround(sumX + Math.fround(c * dx))
-                    sumY = Math.fround(sumY + Math.fround(c * dy))
-                    count++
+              const ax = sx + 1
+              const ay = sy + 1
+              ws[sy * sw + sx] = mkSeed(
+                rwg(ax, ay),
+                rwg(ax - 1, ay - 1),
+                rwg(ax, ay - 1),
+                rwg(ax + 1, ay - 1),
+                rwg(ax - 1, ay),
+                rwg(ax + 1, ay),
+                rwg(ax - 1, ay + 1),
+                rwg(ax, ay + 1),
+                rwg(ax + 1, ay + 1),
+              )
+            }
+          }
+          for (let sy = 0; sy < sw; sy++) {
+            for (let tx = 0; tx < wg; tx++) {
+              let bd = 0x7fffffff
+              let best = UNSEEDED_OUT
+              for (let d = -r; d <= r; d++) {
+                const raw = ws[sy * sw + tx + r + d]!
+                if ((raw | 1) !== UNSEEDED_IN) {
+                  const [svx, svy] = decodeSigned15(raw)
+                  const vx = d * 128 + svx
+                  const d2 = vx * vx
+                  if (d2 < bd) {
+                    bd = d2
+                    best = packSeed(vx, svy, false)
                   }
                 }
               }
-              if (count > 0) {
-                const scale = Math.fround(128 / count)
-                wgB[idx] = packSeed(
-                  Math.round(Math.fround(sumX * scale)),
-                  Math.round(Math.fround(sumY * scale)),
-                  true,
-                )
-              } else {
-                wgB[idx] = UNSEEDED_IN
-              }
+              wb[sy * wg + tx] = best
             }
           }
-          const runStep = (
-            inArr: Uint32Array,
-            outArr: Uint32Array,
-            inW: number,
-            outW: number,
-            step: number,
-            offQ: number,
-          ) => {
-            const outOff = step - 1
-            for (let sy = 0; sy < outW; sy++) {
-              for (let sx = 0; sx < outW; sx++) {
-                const gx = baseX + sx - outOff
-                const gy = baseY + sy - outOff
-                if (gx < 0 || gx >= w || gy < 0 || gy >= h) {
-                  outArr[sy * outW + sx] = UNSEEDED_OUT
-                  continue
-                }
-                const src = (sy + step) * inW + sx + step
-                const here = inArr[src]!
-                const inside = (here & 1) !== 0
-                let bx = 0
-                let by = 0
-                let bd = 0xffffffff
-                if ((here | 1) !== UNSEEDED_IN) {
-                  ;[bx, by] = decodeSigned15(here)
-                  bd = (bx * bx + by * by) >>> 0
-                }
-                for (let dy = -1; dy <= 1; dy++) {
-                  for (let dx = -1; dx <= 1; dx++) {
-                    if (dx === 0 && dy === 0) continue
-                    const raw = inArr[src + dy * step * inW + dx * step]!
-                    if ((raw | 1) !== UNSEEDED_IN) {
-                      const [rx, ry] = decodeSigned15(raw)
-                      const cx = rx + dx * offQ
-                      const cy = ry + dy * offQ
-                      const d = (cx * cx + cy * cy) >>> 0
-                      if (d < bd) {
-                        bd = d
-                        bx = cx
-                        by = cy
-                      }
-                    }
-                  }
-                }
-                outArr[sy * outW + sx] =
-                  bd === 0xffffffff
-                    ? inside
-                      ? UNSEEDED_IN
-                      : UNSEEDED_OUT
-                    : packSeed(bx, by, inside)
-              }
-            }
-          }
-          runStep(wgB, wgA, sw, w4, 4, 512)
-          runStep(wgA, wgB, w4, w2, 2, 256)
-          for (let ly = 0; ly < wg && baseY + ly < h; ly++) {
-            for (let lx = 0; lx < wg && baseX + lx < w; lx++) {
-              const src = (ly + 1) * w2 + lx + 1
-              const here = wgB[src]!
-              const inside = (here & 1) !== 0
+          for (let ty = 0; ty < wg && by + ty < h; ty++) {
+            for (let tx = 0; tx < wg && bx + tx < w; tx++) {
+              const ins = (ws[(ty + r) * sw + tx + r]! & 1) !== 0
               let bd = 0xffffffff
-              if ((here | 1) !== UNSEEDED_IN) {
-                const [bx, by] = decodeSigned15(here)
-                bd = (bx * bx + by * by) >>> 0
-              }
-              for (let dy = -1; dy <= 1; dy++) {
-                for (let dx = -1; dx <= 1; dx++) {
-                  if (dx === 0 && dy === 0) continue
-                  const raw = wgB[src + dy * w2 + dx]!
-                  if ((raw | 1) !== UNSEEDED_IN) {
-                    const [rx, ry] = decodeSigned15(raw)
-                    const cx = rx + dx * 128
-                    const cy = ry + dy * 128
-                    const d = (cx * cx + cy * cy) >>> 0
-                    if (d < bd) bd = d
-                  }
+              for (let d = -r; d <= r; d++) {
+                const raw = wb[(ty + r + d) * wg + tx]!
+                if ((raw | 1) !== UNSEEDED_IN) {
+                  const [hvx, hvy] = decodeSigned15(raw)
+                  const vy = d * 128 + hvy
+                  const d2 = (hvx * hvx + vy * vy) >>> 0
+                  if (d2 < bd) bd = d2
                 }
               }
-              out[(baseY + ly) * w + baseX + lx] =
-                bd === 0xffffffff ? (inside ? 255 : 0) : fmaClamp(Math.sqrt(bd), invPxRange, inside)
+              out[(by + ty) * w + bx + tx] =
+                bd === 0xffffffff ? (ins ? 255 : 0) : fmaClamp(Math.sqrt(bd), invPxRange, ins)
             }
           }
         }
@@ -796,9 +820,9 @@ describe('buildGpuSdfAtlas', () => {
       [16, 16, 12],
       [17, 33, 12],
       [31, 19, 8],
-      [33, 65, 12],
-      [48, 35, 12],
-      [41, 29, 5],
+      [33, 65, 24],
+      [48, 35, 32],
+      [41, 29, 4],
     ] as const) {
       const mask = new Uint8Array(w * h)
       for (let y = 0; y < h; y++) {
@@ -810,15 +834,15 @@ describe('buildGpuSdfAtlas', () => {
           mask[y * w + x] = Math.max(0, Math.min(255, Math.round((0.5 - sdf) * 255)))
         }
       }
-      const ref = runGlobal(mask, w, h, pxRange)
+      const ref = run2Pass(mask, w, h, pxRange)
       expect(runTiled(mask, w, h, pxRange, 16)).toEqual(ref)
       expect(runTiled(mask, w, h, pxRange, 8)).toEqual(ref)
     }
     // Also verify all-empty and all-solid multi-tile masks exercise both uniform flags fast-outs.
     const empty = new Uint8Array(33 * 33)
-    expect(runTiled(empty, 33, 33, 12, 16)).toEqual(runGlobal(empty, 33, 33, 12))
+    expect(runTiled(empty, 33, 33, 24, 16)).toEqual(run2Pass(empty, 33, 33, 24))
     const solid = new Uint8Array(33 * 33).fill(255)
-    expect(runTiled(solid, 33, 33, 12, 16)).toEqual(runGlobal(solid, 33, 33, 12))
+    expect(runTiled(solid, 33, 33, 32, 16)).toEqual(run2Pass(solid, 33, 33, 32))
   })
 
   it.each([
@@ -913,7 +937,8 @@ describe('prepareAtlasPasses', () => {
     prepareAtlasPasses(h.renderer)
     prepareAtlasPasses(h.renderer)
     expect(h.device.createShaderModule).toHaveBeenCalledOnce()
-    expect(h.device.createComputePipeline).toHaveBeenCalledTimes(2)
+    expect(h.device.createComputePipeline).toHaveBeenCalledTimes(1)
+    expect(h.device.createRenderPipeline).toHaveBeenCalledTimes(1)
     expect(h.device.queue.submit).toHaveBeenCalledExactlyOnceWith([])
     ;(await buildGpuSdfAtlas(h.renderer, raster(17, 33))).dispose()
     expect(h.device.createShaderModule).toHaveBeenCalledOnce()
@@ -960,15 +985,15 @@ describe('prepareAtlasPasses', () => {
       ),
     })
     prepareAtlasPasses(h.renderer)
-    expect(asyncDevice.createComputePipelineAsync).toHaveBeenCalledTimes(2)
+    expect(asyncDevice.createComputePipelineAsync).toHaveBeenCalledTimes(1)
     expect(asyncDevice.createRenderPipelineAsync).toHaveBeenCalledTimes(1)
-    expect(maxInFlight).toBe(3)
+    expect(maxInFlight).toBe(2)
     const atlas = await buildGpuSdfAtlas(h.renderer, raster(17, 33))
     expect(h.device.createShaderModule).toHaveBeenCalledOnce()
     atlas.dispose()
   })
 
-  it('precompiles only tiledStoreMain for default pxRange on tier-1 devices and lazily compiles multi-pass for wider ranges', () => {
+  it('precompiles tiledStoreMain px12 pipeline on tier-1 devices and lazily compiles wide 2-pass for wider ranges', () => {
     vi.stubGlobal('GPUTextureUsage', { ...TEXTURE_USAGE, STORAGE_BINDING: 8 })
     const h = rendererHarness()
     h.device.limits = { ...compatLimits, maxComputeInvocationsPerWorkgroup: 256 }
@@ -988,7 +1013,7 @@ describe('prepareAtlasPasses', () => {
     expect(h.device.createShaderModule).toHaveBeenCalledOnce()
     expect(
       h.device.createComputePipeline.mock.calls.map(([desc]) => desc.compute.entryPoint),
-    ).toEqual(['tiledStoreMain', 'seedMain', 'jumpMain', 'jumpStoreMain'])
+    ).toEqual(['tiledStoreMain', 'sepHorizMain', 'sepVertStoreMain'])
     expect(h.device.queue.submit).toHaveBeenCalledTimes(2)
   })
 })
@@ -1072,4 +1097,199 @@ describe('buildSdfAtlas on a device that cannot run the GPU passes', () => {
       expect(h.device.queue.submit).not.toHaveBeenCalled()
     },
   )
+})
+
+describe('atlas GPU resource pool and explicit layouts', () => {
+  it('computes power-of-two and sub-pow2 buffer size classes above 512 KiB', () => {
+    expect(poolSizeClass(16)).toBe(256)
+    expect(poolSizeClass(17 * 33 * 4)).toBe(4096)
+    expect(poolSizeClass(512 * 1024)).toBe(512 * 1024)
+    // 1 MiB class breaks at 11/16 (720,896) and 3/4 (786,432).
+    expect(poolSizeClass(512 * 1024 + 4)).toBe((1024 * 1024 * 11) / 16)
+    expect(poolSizeClass(750_000)).toBe((1024 * 1024 * 3) / 4)
+    expect(poolSizeClass(800_000)).toBe(1024 * 1024)
+    expect(poolSizeClass(1000, 1500)).toBe(1024)
+    expect(poolSizeClass(1600, 1500)).toBe(1600)
+  })
+
+  it('frees cold first-build transients and reuses pooled scratch buffers, upload textures, and uniform ring slots on subsequent builds', async () => {
+    const h = rendererHarness()
+    const a1 = await buildGpuSdfAtlas(h.renderer, raster(17, 33))
+    // Cold Build #1 destroys upload, seed, and uniform ring immediately leaving 0 resident scratch.
+    expect(getGpuPoolStats(h.device)).toMatchObject({
+      createdBuffers: 1,
+      createdTextures: 1,
+      reused: 0,
+      idle: 0,
+      live: 0,
+    })
+    for (const b of h.buffers) expect(b.destroy).toHaveBeenCalledOnce()
+
+    // Build #2 activates warm pooling and retains scratch buffers/textures.
+    const a2 = await buildGpuSdfAtlas(h.renderer, raster(20, 40))
+    expect(getGpuPoolStats(h.device)).toMatchObject({
+      createdBuffers: 2,
+      createdTextures: 2,
+      reused: 0,
+      idle: 2,
+      live: 0,
+    })
+
+    // Build #3 reuses Build #2's pooled buffer, upload texture, and uniform ring buffer.
+    const a3 = await buildGpuSdfAtlas(h.renderer, raster(22, 44))
+    const stats = getGpuPoolStats(h.device)
+    expect(stats).toMatchObject({
+      createdBuffers: 2,
+      createdTextures: 2,
+      reused: 2,
+      idle: 2,
+      live: 0,
+    })
+    expect(h.buffers).toHaveLength(4)
+    expect(h.textures.filter((t) => t.format === 'rgba8unorm')).toHaveLength(2)
+    expect(h.device.queue.writeBuffer.mock.calls[1]![1]).toBe(0)
+    expect(h.device.queue.writeBuffer.mock.calls[2]![1]).toBe(0)
+    destroyDeviceGpuPool(h.device)
+    a1.dispose()
+    a2.dispose()
+    a3.dispose()
+  })
+
+  it('evicts idle pool resources only after the 5-second idle timeout', () => {
+    const h = fakeDevice()
+    let clock = 100
+    let scheduled: (() => void) | undefined
+    let scheduledMs = 0
+    const pool = createGpuPool(h.device, {
+      now: () => clock,
+      setTimer: (fn, ms) => {
+        scheduled = fn
+        scheduledMs = ms
+        return 42
+      },
+      clearTimer: vi.fn(),
+    })
+    const buf = pool.buffer(1024, BUFFER_USAGE.STORAGE)
+    const tex = pool.uploadTexture(17, 33, 'rgba8unorm', TEXTURE_USAGE.COPY_DST)
+    expect(pool.stats().live).toBe(2)
+    pool.give(buf)
+    pool.give(tex)
+    expect(scheduledMs).toBe(POOL_IDLE_TRIM_MS)
+    expect(pool.stats().idle).toBe(2)
+
+    clock += POOL_IDLE_TRIM_MS - 1
+    scheduled?.()
+    expect(pool.stats().idle).toBe(2)
+    expect(h.buffers[0]!.destroy).not.toHaveBeenCalled()
+
+    clock += 1
+    scheduled?.()
+    expect(pool.stats().idle).toBe(0)
+    expect(h.buffers[0]!.destroy).toHaveBeenCalledOnce()
+    expect(h.textures[0]!.destroy).toHaveBeenCalledOnce()
+
+    // Warm build #2 resets back to cold build #1 after POOL_IDLE_TRIM_MS with ring destruction.
+    expect(pool.beginBuild()).toBe(false)
+    const coldBuf = pool.buffer(300, BUFFER_USAGE.STORAGE)
+    pool.ringAlloc(16, BUFFER_USAGE.UNIFORM | BUFFER_USAGE.COPY_DST)
+    pool.endBuild([coldBuf], false, false)
+    expect(h.buffers[1]!.destroy).toHaveBeenCalledOnce()
+    expect(h.buffers[2]!.destroy).toHaveBeenCalledOnce()
+
+    expect(pool.beginBuild()).toBe(true)
+    const warmBuf = pool.buffer(300, BUFFER_USAGE.STORAGE)
+    pool.ringAlloc(16, BUFFER_USAGE.UNIFORM | BUFFER_USAGE.COPY_DST)
+    pool.endBuild([warmBuf], true, false)
+    expect(pool.stats().idle).toBe(1)
+    expect(h.buffers[4]!.destroy).not.toHaveBeenCalled()
+
+    clock += POOL_IDLE_TRIM_MS
+    scheduled?.()
+    expect(pool.stats().idle).toBe(0)
+    expect(h.buffers[3]!.destroy).toHaveBeenCalledOnce()
+    expect(h.buffers[4]!.destroy).toHaveBeenCalledOnce()
+    expect(pool.beginBuild()).toBe(false)
+    pool.destroy()
+  })
+
+  it('creates explicit GPUBindGroupLayouts when supported and falls back to auto otherwise', async () => {
+    const hAuto = rendererHarness()
+    ;(await buildGpuSdfAtlas(hAuto.renderer, raster(17, 33))).dispose()
+    expect(hAuto.device.createComputePipeline.mock.calls[0]![0]).toMatchObject({ layout: 'auto' })
+    destroyDeviceGpuPool(hAuto.device)
+
+    const hExplicit = rendererHarness()
+    const bglCalls: unknown[] = []
+    const createBindGroupLayout = vi.fn((desc: unknown) => {
+      const bgl = { desc }
+      bglCalls.push(bgl)
+      return bgl
+    })
+    const createPipelineLayout = vi.fn((desc: { bindGroupLayouts: unknown[] }) => ({
+      pipelineLayoutFor: desc.bindGroupLayouts,
+    }))
+    Object.assign(hExplicit.device, { createBindGroupLayout, createPipelineLayout })
+
+    ;(await buildGpuSdfAtlas(hExplicit.renderer, raster(17, 33))).dispose()
+    expect(createBindGroupLayout).toHaveBeenCalledTimes(2)
+    expect(createPipelineLayout).toHaveBeenCalledTimes(2)
+    const computeLayout = hExplicit.device.createComputePipeline.mock.calls[0]![0]
+    expect(computeLayout).not.toMatchObject({ layout: 'auto' })
+    expect(bglCalls).toContain(hExplicit.bindGroups[0]!.layout)
+    expect(getDeviceGpuPool(hExplicit.device).stats().idle).toBe(0)
+    ;(await buildGpuSdfAtlas(hExplicit.renderer, raster(17, 33))).dispose()
+    expect(getDeviceGpuPool(hExplicit.device).stats().idle).toBeGreaterThan(0)
+    trimDeviceGpuPool(hExplicit.device)
+    expect(getDeviceGpuPool(hExplicit.device).stats().idle).toBe(0)
+    destroyDeviceGpuPool(hExplicit.device)
+  })
+
+  it('encodes deferred colour-band bleed on GPU into an sRGB ExternalTexture and falls back cleanly on CPU', async () => {
+    const h = rendererHarness()
+    Object.assign(h.device.queue, { writeTexture: vi.fn() })
+    const data = new Uint8Array(16 * 8 * 4)
+    const white = new Uint8ClampedArray(16 * 8 * 4)
+    const black = new Uint8ClampedArray(16 * 8 * 4)
+    const applyCpu = vi.fn(() => {
+      data.set(encodeColorBand(white, black, 16, 8, 4, []).data)
+    })
+    registerDeferredColorBleed(data, { white, black, width: 16, height: 8, pxRange: 4, applyCpu })
+
+    const gpuRaster: RasterAtlas = {
+      ...raster(16, 16),
+      colorBand: { top: 8, height: 8, data },
+    }
+    const atlas = await buildGpuSdfAtlas(h.renderer, gpuRaster)
+    expect(applyCpu).not.toHaveBeenCalled()
+    expect(h.events).toContain('classifyMain')
+    expect(h.events).toContain('horizMain')
+    expect(h.events).toContain('bleedResolveFrag')
+    const colorTex = h.textures.find((t) => t.format === 'rgba8unorm-srgb')!
+    expect(colorTex).toBeDefined()
+
+    const layer = createColorLayer(gpuRaster.colorBand!, 16, {}, 4)
+    expect(layer.texture).toBeInstanceOf(ExternalTexture)
+    layer.texture.dispose()
+    expect(colorTex.destroy).toHaveBeenCalledOnce()
+    destroyDeviceGpuPool(h.device)
+    atlas.dispose()
+
+    // Without a GPU build, createColorLayer flushes the deferred CPU BFS fallback.
+    const cpuData = new Uint8Array(4 * 2 * 4)
+    const cpuApply = vi.fn(() => {
+      cpuData[3] = 255
+    })
+    registerDeferredColorBleed(cpuData, {
+      white: new Uint8ClampedArray(32),
+      black: new Uint8ClampedArray(32),
+      width: 4,
+      height: 2,
+      pxRange: 4,
+      applyCpu: cpuApply,
+    })
+    const cpuLayer = createColorLayer({ top: 0, height: 2, data: cpuData }, 4, {}, 1)
+    expect(cpuApply).toHaveBeenCalledOnce()
+    expect(cpuData[3]).toBe(255)
+    cpuLayer.texture.dispose()
+  })
 })

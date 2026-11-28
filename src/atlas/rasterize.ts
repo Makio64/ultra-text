@@ -6,6 +6,7 @@ import type {
   RasterColorBand,
 } from '../types.js'
 import { isEmojiCandidate, isEmojiGrapheme } from '../dom/clusters.js'
+import { registerDeferredColorBleed } from './gpuCommon.js'
 import {
   createCanvas,
   isColorCandidate,
@@ -16,7 +17,7 @@ import {
 
 export { createCanvas, isColorCandidate, setFontContext, waitForFonts }
 
-/** @internal Shared measured slot used by the lazy shape rasterizer. */
+/** Shared measured slot used by the lazy shape rasterizer. */
 export interface MeasuredGlyph {
   readonly request: GlyphRequest
   readonly width: number
@@ -28,6 +29,7 @@ export interface MeasuredGlyph {
   readonly descent: number
   readonly advance: number
   readonly drawOffsetX: number
+  readonly boxHeight?: number
   /**
    * The ink box of a text glyph in plane units (x0, y0, x1, y1, y up from the baseline), from
    * the canvas's own metrics; absent where the slot is drawn whole.
@@ -125,6 +127,10 @@ export interface RasterizeOptions {
    * hundreds of milliseconds, which only the CPU fallback of a failed GPU build pays.
    */
   gpuUpload?: boolean | undefined
+  /**
+   * @internal Defer CPU BFS colour-band dilation so WebGPU callers can run GPU colour-band bleed.
+   */
+  deferColorBleed?: boolean | undefined
 }
 
 function throwIfAborted(signal?: AbortSignal): void {
@@ -171,10 +177,18 @@ export function measureGlyph(
   const planeX1 = right + padding
   const inkBounds =
     request.shaping !== undefined || candidate || isEmojiCandidate(request.character)
-  const planeY0 = -Math.max(descent, inkBounds ? metrics.actualBoundingBoxDescent : 0) - padding
-  const planeY1 = Math.ceil(
+  const hasActualY =
+    !inkBounds &&
+    Number.isFinite(metrics.actualBoundingBoxAscent) &&
+    Number.isFinite(metrics.actualBoundingBoxDescent) &&
+    metrics.actualBoundingBoxAscent + metrics.actualBoundingBoxDescent >= 0
+  const boxY0 = -Math.max(descent, inkBounds ? metrics.actualBoundingBoxDescent : 0) - padding
+  const boxY1 = Math.ceil(
     Math.max(ascent, inkBounds ? metrics.actualBoundingBoxAscent : 0) + padding,
   )
+  const planeY0 = hasActualY ? Math.floor(-metrics.actualBoundingBoxDescent - padding) : boxY0
+  const planeY1 = hasActualY ? Math.ceil(metrics.actualBoundingBoxAscent + padding) : boxY1
+  const boxHeight = Math.max(2, Math.ceil(boxY1 - boxY0) + 2)
   // Only whole, plain text glyphs trim their quads: a tile of a shaped line is clipped to its
   // slice, and colour candidates are bitmaps whose ink the metrics need not bound.
   const ink: MeasuredGlyph['ink'] =
@@ -198,6 +212,7 @@ export function measureGlyph(
     descent,
     advance,
     drawOffsetX,
+    ...(hasActualY ? { boxHeight } : {}),
     ...(ink?.every(Number.isFinite) ? { ink } : {}),
     x: 0,
     y: 0,
@@ -380,15 +395,87 @@ export function packShelves(
   }
 }
 
-let skylineX = new Int32Array(256)
-let skylineY = new Int32Array(256)
-let skylineW = new Int32Array(256)
-
-function shiftSkyline(to: number, from: number, len: number): void {
-  skylineX.copyWithin(to, from, len)
-  skylineY.copyWithin(to, from, len)
-  skylineW.copyWithin(to, from, len)
+interface PackingGroup {
+  readonly glyphs: MeasuredGlyph[]
+  readonly prefixWidths: Float64Array | null
+  readonly area: number
 }
+
+const DIRECT_SHELF_LIMIT = 24
+
+function preparePackingGroup(glyphs: MeasuredGlyph[]): PackingGroup {
+  const first = glyphs[0]!
+  const last = glyphs[glyphs.length - 1]!
+  // Equal endpoints in height-then-width order imply a uniform grid.
+  if (first.width === last.width && first.height === last.height) {
+    return { glyphs, prefixWidths: null, area: first.width * first.height * glyphs.length }
+  }
+  // Direct shelf scans cost less than setting up row searches for short runs.
+  const prefixWidths =
+    glyphs.length > DIRECT_SHELF_LIMIT ? new Float64Array(glyphs.length + 1) : null
+  let area = 0
+  for (let i = 0; i < glyphs.length; i++) {
+    const g = glyphs[i]!
+    if (prefixWidths) prefixWidths[i + 1] = prefixWidths[i]! + g.width
+    area += g.width * g.height
+  }
+  return { glyphs, prefixWidths, area }
+}
+
+/** Measures greedy shelves from their row ends. Groups are sorted tallest first. */
+function measureShelves(group: PackingGroup, width: number, limit: number): PackedGlyphs | null {
+  const { glyphs, prefixWidths } = group
+  const count = glyphs.length
+  if (!prefixWidths) {
+    if (count <= DIRECT_SHELF_LIMIT) return packShelves(glyphs, width, limit)
+    const { width: gw, height: gh } = glyphs[0]!
+    if (gw > width) {
+      lastOverflowWidth = Math.min(lastOverflowWidth, gw)
+      return null
+    }
+    if (gh > limit) return null
+    const columns = Math.floor(width / gw)
+    if (count > columns) lastOverflowWidth = Math.min(lastOverflowWidth, (columns + 1) * gw)
+    const height = Math.ceil(count / columns) * gh
+    return height > limit
+      ? null
+      : { width: align4(Math.min(count, columns) * gw), height: align4(height) }
+  }
+
+  let usedWidth = 0
+  let height = 0
+  for (let start = 0; start < count;) {
+    const first = glyphs[start]!
+    if (first.width > width) {
+      lastOverflowWidth = Math.min(lastOverflowWidth, first.width)
+      return null
+    }
+    height += first.height
+    if (height > limit) return null
+    const target = prefixWidths[start]! + width
+    let lo = start + 1
+    let hi = count
+    while (lo < hi) {
+      const mid = lo + ((hi - lo + 1) >>> 1)
+      if (prefixWidths[mid]! <= target) lo = mid
+      else hi = mid - 1
+    }
+    const used = prefixWidths[lo]! - prefixWidths[start]!
+    if (used > usedWidth) usedWidth = used
+    if (lo < count) {
+      const nextWidth = glyphs[lo]!.width
+      lastOverflowWidth = Math.min(
+        lastOverflowWidth,
+        nextWidth > width ? nextWidth : used + nextWidth,
+      )
+    }
+    start = lo
+  }
+  return { width: align4(usedWidth), height: align4(height) }
+}
+
+// Consecutive x, y and width values let one overlap-safe copy move a run of skyline nodes.
+let skylineNodes = new Int32Array(256 * 3)
 
 function recordSkylineOverflow(width: number, maxSize: number, wasteBudget: number): null {
   lastOverflowWidth = Math.min(lastOverflowWidth, width + Math.ceil(-wasteBudget / maxSize))
@@ -397,29 +484,23 @@ function recordSkylineOverflow(width: number, maxSize: number, wasteBudget: numb
 
 /** Bottom-left skyline packing fills the vertical gaps that fixed-height shelves leave behind. */
 function packSkyline(
-  glyphs: MeasuredGlyph[],
+  { glyphs, area }: PackingGroup,
   width: number,
   maxSize: number,
+  place: boolean,
 ): { width: number; height: number } | null {
-  const needed = glyphs.length + 2
-  if (skylineX.length < needed) {
-    skylineX = new Int32Array(needed)
-    skylineY = new Int32Array(needed)
-    skylineW = new Int32Array(needed)
-  }
-  const sx = skylineX
-  const sy = skylineY
-  const sw = skylineW
-  sx[0] = 0
-  sy[0] = 0
-  sw[0] = width
-  let skylineLen = 1
+  const needed = (glyphs.length + 2) * 3
+  if (skylineNodes.length < needed) skylineNodes = new Int32Array(needed)
+  const nodes = skylineNodes
+  nodes[0] = 0
+  nodes[1] = 0
+  nodes[2] = width
+  let skylineEnd = 3
   let usedWidth = 0
   let usedHeight = 0
 
   const minH = glyphs[glyphs.length - 1]!.height
-  let wasteBudget = width * maxSize
-  for (const g of glyphs) wasteBudget -= g.width * g.height
+  let wasteBudget = width * maxSize - area
   if (wasteBudget < 0) return recordSkylineOverflow(width, maxSize, wasteBudget)
 
   for (const glyph of glyphs) {
@@ -429,32 +510,33 @@ function packSkyline(
     let bestIndex = -1
     let bestBottom = Infinity
     let bestWaste = Infinity
-    const tail = skylineLen - 1
-    let maxAllowedY = sw[tail]! >= gw && sy[tail]! < maxSize - gh ? sy[tail]! : maxSize - gh
+    const tail = skylineEnd - 3
+    const tailY = nodes[tail + 1]!
+    let maxAllowedY = nodes[tail + 2]! >= gw ? Math.min(tailY, maxSize - gh) : maxSize - gh
 
-    for (let index = 0; index < skylineLen; index++) {
-      const firstY = sy[index]!
+    for (let index = 0; index < skylineEnd; index += 3) {
+      const firstY = nodes[index + 1]!
       if (firstY > maxAllowedY) continue
-      const x = sx[index]!
+      const x = nodes[index]!
       if (x + gw > width) {
         if (x + gw < lastOverflowWidth) lastOverflowWidth = x + gw
         break
       }
 
-      let remaining = gw - sw[index]!
+      let remaining = gw - nodes[index + 2]!
       let y = firstY
       let waste = 0
       if (remaining > 0) {
-        let coveredArea = sw[index]! * firstY
-        for (let cursor = index + 1; ; cursor++) {
-          const nodeY = sy[cursor]!
+        let coveredArea = nodes[index + 2]! * firstY
+        for (let cursor = index + 3; ; cursor += 3) {
+          const nodeY = nodes[cursor + 1]!
           if (nodeY > maxAllowedY) {
             index = cursor
             remaining = 1
             break
           }
           if (nodeY > y) y = nodeY
-          const nodeW = sw[cursor]!
+          const nodeW = nodes[cursor + 2]!
           coveredArea += (remaining < nodeW ? remaining : nodeW) * nodeY
           if ((remaining -= nodeW) <= 0) break
         }
@@ -478,36 +560,38 @@ function packSkyline(
         0
     )
       return bestIndex < 0 ? null : recordSkylineOverflow(width, maxSize, wasteBudget)
-    const gx = sx[bestIndex]!
+    const gx = nodes[bestIndex]!
     const right = gx + gw
-    glyph.x = gx
-    glyph.y = bestBottom - gh
+    if (place) {
+      glyph.x = gx
+      glyph.y = bestBottom - gh
+    }
     let cursor = bestIndex
-    while (cursor < skylineLen && sx[cursor]! + sw[cursor]! <= right) cursor++
-    if (cursor < skylineLen && sx[cursor]! < right) {
-      sw[cursor] = sx[cursor]! + sw[cursor]! - right
-      sx[cursor] = right
+    while (cursor < skylineEnd && nodes[cursor]! + nodes[cursor + 2]! <= right) cursor += 3
+    if (cursor < skylineEnd && nodes[cursor]! < right) {
+      nodes[cursor + 2] = nodes[cursor]! + nodes[cursor + 2]! - right
+      nodes[cursor] = right
     }
-    let newCount = 1
-    if (bestIndex > 0 && sy[bestIndex - 1] === bestBottom) {
-      sw[bestIndex - 1] = sw[bestIndex - 1]! + gw
-      newCount = 0
-      if (cursor < skylineLen && sy[cursor] === bestBottom) {
-        sw[bestIndex - 1] = sw[bestIndex - 1]! + sw[cursor]!
-        cursor++
+    let insertLength = 3
+    if (bestIndex > 0 && nodes[bestIndex - 2] === bestBottom) {
+      nodes[bestIndex - 1] = nodes[bestIndex - 1]! + gw
+      insertLength = 0
+      if (cursor < skylineEnd && nodes[cursor + 1] === bestBottom) {
+        nodes[bestIndex - 1] = nodes[bestIndex - 1]! + nodes[cursor + 2]!
+        cursor += 3
       }
-    } else if (cursor < skylineLen && sy[cursor] === bestBottom) {
-      sx[cursor] = gx
-      sw[cursor] = sw[cursor]! + gw
-      newCount = 0
+    } else if (cursor < skylineEnd && nodes[cursor + 1] === bestBottom) {
+      nodes[cursor] = gx
+      nodes[cursor + 2] = nodes[cursor + 2]! + gw
+      insertLength = 0
     }
-    const delta = newCount - (cursor - bestIndex)
-    if (delta !== 0 && cursor < skylineLen) shiftSkyline(cursor + delta, cursor, skylineLen)
-    skylineLen += delta
-    if (newCount) {
-      sx[bestIndex] = gx
-      sy[bestIndex] = bestBottom
-      sw[bestIndex] = gw
+    const delta = insertLength - (cursor - bestIndex)
+    if (delta !== 0 && cursor < skylineEnd) nodes.copyWithin(cursor + delta, cursor, skylineEnd)
+    skylineEnd += delta
+    if (insertLength) {
+      nodes[bestIndex] = gx
+      nodes[bestIndex + 1] = bestBottom
+      nodes[bestIndex + 2] = gw
     }
 
     if (right > usedWidth) usedWidth = right
@@ -518,35 +602,29 @@ function packSkyline(
 }
 
 /** Packs each group into rows of its own, one group below the other. */
-function packStacked(
-  groups: readonly MeasuredGlyph[][],
+function packGroups(
+  groups: PackingGroup[],
   width: number,
   limit: number,
-  pack: typeof packShelves,
-): { width: number; height: number } | null {
+  skyline: boolean,
+  place = false,
+): PackedGlyphs | null {
+  if (!groups.length) return { width: 4, height: 4 }
   let packedWidth = 0
   let height = 0
   for (const group of groups) {
-    const packed = pack(group, width, limit - height)
-    if (!packed || height + packed.height > limit) return null
-    for (const glyph of group) glyph.y += height
+    const available = limit - height
+    const packed = skyline
+      ? packSkyline(group, width, available, place)
+      : place
+        ? packShelves(group.glyphs, width, available)
+        : measureShelves(group, width, available)
+    if (!packed || (groups.length > 1 && height + packed.height > limit)) return null
+    if (place && height) for (const glyph of group.glyphs) glyph.y += height
     packedWidth = Math.max(packedWidth, packed.width)
     height += packed.height
   }
   return { width: packedWidth, height }
-}
-
-function rememberPacking(
-  glyphs: readonly MeasuredGlyph[],
-  size: { width: number; height: number },
-  positions: Int32Array,
-): PackedGlyphs {
-  for (let index = 0; index < glyphs.length; index++) {
-    const glyph = glyphs[index]!
-    positions[index * 2] = glyph.x
-    positions[index * 2 + 1] = glyph.y
-  }
-  return { width: size.width, height: size.height }
 }
 
 function isBetterPacking(
@@ -682,18 +760,10 @@ export async function rasterizeGlyphAtlas(
           return targetContext.getImageData(0, 0, scratch.width, scratch.height).data
         }
         const dark = paint('#000')
-        const { colored } = colorGlyphs!.encodeColorBand(
-          paint('#fff'),
-          dark,
-          scratch.width,
-          scratch.height,
-          0,
-          tested,
-        )
-        tested.forEach((glyph, index) => {
-          if (colored[index]) return
-          glyph.flags = 2
-        })
+        const light = paint('#fff')
+        for (const glyph of tested) {
+          if (!colorGlyphs!.slotHasColor(light, dark, scratch.width, glyph)) glyph.flags = 2
+        }
       } finally {
         if (scratchCanvas) {
           scratchCanvas.width = 0
@@ -719,17 +789,16 @@ export async function rasterizeGlyphAtlas(
       else textRows.push(glyph)
     }
     const groups = [textRows, shapeRows, band].filter((group) => group.length)
-    const packGlyphs = (pack: typeof packShelves, width: number, limit: number) =>
-      groups.length > 1 ? packStacked(groups, width, limit, pack) : pack(measured, width, limit)
     const impossible = totalArea > packingLimit * packingLimit || exceedsLimit
-    const bestPositions = new Int32Array(measured.length * 2)
-    let shelfWidth = Math.min(packingLimit, Math.max(64, nextPowerOfTwo(Math.sqrt(totalArea))))
-    let packed = impossible ? null : packGlyphs(packShelves, shelfWidth, packingLimit)
-    while (!packed && shelfWidth < packingLimit) {
-      shelfWidth = Math.min(packingLimit, shelfWidth * 2)
-      packed = packGlyphs(packShelves, shelfWidth, packingLimit)
+    const packing = impossible ? [] : groups.map(preparePackingGroup)
+    let bestWidth = Math.min(packingLimit, Math.max(64, nextPowerOfTwo(Math.sqrt(totalArea))))
+    let bestLimit = packingLimit
+    let bestSkyline = false
+    let best = impossible ? null : packGroups(packing, bestWidth, bestLimit, false)
+    while (!best && !impossible && bestWidth < packingLimit) {
+      bestWidth = Math.min(packingLimit, bestWidth * 2)
+      best = packGroups(packing, bestWidth, bestLimit, false)
     }
-    let best = packed && !impossible ? rememberPacking(measured, packed, bestPositions) : null
 
     if (!impossible && measured.length > 0) {
       const minRequiredLimit = groups.reduce((sum, g) => sum + align4(g[0]!.height), 0)
@@ -741,21 +810,68 @@ export async function rasterizeGlyphAtlas(
       const packerCount = groups.some((g) => g[0]!.height !== g[g.length - 1]!.height) ? 2 : 1
       const maxHeightFor = (width: number): number =>
         best ? Math.min(packingLimit, Math.floor((best.width * best.height) / width)) : packingLimit
-      const nextW = [minimumWidth, minimumWidth]
+      let shelfBestWidth = best?.width ?? minimumWidth
+      let nextShelfW = minimumWidth
       for (let width = minimumWidth; width <= packingLimit; width += 4) {
         throwIfAborted(options.signal)
         if (maxHeightFor(width) < minRequiredLimit) break
+        if (width < nextShelfW) continue
         const minH = align4(Math.max(minRequiredLimit, Math.ceil(totalArea / width)))
-        for (let i = 0; i < packerCount; i++) {
-          if (width < nextW[i]!) continue
-          const maxCandidateHeight = maxHeightFor(width)
-          if (minH > maxCandidateHeight) break
-          lastOverflowWidth = Infinity
-          const candidate = packGlyphs(i ? packSkyline : packShelves, width, maxCandidateHeight)
-          nextW[i] = lastOverflowWidth
-          if (candidate && (!best || isBetterPacking(candidate, best))) {
-            best = rememberPacking(measured, candidate, bestPositions)
+        const maxCandidateHeight = maxHeightFor(width)
+        if (minH > maxCandidateHeight) break
+        lastOverflowWidth = Infinity
+        const candidate = packGroups(packing, width, maxCandidateHeight, false)
+        nextShelfW = lastOverflowWidth
+        if (candidate && (!best || isBetterPacking(candidate, best))) {
+          best = candidate
+          bestWidth = width
+          bestLimit = maxCandidateHeight
+          bestSkyline = false
+          shelfBestWidth = best.width
+        }
+      }
+      if (packerCount === 2) {
+        const trySkylineRange = (start: number, end: number, step: number): void => {
+          const lo = Math.max(minimumWidth, align4(start))
+          const hi = Math.min(packingLimit, align4(end))
+          let nextSkyW = lo
+          for (let width = lo; width <= hi; width += step) {
+            throwIfAborted(options.signal)
+            if (maxHeightFor(width) < minRequiredLimit) break
+            if (width < nextSkyW) continue
+            const minH = align4(Math.max(minRequiredLimit, Math.ceil(totalArea / width)))
+            const maxCandidateHeight = maxHeightFor(width)
+            if (minH > maxCandidateHeight) break
+            lastOverflowWidth = Infinity
+            const candidate = packGroups(packing, width, maxCandidateHeight, true)
+            nextSkyW = lastOverflowWidth
+            if (candidate && (!best || isBetterPacking(candidate, best))) {
+              best = candidate
+              bestWidth = width
+              bestLimit = maxCandidateHeight
+              bestSkyline = true
+            }
           }
+        }
+        const refineAround = (center: number): void => {
+          trySkylineRange(center - 48, center + 48, 16)
+          const c2 = best?.width ?? center
+          trySkylineRange(c2 - 12, c2 + 12, 4)
+        }
+        if (measured.length <= 24 || packingLimit - minimumWidth <= 128) {
+          trySkylineRange(minimumWidth, packingLimit, 4)
+        } else {
+          trySkylineRange(minimumWidth, packingLimit, 64)
+          if (best) {
+            const maxValidW = align4(
+              Math.min(packingLimit, Math.floor((best.width * best.height) / minRequiredLimit)),
+            )
+            if (maxValidW >= minimumWidth) trySkylineRange(maxValidW, maxValidW, 4)
+          }
+          const skyCoarseW = best?.width ?? minimumWidth
+          refineAround(skyCoarseW)
+          if (shelfBestWidth !== skyCoarseW) refineAround(shelfBestWidth)
+          if (!best) trySkylineRange(minimumWidth, packingLimit, 4)
         }
       }
     }
@@ -779,10 +895,8 @@ export async function rasterizeGlyphAtlas(
         `rasterizeGlyphAtlas: ${requests.length} glyphs exceed the ${maxAtlasSize}×${maxAtlasSize} atlas limit`,
       )
     }
-    for (let index = 0; index < measured.length; index++) {
-      measured[index]!.x = bestPositions[index * 2]!
-      measured[index]!.y = bestPositions[index * 2 + 1]!
-    }
+    // Reproduce the winning trial with its original height limit and tie order.
+    packGroups(packing, bestWidth, bestLimit, bestSkyline, true)
 
     // The text rows, packed first, end where the shapes or else the colour band begin. Headroom
     // for later appends goes there, so the rows below move down once, now, never on an append.
@@ -791,11 +905,17 @@ export async function rasterizeGlyphAtlas(
       // Rows of at least two of the widest text glyphs: a one-column atlas has no row that
       // takes a glyph wider than its own.
       let widestText = 0
-      for (const glyph of textRows) if (glyph.width > widestText) widestText = glyph.width
+      let tallestFontBox = textRows[0]!.height
+      for (const glyph of textRows) {
+        if (glyph.width > widestText) widestText = glyph.width
+        if (glyph.boxHeight !== undefined && glyph.boxHeight > tallestFontBox) {
+          tallestFontBox = glyph.boxHeight
+        }
+      }
       best.width = Math.min(packingLimit, Math.max(best.width, align4(2 * widestText)))
       const room = Math.min(
         packingLimit - best.height,
-        align4(Math.max(textRows[0]!.height, textBottom / 4)),
+        align4(Math.max(tallestFontBox, textBottom / 4)),
       )
       if (room > 0) {
         for (const glyph of measured) if (glyph.y >= textBottom) glyph.y += room
@@ -851,20 +971,40 @@ export async function rasterizeGlyphAtlas(
     let colorBand: RasterColorBand | undefined
     if (black) {
       const white = context.getImageData(0, bandTop, canvas.width, bandHeight).data
+      const bandSlots = band.map((glyph) => ({ ...glyph, y: glyph.y - bandTop }))
+      const deferBleed =
+        options.deferColorBleed === true && padding > 0 && canvas.width * bandHeight >= 16384
       const encoded = colorGlyphs!.encodeColorBand(
         white,
         black,
         canvas.width,
         bandHeight,
-        padding,
-        band.map((glyph) => ({ ...glyph, y: glyph.y - bandTop })),
+        deferBleed ? 0 : padding,
+        bandSlots,
       )
       for (const [index, glyph] of band.entries()) {
         const slot = glyphSlots.get(glyph.request.key)!
         glyphSlots.set(glyph.request.key, { ...slot, color: encoded.colored[index]! })
       }
-      if (encoded.colored.some(Boolean))
+      if (encoded.colored.some(Boolean)) {
+        if (deferBleed) {
+          const w = canvas.width
+          const h = bandHeight
+          const range = padding
+          const encodeFn = colorGlyphs!.encodeColorBand
+          registerDeferredColorBleed(encoded.data, {
+            white,
+            black,
+            width: w,
+            height: h,
+            pxRange: range,
+            applyCpu: () => {
+              encoded.data.set(encodeFn(white, black, w, h, range, []).data)
+            },
+          })
+        }
         colorBand = { top: bandTop, height: bandHeight, data: encoded.data }
+      }
     }
     const shapeTop = shapeRows.length ? topOf(shapeRows) : undefined
     if (options.appendable) {
@@ -874,7 +1014,7 @@ export async function rasterizeGlyphAtlas(
       let y = 0
       let rowHeight = 0
       for (const glyph of textRows)
-        if (glyph.y > y && glyph.y + textRows[0]!.height <= textBottom) y = glyph.y
+        if (glyph.y > y && glyph.y + glyph.height <= textBottom) y = glyph.y
       for (const glyph of textRows) {
         const reach = glyph.y + glyph.height - y
         if (reach > 0) {

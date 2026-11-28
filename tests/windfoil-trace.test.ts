@@ -88,6 +88,19 @@ function distanceTo(q: Float32Array, px: number, py: number): number {
 }
 
 describe('outline tracer core', () => {
+  it('keeps row-major contour starts through holes and diagonal saddle cells', () => {
+    const alpha = Uint8Array.from('1110101011100001', (bit) => Number(bit) * 255)
+    const contours = marchingSquares(
+      { alpha, width: 4, height: 4, originX: 0, baselineY: 4 },
+      createTraceScratch(),
+    )
+    expect(contours).toEqual([
+      [0, 0.5, 0.5, 0, 2.5, 0, 3, 0.5, 3, 2.5, 2.5, 3, 0.5, 3, 0, 2.5],
+      [1.5, 1, 1, 1.5, 1.5, 2, 2, 1.5],
+      [3, 3.5, 3.5, 3, 4, 3.5, 3.5, 4],
+    ])
+  })
+
   it('traces a square with a square hole as two contours of opposite winding and the exact area', () => {
     const width = 128
     const height = 128

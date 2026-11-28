@@ -9,7 +9,7 @@ import {
 } from 'three/webgpu'
 
 import type { DomSdfOptions, GlyphRequest, SdfAtlas } from '../types.js'
-import { encodeSdfFromRgba } from './cpuSdf.js'
+import { atlasBaseMap, atlasRootOf } from '../dom/markup.js'
 import { atlasDevice, encodeGpuSdf, generateAtlasMips, type AtlasGpuTexture } from './gpuAtlas.js'
 import {
   appendCursors,
@@ -28,6 +28,20 @@ import {
  * transform runs on the page's thread, where 2^18 texels (about twenty 96 px glyphs) take a
  * few milliseconds.
  */
+const scratchCpuCanvases = new WeakMap<Document, HTMLCanvasElement>()
+const scratchGpuCanvases = new WeakMap<Document, HTMLCanvasElement>()
+
+function isNativeCanvas(document: Document): boolean {
+  const view = document.defaultView
+  if (!view) return false
+  const desc = Object.getOwnPropertyDescriptor(view.HTMLCanvasElement.prototype, 'getContext')
+    ?.value as object | undefined
+  return (
+    !(desc && 'mock' in desc) &&
+    Function.prototype.toString.call(view.HTMLCanvasElement).includes('[native')
+  )
+}
+
 const PATCH_TEXELS = 1 << 18
 
 /** The new glyphs of one atlas row and where they go: never a box that spans two rows. */
@@ -80,14 +94,21 @@ export async function appendGlyphs(
     requests.some((request) => request.shape !== undefined)
   )
     return null
-  const [, shapingModule] = await Promise.all([
+  const [, shapingModule, cpuEncoder] = await Promise.all([
     waitForFonts(document, requests, signal),
     requests.some((request) => request.shaping) ? import('../dom/browserShaping.js') : undefined,
+    atlas.mode === 'gpu' ? undefined : import('./cpuSdf.js'),
   ])
   signal.throwIfAborted()
   const shaping = shapingModule?.setShapingContext
   const { width, height, bakeSize, pxRange: padding } = cursor
-  const canvas = createCanvas(document)
+  const nativeScratch = isNativeCanvas(document)
+  const scratchMap = atlas.mode === 'gpu' ? scratchGpuCanvases : scratchCpuCanvases
+  let canvas = nativeScratch ? scratchMap.get(document) : undefined
+  if (!canvas) {
+    canvas = createCanvas(document)
+    if (nativeScratch) scratchMap.set(document, canvas)
+  }
   try {
     // A GPU patch reads at most a tiny candidate scratch pack and uploads the patch texture.
     const context = canvas.getContext('2d', {
@@ -126,7 +147,7 @@ export async function appendGlyphs(
     if (candidates.length) {
       const scratch = packShelves(candidates, width, 1 << 14)
       if (!scratch) return null
-      const { encodeColorBand } = await import('./colorGlyphs.js')
+      const { slotHasColor } = await import('./colorGlyphs.js')
       signal.throwIfAborted()
       canvas.width = scratch.width
       canvas.height = scratch.height
@@ -137,15 +158,8 @@ export async function appendGlyphs(
         return context.getImageData(0, 0, scratch.width, scratch.height).data
       }
       const dark = paint('#000', false)
-      const { colored } = encodeColorBand(
-        paint('#fff', true),
-        dark,
-        scratch.width,
-        scratch.height,
-        0,
-        candidates,
-      )
-      if (colored.some(Boolean)) return null
+      const light = paint('#fff', true)
+      if (candidates.some((glyph) => slotHasColor(light, dark, scratch.width, glyph))) return null
     }
 
     // The full build's shelf, continued from its last text row.
@@ -198,7 +212,7 @@ export async function appendGlyphs(
     }
 
     const target: Texture & { mipmapsAutoUpdate?: boolean; sourceTexture?: unknown } = atlas.texture
-    if (atlas.mode === 'gpu') {
+    if (!cpuEncoder) {
       // A patch takes the encoder its atlas was baked with. The jump flood and the exact
       // transform disagree by up to 25/255 of the range even at the edge, so a CPU patch
       // in a GPU atlas would draw its glyphs a shade off a full build's. The patch's field
@@ -242,7 +256,7 @@ export async function appendGlyphs(
       const pixels = context.getImageData(0, 0, patchWidth, patchHeight).data
       canvas.width = 0
       canvas.height = 0
-      const field = encodeSdfFromRgba(pixels, patchWidth, patchHeight, padding)
+      const field = cpuEncoder.encodeSdfFromRgba(pixels, patchWidth, patchHeight, padding)
       signal.throwIfAborted()
 
       // Everything from here on is synchronous, so a newer build cannot interleave its own patch.
@@ -335,10 +349,16 @@ export async function appendGlyphs(
       )
     }
     appendCursors.set(glyphs, { ...cursor, x, y, rowHeight })
+    atlasBaseMap.set(glyphs, atlasRootOf(atlas.glyphs))
     return { ...atlas, glyphs }
   } finally {
-    canvas.width = 0
-    canvas.height = 0
-    canvas.remove()
+    if (nativeScratch) {
+      canvas.width = 1
+      canvas.height = 1
+    } else {
+      canvas.width = 0
+      canvas.height = 0
+      canvas.remove()
+    }
   }
 }

@@ -21,6 +21,47 @@ describe('glyphClusters', () => {
   it('groups regional indicators pairwise', () => {
     expect([...glyphClusters('🇯🇵🇺🇸🇫')]).toEqual(['🇯🇵', '🇺🇸', '🇫'])
   })
+  it('segments emoji at long ASCII run boundaries without passing the prose through ICU', () => {
+    const prose = 'Text with punctuation! '.repeat(60)
+    const letters = Array.from(prose)
+    const segment = vi.spyOn(Intl.Segmenter.prototype, 'segment')
+    try {
+      expect([...glyphClusters(prose + '1️⃣👩🏽‍💻🇯🇵' + prose + '#⃣\u0600😀e\u0301\r\n')]).toEqual([
+        ...letters,
+        '1️⃣',
+        '👩🏽‍💻',
+        '🇯🇵',
+        ...letters,
+        '#⃣',
+        '\u0600😀',
+        'e',
+        '\u0301',
+        '\r',
+        '\n',
+      ])
+      const units = segment.mock.calls.reduce((sum, [text]) => sum + text.length, 0)
+      expect(units).toBeLessThan(50)
+    } finally {
+      segment.mockRestore()
+    }
+  })
+  it('keeps the joining edges of accented Latin, Japanese and Korean runs with mixed emoji', () => {
+    const text = 'café 한글과 カフェ。ひらがな、日本語！'.repeat(60)
+    const source = '\u1100가' + text + '가\u11a8👩🏽‍💻' + text + '1️⃣'
+    const segmented = new Intl.Segmenter(undefined, { granularity: 'grapheme' })
+    const expected = Array.from(segmented.segment(source)).flatMap(({ segment }) =>
+      segment === '👩🏽‍💻' || segment === '1️⃣' ? [segment] : Array.from(segment),
+    )
+    const segment = vi.spyOn(Intl.Segmenter.prototype, 'segment')
+    try {
+      expect(Array.from(glyphClusters(source))).toEqual(expected)
+      expect(segment.mock.calls.reduce((length, [part]) => length + part.length, 0)).toBeLessThan(
+        24,
+      )
+    } finally {
+      segment.mockRestore()
+    }
+  })
   it.each(['e\u0301', 'नमस्ते', 'a\uFE0F', 'a\u20E3', 'x\u200Dy', '\r\n'])(
     'keeps non-emoji %s per code point',
     (text) => {

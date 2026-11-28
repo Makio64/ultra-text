@@ -6,6 +6,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { rasterizeGlyphAtlas } from '../src/atlas/rasterize.js'
 import type { FontStyleSnapshot, GlyphRequest } from '../src/types.js'
 import type * as OutlineModule from '../src/windfoil/trace/outline.js'
+import {
+  disposeTraceWorkerPool,
+  prepareTraceWorker,
+  traceSheetInWorker,
+  type TraceWorkerRequest,
+} from '../src/windfoil/trace/traceWorker.js'
 import { createTracedOutlineProvider } from '../src/windfoil/tracedOutlines.js'
 import {
   installFakeFonts,
@@ -21,7 +27,7 @@ vi.mock('../src/windfoil/trace/outline.js', async (importOriginal) => {
   return {
     ...actual,
     traceCoverage(...args: Parameters<typeof actual.traceCoverage>) {
-      scratches.push(new WeakRef(args[2]!))
+      if (args[2]) scratches.push(new WeakRef(args[2]))
       return actual.traceCoverage(...args)
     },
   }
@@ -93,7 +99,10 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  disposeTraceWorkerPool()
   fonts.restore()
+  vi.unstubAllGlobals()
+  vi.useRealTimers()
   vi.restoreAllMocks()
 })
 
@@ -364,5 +373,283 @@ describe('traced outline provider', () => {
     expect(outlines.every((outline) => outline !== null)).toBe(true)
     // One yield after each glyph that ended a slice.
     expect(yields).toBe(2)
+  })
+})
+
+class FakeTraceWorker {
+  static instances: FakeTraceWorker[] = []
+  onmessage: ((event: MessageEvent<unknown>) => void) | null = null
+  onerror: ((event: ErrorEvent) => void) | null = null
+  onmessageerror: (() => void) | null = null
+  terminate = vi.fn()
+  postMessage = vi.fn((data: unknown, transfer: Transferable[]) => {
+    structuredClone(data, { transfer })
+  })
+  constructor() {
+    FakeTraceWorker.instances.push(this)
+  }
+}
+
+describe('outline trace worker pool & sharding', () => {
+  it('pools up to 4 warm workers, handles idle timeout, and cleans up on abort/error', async () => {
+    vi.useFakeTimers()
+    FakeTraceWorker.instances = []
+    vi.stubGlobal('Worker', FakeTraceWorker)
+
+    const mask = new Uint8ClampedArray(16 * 16 * 4)
+    const req = (rgba: Uint8ClampedArray): TraceWorkerRequest => ({
+      rgba,
+      rowStride: 64,
+      tolerance: 0.25,
+      tiles: [{ x: 0, y: 0, originX: 2, baselineY: 14, width: 16, height: 16 }],
+    })
+    const expected = [
+      { quadratics: new Float32Array([0, 0, 1, 1, 2, 2]), bbox: [0, 0, 2, 2] as const },
+    ]
+
+    const p1 = traceSheetInWorker(req(mask))
+    expect(mask.byteLength).toBe(0)
+    const w1 = FakeTraceWorker.instances[0]!
+    w1.onmessage!(new MessageEvent('message', { data: expected }))
+    await expect(p1).resolves.toEqual(expected)
+    expect(w1.terminate).not.toHaveBeenCalled()
+
+    // Sequential call reuses warm worker without spawning another.
+    const mask2 = new Uint8ClampedArray(16 * 16 * 4)
+    const p2 = traceSheetInWorker(req(mask2))
+    expect(FakeTraceWorker.instances).toHaveLength(1)
+    w1.onmessage!(new MessageEvent('message', { data: expected }))
+    await expect(p2).resolves.toEqual(expected)
+
+    // Idle timeout terminates pooled worker.
+    vi.advanceTimersByTime(10_000)
+    expect(w1.terminate).toHaveBeenCalledOnce()
+
+    // Abort terminates immediately with exact reason.
+    const ac = new AbortController()
+    const p3 = traceSheetInWorker(req(new Uint8ClampedArray(16 * 16 * 4)), ac.signal)
+    const w2 = FakeTraceWorker.instances[1]!
+    const reason = new DOMException('cancelled', 'AbortError')
+    ac.abort(reason)
+    await expect(p3).rejects.toBe(reason)
+    expect(w2.terminate).toHaveBeenCalledOnce()
+
+    // Invalid response terminates rather than repooling.
+    const p4 = traceSheetInWorker(req(new Uint8ClampedArray(16 * 16 * 4)))
+    const w3 = FakeTraceWorker.instances[2]!
+    w3.onmessage!(
+      new MessageEvent('message', { data: [{ quadratics: 'bad', bbox: [0, 0, 1, 1] }] }),
+    )
+    await expect(p4).rejects.toThrow(/Invalid outline trace worker result/)
+    expect(w3.terminate).toHaveBeenCalledOnce()
+
+    // Prepared worker surfaces early error cleanly.
+    const prepared = prepareTraceWorker()!
+    const w4 = FakeTraceWorker.instances[3]!
+    w4.onerror!(new ErrorEvent('error', { message: 'CSP blocked', cancelable: true }))
+    const kept = new Uint8ClampedArray(16 * 16 * 4)
+    await expect(traceSheetInWorker(req(kept), undefined, prepared)).rejects.toThrow('CSP blocked')
+    expect(kept.byteLength).toBe(1024)
+    expect(w4.terminate).toHaveBeenCalledOnce()
+  })
+
+  it('executes traceOutline.worker module with exact traceCoverage parity', async () => {
+    const { traceCoverage } = await import('../src/windfoil/trace/outline.js')
+    const posted: {
+      value: { quadratics: Float32Array; bboxes: Float32Array; counts: Int32Array }
+      transfer: ArrayBuffer[]
+    }[] = []
+    vi.stubGlobal('onmessage', null)
+    vi.stubGlobal(
+      'postMessage',
+      (
+        value: { quadratics: Float32Array; bboxes: Float32Array; counts: Int32Array },
+        transfer: ArrayBuffer[],
+      ) => posted.push({ value, transfer }),
+    )
+    vi.resetModules()
+    await import('../src/windfoil/trace/traceOutline.worker.js')
+    const handler = (
+      globalThis as unknown as { onmessage: (event: { data: TraceWorkerRequest }) => void }
+    ).onmessage
+
+    const sheetW = 64
+    const sheetH = 32
+    const rgba = new Uint8ClampedArray(sheetW * sheetH * 4)
+    for (let y = 4; y < 20; y++) {
+      for (let x = 6; x < 18; x++) rgba[(y * sheetW + x) * 4 + 3] = 255
+    }
+    const expected = traceCoverage(
+      {
+        alpha: rgba,
+        width: 24,
+        height: 24,
+        stride: 4,
+        offset: (2 * sheetW + 2) * 4 + 3,
+        rowStride: sheetW * 4,
+        originX: 4,
+        baselineY: 20,
+      },
+      0.25,
+    )
+
+    handler({
+      data: {
+        rgba,
+        rowStride: sheetW * 4,
+        tolerance: 0.25,
+        tiles: [{ x: 2, y: 2, originX: 4, baselineY: 20, width: 24, height: 24 }],
+      },
+    })
+    expect(posted).toHaveLength(1)
+    const res = posted[0]!.value
+    expect(Array.from(res.bboxes)).toEqual(expected.bbox)
+    expect(Array.from(res.counts)).toEqual([expected.quadratics.length])
+    expect(res.quadratics).toEqual(expected.quadratics)
+    expect(posted[0]!.transfer).toEqual([
+      res.bboxes.buffer,
+      res.counts.buffer,
+      res.quadratics.buffer,
+    ])
+  })
+
+  it('shards cold batches across workers with 0 quad difference vs main thread, respects worker: false, and falls back on worker failure', async () => {
+    const { traceCoverage } = await import('../src/windfoil/trace/outline.js')
+    // Build a 16-glyph batch so sharding activates across min(4, hardwareConcurrency) workers.
+    const batchGlyphs: Record<string, FakeGlyph> = {}
+    const chars = 'ABCDEFGHIJKLMNOP'.split('')
+    for (let i = 0; i < chars.length; i++) {
+      const pad = 0.05 + (i % 4) * 0.03
+      batchGlyphs[chars[i]!] = {
+        boxes: [[pad, 0, 0.55 + (i % 3) * 0.05, 0.68]],
+        advance: 0.7,
+      }
+    }
+
+    // Install a non-spied getContext so sheet packing + worker sharding runs.
+    const originalDesc = Object.getOwnPropertyDescriptor(HTMLCanvasElement.prototype, 'getContext')
+    const installUnspiedCanvas = () => {
+      const log = installFakeGlyphCanvas(batchGlyphs)
+      const spiedGetContext = Reflect.get(HTMLCanvasElement.prototype, 'getContext') as (
+        this: HTMLCanvasElement,
+        ...args: unknown[]
+      ) => unknown
+      Object.defineProperty(HTMLCanvasElement.prototype, 'getContext', {
+        configurable: true,
+        writable: true,
+        value: function (this: HTMLCanvasElement, ...args: unknown[]) {
+          return spiedGetContext.apply(this, args)
+        },
+      })
+      return log
+    }
+
+    try {
+      vi.stubGlobal('navigator', { hardwareConcurrency: 4 })
+
+      // 1. Main-thread baseline (`worker: false`), never constructs Worker.
+      const ctorCalls: number[] = []
+      class CountingRunnerWorker extends FakeTraceWorker {
+        constructor() {
+          super()
+          ctorCalls.push(1)
+        }
+        override postMessage = vi.fn((data: unknown, transfer: Transferable[]) => {
+          const cloned = structuredClone(data, { transfer }) as TraceWorkerRequest
+          queueMicrotask(() => {
+            const out = cloned.tiles.map((tile) =>
+              traceCoverage(
+                {
+                  alpha: cloned.rgba,
+                  width: tile.width,
+                  height: tile.height,
+                  stride: 4,
+                  offset: tile.y * cloned.rowStride + tile.x * 4 + 3,
+                  rowStride: cloned.rowStride,
+                  originX: tile.originX,
+                  baselineY: tile.baselineY,
+                },
+                cloned.tolerance,
+              ),
+            )
+            const outTransfers = out
+              .filter((o) => o.quadratics.byteLength > 0)
+              .map((o) => o.quadratics.buffer)
+            const msgData = structuredClone(out, { transfer: outTransfers })
+            this.onmessage?.(new MessageEvent('message', { data: msgData }))
+          })
+        })
+      }
+      vi.stubGlobal('Worker', CountingRunnerWorker)
+      installUnspiedCanvas()
+
+      const mainTracer = createTracedOutlineProvider(document, { size: 64, worker: false })
+      const mainScope = signal()
+      const mainOutlines = await Promise.all(
+        chars.map((ch) => Promise.resolve(mainTracer.provider(request(ch), mainScope))),
+      )
+      expect(ctorCalls).toHaveLength(0)
+
+      // 2. Worker-sharded (`worker: true`, default): spawns up to 4 workers (16 / 6 = 2 shards; 24+ -> 4)
+      FakeTraceWorker.instances = []
+      const workerTracer = createTracedOutlineProvider(document, { size: 64 })
+      const workerScope = signal()
+      const workerOutlines = await Promise.all(
+        chars.map((ch) => Promise.resolve(workerTracer.provider(request(ch), workerScope))),
+      )
+      expect(ctorCalls.length).toBeGreaterThanOrEqual(2)
+      expect(ctorCalls.length).toBeLessThanOrEqual(4)
+      for (let i = 0; i < chars.length; i++) {
+        expect(workerOutlines[i]).toEqual(mainOutlines[i])
+      }
+
+      // 3. Worker failure after pixel transfer triggers clean redraw fallback with exact parity.
+      disposeTraceWorkerPool()
+      class FailingWorker extends FakeTraceWorker {
+        override postMessage = vi.fn((data: unknown, transfer: Transferable[]) => {
+          structuredClone(data, { transfer })
+          queueMicrotask(() => {
+            this.onerror?.(new ErrorEvent('error', { message: 'worker crashed' }))
+          })
+        })
+      }
+      vi.stubGlobal('Worker', FailingWorker)
+      const fallbackTracer = createTracedOutlineProvider(document, { size: 64 })
+      const fallbackScope = signal()
+      const fallbackOutlines = await Promise.all(
+        chars.map((ch) => Promise.resolve(fallbackTracer.provider(request(ch), fallbackScope))),
+      )
+      for (let i = 0; i < chars.length; i++) {
+        expect(fallbackOutlines[i]).toEqual(mainOutlines[i])
+      }
+
+      // 4. Abort while workers are running terminates workers without falling back to main thread.
+      disposeTraceWorkerPool()
+      FakeTraceWorker.instances = []
+      let mainTraceCalls = 0
+      class HangingWorker extends FakeTraceWorker {
+        override postMessage = vi.fn((data: unknown, transfer: Transferable[]) => {
+          structuredClone(data, { transfer })
+        })
+      }
+      vi.stubGlobal('Worker', HangingWorker)
+      const abortTracer = createTracedOutlineProvider(document, { size: 64 })
+      const controller = new AbortController()
+      const beforeScratches = scratches.length
+      const pending = Promise.all(
+        chars.map((ch) => Promise.resolve(abortTracer.provider(request(ch), controller.signal))),
+      )
+      // Wait one microtask for sheet rasterization + postMessage to start workers.
+      await Promise.resolve()
+      await Promise.resolve()
+      controller.abort(new DOMException('superseded', 'AbortError'))
+      await expect(pending).rejects.toThrow('superseded')
+      mainTraceCalls = scratches.length - beforeScratches
+      expect(mainTraceCalls).toBe(0)
+      expect(FakeTraceWorker.instances.every((w) => w.terminate.mock.calls.length === 1)).toBe(true)
+    } finally {
+      if (originalDesc)
+        Object.defineProperty(HTMLCanvasElement.prototype, 'getContext', originalDesc)
+    }
   })
 })

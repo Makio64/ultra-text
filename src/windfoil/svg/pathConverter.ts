@@ -12,27 +12,46 @@ import type {
 } from '../../types.js'
 import {
   affineNorm,
-  applyAffine,
-  arcToCubics,
+  ContourBoundsBuilder,
   ContourBuilder,
+  emitArcCubics,
   identity,
   invert,
   multiply,
   quadraticBounds,
+  transformedQuadraticBounds,
 } from './curves.js'
 import type { PathRecord, Warn } from './document.js'
 import { viewportTransform } from './viewport.js'
-import { parsePathData, type Segment } from './pathData.js'
+import { streamPathData, type PathSegmentVisitor } from './pathData.js'
 import { colorPaint } from './colors.js'
 import { canonicalizeWinding } from './winding.js'
-function contoursFromSegments(
-  segments: readonly Segment[],
+
+interface ContourTarget {
+  move(x: number, y: number): void
+  line(x: number, y: number): void
+  quad(cx: number, cy: number, x: number, y: number): void
+  cubic(
+    r0: number,
+    r1: number,
+    r2: number,
+    r3: number,
+    r4: number,
+    r5: number,
+    r6: number,
+    r7: number,
+    tolerance: number,
+  ): boolean
+  close(): void
+}
+
+function streamTransformedPath(
+  d: string,
   matrix: WindfoilAffine,
   tolerance: number,
-  warn: Warn,
-  source: string,
-): { contours: WindfoilQuadratic[][]; cubics: number; arcs: number } {
-  const builder = new ContourBuilder()
+  target: ContourTarget,
+  onCapped?: () => void,
+): { cubics: number; arcs: number; error: number | undefined } {
   const m0 = matrix[0],
     m1 = matrix[1],
     m2 = matrix[2],
@@ -47,7 +66,7 @@ function contoursFromSegments(
     cubics = 0,
     arcs = 0,
     sigmaMax = -1
-  const cubic = (
+  const pushCubic = (
     p0: number,
     p1: number,
     p2: number,
@@ -57,7 +76,7 @@ function contoursFromSegments(
     p6: number,
     p7: number,
   ): void => {
-    const capped = builder.cubic(
+    const capped = target.cubic(
       m0 * p0 + m2 * p1 + m4,
       m1 * p0 + m3 * p1 + m5,
       m0 * p2 + m2 * p3 + m4,
@@ -68,49 +87,86 @@ function contoursFromSegments(
       m1 * p6 + m3 * p7 + m5,
       halfTol,
     )
-    if (capped)
-      warn('tolerance-capped', 'Cubic conversion reached the 64-piece tolerance cap', source)
+    if (capped && onCapped) onCapped()
   }
-  for (const segment of segments) {
-    if (segment.type === 'close') {
-      builder.close()
+  const visitor: PathSegmentVisitor = {
+    move(segX, segY) {
+      target.move(m0 * segX + m2 * segY + m4, m1 * segX + m3 * segY + m5)
+      x = sx = segX
+      y = sy = segY
+    },
+    line(segX, segY) {
+      target.line(m0 * segX + m2 * segY + m4, m1 * segX + m3 * segY + m5)
+      x = segX
+      y = segY
+    },
+    quad(cx, cy, segX, segY) {
+      target.quad(
+        m0 * cx + m2 * cy + m4,
+        m1 * cx + m3 * cy + m5,
+        m0 * segX + m2 * segY + m4,
+        m1 * segX + m3 * segY + m5,
+      )
+      x = segX
+      y = segY
+    },
+    cubic(x1, y1, x2, y2, segX, segY) {
+      cubics++
+      pushCubic(x, y, x1, y1, x2, y2, segX, segY)
+      x = segX
+      y = segY
+    },
+    arc(rx, ry, rotation, large, sweep, segX, segY) {
+      arcs++
+      if (!rx || !ry) {
+        target.line(m0 * segX + m2 * segY + m4, m1 * segX + m3 * segY + m5)
+      } else {
+        if (sigmaMax < 0) sigmaMax = affineNorm(matrix)
+        emitArcCubics(
+          x,
+          y,
+          rx,
+          ry,
+          rotation,
+          large,
+          sweep,
+          segX,
+          segY,
+          sigmaMax,
+          halfTol,
+          pushCubic,
+        )
+      }
+      x = segX
+      y = segY
+    },
+    close() {
+      target.close()
       x = sx
       y = sy
-      continue
-    }
-    const segX = segment.x,
-      segY = segment.y,
-      endX = m0 * segX + m2 * segY + m4,
-      endY = m1 * segX + m3 * segY + m5
-    if (segment.type === 'move') {
-      builder.move(endX, endY)
-      sx = segX
-      sy = segY
-    } else if (segment.type === 'line') builder.line(endX, endY)
-    else if (segment.type === 'quad')
-      builder.quad(
-        m0 * segment.x1 + m2 * segment.y1 + m4,
-        m1 * segment.x1 + m3 * segment.y1 + m5,
-        endX,
-        endY,
-      )
-    else if (segment.type === 'cubic') {
-      cubics++
-      cubic(x, y, segment.x1, segment.y1, segment.x2, segment.y2, segX, segY)
-    } else {
-      arcs++
-      if (!segment.rx || !segment.ry) builder.line(endX, endY)
-      else {
-        if (sigmaMax < 0) sigmaMax = affineNorm(matrix)
-        for (const p of arcToCubics([x, y], segment, sigmaMax, halfTol))
-          cubic(p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7])
-      }
-    }
-    x = segX
-    y = segY
+    },
   }
-  builder.close()
-  return { contours: builder.contours, cubics, arcs }
+  const error = streamPathData(d, visitor)
+  target.close()
+  return { cubics, arcs, error }
+}
+
+function contoursFromPath(
+  d: string,
+  matrix: WindfoilAffine,
+  tolerance: number,
+  warn: Warn,
+  source: string,
+  warnPathError: boolean,
+): { contours: WindfoilQuadratic[][]; cubics: number; arcs: number } {
+  const builder = new ContourBuilder()
+  const res = streamTransformedPath(d, matrix, tolerance, builder, () => {
+    warn('tolerance-capped', 'Cubic conversion reached the 64-piece tolerance cap', source)
+  })
+  if (warnPathError && res.error !== undefined) {
+    warn('path-data-error', `Invalid path data at character ${res.error}`, source)
+  }
+  return { contours: builder.contours, cubics: res.cubics, arcs: res.arcs }
 }
 function monotoneCount(quads: readonly WindfoilQuadratic[]): number {
   let count = 0
@@ -155,10 +211,7 @@ export function convertSvgPaths(
     if (limit !== undefined && (!Number.isSafeInteger(limit) || limit < 1))
       throw new RangeError('SVG limits must be positive safe integers')
   let characters = 0
-  const parsed: {
-    record: PathRecord
-    segments: Segment[]
-  }[] = []
+  const parsed: PathRecord[] = []
   for (const record of paths) {
     if (
       parsed.length >= (options.maxElements ?? 10000) ||
@@ -180,28 +233,25 @@ export function convertSvgPaths(
       warn('degenerate-transform', 'Singular SVG transform', record.source)
       continue
     }
-    const result = parsePathData(record.d)
-    if (result.error !== undefined)
-      warn('path-data-error', `Invalid path data at character ${result.error}`, record.source)
-    parsed.push({
-      record,
-      segments: result.segments,
-    })
+    parsed.push(record)
   }
   let viewBox = options.viewBox
+  let warnedErrorsInPass1 = false
   if (!viewBox) {
-    const all: WindfoilQuadratic[] = []
-    for (const item of parsed) {
-      const contours = contoursFromSegments(
-        item.segments,
-        item.record.transform ?? identity,
+    warnedErrorsInPass1 = true
+    const boundsBuilder = new ContourBoundsBuilder()
+    for (const record of parsed) {
+      const res = streamTransformedPath(
+        record.d,
+        record.transform ?? identity,
         tolerance,
-        () => undefined,
-        item.record.source,
-      ).contours
-      for (const contour of contours) all.push(...contour)
+        boundsBuilder,
+      )
+      if (res.error !== undefined) {
+        warn('path-data-error', `Invalid path data at character ${res.error}`, record.source)
+      }
     }
-    const bounds = quadraticBounds(all)
+    const bounds = boundsBuilder.bounds()
     viewBox = [bounds[0], bounds[1], bounds[2] - bounds[0] || 1, bounds[3] - bounds[1] || 1]
   }
   if (
@@ -221,6 +271,7 @@ export function convertSvgPaths(
       options.preserveAspectRatio ?? 'xMidYMid meet',
     ),
   )
+  const invMapping = invert(mapping)!
   const layers: WindfoilSvgLayer[] = []
   let contours = 0,
     cubics = 0,
@@ -253,9 +304,17 @@ export function convertSvgPaths(
     }
   }
   const emptyBounds: WindfoilBoundingBox = [0, 0, 0, 0]
-  for (const { record, segments } of parsed) {
+  const noopWarn: Warn = () => undefined
+  for (const record of parsed) {
     const transform = record.transform ? multiply(mapping, record.transform) : mapping,
-      converted = contoursFromSegments(segments, transform, tolerance, warn, record.source)
+      converted = contoursFromPath(
+        record.d,
+        transform,
+        tolerance,
+        warn,
+        record.source,
+        !warnedErrorsInPass1,
+      )
     const canonical = canonicalizeWinding(
       converted.contours,
       record.fillRule ?? 'nonzero',
@@ -284,12 +343,13 @@ export function convertSvgPaths(
       /^url\(/i.test(fill)
     const userBounds = needsUserBounds
       ? quadraticBounds(
-          contoursFromSegments(
-            segments,
+          contoursFromPath(
+            record.d,
             identity,
             tolerance,
-            () => undefined,
+            noopWarn,
             record.source,
+            false,
           ).contours.flat(),
         )
       : emptyBounds
@@ -318,17 +378,8 @@ export function convertSvgPaths(
       result.bbox[2] > advance ||
       result.bbox[3] > em.ascent ||
       record.viewports?.some((viewport) => {
-        const toViewport = multiply(viewport.inverse, invert(mapping)!),
-          bounds = quadraticBounds(
-            quads.map(
-              (q) =>
-                [
-                  ...applyAffine(toViewport, q[0], q[1]),
-                  ...applyAffine(toViewport, q[2], q[3]),
-                  ...applyAffine(toViewport, q[4], q[5]),
-                ] as WindfoilQuadratic,
-            ),
-          ),
+        const toViewport = multiply(viewport.inverse, invMapping),
+          bounds = transformedQuadraticBounds(quads, toViewport),
           epsilon = Math.max(viewport.width, viewport.height) * 1e-6
         return (
           bounds[0] < -epsilon ||

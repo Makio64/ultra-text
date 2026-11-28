@@ -20,7 +20,7 @@ import type {
   SdfAtlas,
   WindfoilGlyphOutline,
 } from '../types.js'
-import { windfoilGlyphRect } from './geometry.js'
+import { fixedGlyphEm, windfoilGlyphRect } from './geometry.js'
 import type { WindfoilGlyphHeader } from './preprocessCore.js'
 
 /**
@@ -40,7 +40,7 @@ export interface WindfoilSizeSwitch {
   readonly sdf: GlyphKeepHook
   readonly windfoil: GlyphKeepHook
   /** The layout both batches draw: shared motion anchors plus each glyph's switch em. */
-  layout(snapshot: DomLayoutSnapshot): DomLayoutSnapshot
+  layout(snapshot: DomLayoutSnapshot, fontEm?: boolean): DomLayoutSnapshot
 }
 
 export function assertThreshold(value: unknown): void {
@@ -152,13 +152,15 @@ export function createSizeSwitch(
   // A zero em marks glyphs that never switch: missing outlines, colour and layered glyphs.
   const fixed = (meta: Node<'vec3'>): Node<'bool'> => meta.z.lessThanEqual(0)
   const derived = new WeakMap<DomLayoutSnapshot, DomLayoutSnapshot>()
+  let withFontEm: WeakMap<DomLayoutSnapshot, DomLayoutSnapshot> | undefined
   return {
     keys,
     // A NaN em compares false: the SDF batch drops it and Windfoil keeps it.
     sdf: (anchor, meta) => fixed(meta).or(emPixels(anchor, meta).lessThan(belowWithOverlap)),
     windfoil: (anchor, meta) => fixed(meta).or(emPixels(anchor, meta).lessThan(below).not()),
-    layout(snapshot) {
-      const cached = derived.get(snapshot)
+    layout(snapshot, fontEm = false) {
+      const layouts = fontEm ? (withFontEm ??= new WeakMap()) : derived
+      const cached = layouts.get(snapshot)
       if (cached) return cached
       const ordinals = ordinalsOf(snapshot)
       const result: DomLayoutSnapshot = {
@@ -167,7 +169,10 @@ export function createSizeSwitch(
         glyphs: snapshot.glyphs.map((glyph, index): GlyphLayout => {
           const header = keys.has(glyph.glyphKey) ? glyphs.get(glyph.glyphKey) : undefined
           // Zero or below never switches; a dilating tone still reads the magnitude as the em.
-          if (!header) return { ...glyph, switchEm: glyph.switchEm ? -Math.abs(glyph.switchEm) : 0 }
+          if (!header) {
+            const em = fontEm ? fixedGlyphEm(glyph) : glyph.switchEm
+            return { ...glyph, switchEm: em ? -Math.abs(em) : 0 }
+          }
           const rect = windfoilGlyphRect(glyph, header)
           return {
             ...glyph,
@@ -182,7 +187,7 @@ export function createSizeSwitch(
           }
         }),
       }
-      derived.set(snapshot, result)
+      layouts.set(snapshot, result)
       return result
     },
   }

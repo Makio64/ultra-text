@@ -89,7 +89,12 @@ function writeWindfoilCompositeGeometry(
   let count = 0,
     maxSequence = 0,
     minZ = 0,
-    maxZ = 0
+    maxZ = 0,
+    prevColor: readonly [number, number, number, number] | undefined,
+    pc0 = 0,
+    pc1 = 0,
+    pc2 = 0,
+    pc3 = 0
   const rectAttribute = geometry.getAttribute('sdfRect') as InstancedBufferAttribute,
     clipAttribute = geometry.getAttribute('sdfClip') as InstancedBufferAttribute,
     colorAttribute = geometry.getAttribute('sdfColor') as InstancedBufferAttribute,
@@ -127,10 +132,17 @@ function writeWindfoilCompositeGeometry(
     clips[offset + 2] = clip[2]
     clips[offset + 3] = clip[3]
     const color = glyph.color
-    colors[offset] = byte(color[0])
-    colors[offset + 1] = byte(color[1])
-    colors[offset + 2] = byte(color[2])
-    colors[offset + 3] = byte(color[3])
+    if (color !== prevColor) {
+      prevColor = color
+      pc0 = byte(color[0])
+      pc1 = byte(color[1])
+      pc2 = byte(color[2])
+      pc3 = byte(color[3])
+    }
+    colors[offset] = pc0
+    colors[offset + 1] = pc1
+    colors[offset + 2] = pc2
+    colors[offset + 3] = pc3
     const metaOffset = count * 2,
       seq = glyph.sequence,
       z = glyph.z

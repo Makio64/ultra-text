@@ -256,9 +256,11 @@ function sortByLow(arr: Int32Array, start: number, end: number, keys: Float64Arr
 function prepareBand(
   bandRecord: number,
   start: number,
-  pieceCount: number,
+  rawCount: number,
   curves: Float32Array,
 ): void {
+  const pieceCount = rawCount & 0x7fffffff,
+    allLinear = (rawCount & 0x80000000) !== 0
   if (pieceCount > scratchBandLow.length) {
     const capLen = Math.max(scratchBandLow.length * 2, pieceCount)
     scratchBandLow = new Float64Array(capLen)
@@ -270,7 +272,7 @@ function prepareBand(
     midArr = poolPieceMid,
     boundsArr = poolPieceBounds,
     shortLow = poolPieceLow,
-    bandFloatBase = start * 6,
+    bandFloatBase = start * 4,
     q2FloatBase = bandFloatBase + pieceCount * 4
   let bottom = Infinity,
     top = -Infinity,
@@ -329,12 +331,12 @@ function prepareBand(
   for (let i = start; i < activeEnd; i++) {
     const k = cArr[i]!,
       pair = bandFloatBase + k * 4,
-      mid = q2FloatBase + k * 2,
+      mid = allLinear ? ~pair : q2FloatBase + (k >> 1) * 4 + (k & 1) * 2,
       px0 = curves[pair]!,
       py0 = curves[pair + 1]!,
-      px1 = curves[mid]!,
       px2 = curves[pair + 2]!,
       py2 = curves[pair + 3]!,
+      px1 = allLinear ? (px0 + px2) * 0.5 : curves[mid]!,
       up = py2 > py0,
       lo = up ? py0 : py2,
       i4 = i * 4
@@ -449,37 +451,27 @@ function classifyLayer(
             const pair = cs < 0 ? ~cs : cs,
               mid = midArr[k]!,
               px0 = curves[pair]!,
-              px2 = curves[pair + 2]!
+              px2 = curves[pair + 2]!,
+              py0 = curves[pair + 1]!,
+              py2 = curves[pair + 3]!,
+              px1 = mid < 0 ? (px0 + px2) * 0.5 : curves[mid]!,
+              py1 = mid < 0 ? (py0 + py2) * 0.5 : curves[mid + 1]!
             let a: number
             if (yl >= s0) {
               a = sign > 0 ? px0 : px2
               if (a >= ex0Tol && a <= ex1Tol) return 1
-              const b = at(
-                px0,
-                curves[mid]!,
-                px2,
-                solve(curves[pair + 1]!, curves[mid + 1]!, curves[pair + 3]!, s1),
-              )
+              const b = at(px0, px1, px2, solve(py0, py1, py2, s1))
               xl = a < b ? a : b
               xh = a < b ? b : a
               if (xh >= ex0Tol && xl <= ex1Tol) return 1
             } else if (yh <= s1) {
               const b = sign > 0 ? px2 : px0
               if (b >= ex0Tol && b <= ex1Tol) return 1
-              a = at(
-                px0,
-                curves[mid]!,
-                px2,
-                solve(curves[pair + 1]!, curves[mid + 1]!, curves[pair + 3]!, s0),
-              )
+              a = at(px0, px1, px2, solve(py0, py1, py2, s0))
               xl = a < b ? a : b
               xh = a < b ? b : a
               if (xh >= ex0Tol && xl <= ex1Tol) return 1
             } else {
-              const px1 = curves[mid]!,
-                py0 = curves[pair + 1]!,
-                py1 = curves[mid + 1]!,
-                py2 = curves[pair + 3]!
               a = at(px0, px1, px2, solve(py0, py1, py2, s0))
               if (a >= ex0Tol && a <= ex1Tol) return 1
               const b = at(px0, px1, px2, solve(py0, py1, py2, s1))
@@ -701,7 +693,7 @@ export function appendWindfoilLayerGrids(
   gridTableLen = table.length
   gridUsed = 0
   ensureLayerPools(totalLayers)
-  const totalPieces = Math.ceil(curves.length / 6),
+  const totalPieces = Math.ceil(curves.length / 4),
     totalBands = Math.ceil(rows.length / 6)
   if (poolPieceC.length < totalPieces) {
     const cap = Math.max(poolPieceC.length * 2, totalPieces)

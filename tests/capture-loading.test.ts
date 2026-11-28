@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import type { GlyphRequest } from '../src/types.js'
+import { installFakeGlyphCanvas } from './helpers/fake-glyph-canvas.js'
 
 const font = {
   key: 'face',
@@ -83,6 +84,36 @@ describe('optional capture loading', () => {
     } finally {
       releaseSvg()
       await expect(capture).rejects.toThrow('finished loading')
+    }
+  })
+
+  it('rasterizes the first colour emoji through the vanilla entry without loading Three.js', async () => {
+    const loadThree = vi.fn(() => {
+      throw new Error('Three.js is unavailable')
+    })
+    vi.doMock('three/webgpu', loadThree)
+    try {
+      installFakeGlyphCanvas({
+        '😀': { boxes: [[0, 0, 0.8, 0.8]], advance: 1, color: [40, 120, 220] },
+      })
+      const { rasterizeGlyphAtlas, buildVanillaCpuSdfAtlas } = await import('../src/vanilla.js')
+      const source = await rasterizeGlyphAtlas(
+        document,
+        [{ key: 'emoji', character: '😀', font }],
+        { bakeSize: 32, padding: 2 },
+      )
+      expect(source.glyphs.get('emoji')?.color).toBe(true)
+      const atlas = await buildVanillaCpuSdfAtlas(source, { cpuWorker: false })
+      try {
+        expect(atlas.colorLayer?.data).toBe(source.colorBand?.data)
+        expect(atlas.colorLayer?.data.length).toBeGreaterThan(0)
+        expect(loadThree).not.toHaveBeenCalled()
+      } finally {
+        atlas.dispose()
+        source.canvas.remove()
+      }
+    } finally {
+      vi.doUnmock('three/webgpu')
     }
   })
 

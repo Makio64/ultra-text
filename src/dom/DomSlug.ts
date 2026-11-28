@@ -4,7 +4,7 @@ import {
   buildStandaloneSlugBackend,
   type StandaloneSlugBackend,
 } from '../slug/standaloneRuntime.js'
-import { hasDecorations, needsRunMotion } from '../text/geometryUtils.js'
+import { hasDecorations, isDomSnapshot, needsRunMotion } from '../text/geometryUtils.js'
 import { isAnimatedMotion, type GlyphTextMaterial } from '../text/GlyphTextMaterial.js'
 import type * as ReflowModule from '../text/reflow.js'
 import type { ReflowState } from '../text/reflow.js'
@@ -20,9 +20,9 @@ import type * as TracedOutlinesModule from '../windfoil/tracedOutlines.js'
 import type { TracedOutlines } from '../windfoil/tracedOutlines.js'
 import type * as DomExtrasModule from './domExtras.js'
 import type { ContentExtrasController, StagedExtras } from './domExtras.js'
-import { layoutSignatureOf } from './layoutSignature.js'
-import { DEFAULT_RECT_SELECTOR } from './markup.js'
+import { DEFAULT_RECT_SELECTOR, withImmutableCapture } from './markup.js'
 import { collectDomSnapshot } from './snapshot.js'
+import { snapshotsEqual } from './snapshotsEqual.js'
 import type * as SvgCaptureModule from './svgCapture.js'
 import { resolveDomTextTone } from './tone.js'
 
@@ -61,6 +61,7 @@ interface SlugContentBundle {
     backend: StandaloneSlugBackend,
     motion: SdfMotionOptions,
     tone?: ResolvedTextTone | null,
+    knownHasExtras?: boolean,
   ): boolean
   d(): void
 }
@@ -216,7 +217,7 @@ function createSlugContent(
     rg(geometry: InstancedBufferGeometry): void {
       swapGeometry(text, geometry)
     },
-    u(nextSnapshot, nextBackend, liveMotion, nextTone) {
+    u(nextSnapshot, nextBackend, liveMotion, nextTone, knownHasExtras) {
       if (
         nextTone !== undefined &&
         (!toneFits(nextTone) || animated !== isAnimatedMotion(liveMotion))
@@ -227,7 +228,7 @@ function createSlugContent(
       if (
         ce
           ? !ce.fitsLayout(nextSnapshot)
-          : nextSnapshot.rects.length > 0 || hasDecorations(nextSnapshot)
+          : (knownHasExtras ?? (nextSnapshot.rects.length > 0 || hasDecorations(nextSnapshot)))
       ) {
         return false
       }
@@ -327,7 +328,7 @@ export class DomSlug extends Group {
   #w = 0
   #h = 0
   #as = ''
-  #ls = ''
+  #ps: DomLayoutSnapshot | null = null
   #cm = false
   #ga = false
   #st: Readonly<DomSlugStats> = EMPTY_SLUG_STATS
@@ -410,7 +411,7 @@ export class DomSlug extends Group {
       (this.#rf ??= rm.createReflowState(this.snapshot)),
     )
     const strength = this.#m.strength ?? 18
-    let maxSequence = retained.updateGeometry(content.tg, reflowed, strength)
+    let maxSequence = retained.reflowGeometry(content.tg, reflowed, strength)
     if (maxSequence === null) {
       const built = retained.createGeometry(reflowed, strength)
       content.rg(built.geometry)
@@ -419,6 +420,7 @@ export class DomSlug extends Group {
     content.m.maxSequence.value = maxSequence
     content.ud(reflowed, retained, this.#m)
     this.#cm = false
+    this.#ps = null
     this.#w = reflowed.width
     this.#h = reflowed.height
     this.#st = Object.freeze({
@@ -480,20 +482,24 @@ export class DomSlug extends Group {
         opts.svg && !this.#sm ? import('./svgCapture.js').then((m) => (this.#sm = m)) : null
 
       const layoutStarted = now()
-      const snapshot = await collectDomSnapshot(this.source, opts)
-      const tone = resolveDomTextTone(this.source, opts.tone, {
-        glyphs: snapshot.glyphs,
-        rects: snapshot.rects,
-        rootRect:
-          opts.includeRootBackground !== false ||
-          this.source.matches(opts.rectSelector ?? DEFAULT_RECT_SELECTOR),
-        page: this.pageBackdrop,
-      })
+      const snapshot = await withImmutableCapture(() => collectDomSnapshot(this.source, opts))
+      const tone =
+        opts.tone === false
+          ? null
+          : resolveDomTextTone(this.source, opts.tone, {
+              glyphs: snapshot.glyphs,
+              rects: snapshot.rects,
+              rootRect:
+                opts.includeRootBackground !== false ||
+                this.source.matches(opts.rectSelector ?? DEFAULT_RECT_SELECTOR),
+              page: this.pageBackdrop,
+            })
       const layoutReadMs = now() - layoutStarted
       throwIfAborted(controller.signal)
 
+      const snapshotHasExtras = snapshot.rects.length > 0 || hasDecorations(snapshot)
       const extrasPromise: Promise<unknown> | null =
-        !this.#em && (snapshot.rects.length > 0 || hasDecorations(snapshot))
+        !this.#em && snapshotHasExtras
           ? import('./domExtras.js').then((mod) => {
               this.#em = mod
             })
@@ -505,18 +511,14 @@ export class DomSlug extends Group {
         retained !== null &&
         (this.#as === snapshot.atlasSignature ||
           snapshot.requests.every((request) => retained.covers(request.key)))
-      const signature =
-        canReuseRetainedText && this.#c !== null && this.#cm
-          ? layoutSignatureOf(snapshot)
-          : undefined
-
+      const canCheckSame = canReuseRetainedText && this.#c !== null && this.#cm
+      const previousSnapshot = this.#ps ?? this.snapshot
       if (
-        canReuseRetainedText &&
-        this.#c !== null &&
-        this.#cm &&
-        signature === this.#ls &&
+        canCheckSame &&
+        previousSnapshot !== null &&
+        snapshotsEqual(previousSnapshot, snapshot) &&
         generation === this.#g &&
-        this.#c.st(tone)
+        this.#c!.st(tone)
       ) {
         this.#st = Object.freeze({
           ...this.#st,
@@ -599,7 +601,7 @@ export class DomSlug extends Group {
       nextRetained.setGlyphEm(!!tone?.dilationPx)
       const updatedInPlace =
         (canReuseRetainedText || appended) &&
-        (this.#c?.u(snapshot, nextRetained, this.#m, tone) ?? false)
+        (this.#c?.u(snapshot, nextRetained, this.#m, tone, snapshotHasExtras) ?? false)
       if (!updatedInPlace) {
         nextContent = createSlugContent(snapshot, nextRetained, opts, this.#m, tone, this.#em)
       }
@@ -621,25 +623,33 @@ export class DomSlug extends Group {
       }
       this.#r = nextRetained
       this.snapshot = opts.reflowable === true ? snapshot : null
+      this.#ps = opts.reflowable === true ? null : snapshot
       this.#rf = null
       this.#w = snapshot.width
       this.#h = snapshot.height
       this.#as = snapshot.atlasSignature
-      this.#ls = signature ?? layoutSignatureOf(snapshot)
       this.#cm = true
       if (opts.svg) this.#om()
-      this.#to?.retain(snapshot.requests.map((request) => request.key))
+      if (this.#to) this.#to.retain(snapshot.requests.map((request) => request.key))
 
       let glyphCount = 0
       let shapeCount = 0
       let skippedCount = 0
-      for (const glyph of snapshot.glyphs) {
-        if (glyph.shapeGroup !== undefined) {
-          shapeCount++
-          continue
+      if (
+        isDomSnapshot(snapshot) &&
+        nextRetained.skippedKeys.size === 0 &&
+        !snapshot.requests.some((request) => request.shape !== undefined)
+      ) {
+        glyphCount = snapshot.glyphs.length
+      } else {
+        for (const glyph of snapshot.glyphs) {
+          if (glyph.shapeGroup !== undefined) {
+            shapeCount++
+            continue
+          }
+          glyphCount++
+          if (nextRetained.skippedKeys.has(glyph.glyphKey)) skippedCount++
         }
-        glyphCount++
-        if (nextRetained.skippedKeys.has(glyph.glyphKey)) skippedCount++
       }
 
       this.#st = Object.freeze({
@@ -766,10 +776,20 @@ export class DomSlug extends Group {
     }
     this.#r?.dispose()
     this.#to?.clear()
-    this.#a = this.#ro = this.#mo = this.#uf = this.#c = this.#r = this.#to = this.snapshot = null
+    this.#rf = null
+    this.#a =
+      this.#ro =
+      this.#mo =
+      this.#uf =
+      this.#c =
+      this.#r =
+      this.#to =
+      this.snapshot =
+      this.#ps =
+        null
     this.#f = this.#t = this.#w = this.#h = 0
     this.#cm = false
-    this.#as = this.#ls = ''
+    this.#as = ''
     this.#st = EMPTY_SLUG_STATS
     this.source.classList.remove('sdf-selectable')
     this.clear()

@@ -1,5 +1,11 @@
-import { createWindfoilCoverage, windfoilVertexExtension, windfoilPixelBox } from './coverage.js'
-import type { Node, StorageBufferNode, UniformNode } from 'three/webgpu'
+import {
+  createWindfoilCoverage,
+  lazyFloat,
+  windfoilVertexExtension,
+  windfoilPixelBox,
+  type WindfoilVertexClip,
+} from './coverage.js'
+import { Node, type NodeBuilder, type StorageBufferNode, type UniformNode } from 'three/webgpu'
 import {
   Fn,
   If,
@@ -30,11 +36,12 @@ import { resolveTextTone } from '../text/tone.js'
 /** Storage buffers retained by one Windfoil outline atlas. */
 export interface WindfoilStorage {
   /**
-   * Three vec2 entries per xy-monotone quadratic piece. Each row stores its pieces
-   * by descending x-maximum, followed by the same pieces by ascending x-minimum.
+   * Per-row SoA `[q1, q3] | [q2_0, q2_1]` xy-monotone quadratic pieces (`vec4f` default,
+   * or `vec2f` fallback). Each row stores its pieces by descending x-maximum, followed by
+   * the same pieces by ascending x-minimum.
    */
-  readonly curves: StorageBufferNode<'vec2'>
-  /** Six uint entries per row: start, count, density, x-min, x-max and split bits. */
+  readonly curves: StorageBufferNode<'vec4' | 'vec2'>
+  /** Six uint entries per row: start, count|allLinear, density, x-min, x-max and split bits. */
   readonly rows: StorageBufferNode<'uint'>
 }
 
@@ -46,9 +53,80 @@ export interface WindfoilMaterialOptions extends WindfoilStorage, GlyphTextMater
   }
 }
 
+/** @internal Keeps alpha-blended beauty draws discard-free on TBDR GPUs while preserving mask discard on depth-writing, wireframe, opaque, and shadow passes. */
+export function runBeautyClipDiffuseColor(
+  material: {
+    maskNode: Node | null
+    maskShadowNode: Node | null
+    colorNode: Node | null
+  },
+  builder: NodeBuilder,
+  insideClip: Node<'bool'>,
+  runSuper: () => void,
+): void {
+  const mat = builder.material as {
+    depthWrite?: boolean
+    wireframe?: boolean
+    transparent?: boolean
+    isShadowPassMaterial?: boolean
+  }
+  const dropMask =
+    mat.transparent !== false &&
+    !mat.depthWrite &&
+    !mat.wireframe &&
+    !mat.isShadowPassMaterial &&
+    material.maskNode !== material.maskShadowNode
+  const savedMask = dropMask ? material.maskNode : null
+  const savedColor = dropMask ? material.colorNode : null
+  if (dropMask) {
+    material.maskNode = null
+    if (savedColor) {
+      const color = savedColor as Node<'vec4'>
+      material.colorNode = vec4(
+        color.rgb,
+        insideClip.select(color.a, 0).context({ uniformFlow: true }),
+      )
+    }
+  }
+  try {
+    runSuper()
+  } finally {
+    if (dropMask) {
+      material.maskNode = savedMask
+      material.colorNode = savedColor
+    }
+  }
+}
+
+class WindfoilClipSpaceNode extends Node {
+  static readonly type = 'UltraWindfoilClipSpaceNode'
+
+  constructor(
+    readonly clipBox: { current?: WindfoilVertexClip },
+    readonly fallback: Node,
+  ) {
+    super('vec4')
+  }
+
+  override setup(builder: NodeBuilder): Node {
+    const clip = this.clipBox.current
+    const mat = builder.material as { isShadowPassMaterial?: boolean; fog?: boolean }
+    if (
+      clip &&
+      !mat.isShadowPassMaterial &&
+      !((builder as { fogNode?: Node | null }).fogNode && mat.fog)
+    ) {
+      return clip.clip0.add(clip.colX.mul(clip.offset.x)).add(clip.colY.mul(clip.offset.y))
+    }
+    return this.fallback
+  }
+}
+
 /** Analytic, atlas-free quadratic-outline text using the Windfoil coverage integral. */
 export class WindfoilMaterial extends GlyphTextMaterial {
   readonly #sc: UniformNode<'float', number> = uniform(0.5)
+  readonly #canFastClip: boolean
+  readonly #clipBox: { current?: WindfoilVertexClip }
 
   get shadowCutoff(): UniformNode<'float', number> {
     return this.#sc
@@ -59,8 +137,29 @@ export class WindfoilMaterial extends GlyphTextMaterial {
     target.shadowCutoff.value = this.#sc.value
   }
 
+  /** @internal */
+  override setupDiffuseColor(builder: NodeBuilder): void {
+    runBeautyClipDiffuseColor(this, builder, this.insideClip, () => {
+      super.setupDiffuseColor(builder)
+    })
+  }
+
+  /**
+   * Reuses `clip0 + colX * offset.x + colY * offset.y` from the skirt pass so
+   * Three skips the extra `modelViewMatrix * positionLocal` and projection matrix
+   * multiply when no custom `vertex`, `keepGlyph`, fog, or shadow pass overrides it.
+   */
+  override setupVertex(builder: NodeBuilder): Node {
+    const mvp = super.setupVertex(builder)
+    return this.#canFastClip ? new WindfoilClipSpaceNode(this.#clipBox, mvp) : mvp
+  }
+
   constructor(options: WindfoilMaterialOptions) {
     const bounds = attribute<'vec4'>('windfoilBounds', 'vec4')
+    const fragmentBounds = varying(bounds, 'vUltraWindfoilBounds').setInterpolation(
+      'flat',
+      'either',
+    )
     // The band header's first row and row count, like the paint index below, are integers the
     // fragment truncates. Interpolated, an instance's constant can arrive a hair under itself
     // (Safari's relaxed math on Apple GPUs) and read the previous row: flat keeps them exact. Any
@@ -81,6 +180,10 @@ export class WindfoilMaterial extends GlyphTextMaterial {
     const dilation = resolveTextTone(options.tone)?.dilationPx
       ? varyingProperty('float', 'vUltraWindfoilDilation')
       : null
+    const clipBox: { current?: WindfoilVertexClip } = {}
+    const setClip = (clip: WindfoilVertexClip): void => {
+      clipBox.current = clip
+    }
     const extension: GlyphVertexExtension = dilation
       ? (...vertex) => {
           const meta = attribute<'vec3'>('sdfMeta', 'vec3')
@@ -89,14 +192,21 @@ export class WindfoilMaterial extends GlyphTextMaterial {
           meta.getHash = () => String(meta.id)
           const em = abs(meta.z)
           // The tone's uniforms exist by the time a shader function first runs.
-          return windfoilVertexExtension(bounds, glyphPosition, {
-            law: this.tone!.dilation,
-            em: layer ? em.mul(step(layer.w, 0.25)) : em,
-            amount: dilation,
-          })(...vertex)
+          return windfoilVertexExtension(
+            bounds,
+            glyphPosition,
+            {
+              law: this.tone!.dilation,
+              em: layer ? em.mul(step(layer.w, 0.25)) : em,
+              amount: dilation,
+            },
+            setClip,
+          )(...vertex)
         }
-      : windfoilVertexExtension(bounds, glyphPosition)
+      : windfoilVertexExtension(bounds, glyphPosition, undefined, setClip)
     super(options, extension, layer ? { index: layer.z, center: layer.xy } : undefined)
+    this.#canFastClip = !options.vertex && !options.keepGlyph
+    this.#clipBox = clipBox
     this.name = 'ultra-text TSL Windfoil text'
     this.shadowCutoff.value = Math.min(1, Math.max(0, options.shadowCutoff ?? 0.5))
 
@@ -128,16 +238,17 @@ export class WindfoilMaterial extends GlyphTextMaterial {
         }
         const integral = float(0).toVar('windfoilIntegral')
         // Glyphs of a few pixels use their ink profile, whatever the dilation.
-        If(pixel.mul(3.7).greaterThanEqual(bounds.zw.sub(bounds.xy)).all(), () => {
-          integral.assign(profileFace(band, bounds, center, size))
+        If(pixel.mul(3.7).greaterThanEqual(fragmentBounds.zw.sub(fragmentBounds.xy)).all(), () => {
+          integral.assign(profileFace(band, fragmentBounds, center, size))
         }).Else(() => {
-          integral.assign(integrateFace(band, bounds.y, center, size))
+          integral.assign(integrateFace(band, fragmentBounds.y, center, size))
         })
         return clamp(abs(integral.div(area)), 0, 1)
       })()
     // The exact coverage: every shadow mask, and the beauty pass of the models that keep the
     // outline as it is.
-    const coverage = coverageOf(null)
+    const coverage =
+      dilation && !paintVarying ? lazyFloat(() => coverageOf(null)) : coverageOf(null)
     // Beauty coverage of foreground text ink, toned from the instance colour or from a fill's
     // own colour. Colour layers, paint and every shadow mask keep the exact coverage, and
     // with `tone: false` this is that same node: the graph has no trace of the conversion.

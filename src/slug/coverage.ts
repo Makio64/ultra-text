@@ -1,11 +1,11 @@
-import type { Node, StorageBufferNode } from 'three/webgpu'
+import { Node, type NodeBuilder, type StorageBufferNode } from 'three/webgpu'
 import {
   Break,
   Continue,
   Fn,
   If,
   Loop,
-  bitcast,
+  abs,
   bool,
   cameraProjectionMatrix,
   clamp,
@@ -14,7 +14,9 @@ import {
   min,
   modelViewMatrix,
   uint,
+  uvec2,
   vec2,
+  vec3,
   vec4,
   viewportSize,
   wgslFn,
@@ -87,8 +89,10 @@ export function slugVertexExtension(
   return (quad, rect, position, depth, motionScale) => {
     const colX = cameraProjectionMatrix.mul(mv.element(0)).toConst()
     const colY = cameraProjectionMatrix.mul(mv.element(1)).toConst()
-    const clip0 = cameraProjectionMatrix
-      .mul(modelViewMatrix.mul(vec4(position, depth, 1)))
+    const clip0 = colX
+      .mul(position.x)
+      .add(colY.mul(position.y))
+      .add(cameraProjectionMatrix.mul(mv.element(2).mul(depth).add(mv.element(3))))
       .toConst()
     const boundsSize = bounds.zw.sub(bounds.xy)
     const rectSize = rect.zw.sub(rect.xy).max(vec2(1e-6))
@@ -164,6 +168,16 @@ const selectC2 = wgslFn<{
   'fn slug_select_c2(c2Pair: vec4f, idx: u32) -> vec2f {return select(c2Pair.xy, c2Pair.zw, (idx & 1u) != 0u);}',
 )
 
+const straddleSign = wgslFn<{
+  dy1: Node<'float'>
+  dy3: Node<'float'>
+}>(
+  'fn slug_straddle_sign(dy1: f32, dy3: f32) -> f32 {\n' +
+    'let u1 = bitcast<u32>(dy1);\n' +
+    'if ((u1 ^ bitcast<u32>(dy3)) < 0x80000000u) { return 0.0; }\n' +
+    'return bitcast<f32>((u1 & 0x80000000u) | 0x3f800000u);\n}',
+)
+
 const solveStraddle = wgslFn<{
   c1: Node<'vec2'>
   c2: Node<'vec2'>
@@ -198,14 +212,14 @@ const solveLinearStraddle = wgslFn<{
 )
 
 const facePrep = wgslFn<{
-  band: Node<'vec4'>
+  bandScale: Node<'vec4'>
   bandOrigin: Node<'vec4'>
   center: Node<'vec2'>
   metrics: Node<'vec4'>
 }>(
-  'fn slug_face_prep(band: vec4f, bandOrigin: vec4f, center: vec2f, metrics: vec4f) -> vec4f {' +
-    'let bf = vec2f(fma(center.y, band.w, bandOrigin.x), fma(-center.x, band.z, bandOrigin.y));' +
-    'let halfBand = fma(metrics.yx, band.wz, vec2f(1e-4));' +
+  'fn slug_face_prep(bandScale: vec4f, bandOrigin: vec4f, center: vec2f, metrics: vec4f) -> vec4f {' +
+    'let bf = vec2f(fma(center.y, bandScale.y, bandOrigin.x), fma(-center.x, bandScale.x, bandOrigin.y));' +
+    'let halfBand = fma(metrics.yx, bandScale.yx, vec2f(1e-4));' +
     'return vec4f(bf, halfBand);}',
 )
 
@@ -224,16 +238,17 @@ const bandActive = wgslFn<{
   packedRow: Node<'uint'>
   bf: Node<'float'>
   halfB: Node<'float'>
-  count: Node<'uint'>
   scale16: Node<'float'>
   flip: Node<'bool'>
 }>(
-  'fn slug_band_active(packedRow: u32, bf: f32, halfB: f32, count: u32, scale16: f32, flip: bool) -> bool {' +
+  'fn slug_band_active(packedRow: u32, bf: f32, halfB: f32, scale16: f32, flip: bool) -> bool {' +
     'if ((packedRow & 63u) == 0u) { return false; }' +
     'let sA = (bf + halfB) * scale16;' +
-    'let sB = (f32(count) - bf + halfB) * scale16;' +
-    'let span = select(vec2f(sA, sB), vec2f(sB, sA), flip);' +
-    'return span.x > f32((packedRow >> 6u) & 15u) && span.y > f32((packedRow >> 10u) & 15u);}',
+    'let sB = fma(halfB - bf, scale16, 16.0);' +
+    'return select(' +
+    'sA > f32((packedRow >> 6u) & 15u) && sB > f32((packedRow >> 10u) & 15u),' +
+    'sB > f32((packedRow >> 6u) & 15u) && sA > f32((packedRow >> 10u) & 15u),' +
+    'flip);}',
 )
 
 const hEarlyOut = wgslFn<{
@@ -281,11 +296,61 @@ const combineRays = wgslFn<{
   'fn slug_combine_rays(xc: vec2f, yc: vec2f) -> f32 {\n' +
     'let ax = abs(xc.x);\n' +
     'let ay = abs(yc.x);\n' +
-    'let wx = xc.y * xc.y;\n' +
-    'let wy = yc.y * yc.y;\n' +
-    'let weighted = fma(ax, wx, ay * wy) / max(wx + wy, 1e-12);\n' +
+    'let wx2 = xc.y * xc.y;\n' +
+    'let wy2 = yc.y * yc.y;\n' +
+    'let wx = wx2 * wx2;\n' +
+    'let wy = wy2 * wy2;\n' +
+    'let weighted = fma(ax, wx, ay * wy) / max(wx + wy, 1e-24);\n' +
     'return saturate(max(weighted, min(ax, ay)));\n}',
 )
+
+function wgslInclude(fn: (params: never) => unknown): Node {
+  return (fn({} as never) as { readonly functionNode: Node }).functionNode
+}
+
+const selectC2Node = wgslInclude(selectC2)
+const straddleSignNode = wgslInclude(straddleSign)
+const solveStraddleNode = wgslInclude(solveStraddle)
+const solveLinearStraddleNode = wgslInclude(solveLinearStraddle)
+const bandActiveNode = wgslInclude(bandActive)
+const solveShadowStraddleNode = wgslInclude(solveShadowStraddle)
+const solveLinearShadowStraddleNode = wgslInclude(solveLinearShadowStraddle)
+
+class BoundStorageNode extends Node {
+  static readonly type = 'UltraSlugBoundStorageNode'
+
+  constructor(
+    readonly target: Node,
+    readonly buffers: readonly StorageBufferNode<'vec4' | 'vec2' | 'uint'>[],
+    readonly includes: readonly Node[] = [],
+  ) {
+    super()
+  }
+
+  override generateNodeType(builder: NodeBuilder): string {
+    return this.target.getNodeType(builder)
+  }
+
+  override setup(): Node {
+    return this.target
+  }
+
+  override analyze(builder: NodeBuilder, output?: Node | null): void {
+    for (const buf of this.buffers) buf.build(builder)
+    super.analyze(builder, output)
+  }
+
+  override generate(builder: NodeBuilder, output?: string | null): string {
+    for (const buf of this.buffers) buf.build(builder)
+    // Layout-cached Fn() bodies do not automatically propagate inner wgslFn() calls into
+    // `includes`, so register them per builder before emitting the cached function.
+    for (const inc of this.includes) {
+      inc.build(builder, 'void')
+      ;(builder as unknown as { addInclude?(node: Node): void }).addInclude?.(inc)
+    }
+    return (this.target.build(builder, output ?? undefined) as string | undefined) ?? ''
+  }
+}
 
 /**
  * Dual-ray Slug coverage evaluator over per-band clipped monotone quadratic pieces:
@@ -306,8 +371,6 @@ export function createSlugCoverage(
       'vec2' || (curves as { readonly nodeType?: string }).nodeType === 'vec2'
   const vec2Curves = isVec2 ? (curves as StorageBufferNode<'vec2'>) : null
   const vec4Curves = isVec2 ? null : (curves as StorageBufferNode<'vec4'>)
-  const signMask = uint(0x80000000)
-  const oneBits = uint(0x3f800000)
 
   const readEndpoints = (start: Node<'uint'>, i: Node<'uint'>): [Node<'vec2'>, Node<'vec2'>] => {
     if (vec2Curves) {
@@ -348,6 +411,8 @@ export function createSlugCoverage(
       dy1: Node<'float'>,
       s: Node<'float'>,
     ) => void,
+    halfPy?: Node<'float'>,
+    touched?: Node<'bool'>,
   ): void => {
     const count = packedRow.bitAnd(uint(0x3f)).toConst()
     const start = packedRow.shiftRight(uint(isVec2 ? 14 : 15)).toConst()
@@ -361,175 +426,237 @@ export function createSlugCoverage(
       })
       const dy1 = c1.y.sub(yRef).toConst()
       const dy3 = c3.y.sub(yRef).toConst()
-      const u1 = (bitcast(dy1, 'uint') as unknown as Node<'uint'>).toConst()
-      const u3 = (bitcast(dy3, 'uint') as unknown as Node<'uint'>).toConst()
-      If(u1.bitXor(u3).lessThan(signMask), () => {
-        Continue()
-      })
-      const s = (
-        bitcast(u1.bitAnd(signMask).bitOr(oneBits), 'float') as unknown as Node<'float'>
-      ).toConst()
-      const cMinX = min(c1.x, c3.x)
-      If(strictRight ? cMinX.greaterThan(xRight) : cMinX.greaterThanEqual(xRight), () => {
-        onFullRight(s)
-        Continue()
-      })
+      const s = (straddleSign({ dy1, dy3 }) as unknown as Node<'float'>).toConst()
+      if (halfPy && touched) {
+        // When !boxTouched (s == 0 or cMinX >= xHi), also check endpoint proximity to [-halfPy, +halfPy]
+        // so horizontal segments culled from H-bands still trigger V-ray fallback when inside the pixel box.
+        const nearY = min(abs(dy1), abs(dy3)).lessThanEqual(halfPy).toConst()
+        If(s.equal(0), () => {
+          touched.assign(touched.or(nearY))
+          Continue()
+        })
+        const cMinX = min(c1.x, c3.x)
+        If(strictRight ? cMinX.greaterThan(xRight) : cMinX.greaterThanEqual(xRight), () => {
+          touched.assign(touched.or(nearY))
+          onFullRight(s)
+          Continue()
+        })
+        touched.assign(true)
+      } else {
+        If(s.equal(0), () => {
+          Continue()
+        })
+        const cMinX = min(c1.x, c3.x)
+        If(strictRight ? cMinX.greaterThan(xRight) : cMinX.greaterThanEqual(xRight), () => {
+          onFullRight(s)
+          Continue()
+        })
+      }
       if (allLinear) {
-        If(allLinear, () => onLinear(c1, c3, dy1, dy3, s)).Else(() =>
-          onQuad(c1, readControl(c2Base, i), c3, dy1, s),
-        )
+        If(allLinear, () => {
+          onLinear(c1, c3, dy1, dy3, s)
+        }).Else(() => {
+          onQuad(c1, readControl(c2Base, i), c3, dy1, s)
+        })
       } else {
         onQuad(c1, readControl(c2Base, i), c3, dy1, s)
       }
     })
   }
 
-  // Keep inline: captures storage buffers that later render passes must register per builder.
+  const gatherIncludes: readonly Node[] = isVec2
+    ? [straddleSignNode, solveStraddleNode, selectC2Node]
+    : [straddleSignNode, solveLinearStraddleNode, solveStraddleNode, selectC2Node]
+  const shadowIncludes: readonly Node[] = isVec2
+    ? [bandActiveNode, straddleSignNode, solveShadowStraddleNode, selectC2Node]
+    : [
+        bandActiveNode,
+        straddleSignNode,
+        solveLinearShadowStraddleNode,
+        solveShadowStraddleNode,
+        selectC2Node,
+      ]
+
   const gatherBand = (
     packedRow: Node<'uint'>,
     rc: Node<'vec2'>,
     halfPx: Node<'float'>,
     invDiam: Node<'float'>,
-  ): Node<'vec2'> => {
-    const cw = vec2(0).toVar()
-    const xLo = rc.x.sub(halfPx).toConst()
-    const xHi = rc.x.add(halfPx).toConst()
-    const accum = (hit: Node<'vec2'>): void => {
-      cw.x.addAssign(hit.x)
-      cw.y.assign(max(cw.y, hit.y))
-    }
-    loopBandCurves(
-      packedRow,
-      rc.y,
-      xLo,
-      xHi,
-      false,
-      (s) => cw.x.addAssign(s),
-      (c1, c3, dy1, dy3, s) =>
-        accum(
-          (
-            solveLinearStraddle({ c1, c3, xLo, dy1, dy3, s, invDiam }) as unknown as Node<'vec2'>
-          ).toConst(),
-        ),
-      (c1, c2, c3, dy1, s) =>
-        accum(
-          (
-            solveStraddle({ c1, c2, c3, xLo, dy1, s, invDiam }) as unknown as Node<'vec2'>
-          ).toConst(),
-        ),
-    )
-    return cw
-  }
+    halfPy: Node<'float'>,
+  ): Node<'vec3'> =>
+    new BoundStorageNode(
+      gatherBandFn(packedRow, rc, halfPx, invDiam, halfPy),
+      [curves],
+      gatherIncludes,
+    ) as unknown as Node<'vec3'>
 
-  const evaluateFace = Fn<[Node<'vec4'>, Node<'vec4'>, Node<'vec2'>, Node<'vec4'>], Node<'float'>>(
-    ([band, bandOrigin, center, metrics]) => {
-      const prep = (
-        facePrep({ band, bandOrigin, center, metrics }) as unknown as Node<'vec4'>
-      ).toConst()
+  const gatherBandFn = Fn(
+    ([packedRow, rc, halfPx, invDiam, halfPy]: [
+      Node<'uint'>,
+      Node<'vec2'>,
+      Node<'float'>,
+      Node<'float'>,
+      Node<'float'>,
+    ]) => {
+      const cw = vec2(0).toVar()
+      const touched = bool(false).toVar()
+      const xLo = rc.x.sub(halfPx).toConst()
+      const xHi = rc.x.add(halfPx).toConst()
+      const accum = (hit: Node<'vec2'>): void => {
+        cw.x.addAssign(hit.x)
+        cw.y.assign(max(cw.y, hit.y))
+      }
+      loopBandCurves(
+        packedRow,
+        rc.y,
+        xLo,
+        xHi,
+        false,
+        (s) => {
+          cw.x.addAssign(s)
+        },
+        (c1, c3, dy1, dy3, s) => {
+          accum(
+            (
+              solveLinearStraddle({ c1, c3, xLo, dy1, dy3, s, invDiam }) as unknown as Node<'vec2'>
+            ).toConst(),
+          )
+        },
+        (c1, c2, c3, dy1, s) => {
+          accum(
+            (
+              solveStraddle({ c1, c2, c3, xLo, dy1, s, invDiam }) as unknown as Node<'vec2'>
+            ).toConst(),
+          )
+        },
+        halfPy,
+        touched,
+      )
+      return vec3(cw, touched.select(float(1), float(0)).context({ uniformFlow: true }))
+    },
+  ).setLayout({
+    name: 'slug_gather_band',
+    type: 'vec3',
+    inputs: [
+      { name: 'packedRow', type: 'uint' },
+      { name: 'rc', type: 'vec2' },
+      { name: 'halfPx', type: 'float' },
+      { name: 'invDiam', type: 'float' },
+      { name: 'halfPy', type: 'float' },
+    ],
+  })
+
+  // Keep inline so SlugMaterial's metrics (dpdx/dpdy) stay in uniform control flow outside If(insideClip)
+  // and `rows` binds per builder.
+  const evaluateFace = Fn<
+    [Node<'vec4'>, Node<'vec4'>, Node<'vec2'>, Node<'vec4'>, Node<'uvec2'>?],
+    Node<'float'>
+  >(([band, bandOrigin, center, metrics, preBandRows]) => {
+    let bandScale: Node<'vec4'>
+    let bandRows: Node<'uvec2'>
+    if (preBandRows) {
+      bandScale = band
+      bandRows = preBandRows
+    } else {
       const info = (bandInfo({ band }) as unknown as Node<'uvec4'>).toConst()
-      const cov = float(0).toVar()
-      const xc = vec2(0).toVar()
-      const yc = vec2(0).toVar()
-      const earlyZero = bool(false).toVar()
+      bandScale = vec4(band.zw, float(info.z).sub(1), float(info.w).sub(1)).toConst()
+      bandRows = uvec2(info.x, info.y).toConst()
+    }
+    const prep = (
+      facePrep({ bandScale, bandOrigin, center, metrics }) as unknown as Node<'vec4'>
+    ).toConst()
+    const cov = float(0).toVar()
+    const xc = vec2(0).toVar()
+    const skipV = bool(false).toVar()
 
-      const evalAxis = (
-        target: Node<'vec2'>,
-        flip: boolean,
-        bfAxis: Node<'float'>,
-        orthoBf: Node<'float'>,
-        rowBase: Node<'uint'>,
-        axisCount: Node<'uint'>,
-        orthoCount: Node<'uint'>,
-        orthoHalf: Node<'float'>,
-        scale16: Node<'float'>,
-        rc: Node<'vec2'>,
-        halfPx: Node<'float'>,
-        invDiam: Node<'float'>,
-        onInactive?: (bi: Node<'uint'>) => void,
-      ): void => {
-        const maxAxis = float(axisCount).sub(1).toConst()
-        If(bfAxis.greaterThanEqual(-1e-4).and(bfAxis.lessThanEqual(maxAxis.add(1.0001))), () => {
-          const bi = uint(clamp(bfAxis, 0, maxAxis)).toConst()
-          const packedRow = uint(rows.element(rowBase.add(bi))).toConst()
-          const cond = If(
-            bandActive({
-              packedRow,
-              bf: orthoBf,
-              halfB: orthoHalf,
-              count: orthoCount,
-              scale16,
-              flip: bool(flip),
-            }),
+    const bfH = prep.x
+    const maxH = bandScale.z
+    If(bfH.greaterThanEqual(-1e-4).and(bfH.lessThanEqual(maxH.add(1.0001))), () => {
+      const bi = uint(clamp(bfH, 0, maxH)).toConst()
+      const packedRow = uint(rows.element(bandRows.x.add(bi))).toConst()
+      If(
+        bandActive({
+          packedRow,
+          bf: prep.y,
+          halfB: prep.w,
+          scale16: bandOrigin.w,
+          flip: bool(true),
+        }),
+        () => {
+          const res = gatherBand(packedRow, center, metrics.x, metrics.z, metrics.y).toConst()
+          xc.assign(res.xy)
+          If(
+            res.z
+              .equal(0)
+              .and(packedRow.bitAnd(uint(63)).lessThan(uint(63)))
+              .and(hEarlyOut({ bfX: bfH, bi, halfBandX: prep.z }) as unknown as Node<'bool'>),
             () => {
-              target.assign(gatherBand(packedRow, rc, halfPx, invDiam))
+              skipV.assign(true)
             },
           )
-          if (onInactive) {
-            cond.Else(() => {
-              onInactive(bi)
-            })
-          }
-        })
-      }
-
-      evalAxis(
-        xc,
-        true,
-        prep.x,
-        prep.y,
-        info.x,
-        info.z,
-        info.w,
-        prep.w,
-        bandOrigin.w,
-        center,
-        metrics.x,
-        metrics.z,
-        (bi) => {
-          If(hEarlyOut({ bfX: prep.x, bi, halfBandX: prep.z }), () => {
-            earlyZero.assign(true)
-          })
         },
-      )
-
-      If(earlyZero.not(), () => {
-        evalAxis(
-          yc,
-          false,
-          prep.y,
-          prep.x,
-          info.y,
-          info.w,
-          info.z,
-          prep.z,
-          bandOrigin.z,
-          vec2(center.y, center.x.negate()),
-          metrics.y,
-          metrics.w,
-        )
-        cov.assign(combineRays({ xc, yc }))
+      ).Else(() => {
+        If(hEarlyOut({ bfX: bfH, bi, halfBandX: prep.z }), () => {
+          skipV.assign(true)
+        })
       })
+    })
 
-      return cov
-    },
-  )
+    If(skipV, () => {
+      cov.assign(min(xc.x.abs(), 1))
+    }).Else(() => {
+      const yc = vec2(0).toVar()
+      const bfV = prep.y
+      const maxV = bandScale.w
+      If(bfV.greaterThanEqual(-1e-4).and(bfV.lessThanEqual(maxV.add(1.0001))), () => {
+        const bi = uint(clamp(bfV, 0, maxV)).toConst()
+        const packedRow = uint(rows.element(bandRows.y.add(bi))).toConst()
+        If(
+          bandActive({
+            packedRow,
+            bf: prep.x,
+            halfB: prep.z,
+            scale16: bandOrigin.z,
+            flip: bool(false),
+          }),
+          () => {
+            yc.assign(
+              gatherBand(
+                packedRow,
+                vec2(center.y, center.x.negate()),
+                metrics.y,
+                metrics.w,
+                metrics.x,
+              ).xy,
+            )
+          },
+        )
+      })
+      cov.assign(combineRays({ xc, yc }))
+    })
 
-  const evaluateShadow = Fn<[Node<'vec4'>, Node<'vec4'>, Node<'vec2'>], Node<'float'>>(
-    ([band, bandOrigin, center]) => {
+    return cov
+  })
+
+  const evaluateShadowCore = Fn(
+    ([bandScale, bandOrigin, center, bandRows]: [
+      Node<'vec4'>,
+      Node<'vec4'>,
+      Node<'vec2'>,
+      Node<'uvec2'>,
+    ]) => {
       const cov = float(0).toVar()
-      const info = (bandInfo({ band }) as unknown as Node<'uvec4'>).toConst()
-      const bf = center.y.mul(band.w).add(bandOrigin.x).toConst()
-      const maxH = float(info.z).sub(1).toConst()
+      const bf = center.y.mul(bandScale.y).add(bandOrigin.x).toConst()
+      const maxH = bandScale.z
       If(bf.greaterThanEqual(-1e-4).and(bf.lessThanEqual(maxH.add(1.0001))), () => {
         const bi = uint(clamp(bf, 0, maxH)).toConst()
-        const packedRow = uint(rows.element(info.x.add(bi))).toConst()
-        const vx = bandOrigin.y.sub(center.x.mul(band.z)).toConst()
+        const packedRow = uint(rows.element(bandRows.x.add(bi))).toConst()
+        const vx = bandOrigin.y.sub(center.x.mul(bandScale.x)).toConst()
         If(
           bandActive({
             packedRow,
             bf: vx,
             halfB: float(1e-4),
-            count: info.w,
             scale16: bandOrigin.w,
             flip: bool(true),
           }),
@@ -540,8 +667,10 @@ export function createSlugCoverage(
               center.x,
               center.x,
               true,
-              (s) => cov.addAssign(s),
-              (c1, c3, dy1, dy3, s) =>
+              (s) => {
+                cov.addAssign(s)
+              },
+              (c1, c3, dy1, dy3, s) => {
                 cov.addAssign(
                   solveLinearShadowStraddle({
                     c1,
@@ -551,8 +680,9 @@ export function createSlugCoverage(
                     dy3,
                     s,
                   }) as unknown as Node<'float'>,
-                ),
-              (c1, c2, c3, dy1, s) =>
+                )
+              },
+              (c1, c2, c3, dy1, s) => {
                 cov.addAssign(
                   solveShadowStraddle({
                     c1,
@@ -562,14 +692,47 @@ export function createSlugCoverage(
                     dy1,
                     s,
                   }) as unknown as Node<'float'>,
-                ),
+                )
+              },
             )
           },
         )
       })
-      return cov.abs().saturate()
+      return min(cov.abs(), 1)
     },
-  )
+  ).setLayout({
+    name: 'slug_evaluate_shadow',
+    type: 'float',
+    inputs: [
+      { name: 'bandScale', type: 'vec4' },
+      { name: 'bandOrigin', type: 'vec4' },
+      { name: 'center', type: 'vec2' },
+      { name: 'bandRows', type: 'uvec2' },
+    ],
+  })
+
+  const evaluateShadow = (
+    band: Node<'vec4'>,
+    bandOrigin: Node<'vec4'>,
+    center: Node<'vec2'>,
+    preBandRows?: Node<'uvec2'>,
+  ): Node<'float'> => {
+    let bandScale: Node<'vec4'>
+    let bandRows: Node<'uvec2'>
+    if (preBandRows) {
+      bandScale = band
+      bandRows = preBandRows
+    } else {
+      const info = (bandInfo({ band }) as unknown as Node<'uvec4'>).toConst()
+      bandScale = vec4(band.zw, float(info.z).sub(1), float(info.w).sub(1)).toConst()
+      bandRows = uvec2(info.x, info.y).toConst()
+    }
+    return new BoundStorageNode(
+      evaluateShadowCore(bandScale, bandOrigin, center, bandRows),
+      [rows, curves],
+      shadowIncludes,
+    ) as unknown as Node<'float'>
+  }
 
   return { evaluateFace, evaluateShadow }
 }

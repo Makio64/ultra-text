@@ -13,8 +13,13 @@ export {
 } from './dom/tone.js'
 export { preprocessSlugGlyphs } from './slug/preprocessCore.js'
 export {
+  createFontOutlineProvider,
   createTrueTypeOutlineProvider,
+  parseFont,
   parseTrueTypeFont,
+  type FontOutlineProviderOptions,
+  type FontSource,
+  type ParsedFont,
   type TrueTypeFont,
   type TrueTypeFontSource,
 } from './slug/truetype.js'

@@ -1,7 +1,7 @@
 import { glyphClusters } from './clusters.js'
 
 /**
- * @internal Computed `text-transform` of captured text. The DOM keeps the source characters
+ * Computed `text-transform` of captured text. The DOM keeps the source characters
  * while the browser draws transformed ones, so capture maps them itself, following Blink:
  * case maps distinguish only Turkic, Greek and Lithuanian languages from the root mapping,
  * and `capitalize` ignores language. `full-width` applies where the browser computes it
@@ -16,24 +16,44 @@ export interface TextTransform {
 
 const FULL_WIDTH =
   /[!-~¢£¥¦¬¯₩](?![\u{fe0e}\u{fe0f}]?\u{20e3})|[\u{ff61}-\u{ff9f}\u{ffe8}-\u{ffee}]/gu
+const LANG_LOCALE_RE = /^(?:tr|az|el|lt)(?=$|[-_])/i
+const REPLACED_ELEMENTS = new Set([
+  'audio',
+  'canvas',
+  'embed',
+  'iframe',
+  'img',
+  'math',
+  'object',
+  'svg',
+  'video',
+])
 let words: Intl.Segmenter | undefined
 
 /** @internal Null when the computed value changes nothing that capture can reproduce. */
 export function resolveTextTransform(value: string, element: Element): TextTransform | null {
   if (!value || value === 'none') return null
-  const keywords = value.split(' ')
-  const caseMap = (['uppercase', 'lowercase', 'capitalize'] as const).find((k) =>
-    keywords.includes(k),
-  )
-  const fullWidth = keywords.includes('full-width')
-  if (!caseMap && !fullWidth) return null
+  let caseMap: TextTransform['caseMap']
+  let fullWidth = false
+  if (!value.includes(' ')) {
+    if (value === 'uppercase' || value === 'lowercase' || value === 'capitalize') caseMap = value
+    else if (value === 'full-width') fullWidth = true
+    else return null
+  } else {
+    const keywords = value.split(' ')
+    for (const k of keywords) {
+      if (k === 'uppercase' || k === 'lowercase' || k === 'capitalize') caseMap ??= k
+      else if (k === 'full-width') fullWidth = true
+    }
+    if (!caseMap && !fullWidth) return null
+  }
   const lang =
     caseMap && caseMap !== 'capitalize'
       ? (element.closest('[lang]')?.getAttribute('lang') ?? '')
       : ''
   return {
     caseMap,
-    locale: /^(?:tr|az|el|lt)(?=$|[-_])/i.exec(lang)?.[0].toLowerCase() ?? '',
+    locale: lang ? (LANG_LOCALE_RE.exec(lang)?.[0].toLowerCase() ?? '') : '',
     fullWidth,
   }
 }
@@ -77,12 +97,11 @@ export function transformClusters(
   // Capitalize maps characters one for one, so only full-width applies alone.
   const alone =
     transform.caseMap === 'capitalize' ? { ...transform, caseMap: undefined } : transform
-  const own = (cluster: string): string => transformText(cluster, alone)
   const clusters = Array.from(glyphClusters(text))
   const shares: string[] = []
   let offset = 0
   for (const cluster of clusters) {
-    const expected = own(cluster)
+    const expected = transformText(cluster, alone)
     const point = mapped.codePointAt(offset)
     const share = mapped.startsWith(expected, offset)
       ? expected
@@ -95,7 +114,10 @@ export function transformClusters(
     shares.push(share)
     offset += share.length
   }
-  return shares.length === clusters.length && offset === mapped.length ? shares : clusters.map(own)
+  if (shares.length === clusters.length && offset === mapped.length) return shares
+  const fallback = new Array<string>(clusters.length)
+  for (let i = 0; i < clusters.length; i++) fallback[i] = transformText(clusters[i]!, alone)
+  return fallback
 }
 
 /**
@@ -136,8 +158,7 @@ function lastCharacter(
   const display = style(element).display
   if (display === 'none') return undefined
   // Replaced elements are atomic boxes even when their display is inline.
-  if (/^(?:audio|canvas|embed|iframe|img|math|object|svg|video)$/.test(element.localName))
-    return ' '
+  if (REPLACED_ELEMENTS.has(element.localName)) return ' '
   // Text after a block-level sibling starts an anonymous block of its own.
   if (sibling && !isInlineFlow(display) && !display.startsWith('inline')) return ' '
   for (let child = element.lastChild; child; child = child.previousSibling) {

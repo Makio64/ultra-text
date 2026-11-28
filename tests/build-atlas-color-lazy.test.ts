@@ -22,7 +22,7 @@ const base = (): Omit<SdfAtlas, 'dispose'> & { dispose: ReturnType<typeof vi.fn<
 })
 
 afterEach(() => {
-  vi.doUnmock('../src/atlas/colorGlyphs.js')
+  vi.doUnmock('../src/atlas/colorTexture.js')
   vi.resetModules()
 })
 
@@ -31,7 +31,7 @@ it('never loads the colour module for an atlas without a colour band', async () 
   const load = vi.fn(() => {
     throw new Error('unexpected colour import')
   })
-  vi.doMock('../src/atlas/colorGlyphs.js', load)
+  vi.doMock('../src/atlas/colorTexture.js', load)
   const atlas = base()
   mocks.gpu.mockResolvedValue(atlas)
   const { buildSdfAtlas } = await import('../src/atlas/buildAtlas.js')
@@ -43,7 +43,7 @@ it('releases the SDF if cancellation arrives while the colour module is loading'
   vi.resetModules()
   const controller = new AbortController()
   const createColorLayer = vi.fn()
-  vi.doMock('../src/atlas/colorGlyphs.js', () => {
+  vi.doMock('../src/atlas/colorTexture.js', () => {
     controller.abort(new Error('cancel lazy colour'))
     return { createColorLayer }
   })
@@ -62,7 +62,7 @@ it('releases both textures once if cancellation arrives during colour texture cr
   const controller = new AbortController()
   const texture = new Texture()
   const dispose = vi.spyOn(texture, 'dispose')
-  vi.doMock('../src/atlas/colorGlyphs.js', () => ({
+  vi.doMock('../src/atlas/colorTexture.js', () => ({
     createColorLayer: () => {
       controller.abort(new Error('cancel colour texture'))
       return { texture, top: 0, height: 4 }

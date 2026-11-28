@@ -3,14 +3,24 @@ import type { WindfoilGlyphHeader } from './preprocess.js'
 import type { WindfoilBuildOptions } from './runtime.js'
 import { abortable, throwIfAborted } from './abortable.js'
 /** Optional inline-SVG request conversion; ordinary font requests bypass this module. */
-export async function resolveShapeRequest(
+export function resolveShapeRequest(
   request: GlyphRequest,
   options: WindfoilBuildOptions,
   signal: AbortSignal,
 ) {
-  const shape = request.shape
-  if (!shape) return options.outlineProvider(request, signal)
-  if (shape.bitmap || shape.paths.some((path) => path.stroke ?? path.clip)) return null
+  try {
+    const shape = request.shape
+    if (!shape) return options.outlineProvider(request, signal)
+    if (shape.bitmap || shape.paths.some((path) => path.stroke ?? path.clip)) return null
+    return resolveSvgOutline(shape, signal)
+  } catch (error) {
+    // Shape batches start all providers and preserve each rejection reason.
+    // eslint-disable-next-line @typescript-eslint/prefer-promise-reject-errors
+    return Promise.reject(error)
+  }
+}
+
+async function resolveSvgOutline(shape: NonNullable<GlyphRequest['shape']>, signal: AbortSignal) {
   const { svgToWindfoilOutlines } = await abortable(import('./svg/convert.js'), signal)
   const result = svgToWindfoilOutlines(shape.paths, {
     em: { unitsPerEm: 1000, ascent: shape.box[1], descent: 0, advance: shape.box[0] },

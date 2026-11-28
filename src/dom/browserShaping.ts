@@ -45,7 +45,8 @@ export function setShapingContext(context: CanvasRenderingContext2D, request: Gl
     throw new RangeError('Browser shaping slices must satisfy 0 <= start < end <= 1')
   }
   context.direction = request.shaping?.direction ?? 'inherit'
-  context.canvas.lang = request.shaping?.language ?? ''
+  const language = request.shaping?.language ?? ''
+  if (context.canvas.lang !== language) context.canvas.lang = language
   if ('lang' in context) context.lang = request.shaping?.language ?? 'inherit'
   const size = request.shaping
     ? Number.parseFloat(/[\d.]+px/.exec(request.font.canvasFont)?.[0] ?? '0')
@@ -197,11 +198,19 @@ function captureBrowserRuns(
   let styleKey = ''
   let preserveNewlines = false
 
+  let shapingKey = ''
+
   const flush = (): void => {
     if (!inline || !shaping || nodes.length === 0) return
     const activeInline = inline
     const activeShaping = shaping
-    const source = nodes.length === 1 ? nodes[0]!.data : nodes.map((node) => node.data).join('')
+    const activeShapingKey = shapingKey
+    let source = ''
+    if (nodes.length === 1) {
+      source = nodes[0]!.data
+    } else {
+      for (const node of nodes) source += node.data
+    }
     let nodeIndex = 0
     let nodeOffset = 0
     let text = ''
@@ -271,7 +280,7 @@ function captureBrowserRuns(
                     width: bounds.width / tiles,
                   },
             request: {
-              key: `${activeInline.font.key}\u0000browser:${JSON.stringify(state)}:${character}`,
+              key: `${activeInline.font.key}\u0000browser:${tiles === 1 ? activeShapingKey : JSON.stringify(state)}:${character}`,
               character,
               font: activeInline.font,
               shaping: state,
@@ -293,10 +302,23 @@ function captureBrowserRuns(
       context.signal?.throwIfAborted()
       const seg = part.segment
       const c0 = seg.charCodeAt(0)
-      if (c0 <= 32 && (seg === ' ' || /^[\t\n\r ]+$/u.test(seg))) {
-        if (preserveNewlines && seg !== ' ' && /[\n\r\t]/u.test(seg)) emit()
-        else if (bounds) text += ' '
-        continue
+      if (c0 <= 32) {
+        if (seg.length === 1) {
+          if (c0 === 32) {
+            if (bounds) text += ' '
+            continue
+          }
+          if (c0 === 9 || c0 === 10 || c0 === 13) {
+            if (preserveNewlines) emit()
+            else if (bounds) text += ' '
+            continue
+          }
+        }
+        if (/^[\t\n\r ]+$/u.test(seg)) {
+          if (preserveNewlines && /[\n\r\t]/u.test(seg)) emit()
+          else if (bounds) text += ' '
+          continue
+        }
       }
       locate(part.index)
       const firstNode = nodeIndex
@@ -394,13 +416,20 @@ function captureBrowserRuns(
           letterSpacing: nextInline.letterSpacing / size,
           wordSpacing: nextInline.wordSpacing / size,
         }
-        const nextKey = `${nextInline.font.key}|${size}|${nextInline.color.join(',')}|${nextInline.decorations.length ? JSON.stringify(nextInline.decorations) : ''}|${nextInline.z}|${nextShaping.direction}|${nextShaping.language}|${nextShaping.letterSpacing}|${nextShaping.wordSpacing}|${whiteSpace}|${nextInline.transform ? JSON.stringify(nextInline.transform) : ''}`
+        const nextShapingKey = JSON.stringify(nextShaping)
+        const c = nextInline.color
+        const nextKey = `${nextInline.font.key}|${size}|${c[0]},${c[1]},${c[2]},${c[3]}|${nextInline.decorations.length ? JSON.stringify(nextInline.decorations) : ''}|${nextInline.z}|${nextShapingKey}|${whiteSpace}|${nextInline.transform ? JSON.stringify(nextInline.transform) : ''}`
         if (nextKey !== styleKey) flush()
         inline = nextInline
         prevStyle = style
         shaping = nextShaping
+        shapingKey = nextShapingKey
         styleKey = nextKey
-        preserveNewlines = ['pre', 'pre-wrap', 'pre-line', 'break-spaces'].includes(whiteSpace)
+        preserveNewlines =
+          whiteSpace === 'pre' ||
+          whiteSpace === 'pre-wrap' ||
+          whiteSpace === 'pre-line' ||
+          whiteSpace === 'break-spaces'
         nodes.push(textNode)
       }
     }

@@ -6,6 +6,82 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.0.3] - 2026-11-28
+
+### Added
+
+- `blur?: number` on `SdfOutlineOptions` and `SdfDropShadowOptions` (clamped inside `pxRange` with
+  zero extra texture reads and identical shader output when omitted or `0`), plus opt-in
+  `outline: 'css'` / `dropShadow: 'css'` capture via lazy `cssEffects` for CSS
+  `-webkit-text-stroke` and `text-shadow`.
+- `Text.create(message, options)` async helper on `ultra-text` matching `DomText.create`,
+  `ultra-text/slug`, `ultra-text/vanilla`, and `ultra-text/slug-vanilla`.
+- `textBackend: 'auto'` on `DomText` / `Text` to select hybrid Slug + SDF size-switching on WebGPU
+  and fall back cleanly to `'sdf'` on WebGL2.
+- Worker-backed Canvas 2D outline tracing (`worker?: boolean`, default `true`, sharded across up to
+  4 module workers; `-31.8%` on 64-glyph 256 px tracing `10.875 → 7.415 ms`, `48.6 ms` main-thread
+  on 1,000-glyph cold trace), OTF/CFF (`CFF `) outline parsing (`parseFont` /
+  `createFontOutlineProvider`), and optional `decodeWoff2` hook (`FontOutlineProviderOptions`) in
+  `ultra-text/slug` and `ultra-text/slug-vanilla`.
+- Declarative string `<UltraText>` props and `UltraText.createText(...)` in the MIT framework
+  starters and documentation, plus `troika-three-text` / `@react-three/drei <Text>` migration
+  tables.
+
+### Changed
+
+- **GPU SDF baking & mipmaps:** Replaced multi-step JFA with exact separable 2D Gustavson AA-EDT
+  (`sepHorizPx12` / `sepVertPx12` `> 450k` texels, `16×16` shared-memory `sepVertStoreMain` up to
+  `padding = 32`, single-pass `tiledStoreMain` `<= 450k` at `padding <= 12`; `-6.8%..-22.2%`
+  analytic contour RMSE at `px12`, `noto_latin` max byte delta vs CPU EDT `40 → 29`), tier-1
+  direct `textureLoad` mask reads (saving **4 MiB** temporary storage at default padding and
+  **8 MiB** at padding 2–4; `1024×1024 px12` `1.26 → 1.08 ms`, `0.166 ms` kernel), single-pass
+  `16×16` SPD compute mipmaps (`mipSpdMain`), GPU `rgba8unorm-srgb` color-band bleed
+  (`COLOR_BLEED_WGSL`, `3.27 → 2.36 ms`, temp storage `2.65 → 0.55 MB`) in both `ultra-text` and
+  `ultra-text/vanilla`, demand-activated 2nd-build GPU scratch pooling (`0.42 MiB` / `428 KiB`
+  resident, `1.81 MiB` / `1,849 KiB` W1 peak), and tight vertical ink-metric glyph trimming.
+- **CPU SDF & atlas packing:** Striped exact EDT across up to 6 warm workers (`21.02 ms`
+  `atlasBuildMs` / `49.6 ms` cold TTFF), active row-band scratch reuse, 4-pixel `u32` empty-row
+  scanning, exact narrow-LUT encoding for `padding <= 2` (**2.98×** Latin / **4.78×** CJK),
+  worker-side encoder loading, single final shelf placement, lazy `colorTexture` loading without
+  temporary RGBA bands, and skipping GPU pipeline/worker preparation when a covering `sharedAtlas`
+  is provided.
+- **DOM capture, reflow & TSL materials:** Cached `runs` block boundaries and line counts in
+  `reflow()` (**`0.031 ms`** 1k / **`0.276 ms`** 10k standalone CPU median, `1.49 ms` e2e), 2× UTF-16
+  word-packed `layoutSignature` (`0.047 ms` 1k `13.9×` / `0.481 ms` 10k `14.5×`), deduplicated
+  `snapshotsEqual`, `Intl.Segmenter` skip in long Latin/CJK `SIMPLE_RUN` spans, lazy Pretext
+  kerning rows, `SdfTextMaterial` `quality: 'high'` attenuation (`-37%..-44%` GPU, `-5%..-35%` 8×8
+  RMSE), beauty-pass `discard;` removal across `SdfTextMaterial`, `WindfoilMaterial`,
+  `WindfoilCompositeMaterial`, and `TextDecorationMaterial`, flat `RectMaterial` varyings, and
+  dirty-range uploads for rectangle (`114,688 B → 0 B` text-only / `36 B` 2-color edits) and
+  decoration attributes.
+- **Slug, Windfoil & SVG:** Lazy binary-search TrueType `cmap12` parsing (`parseTrueTypeFont`
+  `0.0039 ms` on Arial Unicode, **399×**), font family lookup caching, `resolveOutline`
+  sync/async batching, single-layer `reflowGeometry`, branchless `slug_combine_rays`, `vec4f` SoA
+  with `fma` + `WindfoilClipSpaceNode` + `lazyFloat`, 32-bit word-skipping contour extraction with
+  packed worker replies, refined quadratic fitting, zero-allocation SVG `streamPathData`, and
+  explicit WebGPU bind-group/pipeline layout caching in `ultra-text/slug-vanilla`.
+- Updated `README.md`, `skills/ultra-text/**`, and `package.json` `size-limit` budgets (**54.2/57
+  kB** public, **44.6/47 kB** vanilla, **63.6/67 kB** slug, **53.8/56.5 kB** slug-vanilla,
+  **686 B/1 kB** CSS effects, **9.3/9.8 kB** trace worker) with post-merge `2026-11-28` Chrome 158
+  numbers.
+
+### Fixed
+
+- GPU-baked SDF atlases on Mali-G715 (Pixel 8, Chrome 152): unpacked seeds with mask, xor, and
+  subtract instead of shift-pair sign extension, keeping atlases unchanged on other GPUs.
+- `Text` from `ultra-text/vanilla` now clips its hidden source with `clip-path: inset(100%)`
+  instead of `visibility: hidden` so DOM capture reads its glyphs.
+- `slug_straddle_sign` WGSL emission on layout-cached `gatherBandFn`/`evaluateShadowCore` paths.
+- Range captures now invalidate cached glyph positions when a block changes padding,
+  `text-indent`, or horizontal alignment.
+- `flushAttributeUpdate` tracks `lastRangeVersion` / `version === 0` so multiple edits before draw
+  upload every changed range, including the first.
+- Failed vanilla colour atlas uploads release textures before retry/error, and the first colour
+  glyph in `ultra-text/vanilla` loads the colour encoder on its own.
+- Repeated browser-shaped captures preserve run direction, language, tiling, and motion origins
+  across interleaved plain captures.
+- Disposing `DomSdf` / `DomText` or `DomSlug` clears cached reflow state (`#rf = null`).
+
 ## [1.0.2] - 2026-11-23
 
 ### Changed

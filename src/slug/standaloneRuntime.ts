@@ -5,6 +5,7 @@ import {
   type WebGPURenderer,
 } from 'three/webgpu'
 import type { GlyphTextMaterial } from '../text/GlyphTextMaterial.js'
+import { isDomSnapshot, needsRunMotion } from '../text/geometryUtils.js'
 import type { ResolvedTextTone } from '../text/tone.js'
 import type {
   DomLayoutSnapshot,
@@ -17,19 +18,20 @@ import type {
 } from '../types.js'
 import type { WindfoilColorResources } from '../windfoil/color.js'
 import {
-  createWindfoilGlyphGeometry,
-  updateWindfoilGlyphGeometry,
-  windfoilContentFits,
+  createAnalyticGeometry,
+  reflowWindfoilGlyphGeometry,
+  updateAnalyticGeometry,
+  analyticGeometryFits,
 } from '../windfoil/geometry.js'
 import type { WindfoilGlyphHeader, WindfoilPreprocessStats } from '../windfoil/preprocessCore.js'
-import type { WindfoilStorage } from '../windfoil/WindfoilMaterial.js'
 import {
   abortable,
   collectMissingRequests,
   createRetainedSlugStorage,
   createRetainedWindfoilStorage,
   mergePreprocessStats,
-  resolveOutlineRequests,
+  partitionResolvedOutlines,
+  resolveOutlineRequestsFast,
   throwIfAborted,
   type RetainedSlugStorage,
   type RetainedWindfoilStorage,
@@ -52,6 +54,12 @@ export interface StandaloneSlugBackend {
   readonly preprocessStats: WindfoilPreprocessStats
   covers(key: string): boolean
   analyticCovers(key: string): boolean
+  /** @internal Rewrites geometry owned by DomSlug after a width-only change. */
+  reflowGeometry(
+    geometry: InstancedBufferGeometry,
+    snapshot: DomLayoutSnapshot,
+    padding: number,
+  ): number | null
   contentFits(geometry: InstancedBufferGeometry, snapshot: DomLayoutSnapshot): boolean
   createGeometry(
     snapshot: DomLayoutSnapshot,
@@ -85,8 +93,10 @@ export async function buildStandaloneSlugBackend(
   signal: AbortSignal,
   headroom = false,
 ): Promise<StandaloneSlugBackend> {
-  await abortable(renderer.init(), signal)
-  throwIfAborted(signal)
+  if (!(renderer as { initialized?: boolean }).initialized) {
+    await abortable(renderer.init(), signal)
+    throwIfAborted(signal)
+  }
   if (!(renderer.backend instanceof WebGPUBackend)) {
     throw new Error('DomSlug: the Slug text backend requires WebGPU')
   }
@@ -99,49 +109,48 @@ export async function buildStandaloneSlugBackend(
 
   const hasShapes = requests.some((request) => request.shape !== undefined)
   let extensions = hasShapes ? await abortable(import('../windfoil/requests.js'), signal) : null
-  const resolved = await resolveOutlineRequests(requests, options, signal, extensions)
+  const resolvedOrPromise = resolveOutlineRequestsFast(requests, options, signal, extensions)
+  const resolved =
+    resolvedOrPromise instanceof Promise ? await resolvedOrPromise : resolvedOrPromise
   throwIfAborted(signal)
 
-  const missing = resolved.filter((item) => item.outline === null)
+  const { missing, nonNull, hasLayers, hasClipBox } = partitionResolvedOutlines(resolved)
   const missingMode = options.missingGlyphs ?? 'error'
   if (missing.length > 0 && missingMode === 'error') {
     throw new Error(
       `DomSlug: outlineProvider returned null for ${JSON.stringify(missing[0]!.request.character)} in ${missing[0]!.request.font.family}`,
     )
   }
-  const skippedKeys = new Set(missing.map((item) => item.request.key))
+  const skippedKeys = new Set<string>()
+  for (const item of missing) skippedKeys.add(item.request.key)
 
-  const needsLayerNormalization = resolved.some(
-    (item) => item.outline?.layers !== undefined || item.outline?.clipBox !== undefined,
-  )
+  const needsLayerNormalization = hasLayers || hasClipBox
   let layerModule = needsLayerNormalization
     ? await abortable(import('../windfoil/layerNormalization.js'), signal)
     : null
 
-  const wantsComposite = resolved.some((item) => item.outline?.clipBox !== undefined)
-  const prepared = preprocessSlugGlyphsBatch(
-    resolved.filter(
-      (item): item is typeof item & { outline: NonNullable<typeof item.outline> } =>
-        item.outline !== null,
-    ),
-    {
-      signal,
-      vec4Curves: !wantsComposite,
-      ...(layerModule ? { normalizeLayers: layerModule.normalizeLayers } : {}),
-      ...(options.targetPiecesPerBand === undefined
-        ? {}
-        : { targetPiecesPerBand: options.targetPiecesPerBand }),
-    },
-  )
+  const wantsComposite = hasClipBox
+  const prepared = preprocessSlugGlyphsBatch(nonNull, {
+    signal,
+    vec4Curves: !wantsComposite,
+    ...(layerModule ? { normalizeLayers: layerModule.normalizeLayers } : {}),
+    ...(options.targetPiecesPerBand === undefined
+      ? {}
+      : { targetPiecesPerBand: options.targetPiecesPerBand }),
+  })
 
   const layered = prepared.layered
   if (layered && limit < 8) {
     throw new Error('DomSlug: layered Slug requires eight vertex buffers')
   }
 
-  const wantsColor = [...prepared.glyphs.values()].some(
-    (header) => header.layers?.some((layer) => layer.paintKind === 2) ?? false,
-  )
+  let wantsColor = false
+  for (const header of prepared.glyphs.values()) {
+    if (header.layers?.some((layer) => layer.paintKind === 2)) {
+      wantsColor = true
+      break
+    }
+  }
   const colorPromise = wantsColor ? import('../windfoil/color.js') : null
 
   let coverage: RetainedSlugStorage | RetainedWindfoilStorage | undefined
@@ -160,7 +169,7 @@ export async function buildStandaloneSlugBackend(
         renderer,
         prepared,
         { outlineProvider: options.outlineProvider, compositing: 'layers' },
-        coverage as WindfoilStorage,
+        coverage,
         signal,
       ) ?? null
     const glyphs = prepared.glyphs as Map<string, WindfoilGlyphHeader>
@@ -173,23 +182,6 @@ export async function buildStandaloneSlugBackend(
     let stats = prepared.stats
 
     let glyphEm = false
-    const sized = new WeakMap<DomLayoutSnapshot, DomLayoutSnapshot>()
-    const withEm = (snapshot: DomLayoutSnapshot): DomLayoutSnapshot => {
-      if (!glyphEm) return snapshot
-      let layout = sized.get(snapshot)
-      if (!layout) {
-        layout = {
-          ...snapshot,
-          sizeSwitched: true,
-          glyphs: snapshot.glyphs.map((glyph) => ({
-            ...glyph,
-            switchEm: glyph.shapeGroup === undefined ? -glyph.fontSize : 0,
-          })),
-        }
-        sized.set(snapshot, layout)
-      }
-      return layout
-    }
 
     let geometryLayered = layered
     let disposed = false
@@ -210,24 +202,59 @@ export async function buildStandaloneSlugBackend(
         return !!plainGlyphs.get(key)?.monotonePieceCount
       },
       contentFits(geometry, snapshot) {
-        return windfoilContentFits(geometry, withEm(snapshot), plainGlyphs)
+        if (!geometryLayered && !glyphEm && isDomSnapshot(snapshot) && !needsRunMotion(snapshot)) {
+          const count = geometry.instanceCount
+          const attrs = geometry.attributes
+          if (
+            snapshot.glyphs.length === count &&
+            attrs['windfoilLayer'] === undefined &&
+            attrs['sdfMeta']?.itemSize === 2 &&
+            attrs['sdfRect']?.count === count &&
+            attrs['sdfClip']?.count === count &&
+            attrs['sdfColor']?.count === count &&
+            attrs['sdfMeta'].count === count &&
+            attrs['windfoilBounds']?.count === count &&
+            attrs['windfoilBand']?.count === count
+          ) {
+            let allPlainSingle = true
+            for (const req of snapshot.requests) {
+              const header = plainGlyphs.get(req.key)
+              if (!header?.monotonePieceCount || (header.layers?.length ?? 1) > 1) {
+                allPlainSingle = false
+                break
+              }
+            }
+            if (allPlainSingle) return true
+          }
+        }
+        return analyticGeometryFits(geometry, snapshot, plainGlyphs, glyphEm)
+      },
+      reflowGeometry(this: StandaloneSlugBackend, geometry, snapshot, padding) {
+        return reflowWindfoilGlyphGeometry(geometry, snapshot, this, padding, glyphEm)
       },
       createGeometry(snapshot, padding) {
-        const layout = withEm(snapshot)
-        geometryLayered = layered || layout.glyphs.some((glyph) => !!glyph.motionOrigin)
+        geometryLayered = layered || needsRunMotion(snapshot)
         if (geometryLayered && limit < 8) {
           throw new Error('DomSlug: layered Slug requires eight vertex buffers')
         }
-        return createWindfoilGlyphGeometry(layout, plainGlyphs, padding, geometryLayered)
+        return createAnalyticGeometry(
+          snapshot,
+          plainGlyphs,
+          padding,
+          geometryLayered,
+          undefined,
+          glyphEm,
+        )
       },
       updateGeometry(geometry, snapshot, padding, checked = false) {
-        return updateWindfoilGlyphGeometry(
+        return updateAnalyticGeometry(
           geometry,
-          withEm(snapshot),
+          snapshot,
           plainGlyphs,
           padding,
           undefined,
           checked,
+          glyphEm,
         )
       },
       async append(nextRequests, appendSignal) {
@@ -240,33 +267,31 @@ export async function buildStandaloneSlugBackend(
         if (!extensions && missingReqs.some((req) => req.shape !== undefined)) {
           extensions = await abortable(import('../windfoil/requests.js'), appendSignal)
         }
-        const deltaResolved = await resolveOutlineRequests(
+        const deltaOrPromise = resolveOutlineRequestsFast(
           missingReqs,
           options,
           appendSignal,
           extensions,
         )
+        const deltaResolved =
+          deltaOrPromise instanceof Promise ? await deltaOrPromise : deltaOrPromise
         throwIfAborted(appendSignal)
-        const deltaMissing = deltaResolved.filter((item) => item.outline === null)
+        const {
+          missing: deltaMissing,
+          nonNull,
+          hasLayers: deltaHasLayers,
+          hasClipBox: deltaHasClipBox,
+        } = partitionResolvedOutlines(deltaResolved)
         if (deltaMissing.length > 0 && missingMode === 'error') {
           throw new Error(
             `DomSlug: outlineProvider returned null for ${JSON.stringify(deltaMissing[0]!.request.character)} in ${deltaMissing[0]!.request.font.family}`,
           )
         }
-        const nonNull = deltaResolved.filter(
-          (item): item is typeof item & { outline: NonNullable<typeof item.outline> } =>
-            item.outline !== null,
-        )
         if (nonNull.length === 0) {
           for (const item of deltaMissing) skippedKeys.add(item.request.key)
           return true
         }
-        if (
-          !layerModule &&
-          nonNull.some(
-            (item) => item.outline.layers !== undefined || item.outline.clipBox !== undefined,
-          )
-        ) {
+        if (!layerModule && (deltaHasLayers || deltaHasClipBox)) {
           layerModule = await abortable(import('../windfoil/layerNormalization.js'), appendSignal)
           throwIfAborted(appendSignal)
         }
