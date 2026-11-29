@@ -2,13 +2,13 @@ import { InstancedBufferAttribute, InstancedBufferGeometry } from 'three/webgpu'
 import {
   byte,
   flushAttributeUpdate,
+  GLYPH_RECTS_KEY,
   isDomSnapshot,
   metaSize,
   needsRunMotion,
   setBounds,
   setUnitQuad,
 } from '../text/geometryUtils.js'
-import { GLYPH_RECTS_KEY } from '../text/decorations.js'
 import type { DomLayoutSnapshot, GlyphLayout, WindfoilBoundingBox } from '../types.js'
 import type { WindfoilGlyphHeader, WindfoilLayerHeader } from './preprocess.js'
 

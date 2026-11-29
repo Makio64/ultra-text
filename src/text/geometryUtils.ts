@@ -14,6 +14,15 @@ import {
 } from '../dom/markup.js'
 import type { DomLayoutSnapshot, GlyphLayout } from '../types.js'
 
+export const GLYPH_RECTS_KEY = 'ultraGlyphRects'
+
+export function glyphRectTable(geometry: InstancedBufferGeometry): ArrayLike<number> {
+  return (
+    (geometry.userData[GLYPH_RECTS_KEY] as Float32Array | undefined) ??
+    geometry.getAttribute('sdfRect').array
+  )
+}
+
 /** Four element stores: V8 inlines this, where `TypedArray.set` from a tuple is ~2x slower per item. */
 export function put4(target: Float32Array, offset: number, source: readonly number[]): void {
   target[offset] = source[0]!
@@ -186,3 +195,15 @@ export function flushAttributeUpdate(
   attribute.needsUpdate = true
   lastRangeVersion.set(attribute, attribute.version)
 }
+
+/** @internal */
+export const prevBatchCache = new WeakMap<
+  InstancedBufferGeometry,
+  readonly [readonly GlyphLayout[], ReadonlyMap<string, unknown>, number, number]
+>()
+
+/** @internal */
+export const clamp16 = (v: number): number => Math.min(65535, Math.max(0, v))
+
+/** @internal */
+export const batchSummary: [number, number, number, number] = [0, 0, 0, 0]

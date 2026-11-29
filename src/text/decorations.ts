@@ -12,19 +12,15 @@ import { GlyphTextMaterial, type GlyphTextMaterialOptions } from './GlyphTextMat
 import {
   byte,
   flushAttributeUpdate,
+  GLYPH_RECTS_KEY,
+  glyphRectTable,
   hasDecorations,
   setBounds,
   setUnitQuad,
   writeDirty4,
 } from './geometryUtils.js'
 
-export const GLYPH_RECTS_KEY = 'ultraGlyphRects'
-export function glyphRectTable(geometry: InstancedBufferGeometry): ArrayLike<number> {
-  return (
-    (geometry.userData[GLYPH_RECTS_KEY] as Float32Array | undefined) ??
-    geometry.getAttribute('sdfRect').array
-  )
-}
+export { GLYPH_RECTS_KEY, glyphRectTable }
 
 /** Decoration quads share their source glyph's motion center, index, and clip. */
 export class TextDecorationMaterial extends GlyphTextMaterial {

@@ -69,9 +69,18 @@ export async function buildVanillaCpuSdfAtlas(
 
   try {
     if (device) {
-      gpuTexture = uploadAtlasTexture(device, raster.width, raster.height, sdf, 'r8unorm', mipmaps)
+      const mipMod = mipmaps ? await import('./gpuMipmaps.js') : undefined
+      gpuTexture = uploadAtlasTexture(
+        device,
+        raster.width,
+        raster.height,
+        sdf,
+        'r8unorm',
+        mipmaps,
+        mipMod,
+      )
       if (raster.colorBand) {
-        colorLayer = createGpuColorLayer(device, raster.width, raster.colorBand, mipmaps)
+        colorLayer = createGpuColorLayer(device, raster.width, raster.colorBand, mipmaps, mipMod)
       }
     } else if (raster.colorBand) {
       colorLayer = {

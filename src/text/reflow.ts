@@ -161,14 +161,19 @@ function reflowCore(
     const blockIndex = captured[cursor]!.block
     const block = snapshot.blocks[blockIndex]
     const run = state?.runs[runIndex++]
-    let end = run?.end ?? cursor
-    let capturedLines = run?.lines ?? 0
-    if (!run) {
-      while (end < totalGlyphs && captured[end]!.block === blockIndex) end++
-      if (block?.linePitch !== 0) capturedLines = countCapturedLines(captured, cursor, end, grid)
-      state?.runs.push({ end, lines: capturedLines })
-    }
     if (!block || block.linePitch <= 0) {
+      let end: number
+      let capturedLines: number
+      if (run) {
+        end = run.end
+        capturedLines = run.lines
+      } else {
+        end = cursor
+        capturedLines = 0
+        while (end < totalGlyphs && captured[end]!.block === blockIndex) end++
+        if (block?.linePitch !== 0) capturedLines = countCapturedLines(captured, cursor, end, grid)
+        state?.runs.push({ end, lines: capturedLines })
+      }
       for (let index = cursor; index < end; index++) {
         const glyph = captured[index]!
         if (glyph.shapeGroup !== undefined || glyph.motionOrigin !== undefined) {
@@ -219,7 +224,12 @@ function reflowCore(
       clip = [bClip[0], 0, bClip[2] + available - block.width, blockTop]
     }
     let overflowClip: GlyphLayout['clip'] | undefined
-    for (let index = cursor; index < end; index++) {
+    const scanLimit = run ? run.end : totalGlyphs
+    for (
+      let index = cursor;
+      index < scanLimit && (run || captured[index]!.block === blockIndex);
+      index++
+    ) {
       const glyph = captured[index]!
       if (glyph.shapeGroup !== undefined) continue
       const gc = glyph.clip
@@ -245,53 +255,108 @@ function reflowCore(
     const linePitch = block.linePitch
 
     let prevLeft = 0
-    for (let start = cursor; start < end;) {
+    let prevBottom = NaN
+    let prevRight = 0
+    let capPrev = NaN
+    let capPrevRounded = NaN
+    let capLines = 0
+    let capNonMono = false
+    let start = cursor
+    while (start < scanLimit && (run !== undefined || captured[start]!.block === blockIndex)) {
       const first = captured[start]!
       let wordEnd = start
       let wordWidth = 0
       let wordLeft = hasGrid ? rawOriginX(first, grid) : first.originX
       let wordRight = wordLeft
       let joined = 0
+      let wordHasGap = false
       let wordHasShape = false
-      do {
-        const glyph = captured[wordEnd++]!
-        wordWidth += glyph.advance
-        if (glyph.shapeGroup !== undefined) {
-          wordHasShape = true
-          hasShapeOrMotion = true
-        }
-        if (glyph.motionOrigin !== undefined) hasShapeOrMotion = true
-        if (glyph.gapBefore !== undefined && wordEnd > start + 1) {
-          joined += joinWidth(captured, wordEnd - 1, rtl, grid)
-        }
-        if (rtl) {
-          const gx = hasGrid ? rawOriginX(glyph, grid) : glyph.originX
-          if (gx < wordLeft) wordLeft = gx
-          const gr = gx + (glyph.decorationWidth ?? Math.abs(glyph.advance))
-          if (gr > wordRight) wordRight = gr
-        }
-      } while (wordEnd < end && captured[wordEnd]!.breakBefore === 'none')
-      const tail = captured[wordEnd - 1]!
-      const ink =
-        (rtl
-          ? wordRight - wordLeft
-          : wordWidth - tail.advance + (tail.decorationWidth ?? tail.advance)) + joined
+      let tail: GlyphLayout
+      if (!hasGrid && !rtl) {
+        do {
+          const glyph = captured[wordEnd++]!
+          tail = glyph
+          wordWidth += glyph.advance
+          if (!run && !capNonMono) {
+            const b = glyph.lineBottom
+            if (b !== capPrev) {
+              capPrev = b
+              const rounded = Math.round(b * 4)
+              if (rounded !== capPrevRounded) {
+                if (rounded > capPrevRounded) capNonMono = true
+                else {
+                  capPrevRounded = rounded
+                  capLines++
+                }
+              }
+            }
+          }
+          if (glyph.shapeGroup !== undefined) {
+            wordHasShape = true
+            hasShapeOrMotion = true
+          }
+          if (glyph.motionOrigin !== undefined) hasShapeOrMotion = true
+          if (glyph.gapBefore !== undefined && wordEnd > start + 1) {
+            wordHasGap = true
+            joined += joinWidth(captured, wordEnd - 1, false, undefined)
+          }
+        } while (
+          wordEnd < scanLimit &&
+          (run !== undefined || captured[wordEnd]!.block === blockIndex) &&
+          captured[wordEnd]!.breakBefore === 'none'
+        )
+      } else {
+        do {
+          const glyph = captured[wordEnd++]!
+          tail = glyph
+          wordWidth += glyph.advance
+          if (!run && !capNonMono) {
+            const b = hasGrid && glyph.snap ? glyph.lineBottom - glyph.snap[1] : glyph.lineBottom
+            if (b !== capPrev) {
+              capPrev = b
+              const rounded = Math.round(b * 4)
+              if (rounded !== capPrevRounded) {
+                if (rounded > capPrevRounded) capNonMono = true
+                else {
+                  capPrevRounded = rounded
+                  capLines++
+                }
+              }
+            }
+          }
+          if (glyph.shapeGroup !== undefined) {
+            wordHasShape = true
+            hasShapeOrMotion = true
+          }
+          if (glyph.motionOrigin !== undefined) hasShapeOrMotion = true
+          if (glyph.gapBefore !== undefined && wordEnd > start + 1) {
+            wordHasGap = true
+            joined += joinWidth(captured, wordEnd - 1, rtl, grid)
+          }
+          if (rtl) {
+            const gx = hasGrid ? rawOriginX(glyph, grid) : glyph.originX
+            if (gx < wordLeft) wordLeft = gx
+            const gr = gx + (glyph.decorationWidth ?? Math.abs(glyph.advance))
+            if (gr > wordRight) wordRight = gr
+          }
+        } while (
+          wordEnd < scanLimit &&
+          (run !== undefined || captured[wordEnd]!.block === blockIndex) &&
+          captured[wordEnd]!.breakBefore === 'none'
+        )
+      }
+      const tailDec = tail.decorationWidth ?? tail.advance
+      const ink = (rtl ? wordRight - wordLeft : wordWidth - tail.advance + tailDec) + joined
+      const tailBottom = hasGrid ? rawLineBottom(tail, grid) : tail.lineBottom
+      const tailX = hasGrid ? rawOriginX(tail, grid) : tail.originX
 
       let gapBefore = first.gapBefore
       if (gapBefore === undefined) {
         gapBefore = first.fontSize * 0.26
         if (start > cursor) {
-          const last = captured[start - 1]!
-          const lastBottom = hasGrid ? rawLineBottom(last, grid) : last.lineBottom
           const firstBottom = hasGrid ? rawLineBottom(first, grid) : first.lineBottom
-          if (lastBottom === firstBottom) {
-            const lastX = hasGrid ? rawOriginX(last, grid) : last.originX
-            gapBefore = Math.max(
-              0,
-              rtl
-                ? prevLeft - wordRight
-                : wordLeft - lastX - (last.decorationWidth ?? last.advance),
-            )
+          if (prevBottom === firstBottom) {
+            gapBefore = Math.max(0, rtl ? prevLeft - wordRight : wordLeft - prevRight)
           }
         }
       }
@@ -322,42 +387,77 @@ function reflowCore(
       const baseline = firstBaseline - line * linePitch
       const baseOriginX = blockLeft + (rtl ? Math.max(0, available - x - ink) : x) - wordLeft
       if (start > lineStart && first.gapBefore !== undefined) lineSpaces++
-      for (let index = start, shift = rtl ? joined : 0; index < wordEnd; index++) {
-        const glyph = captured[index]!
-        if (index > start && glyph.gapBefore !== undefined) {
-          lineSpaces++
-          const j = joinWidth(captured, index, rtl, grid)
-          shift += rtl ? -j : j
-        }
-        const nextSequence =
-          wordHasShape &&
-          glyph.shapeGroup !== undefined &&
-          captured[index + 1]?.shapeGroup === glyph.shapeGroup
-            ? lineSequence
-            : lineSequence++
-        const ox = baseOriginX + (hasGrid ? rawOriginX(glyph, grid) : glyph.originX) + shift
+      if (!hasGrid && !rtl && !wordHasGap && !wordHasShape) {
         if (state) {
-          const slot = glyphs[index]!
-          slot.originX = ox
-          slot.lineBottom = baseline
-          slot.sequence = nextSequence
-          slot.clip = clip
-          if (glyph.snap !== undefined) slot.snap = glyph.snap
-          else if (slot.snap !== undefined) delete slot.snap
+          for (let index = start; index < wordEnd; index++) {
+            const glyph = captured[index]!
+            const slot = glyphs[index]!
+            slot.originX = baseOriginX + glyph.originX
+            slot.lineBottom = baseline
+            slot.sequence = lineSequence++
+            slot.clip = clip
+            if (glyph.snap !== undefined) slot.snap = glyph.snap
+            else if (slot.snap !== undefined) delete slot.snap
+          }
         } else {
-          glyphs[index] = {
-            ...glyph,
-            originX: ox,
-            lineBottom: baseline,
-            sequence: nextSequence,
-            clip,
+          for (let index = start; index < wordEnd; index++) {
+            const glyph = captured[index]!
+            glyphs[index] = {
+              ...glyph,
+              originX: baseOriginX + glyph.originX,
+              lineBottom: baseline,
+              sequence: lineSequence++,
+              clip,
+            }
+          }
+        }
+      } else {
+        for (let index = start, shift = rtl ? joined : 0; index < wordEnd; index++) {
+          const glyph = captured[index]!
+          if (wordHasGap && index > start && glyph.gapBefore !== undefined) {
+            lineSpaces++
+            const j = joinWidth(captured, index, rtl, grid)
+            shift += rtl ? -j : j
+          }
+          const nextSequence =
+            wordHasShape &&
+            glyph.shapeGroup !== undefined &&
+            captured[index + 1]?.shapeGroup === glyph.shapeGroup
+              ? lineSequence
+              : lineSequence++
+          const ox = baseOriginX + (hasGrid ? rawOriginX(glyph, grid) : glyph.originX) + shift
+          if (state) {
+            const slot = glyphs[index]!
+            slot.originX = ox
+            slot.lineBottom = baseline
+            slot.sequence = nextSequence
+            slot.clip = clip
+            if (glyph.snap !== undefined) slot.snap = glyph.snap
+            else if (slot.snap !== undefined) delete slot.snap
+          } else {
+            glyphs[index] = {
+              ...glyph,
+              originX: ox,
+              lineBottom: baseline,
+              sequence: nextSequence,
+              clip,
+            }
           }
         }
       }
       penX = x + ink
       prevLeft = wordLeft
+      prevBottom = tailBottom
+      prevRight = tailX + tailDec
       start = wordEnd
     }
+    const end = start
+    const capturedLines = run
+      ? run.lines
+      : capNonMono
+        ? countCapturedLines(captured, cursor, end, grid)
+        : capLines
+    if (!run) state?.runs.push({ end, lines: capturedLines })
     if (lastAlign) {
       alignLineGlyphs(captured, glyphs, lineStart, end, available, penX, lineSpaces, rtl, lastAlign)
     }

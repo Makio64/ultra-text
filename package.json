@@ -1,6 +1,6 @@
 {
   "name": "ultra-text",
-  "version": "1.0.3",
+  "version": "1.0.4",
   "description": "Real HTML & CSS rendered as live 3D WebGPU text in 1 draw call (SDF & analytic Slug) for Three.js TSL, R3F, TresJS, Mini3, and vanilla WebGPU.",
   "keywords": [
     "three",
@@ -135,7 +135,7 @@
     {
       "name": "public entry",
       "path": "dist/index.js",
-      "limit": "57 kB",
+      "limit": "55.9 kB",
       "ignore": [
         "three",
         "@chenglou/pretext",
@@ -147,6 +147,9 @@
         "./dist/slug/runtime.js",
         "./dist/atlas/colorGlyphs.js",
         "./dist/atlas/colorTexture.js",
+        "./dist/atlas/gpuColorBleed.js",
+        "./dist/atlas/gpuMipmaps.js",
+        "./dist/atlas/jfaWgslFallback.js",
         "./dist/windfoil/shapes.js",
         "./dist/windfoil/svg/convert.js",
         "./dist/dom/svgCapture.js",
@@ -166,13 +169,16 @@
     {
       "name": "vanilla entry (Three-free)",
       "path": "dist/vanilla.js",
-      "limit": "47 kB",
+      "limit": "45.4 kB",
       "ignore": [
         "@chenglou/pretext",
         "./dist/dom/browserShaping.js",
         "./dist/dom/cssEffects.js",
         "./dist/dom/pretextLayout.js",
         "./dist/atlas/colorGlyphs.js",
+        "./dist/atlas/gpuColorBleed.js",
+        "./dist/atlas/gpuMipmaps.js",
+        "./dist/atlas/jfaWgslFallback.js",
         "./dist/windfoil/svg/convert.js",
         "./dist/dom/svgCapture.js",
         "./dist/atlas/shapeRaster.js",
@@ -182,7 +188,7 @@
     {
       "name": "slug entry (Three.js)",
       "path": "dist/slug.js",
-      "limit": "67 kB",
+      "limit": "67.9 kB",
       "ignore": [
         "three",
         "@chenglou/pretext",
@@ -203,7 +209,7 @@
     {
       "name": "slug-vanilla entry (Three-free)",
       "path": "dist/slug-vanilla.js",
-      "limit": "56.5 kB",
+      "limit": "56.9 kB",
       "ignore": [
         "@chenglou/pretext",
         "./dist/dom/browserShaping.js",
@@ -211,6 +217,7 @@
         "./dist/dom/pretextLayout.js",
         "./dist/dom/svgCapture.js",
         "./dist/atlas/colorGlyphs.js",
+        "./dist/atlas/vanillaExtras.js",
         "./dist/windfoil/requests.js",
         "./dist/windfoil/layerNormalization.js",
         "./dist/windfoil/svg/convert.js",
@@ -222,7 +229,7 @@
     {
       "name": "optional Pretext layout",
       "path": "dist/dom/pretextLayout.js",
-      "limit": "3.5 kB",
+      "limit": "3.3 kB",
       "ignore": [
         "@chenglou/pretext",
         "./dist/dom/clusters.js",
@@ -272,7 +279,7 @@
     {
       "name": "optional CPU fallback",
       "path": "dist/atlas/cpuAtlas.js",
-      "limit": "4.8 kB",
+      "limit": "5.1 kB",
       "ignore": [
         "three"
       ]
@@ -280,7 +287,7 @@
     {
       "name": "CPU worker asset",
       "path": "dist/assets/cpuSdf.worker-*.js",
-      "limit": "2.8 kB"
+      "limit": "3.1 kB"
     },
     {
       "name": "optional colour glyphs",
@@ -347,7 +354,7 @@
     {
       "name": "optional mixed text parts",
       "path": "dist/windfoil/mixed.js",
-      "limit": "4.7 kB",
+      "limit": "4.3 kB",
       "ignore": [
         "three",
         "./dist/text/geometry.js",
@@ -417,7 +424,7 @@
     {
       "name": "optional atlas append",
       "path": "dist/atlas/appendAtlas.js",
-      "limit": "5.6 kB",
+      "limit": "5.9 kB",
       "ignore": [
         "three",
         "./dist/atlas/rasterize.js",
@@ -429,7 +436,7 @@
     {
       "name": "optional traced outlines",
       "path": "dist/windfoil/tracedOutlines.js",
-      "limit": "15.6 kB",
+      "limit": "15.2 kB",
       "ignore": [
         "three",
         "./dist/atlas/rasterize.js",
@@ -439,7 +446,7 @@
     {
       "name": "trace worker asset",
       "path": "dist/assets/traceOutline.worker-*.js",
-      "limit": "9.8 kB"
+      "limit": "8.9 kB"
     }
   ]
 }

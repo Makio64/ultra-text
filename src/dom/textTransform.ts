@@ -17,17 +17,7 @@ export interface TextTransform {
 const FULL_WIDTH =
   /[!-~¢£¥¦¬¯₩](?![\u{fe0e}\u{fe0f}]?\u{20e3})|[\u{ff61}-\u{ff9f}\u{ffe8}-\u{ffee}]/gu
 const LANG_LOCALE_RE = /^(?:tr|az|el|lt)(?=$|[-_])/i
-const REPLACED_ELEMENTS = new Set([
-  'audio',
-  'canvas',
-  'embed',
-  'iframe',
-  'img',
-  'math',
-  'object',
-  'svg',
-  'video',
-])
+const REPLACED_ELEMENTS = new Set('audio,canvas,embed,iframe,img,math,object,svg,video'.split(','))
 let words: Intl.Segmenter | undefined
 
 /** @internal Null when the computed value changes nothing that capture can reproduce. */

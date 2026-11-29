@@ -50,7 +50,7 @@ import {
   canUseSpdMips,
   encodeSpdMipmapChain,
   getDeviceSpdMipPipeline,
-} from '../src/atlas/vanillaGpuHelpers.js'
+} from '../src/atlas/gpuMipmaps.js'
 import * as vanilla from '../src/vanilla.js'
 import {
   buildSdfAtlas,
@@ -787,7 +787,7 @@ describe('VanillaDomText and VanillaText lifecycle', () => {
     cpuAtlas.dispose()
   })
 
-  it('packs SPD compute mipmap dispatches for power-of-two and odd NPOT atlases', async () => {
+  it('packs SPD compute mipmap dispatches for power-of-two and odd NPOT atlases', () => {
     const { device } = makeMockGpuDevice({ limits: { maxStorageTexturesPerShaderStage: 4 } })
     expect(canUseSpdMips(device, false, 16)).toBe(false)
     expect(canUseSpdMips(device, true, 8)).toBe(false)
@@ -798,7 +798,7 @@ describe('VanillaDomText and VanillaText lifecycle', () => {
     }).device
     expect(canUseSpdMips(lowTexDevice, true, 16)).toBe(false)
 
-    const spd = await getDeviceSpdMipPipeline(device)
+    const spd = getDeviceSpdMipPipeline(device)
     const pool = getDeviceGpuPool(device)
     const uniforms: number[][] = []
     device.queue.writeBuffer = vi.fn((_b: unknown, _o: number, data: ArrayBufferView) => {

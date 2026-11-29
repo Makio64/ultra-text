@@ -24,7 +24,8 @@ import {
   registerDeferredColorBleed,
   trimDeviceGpuPool,
 } from '../src/atlas/gpuCommon.js'
-import { buildJfaWgsl, JFA_WGSL } from '../src/atlas/jfaWgsl.js'
+import { buildJfaWgsl } from '../src/atlas/jfaWgsl.js'
+import { JFA_WGSL } from '../src/atlas/jfaWgslFallback.js'
 import type { ShapeRows } from '../src/atlas/rasterize.js'
 import type { RasterAtlas, SdfAtlas } from '../src/types.js'
 
@@ -936,6 +937,7 @@ describe('prepareAtlasPasses', () => {
     const h = rendererHarness()
     prepareAtlasPasses(h.renderer)
     prepareAtlasPasses(h.renderer)
+    await vi.dynamicImportSettled()
     expect(h.device.createShaderModule).toHaveBeenCalledOnce()
     expect(h.device.createComputePipeline).toHaveBeenCalledTimes(1)
     expect(h.device.createRenderPipeline).toHaveBeenCalledTimes(1)
@@ -947,6 +949,7 @@ describe('prepareAtlasPasses', () => {
   it('leaves passes the device rejected to fail the first atlas, which makes them again', async () => {
     const h = rendererHarness()
     prepareAtlasPasses(h.renderer)
+    await vi.dynamicImportSettled()
     // The submission that used the rejected passes reports them.
     h.report.mockImplementationOnce(() => Promise.resolve({ message: 'invalid pipeline' }))
     await expect(buildGpuSdfAtlas(h.renderer, raster(17, 33))).rejects.toThrow('invalid pipeline')
@@ -985,6 +988,7 @@ describe('prepareAtlasPasses', () => {
       ),
     })
     prepareAtlasPasses(h.renderer)
+    await vi.dynamicImportSettled()
     expect(asyncDevice.createComputePipelineAsync).toHaveBeenCalledTimes(1)
     expect(asyncDevice.createRenderPipelineAsync).toHaveBeenCalledTimes(1)
     expect(maxInFlight).toBe(2)

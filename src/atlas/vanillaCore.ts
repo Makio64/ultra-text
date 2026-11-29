@@ -19,11 +19,13 @@ import { resolveDomTextTone, type ResolvedTextTone } from '../dom/tone.js'
 import type { PreparedCpuWorker } from './cpuWorker.js'
 import {
   checkCommonAtlasLimits,
+  deleteJfaDeviceCache,
   edtRadius,
   encodeJfaWork,
   flushDeferredColorBleed,
   getDeviceGpuPool,
-  getJfaLayouts,
+  getJfaDeviceEntry,
+  getSyncJfaPipelines,
   openErrorScopes,
   peekDeferredColorBleed,
   selectAtlasMode,
@@ -33,9 +35,9 @@ import {
   takeDeferredColorBleed,
   type AtlasModeKind,
   type CommonJfaPipelines,
-  type JfaPipelineLayouts,
 } from './gpuCommon.js'
-import { buildJfaWgsl } from './jfaWgsl.js'
+import type { GpuMipmapsModule } from './gpuMipmaps.js'
+import type { FallbackWgslBuilder } from './jfaWgslFallback.js'
 import { isColorCandidate, rasterizeGlyphAtlas, type ShapeRows } from './rasterize.js'
 import type * as VanillaExtrasMod from './vanillaExtras.js'
 import {
@@ -48,18 +50,10 @@ import {
 } from './vanillaBounds.js'
 import {
   bufUsageOf,
-  canUseSpdMips,
   createGpuColorLayer,
-  encodeMipmapChain,
-  encodeSpdMipmapChain,
-  encodeVanillaGpuColorLayer,
-  getDeviceMipPipeline,
-  getDeviceSpdMipPipeline,
   mipCount,
   resolveGpuDevice,
   texUsageOf,
-  vanillaMipPipelines,
-  vanillaSpdPipelines,
   type VanillaGpuDevice,
   type VanillaGpuDeviceSource,
   type VanillaGpuTexture,
@@ -84,113 +78,31 @@ type ComputePipeline = ReturnType<VanillaGpuDevice['createComputePipeline']>
 type RenderPipeline = ReturnType<VanillaGpuDevice['createRenderPipeline']>
 type CachedDevicePipelines = CommonJfaPipelines<ComputePipeline, RenderPipeline>
 
-interface VanillaDevicePipelineCache {
-  readonly workgroupDim: 8 | 16
-  readonly directStore: boolean
-  readonly includeWideTiled: boolean
-  readonly layouts: JfaPipelineLayouts | null
-  readonly module: unknown
-  sep12?: {
-    readonly sepHorizPx12: ComputePipeline
-    readonly sepVertPx12: ComputePipeline
-  }
-  tiledStore?: ComputePipeline
-  tiledStoreWide?: ComputePipeline
-  multi?: {
-    readonly sepHoriz: ComputePipeline
-    readonly sepVertStore: ComputePipeline | null
-    readonly resolve: RenderPipeline | null
-  }
+let fallbackWgsl: FallbackWgslBuilder | undefined
+let fallbackWgslPromise: Promise<FallbackWgslBuilder> | undefined
+let mipModCache: GpuMipmapsModule | undefined
+let mipModPromise: Promise<GpuMipmapsModule> | undefined
+
+function loadFallbackWgsl(): Promise<FallbackWgslBuilder> {
+  if (fallbackWgsl) return Promise.resolve(fallbackWgsl)
+  return (fallbackWgslPromise ??= import('./jfaWgslFallback.js').then(
+    (mod) => (fallbackWgsl = mod.buildFallbackJfaWgsl),
+  ))
 }
 
-const devicePipelines = new WeakMap<VanillaGpuDevice, VanillaDevicePipelineCache>()
+function loadMipmaps(): Promise<GpuMipmapsModule> {
+  if (mipModCache) return Promise.resolve(mipModCache)
+  return (mipModPromise ??= import('./gpuMipmaps.js').then((mod) => (mipModCache = mod)))
+}
 
 function getDevicePipelines(device: VanillaGpuDevice, mode: AtlasModeKind): CachedDevicePipelines {
-  const directStore = hasDirectStoreFeature(device.features)
-  const workgroupDim = selectWorkgroupDimension(device.limits)
-  const needWideTiled = mode === 'tiled32'
-  let cache = devicePipelines.get(device)
-  if (
-    cache?.directStore !== directStore ||
-    cache.workgroupDim !== workgroupDim ||
-    (needWideTiled && !cache.includeWideTiled)
-  ) {
-    const includeWideTiled = needWideTiled || !storageBufferFits(device.limits, 4096, 4096)
-    cache = {
-      workgroupDim,
-      directStore,
-      includeWideTiled,
-      layouts: getJfaLayouts(device),
-      module: device.createShaderModule({
-        code: buildJfaWgsl(workgroupDim, directStore, true, includeWideTiled),
-      }),
-    }
-    devicePipelines.set(device, cache)
-  }
-  const { layouts, module } = cache
-  const wrap = (
-    tiledStore: ComputePipeline | null,
-    tiledStoreWide: ComputePipeline | null,
-    multi?: NonNullable<VanillaDevicePipelineCache['multi']>,
-    sep12?: NonNullable<VanillaDevicePipelineCache['sep12']>,
-  ): CachedDevicePipelines => ({
-    workgroupDim,
-    directStore,
-    layouts,
-    sepHoriz: multi?.sepHoriz ?? null,
-    sepVertStore: multi?.sepVertStore ?? null,
-    sepHorizPx12: sep12?.sepHorizPx12 ?? null,
-    sepVertPx12: sep12?.sepVertPx12 ?? null,
-    tiledStore,
-    tiledStoreWide,
-    resolve: multi?.resolve ?? null,
-  })
-  const computeSync = (entryPoint: string, layout: unknown) =>
-    device.createComputePipeline({ layout, compute: { module, entryPoint } })
-
-  if (mode === 'sep12') {
-    if (cache.sep12) return wrap(null, null, undefined, cache.sep12)
-    const sep12 = (cache.sep12 = {
-      sepHorizPx12: computeSync('sepHorizPx12', layouts ? layouts.sepHorizPipeline : 'auto'),
-      sepVertPx12: computeSync('sepVertPx12', layouts ? layouts.sepVertStorePipeline : 'auto'),
-    })
-    return wrap(null, null, undefined, sep12)
-  }
-  if (mode === 'tiled12') {
-    if (cache.tiledStore) return wrap(cache.tiledStore, null)
-    return wrap(
-      (cache.tiledStore = computeSync('tiledStoreMain', layouts ? layouts.tiledPipeline : 'auto')),
-      null,
-    )
-  }
-  if (mode === 'tiled32') {
-    if (cache.tiledStoreWide) return wrap(null, cache.tiledStoreWide)
-    return wrap(
-      null,
-      (cache.tiledStoreWide = computeSync(
-        'tiledStoreWideMain',
-        layouts ? layouts.tiledPipeline : 'auto',
-      )),
-    )
-  }
-  if (cache.multi) return wrap(null, null, cache.multi)
-  const resolveDesc = {
-    layout: layouts ? layouts.resolvePipeline : ('auto' as const),
-    vertex: { module, entryPoint: 'fullscreenVert' },
-    fragment: {
-      module,
-      entryPoint: 'resolveFrag',
-      targets: [{ format: 'r8unorm' }],
-    },
-  }
-  const horizLayout = layouts ? layouts.sepHorizPipeline : 'auto'
-  const vertLayout = layouts ? layouts.sepVertStorePipeline : 'auto'
-  const multi = (cache.multi = {
-    sepHoriz: computeSync('sepHorizMain', horizLayout),
-    sepVertStore: directStore ? computeSync('sepVertStoreMain', vertLayout) : null,
-    resolve: directStore ? null : device.createRenderPipeline(resolveDesc),
-  })
-  return wrap(null, null, multi)
+  return getSyncJfaPipelines<ComputePipeline, RenderPipeline>(
+    device,
+    selectWorkgroupDimension(device.limits),
+    hasDirectStoreFeature(device.features),
+    mode,
+    fallbackWgsl,
+  )
 }
 
 export async function buildVanillaGpuSdfAtlas(
@@ -226,12 +138,25 @@ export async function buildVanillaGpuSdfAtlas(
   let gpuColorLayer: VanillaSdfColorLayer | undefined
   const transient: { destroy(): void }[] = []
   const deferredBleed = raster.colorBand ? peekDeferredColorBleed(raster.colorBand.data) : undefined
+  const needsFallback =
+    !directStore || mode === 'tiled32' || !storageBufferFits(device.limits, 4096, 4096)
+  const needsMipMod =
+    mipLevelCount > 1 ||
+    (Boolean(raster.colorBand) && mipCount(width, raster.colorBand!.height, mipmaps) > 1)
+  let mipMod: GpuMipmapsModule | undefined
 
   try {
+    const [, loadedMip, bleedMod] = await Promise.all([
+      needsFallback && !fallbackWgsl ? loadFallbackWgsl() : undefined,
+      needsMipMod ? loadMipmaps() : undefined,
+      deferredBleed && raster.colorBand ? import('./gpuColorBleed.js') : undefined,
+    ])
+    mipMod = loadedMip
     const workgroupDim = selectWorkgroupDimension(device.limits)
-    const useSpdMips = mipLevelCount > 1 && canUseSpdMips(device, directStore, workgroupDim)
+    const useSpdMips =
+      mipLevelCount > 1 && Boolean(mipMod?.canUseSpdMips(device, directStore, workgroupDim))
     const pipelines = getDevicePipelines(device, mode)
-    const spd = useSpdMips ? await getDeviceSpdMipPipeline(device) : null
+    const spd = useSpdMips && mipMod ? mipMod.getDeviceSpdMipPipeline(device) : null
     outputTexture = device.createTexture({
       size: [width, height],
       mipLevelCount,
@@ -260,9 +185,9 @@ export async function buildVanillaGpuSdfAtlas(
       pool,
     )
 
-    if (mipLevelCount > 1) {
+    if (mipLevelCount > 1 && mipMod) {
       if (spd) {
-        encodeSpdMipmapChain(
+        mipMod.encodeSpdMipmapChain(
           device,
           encoder,
           outputTexture,
@@ -273,8 +198,8 @@ export async function buildVanillaGpuSdfAtlas(
           pool,
         )
       } else {
-        const mip = getDeviceMipPipeline(device, 'r8unorm')
-        encodeMipmapChain(
+        const mip = mipMod.getDeviceMipPipeline(device, 'r8unorm')
+        mipMod.encodeMipmapChain(
           device,
           encoder,
           outputTexture,
@@ -286,8 +211,8 @@ export async function buildVanillaGpuSdfAtlas(
       }
     }
 
-    if (deferredBleed && raster.colorBand) {
-      gpuColorLayer = encodeVanillaGpuColorLayer(
+    if (deferredBleed && raster.colorBand && bleedMod) {
+      gpuColorLayer = bleedMod.encodeVanillaGpuColorLayer(
         device,
         encoder,
         width,
@@ -296,6 +221,7 @@ export async function buildVanillaGpuSdfAtlas(
         mipmaps,
         pool,
         transient,
+        mipMod,
       )
     }
 
@@ -312,10 +238,8 @@ export async function buildVanillaGpuSdfAtlas(
   const rejection = await scopes.close()
   if (rejection !== null) {
     pool.endBuild(transient, false, true)
-    devicePipelines.delete(device)
-    vanillaMipPipelines.delete(device)
-    vanillaSpdPipelines.get(device)?.dummyTexture.destroy()
-    vanillaSpdPipelines.delete(device)
+    deleteJfaDeviceCache(device)
+    mipMod?.clearDeviceMipPipelines(device)
     gpuColorLayer?.gpuTexture?.destroy()
     outputTexture.destroy()
     throw new Error(`buildVanillaGpuSdfAtlas: the device rejected the atlas passes: ${rejection}`)
@@ -328,7 +252,9 @@ export async function buildVanillaGpuSdfAtlas(
     options.signal?.throwIfAborted()
     colorLayer =
       gpuColorLayer ??
-      (raster.colorBand ? createGpuColorLayer(device, width, raster.colorBand, mipmaps) : undefined)
+      (raster.colorBand
+        ? createGpuColorLayer(device, width, raster.colorBand, mipmaps, mipMod)
+        : undefined)
     const retainedTexture = outputTexture
     let disposed = false
     const { shapeTop } = raster as RasterAtlas & ShapeRows
@@ -526,21 +452,25 @@ function writeVanillaGlyphBatch(
   snapshot: DomLayoutSnapshot,
   atlas: GlyphAtlasLookup,
   rects: Float32Array,
-  uvRects: Uint16Array,
+  uvRects: Uint16Array | null,
   trims: Uint16Array | null,
   clips: Float32Array,
-  colors: Uint8Array,
+  colors: Uint8Array | null,
   metadata: Float32Array,
   metaItemSize: number,
   runMotion: Float32Array | null,
   motionOrdinals: Float32Array | undefined,
-): [number, number, number, number] {
+  maxCount = Infinity,
+): [number, number, number, number] | null {
   const glyphs = snapshot.glyphs
   const total = glyphs.length
   const shaped = snapshot.textShaping === 'browser'
   const bakeSize = atlas.bakeSize
   const atlasGlyphs = atlas.glyphs
-  const groupMotion = runMotion !== null && motionOrdinals === undefined
+  const groupMotion =
+    runMotion !== null &&
+    motionOrdinals === undefined &&
+    (uvRects !== null || needsRunMotion(snapshot))
   let count = 0
   let maxSequence = 0
   let minZ = 0
@@ -555,22 +485,27 @@ function writeVanillaGlyphBatch(
     }
     const slot = atlasGlyphs.get(glyph.glyphKey)
     if (!slot) continue
+    if (count >= maxCount) return null
     const index = count++
     const offset = index * 4
     writeGlyphRect(rects, offset, glyph, slot, bakeSize, shaped)
-    writeUvRect(uvRects, offset, slot)
-    if (trims) writeTrim(trims, offset, slot, uvRects)
     const clip = glyph.clip
     clips[offset] = clip[0]
     clips[offset + 1] = clip[1]
     clips[offset + 2] = clip[2]
     clips[offset + 3] = clip[3]
-    const color = glyph.color
-    colors[offset] = byte(color[0])
-    colors[offset + 1] = byte(color[1])
-    colors[offset + 2] = byte(color[2])
-    colors[offset + 3] = byte(color[3])
-    writeMeta(metadata, index, metaItemSize, glyph)
+    if (uvRects) {
+      writeUvRect(uvRects, offset, slot)
+      if (trims) writeTrim(trims, offset, slot, uvRects)
+      const color = glyph.color
+      colors![offset] = byte(color[0])
+      colors![offset + 1] = byte(color[1])
+      colors![offset + 2] = byte(color[2])
+      colors![offset + 3] = byte(color[3])
+      writeMeta(metadata, index, metaItemSize, glyph)
+    } else {
+      metadata[index * metaItemSize] = glyph.sequence
+    }
     if (runMotion) {
       writeVanillaRunMotion(
         runMotion,
@@ -616,7 +551,7 @@ export function packGlyphInstances(
     metaItemSize,
     runMotion,
     motionOrdinals,
-  )
+  )!
 
   const full = count === total
   return {
@@ -647,53 +582,23 @@ export function updateGlyphInstances(
   motionOrdinals?: Float32Array,
 ): number | null {
   const { rects, clips, metadata, metaItemSize, runMotion, count: instanceCount } = instances
-  const glyphs = snapshot.glyphs
-  const total = glyphs.length
-  if (total < instanceCount) return null
-  const groupMotion = runMotion !== null && motionOrdinals === undefined && needsRunMotion(snapshot)
-  const shaped = snapshot.textShaping === 'browser'
-  const bakeSize = atlas.bakeSize
-  const atlasGlyphs = atlas.glyphs
-
-  let count = 0
-  let maxSequence = 0
-  let minZ = 0
-  let maxZ = 0
-  let previousGroup: number | undefined
-  let grouped = 0
-  for (let ordinal = 0; ordinal < total; ordinal++) {
-    const glyph = glyphs[ordinal]!
-    if (groupMotion) {
-      if (glyph.shapeGroup !== undefined && glyph.shapeGroup === previousGroup) grouped++
-      previousGroup = glyph.shapeGroup
-    }
-    const slot = atlasGlyphs.get(glyph.glyphKey)
-    if (!slot) continue
-    if (count >= instanceCount) return null
-    const index = count++
-    const offset = index * 4
-    writeGlyphRect(rects, offset, glyph, slot, bakeSize, shaped)
-    const clip = glyph.clip
-    clips[offset] = clip[0]
-    clips[offset + 1] = clip[1]
-    clips[offset + 2] = clip[2]
-    clips[offset + 3] = clip[3]
-    metadata[index * metaItemSize] = glyph.sequence
-    if (runMotion) {
-      writeVanillaRunMotion(
-        runMotion,
-        index,
-        motionOrdinals?.[ordinal] ?? ordinal - grouped,
-        glyph,
-        rects,
-        offset,
-      )
-    }
-    if (glyph.sequence > maxSequence) maxSequence = glyph.sequence
-    if (glyph.z < minZ) minZ = glyph.z
-    if (glyph.z > maxZ) maxZ = glyph.z
-  }
-  if (count !== instanceCount) return null
+  if (snapshot.glyphs.length < instanceCount) return null
+  const result = writeVanillaGlyphBatch(
+    snapshot,
+    atlas,
+    rects,
+    null,
+    null,
+    clips,
+    null,
+    metadata,
+    metaItemSize,
+    runMotion,
+    motionOrdinals,
+    instanceCount,
+  )
+  if (result?.[0] !== instanceCount) return null
+  const [, maxSequence, minZ, maxZ] = result
   instances.maxSequence = maxSequence
   instances.bounds = computeInstanceBounds(
     snapshot.width,
@@ -748,7 +653,7 @@ export function updateGlyphContentInstances(
     instances.metaItemSize,
     instances.runMotion,
     motionOrdinals,
-  )
+  )!
   instances.maxSequence = maxSequence
   instances.bounds = computeInstanceBounds(
     snapshot.width,
@@ -1124,14 +1029,15 @@ export class VanillaDomText {
       const sharedAtlas = opts.sharedAtlas
       const currentAtlas = this.#a as VanillaSdfAtlas | undefined
       const gpuUpload = opts.atlasMode !== 'cpu' && typeof device?.createShaderModule === 'function'
+      const directStorePrewarm = gpuUpload && hasDirectStoreFeature(device.features)
       const prewarmMode = gpuUpload
-        ? selectAtlasMode(hasDirectStoreFeature(device.features), opts.padding, device.limits)
+        ? selectAtlasMode(directStorePrewarm, opts.padding, device.limits)
         : 'multi'
-      const cached = gpuUpload ? devicePipelines.get(device) : undefined
+      const cached = gpuUpload ? getJfaDeviceEntry(device) : undefined
       const needsPrepare =
         gpuUpload &&
         (prewarmMode === 'tiled32'
-          ? !cached?.tiledStoreWide
+          ? !cached?.tiledWide
           : prewarmMode === 'sep12'
             ? !cached?.sep12
             : prewarmMode === 'tiled12'
@@ -1139,6 +1045,14 @@ export class VanillaDomText {
               : !cached?.multi)
       if (needsPrepare && !sharedAtlas && !currentAtlas) {
         try {
+          if (
+            (!directStorePrewarm ||
+              prewarmMode === 'tiled32' ||
+              !storageBufferFits(device.limits, 4096, 4096)) &&
+            !fallbackWgsl
+          ) {
+            await loadFallbackWgsl()
+          }
           getDevicePipelines(device, prewarmMode)
           device.queue.submit([])
         } catch {

@@ -1,0 +1,326 @@
+import {
+  bufUsageOf,
+  texUsageOf,
+  type VanillaGpuDevice,
+  type VanillaGpuTexture,
+} from './vanillaGpuHelpers.js'
+
+/** @internal The mip blit (`mipVert`, `mipFrag`). */
+export const MIP_WGSL =
+  `@group(0) @binding(0) var mipSrc:texture_2d<f32>;@group(0) @binding(1) var mipSampler:sampler;\n` +
+  `struct MipVarying{@builtin(position) pos:vec4f,@location(0) uv:vec2f}\n` +
+  `@vertex fn mipVert(@builtin(vertex_index) vid:u32)->MipVarying{let x=f32((vid<<1u)&2u);let y=f32(vid&2u);return MipVarying(vec4f(x*2.0-1.0,1.0-y*2.0,0.0,1.0),vec2f(x,y));}\n` +
+  `@fragment fn mipFrag(in:MipVarying)->@location(0) vec4f{return textureSampleLevel(mipSrc,mipSampler,in.uv,0.0);}\n`
+
+/**
+ * @internal Single-pass 16×16 shared-memory SPD compute mipmap kernel for `r8unorm` SDF atlases
+ * (up to 4 consecutive even 2×2 reductions per dispatch + polyphase 3-tap box odd fallback).
+ */
+export const MIP_SPD_WGSL =
+  `struct MipSpd{srcW:u32,srcH:u32,count:u32,pad:u32}\n` +
+  `@group(0) @binding(0) var<uniform> S:MipSpd;@group(0) @binding(1) var srcTex:texture_2d<f32>;\n` +
+  `@group(0) @binding(2) var dst0:texture_storage_2d<r8unorm,write>;@group(0) @binding(3) var dst1:texture_storage_2d<r8unorm,write>;\n` +
+  `@group(0) @binding(4) var dst2:texture_storage_2d<r8unorm,write>;@group(0) @binding(5) var dst3:texture_storage_2d<r8unorm,write>;\n` +
+  `var<workgroup> wg_px:array<f32,256>;var<workgroup> wg_px2:array<f32,64>;\n` +
+  `fn taps(i:u32,n:u32)->vec3f{if(n==1u){return vec3f(1.0,0.0,0.0);}if((n&1u)==0u){return vec3f(0.5,0.5,0.0);}let h=f32(n>>1u);return vec3f(h-f32(i),h,f32(i)+1.0)/f32(n);}\n` +
+  `@compute @workgroup_size(16,16) fn mipSpdMain(@builtin(workgroup_id) wid:vec3u,@builtin(local_invocation_id) lid:vec3u,@builtin(local_invocation_index) lidx:u32){\n` +
+  `let x1=wid.x*16u+lid.x;let y1=wid.y*16u+lid.y;\n` +
+  `if(S.count==0u){let dst=max(vec2u(1u),vec2u(S.srcW>>1u,S.srcH>>1u));if(x1<dst.x&&y1<dst.y){let wx=taps(x1,S.srcW);let wy=taps(y1,S.srcH);var acc=0.0;` +
+  `for(var ty=0u;ty<3u;ty++){let fy=wy[ty];if(fy==0.0){continue;}let sy=i32(min(2u*y1+ty,S.srcH-1u));` +
+  `for(var tx=0u;tx<3u;tx++){let fx=wx[tx];if(fx==0.0){continue;}let sx=i32(min(2u*x1+tx,S.srcW-1u));acc+=fx*fy*textureLoad(srcTex,vec2i(sx,sy),0).r;}}` +
+  `textureStore(dst0,vec2i(i32(x1),i32(y1)),vec4f(acc,0.0,0.0,1.0));}return;}\n` +
+  `if(x1<(S.srcW>>1u)&&y1<(S.srcH>>1u)){let sx=i32(2u*x1);let sy=i32(2u*y1);` +
+  `let p=0.25*(textureLoad(srcTex,vec2i(sx,sy),0).r+textureLoad(srcTex,vec2i(sx+1,sy),0).r+textureLoad(srcTex,vec2i(sx,sy+1),0).r+textureLoad(srcTex,vec2i(sx+1,sy+1),0).r);` +
+  `textureStore(dst0,vec2i(i32(x1),i32(y1)),vec4f(p,0.0,0.0,1.0));if(S.count>=2u){wg_px[lidx]=p;}}\n` +
+  `for(var s=1u;s<S.count;s++){workgroupBarrier();let dim=16u>>s;if(lid.x<dim&&lid.y<dim){let gx=wid.x*dim+lid.x;let gy=wid.y*dim+lid.y;` +
+  `if(gx<(S.srcW>>(s+1u))&&gy<(S.srcH>>(s+1u))){let stride=dim<<1u;let i=(2u*lid.y)*stride+2u*lid.x;var p:f32;` +
+  `if((s&1u)==1u){p=0.25*(wg_px[i]+wg_px[i+1u]+wg_px[i+stride]+wg_px[i+stride+1u]);}else{p=0.25*(wg_px2[i]+wg_px2[i+1u]+wg_px2[i+stride]+wg_px2[i+stride+1u]);}` +
+  `let pos=vec2i(i32(gx),i32(gy));if(s==1u){textureStore(dst1,pos,vec4f(p,0.0,0.0,1.0));}else if(s==2u){textureStore(dst2,pos,vec4f(p,0.0,0.0,1.0));}else{textureStore(dst3,pos,vec4f(p,0.0,0.0,1.0));}` +
+  `if(s+1u<S.count){let o=lid.y*dim+lid.x;if((s&1u)==1u){wg_px2[o]=p;}else{wg_px[o]=p;}}}}}\n`
+
+interface CachedMipPipelines {
+  readonly module: unknown
+  readonly sampler: unknown
+  readonly groupLayout: unknown
+  readonly pipelineLayout: unknown
+  r8?: ReturnType<VanillaGpuDevice['createRenderPipeline']>
+  rgba?: ReturnType<VanillaGpuDevice['createRenderPipeline']>
+}
+
+export const vanillaMipPipelines = new WeakMap<VanillaGpuDevice, CachedMipPipelines>()
+
+export function getDeviceMipPipeline(
+  device: VanillaGpuDevice,
+  format: 'r8unorm' | 'rgba8unorm-srgb',
+): {
+  readonly pipeline: ReturnType<VanillaGpuDevice['createRenderPipeline']>
+  readonly sampler: unknown
+  readonly layout: unknown
+} {
+  let cached = vanillaMipPipelines.get(device)
+  if (!cached) {
+    let groupLayout: unknown = null
+    let pipelineLayout: unknown = 'auto'
+    if (
+      typeof device.createBindGroupLayout === 'function' &&
+      typeof device.createPipelineLayout === 'function'
+    ) {
+      groupLayout = device.createBindGroupLayout({
+        entries: [
+          { binding: 0, visibility: 2, texture: { sampleType: 'float', viewDimension: '2d' } },
+          { binding: 1, visibility: 2, sampler: { type: 'filtering' } },
+        ],
+      })
+      pipelineLayout = device.createPipelineLayout({ bindGroupLayouts: [groupLayout] })
+    }
+    cached = {
+      module: device.createShaderModule({ code: MIP_WGSL }),
+      sampler: device.createSampler({ minFilter: 'linear', magFilter: 'linear' }),
+      groupLayout,
+      pipelineLayout,
+    }
+    vanillaMipPipelines.set(device, cached)
+  }
+  const key = format === 'r8unorm' ? 'r8' : 'rgba'
+  let pipeline = cached[key]
+  if (!pipeline) {
+    pipeline = device.createRenderPipeline({
+      layout: cached.pipelineLayout,
+      vertex: { module: cached.module, entryPoint: 'mipVert' },
+      fragment: { module: cached.module, entryPoint: 'mipFrag', targets: [{ format }] },
+    })
+    cached[key] = pipeline
+  }
+  return {
+    pipeline,
+    sampler: cached.sampler,
+    layout: cached.groupLayout ?? pipeline.getBindGroupLayout(0),
+  }
+}
+
+export function encodeMipmapChain(
+  device: VanillaGpuDevice,
+  encoder: ReturnType<VanillaGpuDevice['createCommandEncoder']>,
+  texture: VanillaGpuTexture,
+  mipLevelCount: number,
+  pipeline: ReturnType<VanillaGpuDevice['createRenderPipeline']>,
+  sampler: unknown,
+  layout: unknown = pipeline.getBindGroupLayout(0),
+): void {
+  if (mipLevelCount <= 1) return
+  const view = (baseMipLevel: number) => texture.createView({ baseMipLevel, mipLevelCount: 1 })
+  let source = view(0)
+  for (let level = 1; level < mipLevelCount; level++) {
+    const target = view(level)
+    const pass = encoder.beginRenderPass({
+      colorAttachments: [{ view: target, loadOp: 'clear', storeOp: 'store' }],
+    })
+    pass.setPipeline(pipeline)
+    pass.setBindGroup(
+      0,
+      device.createBindGroup({
+        layout,
+        entries: [
+          { binding: 0, resource: source },
+          { binding: 1, resource: sampler },
+        ],
+      }),
+    )
+    pass.draw(3)
+    pass.end()
+    source = target
+  }
+}
+
+interface CachedSpdMipPipeline {
+  readonly pipeline?: ReturnType<VanillaGpuDevice['createComputePipeline']>
+  readonly promise?: Promise<CachedSpdMipPipeline>
+  readonly groupLayout: unknown
+  readonly dummyViews: readonly unknown[]
+  readonly dummyTexture: VanillaGpuTexture
+}
+
+export const vanillaSpdPipelines = new WeakMap<VanillaGpuDevice, CachedSpdMipPipeline>()
+
+export function clearDeviceMipPipelines(device: VanillaGpuDevice): void {
+  vanillaMipPipelines.delete(device)
+  vanillaSpdPipelines.get(device)?.dummyTexture.destroy()
+  vanillaSpdPipelines.delete(device)
+}
+
+export function canUseSpdMips(
+  device: VanillaGpuDevice,
+  directStore: boolean,
+  workgroupDim: 8 | 16,
+): boolean {
+  const texUsage = texUsageOf()
+  return (
+    directStore &&
+    workgroupDim === 16 &&
+    typeof texUsage.STORAGE_BINDING === 'number' &&
+    texUsage.STORAGE_BINDING > 0 &&
+    (device.limits?.maxStorageTexturesPerShaderStage ?? 4) >= 4
+  )
+}
+
+function buildSpdDummy(device: VanillaGpuDevice): {
+  dummyTexture: VanillaGpuTexture
+  dummyViews: unknown[]
+} {
+  const texUsage = texUsageOf()
+  const dummyTexture = device.createTexture({
+    label: 'ultra-text spd-scratch',
+    size: [8, 8],
+    mipLevelCount: 4,
+    format: 'r8unorm',
+    usage: texUsage.TEXTURE_BINDING | (texUsage.STORAGE_BINDING ?? 0),
+  })
+  const dummyViews = [0, 1, 2, 3].map((baseMipLevel) =>
+    dummyTexture.createView({ baseMipLevel, mipLevelCount: 1 }),
+  )
+  return { dummyTexture, dummyViews }
+}
+
+export function getDeviceSpdMipPipeline(device: VanillaGpuDevice): {
+  readonly pipeline: ReturnType<VanillaGpuDevice['createComputePipeline']>
+  readonly layout: unknown
+  readonly dummyViews: readonly unknown[]
+} {
+  const existing = vanillaSpdPipelines.get(device)
+  if (existing?.pipeline) {
+    return {
+      pipeline: existing.pipeline,
+      layout: existing.groupLayout ?? existing.pipeline.getBindGroupLayout(0),
+      dummyViews: existing.dummyViews,
+    }
+  }
+
+  let groupLayout: unknown = null
+  let pipelineLayout: unknown = 'auto'
+  if (
+    typeof device.createBindGroupLayout === 'function' &&
+    typeof device.createPipelineLayout === 'function'
+  ) {
+    const storageEntry = (binding: number) => ({
+      binding,
+      visibility: 4,
+      storageTexture: { format: 'r8unorm', access: 'write-only', viewDimension: '2d' },
+    })
+    groupLayout = device.createBindGroupLayout({
+      entries: [
+        { binding: 0, visibility: 4, buffer: { type: 'uniform', minBindingSize: 16 } },
+        {
+          binding: 1,
+          visibility: 4,
+          texture: { sampleType: 'unfilterable-float', viewDimension: '2d' },
+        },
+        storageEntry(2),
+        storageEntry(3),
+        storageEntry(4),
+        storageEntry(5),
+      ],
+    })
+    pipelineLayout = device.createPipelineLayout({ bindGroupLayouts: [groupLayout] })
+  }
+  const module = device.createShaderModule({ code: MIP_SPD_WGSL })
+  const { dummyTexture, dummyViews } = buildSpdDummy(device)
+  const pipeline = device.createComputePipeline({
+    label: 'ultra-text spd-mips',
+    layout: pipelineLayout,
+    compute: { module, entryPoint: 'mipSpdMain' },
+  })
+  vanillaSpdPipelines.set(device, { pipeline, groupLayout, dummyViews, dummyTexture })
+  return {
+    pipeline,
+    layout: groupLayout ?? pipeline.getBindGroupLayout(0),
+    dummyViews,
+  }
+}
+
+export function encodeSpdMipmapChain(
+  device: VanillaGpuDevice,
+  encoder: ReturnType<VanillaGpuDevice['createCommandEncoder']>,
+  texture: VanillaGpuTexture,
+  width: number,
+  height: number,
+  mipLevelCount: number,
+  spd: {
+    readonly pipeline: ReturnType<VanillaGpuDevice['createComputePipeline']>
+    readonly layout: unknown
+    readonly dummyViews: readonly unknown[]
+  },
+  pool: {
+    ringAlloc(bytes: number, usage: number): { buffer: { destroy(): void }; offset: number }
+  },
+): void {
+  if (mipLevelCount < 2) return
+  const bufUsage = bufUsageOf()
+  const view = (baseMipLevel: number) => texture.createView({ baseMipLevel, mipLevelCount: 1 })
+  const pass = encoder.beginComputePass()
+  pass.setPipeline(spd.pipeline)
+  const uniform = new Uint32Array(4)
+
+  let srcW = width
+  let srcH = height
+  let k = 1
+  while (k < mipLevelCount) {
+    let count = 0
+    if (srcW >= 2 && srcH >= 2 && ((srcW | srcH) & 1) === 0) {
+      count = 1
+      let pw = srcW >> 1
+      let ph = srcH >> 1
+      while (
+        count < 4 &&
+        k + count < mipLevelCount &&
+        pw >= 2 &&
+        ph >= 2 &&
+        ((pw | ph) & 1) === 0
+      ) {
+        count++
+        pw >>= 1
+        ph >>= 1
+      }
+    }
+    const dstW = Math.max(1, srcW >> 1)
+    const dstH = Math.max(1, srcH >> 1)
+    uniform[0] = srcW
+    uniform[1] = srcH
+    uniform[2] = count
+    uniform[3] = 0
+    const slot = pool.ringAlloc(16, bufUsage.UNIFORM | bufUsage.COPY_DST)
+    device.queue.writeBuffer(slot.buffer, slot.offset, uniform)
+    const dstCount = count === 0 ? 1 : count
+    const dstViews = [0, 1, 2, 3].map((i) => (i < dstCount ? view(k + i) : spd.dummyViews[i]!))
+    pass.setBindGroup(
+      0,
+      device.createBindGroup({
+        layout: spd.layout,
+        entries: [
+          { binding: 0, resource: { buffer: slot.buffer, offset: slot.offset, size: 16 } },
+          { binding: 1, resource: view(k - 1) },
+          { binding: 2, resource: dstViews[0]! },
+          { binding: 3, resource: dstViews[1]! },
+          { binding: 4, resource: dstViews[2]! },
+          { binding: 5, resource: dstViews[3]! },
+        ],
+      }),
+    )
+    pass.dispatchWorkgroups(Math.ceil(dstW / 16), Math.ceil(dstH / 16))
+    const steps = count === 0 ? 1 : count
+    for (let s = 0; s < steps; s++) {
+      srcW = Math.max(1, srcW >> 1)
+      srcH = Math.max(1, srcH >> 1)
+    }
+    k += steps
+  }
+  pass.end()
+}
+
+export interface GpuMipmapsModule {
+  readonly getDeviceMipPipeline: typeof getDeviceMipPipeline
+  readonly encodeMipmapChain: typeof encodeMipmapChain
+  readonly canUseSpdMips: typeof canUseSpdMips
+  readonly getDeviceSpdMipPipeline: typeof getDeviceSpdMipPipeline
+  readonly encodeSpdMipmapChain: typeof encodeSpdMipmapChain
+  readonly clearDeviceMipPipelines: typeof clearDeviceMipPipelines
+}

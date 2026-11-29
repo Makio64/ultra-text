@@ -4,6 +4,7 @@ import {
   NearestFilter,
   Node,
   Vector2,
+  type ColorRepresentation,
   type NodeBuilder,
   type Texture,
   type UniformNode,
@@ -344,18 +345,13 @@ export class SdfTextMaterial extends GlyphTextMaterial {
               .div(vec4(safeRectSpan, safeRectSpan))
               .toConst()
             const effTrim =
-              trimLimits && inside
-                ? inside
-                    .select(trimLimits, vec4(0, 0, 1, 1))
-                    .context({ uniformFlow: true })
-                    .toConst()
-                : null
+              trimLimits && inside ? inside.select(trimLimits, vec4(0, 0, 1, 1)).toConst() : null
             const lo = saturate(effTrim ? max(effTrim.xy, clipBounds.xy) : clipBounds.xy).toConst()
             const hi = max(
               lo,
               saturate(effTrim ? min(effTrim.zw, clipBounds.zw) : clipBounds.zw),
             ).toConst()
-            trimmed = mix(lo, hi, quad).context({ uniformFlow: true }).toConst()
+            trimmed = mix(lo, hi, quad).toConst()
           } else {
             trimmed = inside!
               .select(mix(trimLimits!.xy, trimLimits!.zw, quad), quad)
@@ -598,13 +594,14 @@ export class SdfTextMaterial extends GlyphTextMaterial {
             sampleUv.add(uvDx).add(uvDy.mul(3)),
           ]
         : [sampleUv]
+    const average = (taps: readonly Node<'float'>[]): Node<'float'> =>
+      taps.length === 1 ? taps[0]! : taps[0]!.add(taps[1]!).add(taps[2]!).add(taps[3]!).mul(0.25)
+    const clamp01 = (v: number): number => Math.min(1, Math.max(0, v))
+    const colorUniform = (c?: ColorRepresentation) => uniform(new Color(c ?? 0x000000))
     // Filter every beauty contour alike: subtracting differently filtered
     // silhouettes produces a jagged ring, even when its requested width is zero.
-    const filteredCoverage = (sampleUv: Node<'vec2'>, ramp?: Node<'float'>): Node<'float'> => {
-      const taps = tapsAround(sampleUv).map((tap) => distanceCoverage(tap, ramp))
-      if (taps.length === 1) return taps[0]!
-      return taps.reduce((sum, tap) => sum.add(tap)).mul(0.25)
-    }
+    const filteredCoverage = (sampleUv: Node<'vec2'>, ramp?: Node<'float'>): Node<'float'> =>
+      average(tapsAround(sampleUv).map((tap) => distanceCoverage(tap, ramp)))
     // Text ink is shown at the weight a browser gives it. Shapes, colour glyphs, outline rings,
     // drop shadows and shadow maps keep the exact coverage. `fold` false where the result is
     // composed with a ring and a drop shadow before the ink's alpha.
@@ -653,7 +650,9 @@ export class SdfTextMaterial extends GlyphTextMaterial {
         return insideCell(tap, uvBounds).select(vec2(contourAt(field), out), vec2(0))
       })
       const sums = (
-        pairs.length === 1 ? pairs[0]! : pairs.reduce((sum, pair) => sum.add(pair)).mul(0.25)
+        pairs.length === 1
+          ? pairs[0]!
+          : pairs[0]!.add(pairs[1]!).add(pairs[2]!).add(pairs[3]!).mul(0.25)
       ).toVar()
       coverage = sums.x
       outlined = sums.y
@@ -666,7 +665,7 @@ export class SdfTextMaterial extends GlyphTextMaterial {
       const fillAlpha = inked.mul(fillOpacity).toConst()
       const fillColor = this.fillNode?.rgb ?? this.baseColor
       const silhouette = outlined ? outlined.toConst() : inked
-      const ringOpacity = Math.min(1, Math.max(0, outlineOpacity))
+      const ringOpacity = clamp01(outlineOpacity)
       // The ring is what the exact silhouette shows around the fill as it is drawn.
       let ring = max(silhouette.sub(inked), 0).mul(ringOpacity).toConst()
       const glyphAlpha = fillAlpha.add(ring).toConst()
@@ -689,28 +688,28 @@ export class SdfTextMaterial extends GlyphTextMaterial {
         let shadowCov: Node<'float'>
         if (shadowBlur > 0 && uvBounds) {
           const [shadowSlope, shadowRamp] = blurRamp(inkContour, shadowBlur)
-          const taps = tapsAround(shadowUv).map((tap) =>
-            insideCell(tap, uvBounds).select(
-              smoothstep(0, 1, shadowSlope.mul(fieldAt(tap)).add(shadowRamp)),
-              0,
+          shadowCov = average(
+            tapsAround(shadowUv).map((tap) =>
+              insideCell(tap, uvBounds).select(
+                smoothstep(0, 1, shadowSlope.mul(fieldAt(tap)).add(shadowRamp)),
+                0,
+              ),
             ),
           )
-          shadowCov =
-            taps.length === 1 ? taps[0]! : taps.reduce((sum, tap) => sum.add(tap)).mul(0.25)
         } else {
           shadowCov = filteredCoverage(shadowUv)
         }
         shadowAlpha = shadowCov
-          .mul(Math.min(1, Math.max(0, shadowOpacity)))
+          .mul(clamp01(shadowOpacity))
           .mul(float(1).sub(flood ? flood.select(ring, glyphAlpha) : glyphAlpha))
           .toConst()
       } else {
         shadowAlpha = float(0).toConst()
       }
       const alpha = (flood ? ring : glyphAlpha).add(shadowAlpha).toConst()
-      const outlineInk = uniform(new Color(outline?.color ?? 0x000000)).mul(ring)
+      const outlineInk = colorUniform(outline?.color).mul(ring)
       const rgb = (flood ? outlineInk : fillColor.mul(fillAlpha).add(outlineInk))
-        .add(uniform(new Color(shadow?.color ?? 0x000000)).mul(shadowAlpha))
+        .add(colorUniform(shadow?.color).mul(shadowAlpha))
         .div(max(alpha, 1e-6))
       const shadowFill = coverageAt(uvVarying).toConst()
       const castOutlineRamp =

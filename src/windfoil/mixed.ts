@@ -16,8 +16,7 @@ import {
   needsRunMotion,
   updateGlyphContent,
 } from '../text/geometry.js'
-import { setBounds } from '../text/geometryUtils.js'
-import { GLYPH_RECTS_KEY, glyphRectTable } from '../text/decorations.js'
+import { GLYPH_RECTS_KEY, glyphRectTable, setBounds } from '../text/geometryUtils.js'
 import { SdfTextMaterial } from '../text/SdfTextMaterial.js'
 import { windfoilGlyphRect } from './geometry.js'
 

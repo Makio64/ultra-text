@@ -1,4 +1,4 @@
-import { COLOR_BLEED_WGSL } from './jfaWgsl.js'
+import { buildTier1JfaWgsl } from './jfaWgslCore.js'
 
 export const MIN_WORKGROUP_DIMENSION = 8
 export const CORE_WORKGROUP_DIMENSION = 16
@@ -905,213 +905,210 @@ export interface ColorBleedDeviceLike extends CommonJfaDeviceLike {
   }
 }
 
-interface CachedBleedPipelines {
-  readonly classify: CommonPipelineLike
-  readonly horiz: CommonPipelineLike
-  readonly resolve: CommonPipelineLike
-  readonly classifyLayout: unknown
-  readonly horizLayout: unknown
-  readonly resolveLayout: unknown
+export interface JfaDeviceFull extends CommonJfaDeviceLike {
+  createShaderModule(descriptor: { label?: string; code: string }): unknown
+  createComputePipeline(descriptor: {
+    layout: unknown
+    compute: { module: unknown; entryPoint: string }
+  }): CommonPipelineLike
+  createRenderPipeline(descriptor: {
+    layout: unknown
+    vertex: { module: unknown; entryPoint: string }
+    fragment: { module: unknown; entryPoint: string; targets: { format: string }[] }
+  }): CommonPipelineLike
 }
 
-const bleedPipelineCache = new WeakMap<object, CachedBleedPipelines>()
+export interface JfaDeviceCache<
+  P extends CommonPipelineLike = CommonPipelineLike,
+  R extends CommonPipelineLike = CommonPipelineLike,
+> {
+  readonly workgroupDim: 8 | 16
+  readonly directStore: boolean
+  readonly includeWideTiled: boolean
+  readonly layouts: JfaPipelineLayouts | null
+  readonly module: unknown
+  sep12?: { readonly sepHorizPx12: P; readonly sepVertPx12: P }
+  sep12Promise?: Promise<CommonJfaPipelines<P, R>> | undefined
+  tiledStore?: P
+  tiledPromise?: Promise<CommonJfaPipelines<P, R>> | undefined
+  tiledWide?: P
+  tiledWidePromise?: Promise<CommonJfaPipelines<P, R>> | undefined
+  multi?: { readonly sepHoriz: P; readonly sepVertStore: P | null; readonly resolve: R | null }
+  multiPromise?: Promise<CommonJfaPipelines<P, R>> | undefined
+}
 
-function getBleedPipelines(device: ColorBleedDeviceLike): CachedBleedPipelines {
-  const existing = bleedPipelineCache.get(device)
-  if (existing) return existing
-  const module = device.createShaderModule({
-    label: 'ultra-text color bleed',
-    code: COLOR_BLEED_WGSL,
-  })
-  let classifyLayout: unknown = 'auto'
-  let horizLayout: unknown = 'auto'
-  let resolveLayout: unknown = 'auto'
-  let classifyPipeLayout: unknown = 'auto'
-  let horizPipeLayout: unknown = 'auto'
-  let resolvePipeLayout: unknown = 'auto'
+const jfaDeviceCaches = new WeakMap<object, JfaDeviceCache>()
+
+export function asAtlasPipelines<P extends CommonPipelineLike, R extends CommonPipelineLike>(
+  workgroupDim: 8 | 16,
+  directStore: boolean,
+  layouts: JfaPipelineLayouts | null,
+  tiledStore: P | null,
+  tiledStoreWide: P | null,
+  multi?: { readonly sepHoriz: P; readonly sepVertStore: P | null; readonly resolve: R | null },
+  sep12?: { readonly sepHorizPx12: P; readonly sepVertPx12: P },
+): CommonJfaPipelines<P, R> {
+  return {
+    workgroupDim,
+    directStore,
+    layouts,
+    sepHoriz: multi?.sepHoriz ?? null,
+    sepVertStore: multi?.sepVertStore ?? null,
+    sepHorizPx12: sep12?.sepHorizPx12 ?? null,
+    sepVertPx12: sep12?.sepVertPx12 ?? null,
+    tiledStore,
+    tiledStoreWide,
+    resolve: multi?.resolve ?? null,
+  }
+}
+
+export function getJfaDeviceEntry<
+  P extends CommonPipelineLike = CommonPipelineLike,
+  R extends CommonPipelineLike = CommonPipelineLike,
+>(device: object): JfaDeviceCache<P, R> | undefined {
+  return jfaDeviceCaches.get(device) as JfaDeviceCache<P, R> | undefined
+}
+
+export function deleteJfaDeviceCache(device: object): void {
+  jfaDeviceCaches.delete(device)
+}
+
+export function getCachedJfaPipelines<P extends CommonPipelineLike, R extends CommonPipelineLike>(
+  device: object,
+  workgroupDim: 8 | 16,
+  directStore: boolean,
+  mode: AtlasModeKind,
+): CommonJfaPipelines<P, R> | undefined {
+  const cache = getJfaDeviceEntry<P, R>(device)
+  if (cache?.workgroupDim !== workgroupDim || cache.directStore !== directStore) return undefined
+  if (mode === 'sep12') {
+    return cache.sep12
+      ? asAtlasPipelines(
+          workgroupDim,
+          directStore,
+          cache.layouts,
+          null,
+          null,
+          undefined,
+          cache.sep12,
+        )
+      : undefined
+  }
+  if (mode === 'tiled12') {
+    return cache.tiledStore
+      ? asAtlasPipelines<P, R>(workgroupDim, directStore, cache.layouts, cache.tiledStore, null)
+      : undefined
+  }
+  if (mode === 'tiled32') {
+    return cache.tiledWide
+      ? asAtlasPipelines<P, R>(workgroupDim, directStore, cache.layouts, null, cache.tiledWide)
+      : undefined
+  }
+  return cache.multi
+    ? asAtlasPipelines(workgroupDim, directStore, cache.layouts, null, null, cache.multi)
+    : undefined
+}
+
+export function getOrCreateJfaDeviceCache<
+  P extends CommonPipelineLike = CommonPipelineLike,
+  R extends CommonPipelineLike = CommonPipelineLike,
+>(
+  device: JfaDeviceFull,
+  workgroupDim: 8 | 16,
+  directStore: boolean,
+  needWideTiled = false,
+  buildFallback?: (
+    workgroupSize: 8 | 16,
+    directStore: boolean,
+    includeTiled?: boolean,
+    includeWideTiled?: boolean,
+  ) => string,
+): JfaDeviceCache<P, R> {
+  const existing = getJfaDeviceEntry<P, R>(device)
   if (
-    typeof device.createBindGroupLayout === 'function' &&
-    typeof device.createPipelineLayout === 'function'
+    existing?.workgroupDim === workgroupDim &&
+    existing.directStore === directStore &&
+    (!needWideTiled || existing.includeWideTiled)
   ) {
-    const COMPUTE = 4
-    const FRAGMENT = 2
-    const u = (vis: number) => ({
-      binding: 0,
-      visibility: vis,
-      buffer: { type: 'uniform', minBindingSize: 16 },
-    })
-    const tex = (binding: number) => ({
-      binding,
-      visibility: COMPUTE,
-      texture: { sampleType: 'unfilterable-float', viewDimension: '2d' },
-    })
-    classifyLayout = device.createBindGroupLayout({
-      entries: [
-        u(COMPUTE),
-        tex(1),
-        tex(2),
-        { binding: 3, visibility: COMPUTE, buffer: { type: 'storage' } },
-      ],
-    })
-    classifyPipeLayout = device.createPipelineLayout({ bindGroupLayouts: [classifyLayout] })
-    horizLayout = device.createBindGroupLayout({
-      entries: [
-        u(COMPUTE),
-        { binding: 3, visibility: COMPUTE, buffer: { type: 'storage' } },
-        { binding: 4, visibility: COMPUTE, buffer: { type: 'storage' } },
-      ],
-    })
-    horizPipeLayout = device.createPipelineLayout({ bindGroupLayouts: [horizLayout] })
-    resolveLayout = device.createBindGroupLayout({
-      entries: [
-        u(FRAGMENT),
-        { binding: 5, visibility: FRAGMENT, buffer: { type: 'read-only-storage' } },
-        { binding: 6, visibility: FRAGMENT, buffer: { type: 'read-only-storage' } },
-      ],
-    })
-    resolvePipeLayout = device.createPipelineLayout({ bindGroupLayouts: [resolveLayout] })
+    return existing
   }
-  const classify = device.createComputePipeline({
-    layout: classifyPipeLayout,
-    compute: { module, entryPoint: 'classifyMain' },
-  })
-  const horiz = device.createComputePipeline({
-    layout: horizPipeLayout,
-    compute: { module, entryPoint: 'horizMain' },
-  })
-  const resolve = device.createRenderPipeline({
-    layout: resolvePipeLayout,
-    vertex: { module, entryPoint: 'bleedVert' },
-    fragment: { module, entryPoint: 'bleedResolveFrag', targets: [{ format: 'rgba8unorm-srgb' }] },
-  })
-  const built: CachedBleedPipelines = {
-    classify,
-    horiz,
-    resolve,
-    classifyLayout: classifyLayout === 'auto' ? classify.getBindGroupLayout(0) : classifyLayout,
-    horizLayout: horizLayout === 'auto' ? horiz.getBindGroupLayout(0) : horizLayout,
-    resolveLayout: resolveLayout === 'auto' ? resolve.getBindGroupLayout(0) : resolveLayout,
+  const includeWideTiled = needWideTiled || !storageBufferFits(device.limits, 4096, 4096)
+  const code =
+    directStore && !includeWideTiled
+      ? buildTier1JfaWgsl(workgroupDim, true)
+      : buildFallback!(workgroupDim, directStore, true, includeWideTiled)
+  const cache: JfaDeviceCache<P, R> = {
+    workgroupDim,
+    directStore,
+    includeWideTiled,
+    layouts: getJfaLayouts(device),
+    module: device.createShaderModule({ label: 'ultra-text atlas', code }),
   }
-  bleedPipelineCache.set(device, built)
-  return built
+  jfaDeviceCaches.set(device, cache)
+  return cache
 }
 
-export function encodeGpuColorBleed(
-  device: ColorBleedDeviceLike,
-  encoder: CommonCommandEncoderLike,
-  bleed: DeferredColorBleed,
-  mipLevelCount: number,
-  pool: AtlasGpuPool = getDeviceGpuPool(device),
-): { texture: CommonTextureLike; transient: { destroy(): void }[] } {
-  const { width, height, pxRange, white, black } = bleed
-  const globals = globalThis as UsageGlobals
-  const bufUsage = globals.GPUBufferUsage ?? { COPY_DST: 8, UNIFORM: 64, STORAGE: 128 }
-  const texUsage = globals.GPUTextureUsage ?? {
-    COPY_SRC: 1,
-    COPY_DST: 2,
-    TEXTURE_BINDING: 4,
-    RENDER_ATTACHMENT: 16,
+export function getSyncJfaPipelines<
+  P extends CommonPipelineLike = CommonPipelineLike,
+  R extends CommonPipelineLike = CommonPipelineLike,
+>(
+  device: JfaDeviceFull,
+  workgroupDim: 8 | 16,
+  directStore: boolean,
+  mode: AtlasModeKind,
+  buildFallback?: (
+    workgroupSize: 8 | 16,
+    directStore: boolean,
+    includeTiled?: boolean,
+    includeWideTiled?: boolean,
+  ) => string,
+): CommonJfaPipelines<P, R> {
+  const cached = getCachedJfaPipelines<P, R>(device, workgroupDim, directStore, mode)
+  if (cached) return cached
+  const cache = getOrCreateJfaDeviceCache<P, R>(
+    device,
+    workgroupDim,
+    directStore,
+    mode === 'tiled32',
+    buildFallback,
+  )
+  const { layouts, module } = cache
+  const compute = (entryPoint: string, layout: unknown) =>
+    device.createComputePipeline({ layout, compute: { module, entryPoint } }) as P
+
+  if (mode === 'sep12') {
+    const sep12 = (cache.sep12 = {
+      sepHorizPx12: compute('sepHorizPx12', layouts ? layouts.sepHorizPipeline : 'auto'),
+      sepVertPx12: compute('sepVertPx12', layouts ? layouts.sepVertStorePipeline : 'auto'),
+    })
+    return asAtlasPipelines(workgroupDim, directStore, layouts, null, null, undefined, sep12)
   }
-  const transient: { destroy(): void }[] = []
-  const pipes = getBleedPipelines(device)
-  const wTex = pool.uploadTexture(
-    width,
-    height,
-    'rgba8unorm',
-    texUsage.TEXTURE_BINDING | texUsage.COPY_DST,
-  )
-  transient.push(wTex)
-  const bTex = pool.uploadTexture(
-    width,
-    height,
-    'rgba8unorm',
-    texUsage.TEXTURE_BINDING | texUsage.COPY_DST,
-  )
-  transient.push(bTex)
-  const bytes = width * height * 4
-  const rawBuf = pool.buffer(bytes, bufUsage.STORAGE)
-  transient.push(rawBuf)
-  const hSeedBuf = pool.buffer(bytes, bufUsage.STORAGE)
-  transient.push(hSeedBuf)
-  const slot = pool.ringAlloc(16, bufUsage.UNIFORM | bufUsage.COPY_DST)
-  const radius = Math.max(pxRange * 2, 32)
-  device.queue.writeBuffer(slot.buffer, slot.offset, new Uint32Array([width, height, radius, 0]))
-  device.queue.writeTexture(
-    { texture: wTex },
-    white,
-    { offset: 0, bytesPerRow: width * 4, rowsPerImage: height },
-    [width, height],
-  )
-  device.queue.writeTexture(
-    { texture: bTex },
-    black,
-    { offset: 0, bytesPerRow: width * 4, rowsPerImage: height },
-    [width, height],
-  )
-
-  const texture = device.createTexture({
-    size: [width, height],
-    mipLevelCount,
-    format: 'rgba8unorm-srgb',
-    usage:
-      texUsage.TEXTURE_BINDING | texUsage.COPY_DST | texUsage.COPY_SRC | texUsage.RENDER_ATTACHMENT,
+  if (mode === 'tiled12' || mode === 'tiled32') {
+    const isWide = mode === 'tiled32'
+    const entryPoint = isWide ? 'tiledStoreWideMain' : 'tiledStoreMain'
+    const pipe = compute(entryPoint, layouts ? layouts.tiledPipeline : 'auto')
+    if (isWide) cache.tiledWide = pipe
+    else cache.tiledStore = pipe
+    return asAtlasPipelines(
+      workgroupDim,
+      directStore,
+      layouts,
+      isWide ? null : pipe,
+      isWide ? pipe : null,
+    )
+  }
+  const horizLayout = layouts ? layouts.sepHorizPipeline : 'auto'
+  const vertLayout = directStore && layouts ? layouts.sepVertStorePipeline : 'auto'
+  const multi = (cache.multi = {
+    sepHoriz: compute('sepHorizMain', horizLayout),
+    sepVertStore: directStore ? compute('sepVertStoreMain', vertLayout) : null,
+    resolve: directStore
+      ? null
+      : (device.createRenderPipeline({
+          layout: layouts ? layouts.resolvePipeline : 'auto',
+          vertex: { module, entryPoint: 'fullscreenVert' },
+          fragment: { module, entryPoint: 'resolveFrag', targets: [{ format: 'r8unorm' }] },
+        }) as R),
   })
-  const pBind = { buffer: slot.buffer, offset: slot.offset, size: 16 }
-  const rawBind = { buffer: rawBuf, offset: 0, size: bytes }
-  const seedBind = { buffer: hSeedBuf, offset: 0, size: bytes }
-  const comp = encoder.beginComputePass()
-  const gx = Math.ceil(width / 64)
-  comp.setPipeline(pipes.classify)
-  comp.setBindGroup(
-    0,
-    device.createBindGroup({
-      layout: pipes.classifyLayout,
-      entries: [
-        { binding: 0, resource: pBind },
-        { binding: 1, resource: wTex.createView() },
-        { binding: 2, resource: bTex.createView() },
-        { binding: 3, resource: rawBind },
-      ],
-    }),
-  )
-  comp.dispatchWorkgroups(gx, height)
-  comp.setPipeline(pipes.horiz)
-  comp.setBindGroup(
-    0,
-    device.createBindGroup({
-      layout: pipes.horizLayout,
-      entries: [
-        { binding: 0, resource: pBind },
-        { binding: 3, resource: rawBind },
-        { binding: 4, resource: seedBind },
-      ],
-    }),
-  )
-  comp.dispatchWorkgroups(gx, height)
-  comp.end()
-
-  const ren = encoder.beginRenderPass({
-    colorAttachments: [
-      {
-        view: texture.createView({ baseMipLevel: 0, mipLevelCount: 1 }),
-        loadOp: 'clear',
-        storeOp: 'store',
-      },
-    ],
-  })
-  ren.setPipeline(pipes.resolve)
-  ren.setBindGroup(
-    0,
-    device.createBindGroup({
-      layout: pipes.resolveLayout,
-      entries: [
-        { binding: 0, resource: pBind },
-        { binding: 5, resource: rawBind },
-        { binding: 6, resource: seedBind },
-      ],
-    }),
-  )
-  ren.draw(3)
-  ren.end()
-  return { texture, transient }
+  return asAtlasPipelines(workgroupDim, directStore, layouts, null, null, multi)
 }

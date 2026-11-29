@@ -81,6 +81,11 @@ function releaseWarm(worker: Worker, ctor: typeof Worker): void {
   warmPool.push(entry)
 }
 
+/** @internal Returns the number of idle pooled outline trace workers. */
+export function warmTraceWorkerCount(): number {
+  return warmPool.length
+}
+
 /** @internal Terminates any idle pooled outline trace workers. */
 export function disposeTraceWorkerPool(): void {
   while (warmPool.length > 0) {

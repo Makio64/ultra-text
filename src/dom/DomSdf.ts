@@ -434,6 +434,7 @@ export class DomSdf extends Group {
   #ps: DomLayoutSnapshot | null = null
   #cm = false
   #ga = false
+  #gp = false
   #apm: typeof AppendAtlas | null = null
   #ac: Promise<typeof AppendAtlas | null> | undefined
   #sb = 0
@@ -584,6 +585,10 @@ export class DomSdf extends Group {
     const controller = new AbortController()
     this.#a = controller
     const generation = ++this.#g
+    const guard = (): void => {
+      throwIfAborted(controller.signal)
+      if (generation !== this.#g) throw abortError('Superseded by a newer DOM SDF build')
+    }
     const forwardAbort = (): void => {
       controller.abort(externalSignal?.reason ?? abortError())
     }
@@ -597,6 +602,12 @@ export class DomSdf extends Group {
       content: null,
       atlas: null,
       ms: 0,
+    }
+    const clearStaged = (disposeContent = false): void => {
+      if (disposeContent) staged.content?.d()
+      staged.content = null
+      staged.atlas = null
+      staged.ms = 0
     }
     let preparedWorkerPromise: Promise<PreparedCpuWorker | null> | null = null
     let reflowPromise: Promise<unknown> | null = null
@@ -630,17 +641,13 @@ export class DomSdf extends Group {
       }
 
       await Promise.resolve()
-      throwIfAborted(controller.signal)
-      if (generation !== this.#g) {
-        throw abortError('Superseded by a newer DOM SDF build')
-      }
+      guard()
 
       let backendKind: 'sdf' | 'windfoil' | 'slug'
       if (mayAutoAnalytic) {
         if (!this.renderer.initialized && typeof this.renderer.init === 'function') {
           await this.renderer.init()
-          throwIfAborted(controller.signal)
-          if (generation !== this.#g) throw abortError('Superseded by a newer DOM SDF build')
+          guard()
         }
         const backend = this.renderer.backend as
           | {
@@ -675,7 +682,13 @@ export class DomSdf extends Group {
         opts.atlasMode !== 'cpu' &&
         this.renderer.initialized &&
         (this.renderer.backend as { isWebGPUBackend?: boolean }).isWebGPUBackend === true
-      if (prewarm && gpuUpload) prepareAtlasPasses(this.renderer, opts.padding)
+      const prewarmGpu = (): void => {
+        if (gpuUpload && !this.#gp) {
+          this.#gp = true
+          prepareAtlasPasses(this.renderer, opts.padding)
+        }
+      }
+      if (prewarm) prewarmGpu()
       let preloadAnalytic: Promise<typeof DomAnalyticModule> | null = null
       let preloadBackend: Promise<typeof SlugRuntime | typeof WindfoilRuntime | null> | null = null
       let preloadTraced: Promise<typeof TracedOutlinesModule | null> | null = null
@@ -724,8 +737,7 @@ export class DomSdf extends Group {
         const p = extrasPromise
         extrasPromise = null
         await p
-        throwIfAborted(controller.signal)
-        if (generation !== this.#g) throw abortError('Superseded by a newer DOM SDF build')
+        guard()
       }
 
       let bitmap: boolean | undefined
@@ -794,8 +806,10 @@ export class DomSdf extends Group {
         const atlasStarted = now()
         // A partial shared atlas still overlaps private pipeline or worker startup with rasterization.
         if (sharedAtlas && !retained) {
-          if (gpuUpload) prepareAtlasPasses(this.renderer, opts.padding)
-          else if (opts.atlasMode === 'cpu') preparedWorkerPromise = prepareCpuAtlas(opts.cpuWorker)
+          if (gpuUpload) prewarmGpu()
+          else if (opts.atlasMode === 'cpu') {
+            preparedWorkerPromise = prepareCpuAtlas(opts.cpuWorker)
+          }
         }
         if (
           isAnalyticOption &&
@@ -849,6 +863,7 @@ export class DomSdf extends Group {
           appendable?: RasterizeOptions['appendable'],
           allowProvisional = false,
         ): Promise<SdfAtlas> => {
+          prewarmGpu()
           const rasterOptions: RasterizeOptions = {
             signal,
             previousAtlas,
@@ -874,7 +889,6 @@ export class DomSdf extends Group {
             ...(opts.atlasMode === undefined ? {} : { mode: opts.atlasMode }),
           }
           copyDefined(atlasOptions as Record<string, unknown>, opts, ['cpuWorker'])
-          await ensureLazyMods()
           try {
             if (allowProvisional && gpuUpload && opts.quality !== 'high') {
               return await buildSdfAtlas(
@@ -883,7 +897,8 @@ export class DomSdf extends Group {
                 atlasOptions,
                 {
                   stage: (provisionalAtlas) => {
-                    if (signal.aborted || generation !== this.#g || staged.content) return
+                    if (signal.aborted || generation !== this.#g || staged.content || extrasPromise)
+                      return
                     const geometryT0 = now()
                     try {
                       staged.content = createContent(
@@ -902,12 +917,7 @@ export class DomSdf extends Group {
                       staged.ms = 0
                     }
                   },
-                  rollback: () => {
-                    staged.content?.d()
-                    staged.content = null
-                    staged.atlas = null
-                    staged.ms = 0
-                  },
+                  rollback: () => clearStaged(true),
                 },
                 preparedWorkerPromise ?? undefined,
               )
@@ -978,12 +988,7 @@ export class DomSdf extends Group {
         staged.atlas = null
         geometryBuildMs = staged.ms
       } else {
-        if (staged.content) {
-          staged.content.d()
-          staged.content = null
-          staged.atlas = null
-          staged.ms = 0
-        }
+        if (staged.content) clearStaged(true)
         await ensureLazyMods()
         const geometryStarted = now()
         if (isWindfoilBackend(nextRetained)) {

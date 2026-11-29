@@ -55,29 +55,15 @@ export const C2 = 0.682171111
 export const C3 = 0.305306011
 export const LUMINANCE = [0.2126, 0.7152, 0.0722] as const
 
-const NAMED_COLORS: Readonly<Record<string, number>> = {
-  black: 0x000000,
-  white: 0xffffff,
-  red: 0xff0000,
-  green: 0x008000,
-  blue: 0x0000ff,
-  gray: 0x808080,
-  grey: 0x808080,
-  silver: 0xc0c0c0,
-  yellow: 0xffff00,
-  cyan: 0x00ffff,
-  aqua: 0x00ffff,
-  magenta: 0xff00ff,
-  fuchsia: 0xff00ff,
-  orange: 0xffa500,
-  purple: 0x800080,
-  rebeccapurple: 0x663399,
-  navy: 0x000080,
-  teal: 0x008080,
-  maroon: 0x800000,
-  olive: 0x808000,
-  lime: 0x00ff00,
+const NAMED_COLORS: Record<string, number> = Object.create(null) as Record<string, number>
+for (const entry of 'black:0,white:ffffff,red:ff0000,green:8000,blue:ff,gray:808080,grey:808080,silver:c0c0c0,yellow:ffff00,cyan:ffff,aqua:ffff,magenta:ff00ff,fuchsia:ff00ff,orange:ffa500,purple:800080,rebeccapurple:663399,navy:80,teal:8080,maroon:800000,olive:808000,lime:ff00'.split(
+  ',',
+)) {
+  const sep = entry.indexOf(':')
+  NAMED_COLORS[entry.slice(0, sep)] = parseInt(entry.slice(sep + 1), 16)
 }
+
+const clamp01 = (v: number): number => Math.min(1, Math.max(0, v))
 
 function srgbToLinear(c: number): number {
   return c < 0.04045 ? c * 0.0773993808 : Math.pow(c * 0.9478672986 + 0.0521327014, 2.4)
@@ -85,7 +71,7 @@ function srgbToLinear(c: number): number {
 
 /** The exact sRGB transfer function, linear to encoded; written so that white encodes to 1. */
 export function srgbEncode(linear: number): number {
-  const value = Math.min(1, Math.max(0, linear))
+  const value = clamp01(linear)
   return value <= 0.0031308 ? value * 12.92 : 1 + 1.055 * (value ** (1 / 2.4) - 1)
 }
 
@@ -112,6 +98,9 @@ const splitFn = (re: RegExp, s: string) =>
     ?.split(/[\s,/]+/)
     .filter(Boolean)
 
+const parseRgbChannel = (c: string | undefined, max: number, def = 0): number =>
+  c === undefined ? def : parseFloat(c) / (c.includes('%') ? 100 : max)
+
 /** Encoded lightness of a colour's linear luminance: what the tone compares ink and backdrop by. */
 export function toneLightness(
   color: string | number | { readonly r: number; readonly g: number; readonly b: number },
@@ -126,28 +115,25 @@ export function toneLightness(
   if (named !== undefined) return lightnessHex(named)
   if (s.startsWith('#')) {
     const n = s.length - 1
-    const w = n === 3 || n === 4 ? 1 : n === 6 || n === 8 ? 2 : 0
-    if (w) {
-      const ch = (i: number): number =>
-        parseInt(s.slice(1 + i * w, 1 + i * w + w).repeat(3 - w), 16) / 255
-      return lightnessRgb(ch(0), ch(1), ch(2))
+    if (n === 3 || n === 4) {
+      const hex = parseInt(s.slice(1, 4), 16)
+      return lightnessRgb(((hex >> 8) & 15) / 15, ((hex >> 4) & 15) / 15, (hex & 15) / 15)
     }
+    if (n === 6 || n === 8) return lightnessHex(parseInt(s.slice(1, 7), 16))
   }
   const rgbMatch = splitFn(/^rgba?\(([^)]+)\)$/i, s)
   if (rgbMatch) {
-    const ch = (i: number): number => {
-      const c = rgbMatch[i]
-      return c === undefined
-        ? 0
-        : Math.min(1, Math.max(0, parseFloat(c) / (c.endsWith('%') ? 100 : 255)))
-    }
-    return lightnessRgb(ch(0), ch(1), ch(2))
+    return lightnessRgb(
+      clamp01(parseRgbChannel(rgbMatch[0], 255)),
+      clamp01(parseRgbChannel(rgbMatch[1], 255)),
+      clamp01(parseRgbChannel(rgbMatch[2], 255)),
+    )
   }
   const hslMatch = splitFn(/^hsla?\(([^)]+)\)$/i, s)
   if (hslMatch) {
     const h = (((parseFloat(hslMatch[0] ?? '0') % 360) + 360) % 360) / 360
-    const sat = Math.min(1, Math.max(0, parseFloat(hslMatch[1] ?? '0') / 100))
-    const l = Math.min(1, Math.max(0, parseFloat(hslMatch[2] ?? '0') / 100))
+    const sat = clamp01(parseFloat(hslMatch[1] ?? '0') / 100)
+    const l = clamp01(parseFloat(hslMatch[2] ?? '0') / 100)
     if (sat === 0) return lightnessRgb(l, l, l)
     const q = l <= 0.5 ? l * (1 + sat) : l + sat - l * sat
     const p = 2 * l - q
@@ -182,10 +168,7 @@ export function resolveTextTone(
   const macos = model === 'macos'
   return {
     // A strength that is not a number keeps the default.
-    strength: Math.min(
-      1,
-      Math.max(0, typeof strength !== 'number' || Number.isNaN(strength) ? 1 : strength),
-    ),
+    strength: clamp01(typeof strength !== 'number' || Number.isNaN(strength) ? 1 : strength),
     backdrop: backdrop ?? 1,
     table: model === 'outline' || backdrop === undefined ? 0 : 1,
     dilationEm: macos ? 0.0058 : 0,
@@ -259,15 +242,12 @@ export function parseCssColor(
   if (rgba) return rgba
   const channels = splitFn(/^\s*rgba?\(([^)]+)\)\s*$/i, value)
   if (channels) {
-    const read = (index: number, max: number): number => {
-      const channel = channels[index]
-      return channel === undefined
-        ? max === 1
-          ? 1
-          : 0
-        : parseFloat(channel) / (channel.includes('%') ? 100 : max)
-    }
-    rgba = [read(0, 255), read(1, 255), read(2, 255), read(3, 1)]
+    rgba = [
+      parseRgbChannel(channels[0], 255),
+      parseRgbChannel(channels[1], 255),
+      parseRgbChannel(channels[2], 255),
+      parseRgbChannel(channels[3], 1, 1),
+    ]
   } else {
     try {
       if (colorProbe === undefined || (required && !colorProbe)) {
@@ -390,11 +370,17 @@ function captureBackdrop(
     if (!stack) {
       let color = base
       let framed = false
-      for (const { rect, color: paint, z } of painted) {
-        if (z > glyph.z) break
-        if (x < rect[0] || x > rect[2] || y < rect[1] || y > rect[3]) continue
-        if (paint[3] >= 1) framed = true
-        color = paint[3] >= 1 ? [paint[0], paint[1], paint[2]] : color && over(color, paint)
+      for (const paint of painted) {
+        if (paint.z > glyph.z) break
+        const r = paint.rect
+        if (x < r[0] || x > r[2] || y < r[1] || y > r[3]) continue
+        const p = paint.color
+        if (p[3] >= 1) {
+          framed = true
+          color = [p[0], p[1], p[2]]
+        } else if (color) {
+          color = over(color, p)
+        }
       }
       stacks.set(key, (stack = [color ? lightnessOf(color) : undefined, framed, 0, 0]))
     }

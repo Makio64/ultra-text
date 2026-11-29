@@ -221,6 +221,40 @@ let scratchInside = new Float32Array(0)
 let scratchOutside = new Float32Array(0)
 let scratchActiveRows = new Int32Array(0)
 let scratchFirstInk = new Int32Array(0)
+let scratchLastInk = new Int32Array(0)
+
+function fillMargin(
+  distances: Float32Array,
+  distRow: number,
+  colStart: number,
+  colEnd: number,
+  firstNonZero: number,
+  lastNonZero: number,
+  firstCov: number,
+  lastCov: number,
+  maxRadius: number,
+): void {
+  if (firstNonZero > colStart) {
+    const sc = SEED_COST[firstCov]!
+    const rCost = sc > 0 ? sc : 0
+    const rStart = firstNonZero - maxRadius > colStart ? firstNonZero - maxRadius : colStart
+    if (colStart < rStart)
+      distances.fill(FAR_DISTANCE_SQUARED, distRow + colStart, distRow + rStart)
+    for (let p = rStart, d = firstNonZero - rStart; p < firstNonZero; p++, d--) {
+      distances[distRow + p] = d * d + rCost
+    }
+  }
+  if (lastNonZero < colEnd) {
+    const sc = SEED_COST[lastCov]!
+    const lCost = sc > 0 ? sc : 0
+    const lEnd = lastNonZero + maxRadius < colEnd ? lastNonZero + maxRadius : colEnd
+    for (let p = lastNonZero + 1, d = 1; p <= lEnd; p++, d++) {
+      distances[distRow + p] = d * d + lCost
+    }
+    if (lEnd < colEnd)
+      distances.fill(FAR_DISTANCE_SQUARED, distRow + lEnd + 1, distRow + colEnd + 1)
+  }
+}
 
 /**
  * Alpha seeds cost less than 0.25. A closer seed therefore always beats a
@@ -233,22 +267,35 @@ function horizontalRowDistances(
   alphaRow: number,
   distances: Float32Array,
   distRow: number,
-  width: number,
+  colStart: number,
+  colEnd: number,
   firstNonZero: number,
+  lastNonZero: number,
   maxRadius: number,
-): number {
-  let lastNonZero = width - 1
-  for (let x = 0; x < width; x++) {
+  width: number,
+): void {
+  if (firstNonZero > colStart || lastNonZero < colEnd) {
+    fillMargin(
+      distances,
+      distRow,
+      colStart,
+      colEnd,
+      firstNonZero,
+      lastNonZero,
+      alpha[alphaRow + firstNonZero]!,
+      alpha[alphaRow + lastNonZero]!,
+      maxRadius,
+    )
+  }
+  for (let x = firstNonZero; x <= lastNonZero; x++) {
     const coverage = alpha[alphaRow + x]!
     if (coverage === 0 || coverage === 255) {
       const a = x
-      if (x === 0 && firstNonZero > 0) x = firstNonZero - 1
-      else while (x + 1 < width && alpha[alphaRow + x + 1] === coverage) x++
+      while (x + 1 <= lastNonZero && alpha[alphaRow + x + 1] === coverage) x++
       const isZero = coverage === 0
-      if (isZero && x === width - 1) lastNonZero = a - 1
       const sign = isZero ? 1 : -1
       const lCov = a > 0 ? alpha[alphaRow + a - 1]! : -1
-      const rCov = x + 1 < width ? alpha[alphaRow + x + 1]! : -1
+      const rCov = x < lastNonZero ? alpha[alphaRow + x + 1]! : x + 1 < width ? 0 : -1
       const lSc = lCov < 0 ? FAR_DISTANCE_SQUARED : sign * SEED_COST[lCov]!
       const rSc = rCov < 0 ? FAR_DISTANCE_SQUARED : sign * SEED_COST[rCov]!
       const lCost = lSc > 0 ? lSc : 0
@@ -256,9 +303,7 @@ function horizontalRowDistances(
       const mid = rCov < 0 ? x : lCov < 0 ? a - 1 : (a + x - (rCost < lCost ? 1 : 0)) >> 1
       const lEnd = lCov < 0 ? a - 1 : mid < a + maxRadius - 1 ? mid : a + maxRadius - 1
       const rStart = rCov < 0 ? x + 1 : mid + 1 > x - maxRadius + 1 ? mid + 1 : x - maxRadius + 1
-      for (let p = a, d = 1; p <= lEnd; p++, d++) {
-        distances[distRow + p] = sign * (d * d + lCost)
-      }
+      for (let p = a, d = 1; p <= lEnd; p++, d++) distances[distRow + p] = sign * (d * d + lCost)
       if (lEnd + 1 < rStart) {
         const far = sign * FAR_DISTANCE_SQUARED
         if (rStart - lEnd <= 17) {
@@ -274,7 +319,65 @@ function horizontalRowDistances(
       distances[distRow + x] = SEED_COST[coverage]!
     }
   }
-  return lastNonZero
+}
+
+function horizontalRgbaRowDistances(
+  pixels: AlphaPixels,
+  base: number,
+  distances: Float32Array,
+  distRow: number,
+  colStart: number,
+  colEnd: number,
+  firstNonZero: number,
+  lastNonZero: number,
+  maxRadius: number,
+  width: number,
+): void {
+  if (firstNonZero > colStart || lastNonZero < colEnd) {
+    fillMargin(
+      distances,
+      distRow,
+      colStart,
+      colEnd,
+      firstNonZero,
+      lastNonZero,
+      pixels[base + (firstNonZero << 2)]!,
+      pixels[base + (lastNonZero << 2)]!,
+      maxRadius,
+    )
+  }
+  for (let x = firstNonZero; x <= lastNonZero; x++) {
+    const coverage = pixels[base + (x << 2)]!
+    if (coverage === 0 || coverage === 255) {
+      const a = x
+      while (x + 1 <= lastNonZero && pixels[base + ((x + 1) << 2)] === coverage) x++
+      const isZero = coverage === 0
+      const sign = isZero ? 1 : -1
+      const lCov = a > 0 ? pixels[base + ((a - 1) << 2)]! : -1
+      const rCov = x < lastNonZero ? pixels[base + ((x + 1) << 2)]! : x + 1 < width ? 0 : -1
+      const lSc = lCov < 0 ? FAR_DISTANCE_SQUARED : sign * SEED_COST[lCov]!
+      const rSc = rCov < 0 ? FAR_DISTANCE_SQUARED : sign * SEED_COST[rCov]!
+      const lCost = lSc > 0 ? lSc : 0
+      const rCost = rSc > 0 ? rSc : 0
+      const mid = rCov < 0 ? x : lCov < 0 ? a - 1 : (a + x - (rCost < lCost ? 1 : 0)) >> 1
+      const lEnd = lCov < 0 ? a - 1 : mid < a + maxRadius - 1 ? mid : a + maxRadius - 1
+      const rStart = rCov < 0 ? x + 1 : mid + 1 > x - maxRadius + 1 ? mid + 1 : x - maxRadius + 1
+      for (let p = a, d = 1; p <= lEnd; p++, d++) distances[distRow + p] = sign * (d * d + lCost)
+      if (lEnd + 1 < rStart) {
+        const far = sign * FAR_DISTANCE_SQUARED
+        if (rStart - lEnd <= 17) {
+          for (let p = lEnd + 1; p < rStart; p++) distances[distRow + p] = far
+        } else {
+          distances.fill(far, distRow + lEnd + 1, distRow + rStart)
+        }
+      }
+      for (let p = rStart, d = x + 1 - rStart; p <= x; p++, d--) {
+        distances[distRow + p] = sign * (d * d + rCost)
+      }
+    } else {
+      distances[distRow + x] = SEED_COST[coverage]!
+    }
+  }
 }
 
 function horizontalRgbaRowDistancesU32(
@@ -282,22 +385,35 @@ function horizontalRgbaRowDistancesU32(
   pixelRow: number,
   distances: Float32Array,
   distRow: number,
-  width: number,
+  colStart: number,
+  colEnd: number,
   firstNonZero: number,
+  lastNonZero: number,
   maxRadius: number,
-): number {
-  let lastNonZero = width - 1
-  for (let x = 0; x < width; x++) {
+  width: number,
+): void {
+  if (firstNonZero > colStart || lastNonZero < colEnd) {
+    fillMargin(
+      distances,
+      distRow,
+      colStart,
+      colEnd,
+      firstNonZero,
+      lastNonZero,
+      u32[pixelRow + firstNonZero]! >>> 24,
+      u32[pixelRow + lastNonZero]! >>> 24,
+      maxRadius,
+    )
+  }
+  for (let x = firstNonZero; x <= lastNonZero; x++) {
     const coverage = u32[pixelRow + x]! >>> 24
     if (coverage === 0 || coverage === 255) {
       const a = x
-      if (x === 0 && firstNonZero > 0) x = firstNonZero - 1
-      else while (x + 1 < width && u32[pixelRow + x + 1]! >>> 24 === coverage) x++
+      while (x + 1 <= lastNonZero && u32[pixelRow + x + 1]! >>> 24 === coverage) x++
       const isZero = coverage === 0
-      if (isZero && x === width - 1) lastNonZero = a - 1
       const sign = isZero ? 1 : -1
       const lCov = a > 0 ? u32[pixelRow + a - 1]! >>> 24 : -1
-      const rCov = x + 1 < width ? u32[pixelRow + x + 1]! >>> 24 : -1
+      const rCov = x < lastNonZero ? u32[pixelRow + x + 1]! >>> 24 : x + 1 < width ? 0 : -1
       const lSc = lCov < 0 ? FAR_DISTANCE_SQUARED : sign * SEED_COST[lCov]!
       const rSc = rCov < 0 ? FAR_DISTANCE_SQUARED : sign * SEED_COST[rCov]!
       const lCost = lSc > 0 ? lSc : 0
@@ -305,9 +421,7 @@ function horizontalRgbaRowDistancesU32(
       const mid = rCov < 0 ? x : lCov < 0 ? a - 1 : (a + x - (rCost < lCost ? 1 : 0)) >> 1
       const lEnd = lCov < 0 ? a - 1 : mid < a + maxRadius - 1 ? mid : a + maxRadius - 1
       const rStart = rCov < 0 ? x + 1 : mid + 1 > x - maxRadius + 1 ? mid + 1 : x - maxRadius + 1
-      for (let p = a, d = 1; p <= lEnd; p++, d++) {
-        distances[distRow + p] = sign * (d * d + lCost)
-      }
+      for (let p = a, d = 1; p <= lEnd; p++, d++) distances[distRow + p] = sign * (d * d + lCost)
       if (lEnd + 1 < rStart) {
         const far = sign * FAR_DISTANCE_SQUARED
         if (rStart - lEnd <= 17) {
@@ -323,56 +437,6 @@ function horizontalRgbaRowDistancesU32(
       distances[distRow + x] = SEED_COST[coverage]!
     }
   }
-  return lastNonZero
-}
-
-function horizontalRgbaRowDistances(
-  rgba: AlphaPixels,
-  rgbaRowBase: number,
-  distances: Float32Array,
-  distRow: number,
-  width: number,
-  firstNonZero: number,
-  maxRadius: number,
-): number {
-  let lastNonZero = width - 1
-  for (let x = 0; x < width; x++) {
-    const coverage = rgba[rgbaRowBase + (x << 2) + 3]!
-    if (coverage === 0 || coverage === 255) {
-      const a = x
-      if (x === 0 && firstNonZero > 0) x = firstNonZero - 1
-      else while (x + 1 < width && rgba[rgbaRowBase + ((x + 1) << 2) + 3] === coverage) x++
-      const isZero = coverage === 0
-      if (isZero && x === width - 1) lastNonZero = a - 1
-      const sign = isZero ? 1 : -1
-      const lCov = a > 0 ? rgba[rgbaRowBase + ((a - 1) << 2) + 3]! : -1
-      const rCov = x + 1 < width ? rgba[rgbaRowBase + ((x + 1) << 2) + 3]! : -1
-      const lSc = lCov < 0 ? FAR_DISTANCE_SQUARED : sign * SEED_COST[lCov]!
-      const rSc = rCov < 0 ? FAR_DISTANCE_SQUARED : sign * SEED_COST[rCov]!
-      const lCost = lSc > 0 ? lSc : 0
-      const rCost = rSc > 0 ? rSc : 0
-      const mid = rCov < 0 ? x : lCov < 0 ? a - 1 : (a + x - (rCost < lCost ? 1 : 0)) >> 1
-      const lEnd = lCov < 0 ? a - 1 : mid < a + maxRadius - 1 ? mid : a + maxRadius - 1
-      const rStart = rCov < 0 ? x + 1 : mid + 1 > x - maxRadius + 1 ? mid + 1 : x - maxRadius + 1
-      for (let p = a, d = 1; p <= lEnd; p++, d++) {
-        distances[distRow + p] = sign * (d * d + lCost)
-      }
-      if (lEnd + 1 < rStart) {
-        const far = sign * FAR_DISTANCE_SQUARED
-        if (rStart - lEnd <= 17) {
-          for (let p = lEnd + 1; p < rStart; p++) distances[distRow + p] = far
-        } else {
-          distances.fill(far, distRow + lEnd + 1, distRow + rStart)
-        }
-      }
-      for (let p = rStart, d = x + 1 - rStart; p <= x; p++, d--) {
-        distances[distRow + p] = sign * (d * d + rCost)
-      }
-    } else {
-      distances[distRow + x] = SEED_COST[coverage]!
-    }
-  }
-  return lastNonZero
 }
 
 function encodeSdf(
@@ -432,6 +496,7 @@ function encodeSdf(
     scratchOutside = new Float32Array(height)
     scratchActiveRows = new Int32Array(height)
     scratchFirstInk = new Int32Array(height)
+    scratchLastInk = new Int32Array(height)
   }
   const activeRows = scratchActiveRows
   const inside = scratchInside
@@ -446,7 +511,6 @@ function encodeSdf(
       : null
 
   const rgbaWords = isRgba ? u32 : null
-  const byteRowDistances = isRgba ? horizontalRgbaRowDistances : horizontalRowDistances
 
   let anyNonZero = false
   let scanY = effectiveStartY
@@ -458,6 +522,7 @@ function encodeSdf(
     for (; scanY < effectiveEndY; scanY++) {
       const pixelRow = scanY * width
       let firstNonZero = 0
+      let lastNonZero = width - 1
       if (!isRgba) {
         if (u32 !== null && (pixelRow & 3) === 0) {
           const wStart = pixelRow >>> 2
@@ -467,6 +532,16 @@ function encodeSdf(
           firstNonZero = (w - wStart) << 2
         }
         while (firstNonZero < width && pixels[pixelRow + firstNonZero] === 0) firstNonZero++
+        if (firstNonZero < width) {
+          if (u32 !== null && ((pixelRow + width) & 3) === 0) {
+            const wMin = (pixelRow + firstNonZero) >>> 2
+            let w = ((pixelRow + width) >>> 2) - 1
+            while (w > wMin && u32[w] === 0) w--
+            lastNonZero = ((w - (pixelRow >>> 2) + 1) << 2) - 1
+            if (lastNonZero >= width) lastNonZero = width - 1
+          }
+          while (lastNonZero > firstNonZero && pixels[pixelRow + lastNonZero] === 0) lastNonZero--
+        }
       } else {
         const rgbaRowBase = pixelRow << 2
         if (u32 !== null) {
@@ -480,15 +555,32 @@ function encodeSdf(
           }
           while (p < pEnd && u32[p]! >>> 24 === 0) p++
           firstNonZero = p - pixelRow
+          if (firstNonZero < width) {
+            let q = pEnd - 1
+            while (q - 4 >= p && (u32[q]! | u32[q - 1]! | u32[q - 2]! | u32[q - 3]!) >>> 24 === 0) {
+              q -= 4
+            }
+            while (q > p && u32[q]! >>> 24 === 0) q--
+            lastNonZero = q - pixelRow
+          }
         } else {
           while (firstNonZero < width && pixels[rgbaRowBase + (firstNonZero << 2) + 3] === 0) {
             firstNonZero++
+          }
+          if (firstNonZero < width) {
+            while (
+              lastNonZero > firstNonZero &&
+              pixels[rgbaRowBase + (lastNonZero << 2) + 3] === 0
+            ) {
+              lastNonZero--
+            }
           }
         }
       }
       if (firstNonZero === width) {
         if (!skipEmptyRows) {
           scratchFirstInk[bandCount] = width
+          scratchLastInk[bandCount] = -1
           activeRows[bandCount++] = scanY
           lastActiveY = scanY
         } else if (bandCount > 0 && scanY - lastActiveY >= 2 * maxRadius) {
@@ -499,9 +591,11 @@ function encodeSdf(
       }
       anyNonZero = true
       scratchFirstInk[bandCount] = firstNonZero
+      scratchLastInk[bandCount] = lastNonZero
       activeRows[bandCount++] = scanY
       lastActiveY = scanY
       if (firstNonZero < bandMinX) bandMinX = firstNonZero
+      if (lastNonZero > bandMaxX) bandMaxX = lastNonZero
     }
 
     if (bandCount === 0) break
@@ -523,6 +617,13 @@ function encodeSdf(
       : lastRow
     if (bandMaxY < outYStart || bandMinY >= outYEnd) continue
 
+    const colStart = skipEmptyRows ? (bandMinX > maxRadius ? bandMinX - maxRadius : 0) : 0
+    const colEnd = skipEmptyRows
+      ? bandMaxX + maxRadius < width - 1
+        ? bandMaxX + maxRadius
+        : width - 1
+      : width - 1
+
     // Horizontal distances are consumed one band at a time, including every row
     // for ranges where the finite missing-seed distance can affect the output.
     const needed = distStride * bandCount
@@ -533,29 +634,52 @@ function encodeSdf(
       const pixelRow = activeRows[r]! * width
       const first = scratchFirstInk[r]!
       if (first === width) {
-        distances.fill(FAR_DISTANCE_SQUARED, distRow, distRow + width)
+        distances.fill(FAR_DISTANCE_SQUARED, distRow + colStart, distRow + colEnd + 1)
         continue
       }
-      const last = rgbaWords
-        ? horizontalRgbaRowDistancesU32(
-            rgbaWords,
-            pixelRow,
-            distances,
-            distRow,
-            width,
-            first,
-            maxRadius,
-          )
-        : byteRowDistances(pixels, pixelRow * stride, distances, distRow, width, first, maxRadius)
-      if (last > bandMaxX) bandMaxX = last
+      const last = scratchLastInk[r]!
+      if (rgbaWords) {
+        horizontalRgbaRowDistancesU32(
+          rgbaWords,
+          pixelRow,
+          distances,
+          distRow,
+          colStart,
+          colEnd,
+          first,
+          last,
+          maxRadius,
+          width,
+        )
+      } else if (!isRgba) {
+        horizontalRowDistances(
+          pixels,
+          pixelRow,
+          distances,
+          distRow,
+          colStart,
+          colEnd,
+          first,
+          last,
+          maxRadius,
+          width,
+        )
+      } else {
+        horizontalRgbaRowDistances(
+          pixels,
+          (pixelRow << 2) + 3,
+          distances,
+          distRow,
+          colStart,
+          colEnd,
+          first,
+          last,
+          maxRadius,
+          width,
+        )
+      }
     }
     const bandHeight = bandMaxY - bandMinY + 1
-    const colStart = skipEmptyRows ? (bandMinX > maxRadius ? bandMinX - maxRadius : 0) : 0
-    const colEnd = skipEmptyRows
-      ? bandMaxX + maxRadius < width - 1
-        ? bandMaxX + maxRadius
-        : width - 1
-      : width - 1
     const outLastY = outYEnd - 1
 
     for (let x = colStart; x <= colEnd; x++) {

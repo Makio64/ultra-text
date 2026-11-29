@@ -1,4 +1,4 @@
-import { packDecorationInstances, updateDecorationInstances } from '../atlas/vanillaExtras.js'
+import type * as VanillaExtras from '../atlas/vanillaExtras.js'
 import { layoutSignatureOf } from '../dom/layoutSignature.js'
 import {
   SNAPSHOT_FLAG_IMMUTABLE_DOM,
@@ -38,7 +38,7 @@ import type {
 import { storeOutline, type ResolvedOutline } from '../windfoil/resolveOutline.js'
 import type { TracedOutlines } from '../windfoil/tracedOutlines.js'
 
-export { packDecorationInstances, updateDecorationInstances }
+export { packDecorationInstances, updateDecorationInstances } from '../atlas/vanillaExtras.js'
 
 // ============================================================================
 // Structural WebGPU Handles (Zero Three.js, Zero @webgpu/types Required)
@@ -1119,11 +1119,11 @@ fn slug_band_active(
   if ((packedRow & 63u) == 0u) {
     return false;
   }
-  let lo = (orthoBf + orthoHalf) * orthoScale16;
-  let hi = fma(orthoHalf - orthoBf, orthoScale16, 16.0);
-  let qMin = f32((packedRow >> 6u) & 15u);
-  let qMax = f32((packedRow >> 10u) & 15u);
-  return select(lo > qMin && hi > qMax, hi > qMin && lo > qMax, flip);
+  let sA = (orthoBf + orthoHalf) * orthoScale16;
+  let sB = fma(orthoHalf - orthoBf, orthoScale16, 16.0);
+  let lo = select(sA, sB, flip);
+  let hi = select(sB, sA, flip);
+  return lo > f32((packedRow >> 6u) & 15u) && hi > f32((packedRow >> 10u) & 15u);
 }
 
 fn slug_solve_linear_straddle(c1: vec2f, c3: vec2f, xLo: f32, dy1: f32, dy3: f32, s: f32, invDiam: f32) -> vec2f {
@@ -1713,6 +1713,34 @@ async function waitForDocumentFonts(document: Document, signal?: AbortSignal): P
   })
 }
 
+const SNAPSHOT_OPTION_KEYS = [
+  'colorGlyphs',
+  'svg',
+  'tone',
+  'layoutEngine',
+  'textSelector',
+  'rectSelector',
+  'ignoreSelector',
+  'includeRootBackground',
+  'extraGlyphs',
+  'pixelsPerUnit',
+  'pixelSnap',
+  'textDepth',
+  'rectDepth',
+  'panelDepth',
+  'cjkLineBreaking',
+  'rtlReflow',
+  'reshape',
+  'reflowable',
+] as const
+
+function hasVanillaDecorations(snapshot: DomLayoutSnapshot): boolean {
+  for (const glyph of snapshot.glyphs) {
+    if (glyph.decorations && glyph.decorations.length > 0) return true
+  }
+  return false
+}
+
 export class VanillaDomSlug {
   readonly element: HTMLElement
   readonly device: VanillaSlugGpuDevice | null
@@ -1730,6 +1758,7 @@ export class VanillaDomSlug {
   #rs: DomLayoutSnapshot | null = null
   #rf: ReflowState | null = null
   #rm: typeof TextReflow | null = null
+  #dm: typeof VanillaExtras | null = null
   #w = 0
   #h = 0
   #as = ''
@@ -1850,11 +1879,11 @@ export class VanillaDomSlug {
       if (updateSlugGlyphInstances(this.glyphs, nextSnapshot, this.#a, motionPadding) === null) {
         this.glyphs = packSlugGlyphInstances(nextSnapshot, this.#a, motionPadding)
       }
-      if (this.decorations) {
+      if (this.decorations && this.#dm) {
         const drawable = (key: string): boolean =>
           (this.#a.glyphs.get(key)?.monotonePieceCount ?? 0) > 0
         if (
-          !updateDecorationInstances(
+          !this.#dm.updateDecorationInstances(
             this.decorations,
             nextSnapshot,
             this.glyphs.glyphRects,
@@ -1862,7 +1891,7 @@ export class VanillaDomSlug {
             motionPadding,
           )
         ) {
-          this.decorations = packDecorationInstances(
+          this.decorations = this.#dm.packDecorationInstances(
             nextSnapshot,
             this.glyphs.glyphRects,
             drawable,
@@ -1948,31 +1977,13 @@ export class VanillaDomSlug {
       const currentAtlas = this.#a as VanillaSlugAtlas | undefined
 
       const layoutStart = nowMs()
-      const snapshotOptions: DomSdfOptions = {
-        ...(opts.colorGlyphs === undefined ? {} : { colorGlyphs: opts.colorGlyphs }),
-        ...(opts.svg === undefined ? {} : { svg: opts.svg }),
-        ...(opts.tone === undefined ? {} : { tone: opts.tone }),
-        ...(opts.layoutEngine === undefined ? {} : { layoutEngine: opts.layoutEngine }),
-        ...(opts.textSelector === undefined ? {} : { textSelector: opts.textSelector }),
-        ...(opts.rectSelector === undefined ? {} : { rectSelector: opts.rectSelector }),
-        ...(opts.ignoreSelector === undefined ? {} : { ignoreSelector: opts.ignoreSelector }),
-        ...(opts.includeRootBackground === undefined
-          ? {}
-          : { includeRootBackground: opts.includeRootBackground }),
-        ...(opts.extraGlyphs === undefined ? {} : { extraGlyphs: opts.extraGlyphs }),
-        ...(opts.pixelsPerUnit === undefined ? {} : { pixelsPerUnit: opts.pixelsPerUnit }),
-        ...(opts.pixelSnap === undefined ? {} : { pixelSnap: opts.pixelSnap }),
-        ...(opts.textDepth === undefined ? {} : { textDepth: opts.textDepth }),
-        ...(opts.rectDepth === undefined ? {} : { rectDepth: opts.rectDepth }),
-        ...(opts.panelDepth === undefined ? {} : { panelDepth: opts.panelDepth }),
-        ...(opts.cjkLineBreaking === undefined ? {} : { cjkLineBreaking: opts.cjkLineBreaking }),
-        ...(opts.rtlReflow === undefined ? {} : { rtlReflow: opts.rtlReflow }),
-        ...(opts.reshape === undefined ? {} : { reshape: opts.reshape }),
-        ...(opts.reflowable === undefined ? {} : { reflowable: opts.reflowable }),
-        signal,
+      const snapshotOptions: Record<string, unknown> = { signal }
+      for (const key of SNAPSHOT_OPTION_KEYS) {
+        const value = opts[key]
+        if (value !== undefined) snapshotOptions[key] = value
       }
       const [snapshot, reflowMod] = await Promise.all([
-        collectDomSnapshot(this.element, snapshotOptions),
+        collectDomSnapshot(this.element, snapshotOptions as DomSdfOptions),
         opts.reflowable === true && !this.#rm ? import('../text/reflow.js') : undefined,
       ])
       const layoutReadMs = nowMs() - layoutStart
@@ -2093,22 +2104,30 @@ export class VanillaDomSlug {
       if (!this.litRects || !updateRectInstances(this.litRects, snapshot, true)) {
         this.litRects = packRectInstances(snapshot, true)
       }
-      if (
-        !this.decorations ||
-        !updateDecorationInstances(
-          this.decorations,
-          snapshot,
-          this.glyphs.glyphRects,
-          drawable,
-          motionPadding,
-        )
-      ) {
-        this.decorations = packDecorationInstances(
-          snapshot,
-          this.glyphs.glyphRects,
-          drawable,
-          motionPadding,
-        )
+      if (!hasVanillaDecorations(snapshot)) {
+        this.decorations = null
+      } else {
+        const extras = (this.#dm ??= await import('../atlas/vanillaExtras.js'))
+        signal.throwIfAborted()
+        // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
+        if (version !== this.#rv || this.#d) throw makeAbortError()
+        if (
+          !this.decorations ||
+          !extras.updateDecorationInstances(
+            this.decorations,
+            snapshot,
+            this.glyphs.glyphRects,
+            drawable,
+            motionPadding,
+          )
+        ) {
+          this.decorations = extras.packDecorationInstances(
+            snapshot,
+            this.glyphs.glyphRects,
+            drawable,
+            motionPadding,
+          )
+        }
       }
       const geometryBuildMs = nowMs() - geometryStart
 

@@ -6,6 +6,41 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.0.4] - 2026-11-28
+
+### Changed
+
+- **DOM fast capture, geometry & material compaction (`dom/snapshot`, `dom/DomSdf`, `text/*`):**
+  - Added line-verified Canvas 2D fast path (`runFastTextNode` / `RangeSnapCtx`) in `snapshot.ts`
+    with `0.25 px` line tolerance and single-line lone-char shortcut (`P-flat` `layoutReadMs`
+    `6.78 → 5.55 ms` `-18.1%`, `U-sdf` cold TTFF `34.8 → 31.3 ms` `-10.0%`; `L-hud` `layoutReadMs`
+    `10.83 → 8.41 ms` `-22.3%`, `U-lab-A` cold TTFF `40.8 → 37.0 ms` `-9.2%`).
+  - Deduplicated glyph/decoration/rect batch writers and `SdfTextMaterial` color/average helpers,
+    compacted `DomSdf` GPU prewarm, and improved standalone `reflow()` `10k` (`0.276 → 0.236 ms`,
+    `-14.5%`) and `layoutSignature` (`0.044 ms` 1k / `0.448 ms` 10k, `15.0×` faster than JSON).
+- **Lazy-split WGSL & GPU atlas helpers (`atlas/*`):**
+  - Split `gpuColorBleed.ts`, `gpuMipmaps.ts`, and `jfaWgslFallback.ts` out of the tier-1 SDF hot
+    path (`jfaWgslCore.ts` compacted with 0 WGSL diffs across all 16 `buildJfaWgsl` configs) and
+    deduplicated Three/Vanilla pipeline caching & instance batching.
+  - Added backwards `u32` `lastNonZero` scan and `fillMargin` span pruning in `cpuSdf.ts`
+    (`2048×2048` padded `35.976 → 32.480 ms`, `-9.7%`, byte-exact).
+- **Slug, Windfoil & outline tracing (`slug/*`, `windfoil/*`):**
+  - Moved `GLYPH_RECTS_KEY`/`glyphRectTable` into `text/geometryUtils.ts` so `ultra-text/slug` and
+    lazy Slug stop pulling `decorations.js`, and lazy-loaded `atlas/vanillaExtras.js` in
+    `VanillaDomSlug` (`ultra-text` Slug lazy increment `19.2 → 17.1 kB` gz / `17.4 → 15.5 kB` br).
+  - Compacted `windfoil/trace/fit.ts` (`traceOutline.worker-*.js` `9.3 → 8.5 kB` br), lazy-loaded
+    `trace/outline.js` and `TraceScratch` on main-thread fallback, prewarmed trace workers before
+    `waitForFonts` (`U-slug-auto` cold TTFF `72.6 → 69.4 ms`, `atlasBuildMs` `40.21 → 37.39 ms`),
+    and compacted `slug_band_active` / `slug_gather_band` WGSL (`1` specialization).
+- **Bundles & `size-limit` budgets (`1.0.4`):**
+  - `ultra-text` (`DomText + Text`, SDF): **49.6 kB** gz / **44.3 kB** br (`-1,147 B` gz; full root
+    **66.3 kB** gz / **58.4 kB** br); `ultra-text/vanilla`: **38.8 kB** gz / **34.7 kB** br
+    (`-2,868 B` gz); Slug lazy increment: **+17.1 kB** gz / **+15.5 kB** br (`-2,095 B` gz).
+  - Updated `package.json` `size-limit` ignores (`gpuColorBleed.js`, `gpuMipmaps.js`,
+    `jfaWgslFallback.js`, `vanillaExtras.js`) and ~5% headroom budgets (**53.2 / 55.9 kB** public,
+    **43.2 / 45.4 kB** vanilla, **64.6 / 67.9 kB** slug, **54.1 / 56.9 kB** slug-vanilla, **8.5 /
+    8.9 kB** trace worker).
+
 ## [1.0.3] - 2026-11-28
 
 ### Added

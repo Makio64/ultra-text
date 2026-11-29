@@ -245,10 +245,9 @@ const bandActive = wgslFn<{
     'if ((packedRow & 63u) == 0u) { return false; }' +
     'let sA = (bf + halfB) * scale16;' +
     'let sB = fma(halfB - bf, scale16, 16.0);' +
-    'return select(' +
-    'sA > f32((packedRow >> 6u) & 15u) && sB > f32((packedRow >> 10u) & 15u),' +
-    'sB > f32((packedRow >> 6u) & 15u) && sA > f32((packedRow >> 10u) & 15u),' +
-    'flip);}',
+    'let lo = select(sA, sB, flip);' +
+    'let hi = select(sB, sA, flip);' +
+    'return lo > f32((packedRow >> 6u) & 15u) && hi > f32((packedRow >> 10u) & 15u);}',
 )
 
 const hEarlyOut = wgslFn<{
@@ -626,7 +625,7 @@ export function createSlugCoverage(
                 vec2(center.y, center.x.negate()),
                 metrics.y,
                 metrics.w,
-                metrics.x,
+                float(-1),
               ).xy,
             )
           },
