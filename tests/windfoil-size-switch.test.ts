@@ -41,7 +41,7 @@ import {
   updateGlyphContent,
   updateGlyphGeometry,
 } from '../src/text/geometry.js'
-import { glyphRectTable } from '../src/text/decorations.js'
+import { glyphRectTable } from '../src/text/geometryUtils.js'
 import { SdfTextMaterial } from '../src/text/SdfTextMaterial.js'
 import type {
   DomLayoutSnapshot,

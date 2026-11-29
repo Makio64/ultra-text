@@ -165,7 +165,7 @@ function walkStaticImports(entryPath: string, extension: '.ts' | '.js'): Set<str
 describe('ultra-text/slug static import isolation', () => {
   it('excludes all SDF atlas, JFA/EDT, SDF material, and Windfoil evaluator modules from its static graph', () => {
     const forbidden =
-      /(?:[\\/]atlas[\\/](?:buildAtlas|gpuAtlas|jfaWgsl|cpuAtlas|cpuSdf|cpuWorker|rasterize|appendAtlas|shapeRaster)|[\\/]text[\\/]SdfTextMaterial|[\\/]windfoil[\\/](?:WindfoilMaterial|WindfoilCompositeMaterial|preprocessCore|coverage|sizeSwitch|mixed|shapes))\.(?:ts|js)$/
+      /(?:[\\/]atlas[\\/](?:buildAtlas|gpu\w+|jfaWgsl\w*|cpuAtlas|cpuSdf|cpuWorker|rasterize|appendAtlas|shapeRaster)|[\\/]text[\\/]SdfTextMaterial|[\\/]windfoil[\\/](?:WindfoilMaterial|WindfoilCompositeMaterial|preprocessCore|coverage|sizeSwitch|mixed|shapes))\.(?:ts|js)$/
 
     const tsGraph = walkStaticImports('src/slug.ts', '.ts')
     expect(tsGraph.has(resolve('src/dom/DomSlug.ts'))).toBe(true)

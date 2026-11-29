@@ -212,6 +212,44 @@ export function blendsWithoutDiscard(
   )
 }
 
+/**
+ * @internal Runs `setupDiffuseColor` without `maskNode` where {@link blendsWithoutDiscard} allows
+ * it, `insideClip` gating the colour alpha to 0 instead (no gate when null: the coverage already
+ * holds the clip). Every other pass keeps the mask's early discard.
+ */
+export function runBeautyClipDiffuseColor(
+  material: {
+    maskNode: Node | null
+    maskShadowNode: Node | null
+    colorNode: Node | null
+  },
+  builder: NodeBuilder,
+  insideClip: Node<'bool'> | null,
+  runSuper: () => void,
+): void {
+  const dropMask = blendsWithoutDiscard(material, builder)
+  const savedMask = dropMask ? material.maskNode : null
+  const savedColor = dropMask ? material.colorNode : null
+  if (dropMask) {
+    material.maskNode = null
+    if (savedColor && insideClip) {
+      const color = savedColor as Node<'vec4'>
+      material.colorNode = vec4(
+        color.rgb,
+        insideClip.select(color.a, 0).context({ uniformFlow: true }),
+      )
+    }
+  }
+  try {
+    runSuper()
+  } finally {
+    if (dropMask) {
+      material.maskNode = savedMask
+      material.colorNode = savedColor
+    }
+  }
+}
+
 const WIREFRAME_LINE_LUMINANCE = 0.4
 
 /** `solid`, giving way to `lines` when the material draws wireframe. */

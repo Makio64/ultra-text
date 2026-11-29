@@ -202,7 +202,7 @@ describe('ultra-text/slug-vanilla module boundary', () => {
 
     for (const mod of visited) {
       expect(mod).not.toMatch(
-        /[\\/]atlas[\\/](?:buildAtlas|gpuAtlas|jfaWgsl|cpuAtlas|cpuSdf|cpuWorker|rasterize|appendAtlas|shapeRaster)\.ts$/,
+        /[\\/]atlas[\\/](?:buildAtlas|gpu\w+|jfaWgsl\w*|cpuAtlas|cpuSdf|cpuWorker|rasterize|appendAtlas|shapeRaster)\.ts$/,
       )
       expect(mod).not.toMatch(
         /[\\/]text[\\/](?:SdfTextMaterial|GlyphTextMaterial|RectMaterial)\.ts$/,

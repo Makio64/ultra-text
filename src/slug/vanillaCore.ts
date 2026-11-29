@@ -1,10 +1,14 @@
-import type * as VanillaExtras from '../atlas/vanillaExtras.js'
-import { layoutSignatureOf } from '../dom/layoutSignature.js'
 import {
-  SNAPSHOT_FLAG_IMMUTABLE_DOM,
-  SNAPSHOT_FLAG_RUN_MOTION,
-  snapshotFlags,
-} from '../dom/markup.js'
+  byte,
+  computeInstanceBounds,
+  type VanillaBounds,
+  type VanillaDecorationInstances,
+  type VanillaRectInstances,
+} from '../atlas/vanillaBounds.js'
+import type * as VanillaExtras from '../atlas/vanillaExtras.js'
+import { packRectInstances, updateRectInstances } from '../atlas/vanillaRects.js'
+import { layoutSignatureOf } from '../dom/layoutSignature.js'
+import { hasDecorations, isDomSnapshot, needsRunMotion } from '../dom/markup.js'
 import { collectDomSnapshot } from '../dom/snapshot.js'
 import { classNames, copyTextOptions, createTextSource, cssDeclarations } from '../dom/textHost.js'
 import { resolveDomTextTone, type ResolvedTextTone } from '../dom/tone.js'
@@ -38,7 +42,14 @@ import type {
 import { storeOutline, type ResolvedOutline } from '../windfoil/resolveOutline.js'
 import type { TracedOutlines } from '../windfoil/tracedOutlines.js'
 
+export {
+  computeInstanceBounds,
+  type VanillaBounds,
+  type VanillaDecorationInstances,
+  type VanillaRectInstances,
+} from '../atlas/vanillaBounds.js'
 export { packDecorationInstances, updateDecorationInstances } from '../atlas/vanillaExtras.js'
+export { packRectInstances, updateRectInstances } from '../atlas/vanillaRects.js'
 
 // ============================================================================
 // Structural WebGPU Handles (Zero Three.js, Zero @webgpu/types Required)
@@ -587,40 +598,6 @@ export const UNIT_QUAD_POSITIONS = new Float32Array([0, 0, 0, 1, 0, 0, 1, 1, 0, 
 export const UNIT_QUAD_NORMALS = new Float32Array([0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1])
 export const UNIT_QUAD_INDICES = new Uint16Array([0, 1, 2, 0, 2, 3])
 
-export interface VanillaBounds {
-  readonly min: readonly [x: number, y: number, z: number]
-  readonly max: readonly [x: number, y: number, z: number]
-  readonly center: readonly [x: number, y: number, z: number]
-  readonly radius: number
-}
-
-export function computeInstanceBounds(
-  width: number,
-  height: number,
-  padding = 0,
-  minZ = 0,
-  maxZ = 0,
-): VanillaBounds {
-  const minX = -padding
-  const minY = -padding
-  const minBoundZ = minZ - padding
-  const maxX = width + padding
-  const maxY = height + padding
-  const maxBoundZ = maxZ + padding
-  const cx = (minX + maxX) * 0.5
-  const cy = (minY + maxY) * 0.5
-  const cz = (minBoundZ + maxBoundZ) * 0.5
-  const dx = maxX - cx
-  const dy = maxY - cy
-  const dz = maxBoundZ - cz
-  return {
-    min: [minX, minY, minBoundZ],
-    max: [maxX, maxY, maxBoundZ],
-    center: [cx, cy, cz],
-    radius: Math.sqrt(dx * dx + dy * dy + dz * dz),
-  }
-}
-
 export interface VanillaSlugGlyphInstances {
   count: number
   drawableCount: number
@@ -644,47 +621,6 @@ export interface VanillaSlugGlyphInstances {
   /** `[x0, y0, x1, y1]` per drawable glyph (`drawableCount * 4`), used by decoration packers. */
   glyphRects: Float32Array
   bounds: VanillaBounds
-}
-
-export interface VanillaRectInstances {
-  count: number
-  readonly receiveShadow: boolean
-  rects: Float32Array
-  colors: Uint8Array
-  radii: Float32Array
-  depths: Float32Array
-  bounds: VanillaBounds
-}
-
-export interface VanillaDecorationInstances {
-  count: number
-  rects: Float32Array
-  decorationRects: Float32Array
-  decorationIndices: Float32Array
-  colors: Uint8Array
-  clips: Float32Array
-  metadata: Float32Array
-  runMotion: Float32Array | null
-  bounds: VanillaBounds
-}
-
-function byte(value: number): number {
-  if (value <= 0) return 0
-  if (value >= 1) return 255
-  return (value * 255 + 0.5) | 0
-}
-
-function isVanillaDomSnapshot(snapshot: DomLayoutSnapshot): boolean {
-  return ((snapshotFlags.get(snapshot) ?? 0) & SNAPSHOT_FLAG_IMMUTABLE_DOM) !== 0
-}
-
-function needsVanillaRunMotion(snapshot: DomLayoutSnapshot): boolean {
-  const flags = snapshotFlags.get(snapshot)
-  if (flags !== undefined) return (flags & SNAPSHOT_FLAG_RUN_MOTION) !== 0
-  return (
-    snapshot.textShaping === 'browser' ||
-    snapshot.glyphs.some((glyph) => glyph.motionOrigin !== undefined)
-  )
 }
 
 const scratchSlugRect: [number, number, number, number] = [0, 0, 0, 0]
@@ -783,12 +719,7 @@ function measureSlugLayout(
 ): { count: number; drawable: number; metaItemSize: 2 | 3; layered: boolean } {
   let layered = atlas.layered
   let metaItemSize: 2 | 3 = snapshot.sizeSwitched ? 3 : 2
-  if (
-    !layered &&
-    metaItemSize === 2 &&
-    isVanillaDomSnapshot(snapshot) &&
-    !needsVanillaRunMotion(snapshot)
-  ) {
+  if (!layered && metaItemSize === 2 && isDomSnapshot(snapshot) && !needsRunMotion(snapshot)) {
     let allPlainSingle = true
     for (const req of snapshot.requests) {
       const h = atlas.glyphs.get(req.key)
@@ -911,83 +842,6 @@ export function updateSlugGlyphInstances(
     maxZ,
   )
   return maxSequence
-}
-
-function rectCountFor(snapshot: DomLayoutSnapshot, receiveShadow: boolean): number {
-  let count = 0
-  for (const rect of snapshot.rects) if (rect.receiveShadow === receiveShadow) count++
-  return count
-}
-
-function writeRectBatch(
-  snapshot: DomLayoutSnapshot,
-  receiveShadow: boolean,
-  rects: Float32Array,
-  colors: Uint8Array,
-  radii: Float32Array,
-  depths: Float32Array,
-): [number, number] {
-  let index = 0
-  let minZ = 0
-  let maxZ = 0
-  for (const item of snapshot.rects) {
-    if (item.receiveShadow !== receiveShadow) continue
-    const offset = index * 4
-    rects[offset] = item.rect[0]
-    rects[offset + 1] = item.rect[1]
-    rects[offset + 2] = item.rect[2]
-    rects[offset + 3] = item.rect[3]
-    colors[offset] = byte(item.color[0])
-    colors[offset + 1] = byte(item.color[1])
-    colors[offset + 2] = byte(item.color[2])
-    colors[offset + 3] = byte(item.color[3])
-    radii[index] = item.radius
-    depths[index] = item.z
-    if (item.z < minZ) minZ = item.z
-    if (item.z > maxZ) maxZ = item.z
-    index++
-  }
-  return [minZ, maxZ]
-}
-
-export function packRectInstances(
-  snapshot: DomLayoutSnapshot,
-  receiveShadow = false,
-): VanillaRectInstances | null {
-  const count = rectCountFor(snapshot, receiveShadow)
-  if (count === 0) return null
-  const rects = new Float32Array(count * 4)
-  const colors = new Uint8Array(count * 4)
-  const radii = new Float32Array(count)
-  const depths = new Float32Array(count)
-  const [minZ, maxZ] = writeRectBatch(snapshot, receiveShadow, rects, colors, radii, depths)
-  return {
-    count,
-    receiveShadow,
-    rects,
-    colors,
-    radii,
-    depths,
-    bounds: computeInstanceBounds(snapshot.width, snapshot.height, 0, minZ, maxZ),
-  }
-}
-
-export function updateRectInstances(
-  instances: VanillaRectInstances,
-  snapshot: DomLayoutSnapshot,
-  receiveShadow = instances.receiveShadow,
-): boolean {
-  if (rectCountFor(snapshot, receiveShadow) !== instances.count) return false
-  const [minZ, maxZ] = writeRectBatch(
-    snapshot,
-    receiveShadow,
-    instances.rects,
-    instances.colors,
-    instances.radii,
-    instances.depths,
-  )
-  instances.bounds = computeInstanceBounds(snapshot.width, snapshot.height, 0, minZ, maxZ)
-  return true
 }
 
 // ============================================================================
@@ -1734,13 +1588,6 @@ const SNAPSHOT_OPTION_KEYS = [
   'reflowable',
 ] as const
 
-function hasVanillaDecorations(snapshot: DomLayoutSnapshot): boolean {
-  for (const glyph of snapshot.glyphs) {
-    if (glyph.decorations && glyph.decorations.length > 0) return true
-  }
-  return false
-}
-
 export class VanillaDomSlug {
   readonly element: HTMLElement
   readonly device: VanillaSlugGpuDevice | null
@@ -2030,6 +1877,13 @@ export class VanillaDomSlug {
         return this
       }
 
+      const decorated = hasDecorations(snapshot)
+      const extrasPromise =
+        decorated && !this.#dm
+          ? import('../atlas/vanillaExtras.js').then((mod) => {
+              this.#dm = mod
+            })
+          : undefined
       const atlasStart = nowMs()
       if (canUseSharedAtlas && sharedAtlas) {
         nextAtlas = sharedAtlas
@@ -2079,6 +1933,7 @@ export class VanillaDomSlug {
         nextOwnsAtlas = true
       }
       const atlasBuildMs = canUseSharedAtlas || canReusePrivateAtlas ? 0 : nowMs() - atlasStart
+      if (extrasPromise) await extrasPromise
       signal.throwIfAborted()
 
       // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
@@ -2104,30 +1959,25 @@ export class VanillaDomSlug {
       if (!this.litRects || !updateRectInstances(this.litRects, snapshot, true)) {
         this.litRects = packRectInstances(snapshot, true)
       }
-      if (!hasVanillaDecorations(snapshot)) {
+      const extras = decorated ? this.#dm : null
+      if (!extras) {
         this.decorations = null
-      } else {
-        const extras = (this.#dm ??= await import('../atlas/vanillaExtras.js'))
-        signal.throwIfAborted()
-        // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
-        if (version !== this.#rv || this.#d) throw makeAbortError()
-        if (
-          !this.decorations ||
-          !extras.updateDecorationInstances(
-            this.decorations,
-            snapshot,
-            this.glyphs.glyphRects,
-            drawable,
-            motionPadding,
-          )
-        ) {
-          this.decorations = extras.packDecorationInstances(
-            snapshot,
-            this.glyphs.glyphRects,
-            drawable,
-            motionPadding,
-          )
-        }
+      } else if (
+        !this.decorations ||
+        !extras.updateDecorationInstances(
+          this.decorations,
+          snapshot,
+          this.glyphs.glyphRects,
+          drawable,
+          motionPadding,
+        )
+      ) {
+        this.decorations = extras.packDecorationInstances(
+          snapshot,
+          this.glyphs.glyphRects,
+          drawable,
+          motionPadding,
+        )
       }
       const geometryBuildMs = nowMs() - geometryStart
 
@@ -2152,7 +2002,7 @@ export class VanillaDomSlug {
       let shapes = 0
       let skipped = 0
       if (
-        isVanillaDomSnapshot(snapshot) &&
+        isDomSnapshot(snapshot) &&
         resolvedAtlas.skippedKeys.size === 0 &&
         !snapshot.requests.some((request) => request.shape !== undefined)
       ) {

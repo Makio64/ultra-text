@@ -1,5 +1,5 @@
 import type { GlyphSlot, RasterColorBand, SdfAtlasMode } from '../types.js'
-import type { GpuMipmapsModule } from './gpuMipmaps.js'
+import type * as MipMod from './gpuMipmaps.js'
 
 /** Structural WebGPU texture handle returned by GPU atlas builds. */
 export interface VanillaGpuTexture {
@@ -191,18 +191,20 @@ export const bufUsageOf = () => (globalThis as UsageGlobals).GPUBufferUsage ?? D
 export const mipCount = (w: number, h: number, mipmaps: boolean): number =>
   mipmaps ? Math.floor(Math.log2(Math.max(w, h))) + 1 : 1
 
-/** Upload a complete atlas texture, transferring ownership only after its mip chain is submitted. */
+/**
+ * Upload a complete atlas texture, with mips when `mipMod` is there to make them, transferring
+ * ownership only after its mip chain is submitted.
+ */
 export function uploadAtlasTexture(
   device: VanillaGpuDevice,
   width: number,
   height: number,
   data: Uint8Array,
   format: 'r8unorm' | 'rgba8unorm-srgb',
-  mipmaps: boolean,
-  mipMod?: GpuMipmapsModule,
+  mipMod: typeof MipMod | undefined,
 ): VanillaGpuTexture {
   const usage = texUsageOf()
-  const mipLevelCount = mipCount(width, height, mipmaps)
+  const mipLevelCount = mipCount(width, height, mipMod !== undefined)
   const texture = device.createTexture({
     size: [width, height],
     mipLevelCount,
@@ -221,17 +223,8 @@ export function uploadAtlasTexture(
       [width, height],
     )
     if (mipLevelCount > 1 && mipMod) {
-      const mip = mipMod.getDeviceMipPipeline(device, format)
       const encoder = device.createCommandEncoder()
-      mipMod.encodeMipmapChain(
-        device,
-        encoder,
-        texture,
-        mipLevelCount,
-        mip.pipeline,
-        mip.sampler,
-        mip.layout,
-      )
+      mipMod.encodeMipmapChain(device, encoder, texture, mipLevelCount, format)
       device.queue.submit([encoder.finish()])
     }
     return texture
@@ -245,14 +238,13 @@ export function createGpuColorLayer(
   device: VanillaGpuDevice,
   width: number,
   { data, height, top }: RasterColorBand,
-  mipmaps: boolean,
-  mipMod?: GpuMipmapsModule,
+  mipMod: typeof MipMod | undefined,
 ): VanillaSdfColorLayer {
   return {
     data,
     width,
     height,
     top,
-    gpuTexture: uploadAtlasTexture(device, width, height, data, 'rgba8unorm-srgb', mipmaps, mipMod),
+    gpuTexture: uploadAtlasTexture(device, width, height, data, 'rgba8unorm-srgb', mipMod),
   }
 }

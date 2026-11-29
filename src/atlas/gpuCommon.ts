@@ -1,4 +1,5 @@
 import { buildTier1JfaWgsl } from './jfaWgslCore.js'
+import type { buildFallbackJfaWgsl } from './jfaWgslFallback.js'
 
 export const MIN_WORKGROUP_DIMENSION = 8
 export const CORE_WORKGROUP_DIMENSION = 16
@@ -110,20 +111,17 @@ export interface JfaPipelineLayouts {
   readonly resolvePipeline: unknown
 }
 
-export interface CommonJfaPipelines<
-  P extends CommonPipelineLike = CommonPipelineLike,
-  R extends CommonPipelineLike = CommonPipelineLike,
-> {
+/** What a pass binds: the prefix of its two layouts in {@link JfaPipelineLayouts}. */
+type JfaPassKind = 'tiled' | 'sepHoriz' | 'sepVertStore' | 'resolve'
+
+/** The compiled passes of one atlas mode. */
+export interface CommonJfaPipelines {
+  readonly mode: AtlasModeKind
   readonly workgroupDim: 8 | 16
   readonly directStore: boolean
-  readonly layouts?: JfaPipelineLayouts | null
-  readonly sepHoriz: P | null
-  readonly sepVertStore: P | null
-  readonly sepHorizPx12?: P | null
-  readonly sepVertPx12?: P | null
-  readonly tiledStore: P | null
-  readonly tiledStoreWide: P | null
-  readonly resolve: R | null
+  readonly layouts: JfaPipelineLayouts | null
+  /** The tiled pass alone, or the horizontal pass and the vertical (or resolve) one. */
+  readonly passes: readonly CommonPipelineLike[]
 }
 
 export function storageBufferFits(
@@ -143,12 +141,6 @@ export function storageBufferFits(
   }
   if (limits.maxBufferSize !== undefined && bytes > limits.maxBufferSize) return false
   return true
-}
-
-export function prefersTiledJfa(directStore: boolean, pxRange?: number): boolean {
-  return (
-    directStore && (pxRange === undefined || (pxRange > 0 && pxRange <= TILED_DEFAULT_PX_RANGE))
-  )
 }
 
 export function selectAtlasMode(
@@ -712,8 +704,10 @@ export function encodeJfaWork(
   transient: { destroy(): void }[],
   buffers: { COPY_DST: number; UNIFORM: number; STORAGE: number },
   textures: { COPY_DST: number; TEXTURE_BINDING: number; RENDER_ATTACHMENT: number },
-  pool: AtlasGpuPool = getDeviceGpuPool(device),
+  pool: AtlasGpuPool,
 ): CommonTextureLike {
+  const { mode, workgroupDim, directStore, layouts } = pipelines
+  const [first, second] = pipelines.passes as readonly [CommonPipelineLike, CommonPipelineLike?]
   const upload = pool.uploadTexture(
     width,
     height,
@@ -721,17 +715,8 @@ export function encodeJfaWork(
     textures.TEXTURE_BINDING | textures.COPY_DST | textures.RENDER_ATTACHMENT,
   )
   transient.push(upload)
-  const useSep12 =
-    pipelines.directStore &&
-    radius <= 7 &&
-    Boolean(pipelines.sepHorizPx12) &&
-    Boolean(pipelines.sepVertPx12 ?? pipelines.sepVertStore)
-  const tiledStore =
-    !useSep12 && pipelines.directStore && radius <= 17
-      ? ((radius <= 7 ? pipelines.tiledStore : null) ?? pipelines.tiledStoreWide)
-      : null
   const seedBytes = width * height * SEED_BYTES_PER_TEXEL
-  const seed = tiledStore ? null : pool.buffer(seedBytes, buffers.STORAGE)
+  const seed = second ? pool.buffer(seedBytes, buffers.STORAGE) : null
   if (seed) transient.push(seed)
   const paramsSlot = pool.ringAlloc(16, buffers.UNIFORM | buffers.COPY_DST)
   const values = new Int32Array(4)
@@ -745,62 +730,32 @@ export function encodeJfaWork(
   )
   const uploadView = upload.createView()
   const paramsBinding = { buffer: paramsSlot.buffer, offset: paramsSlot.offset, size: 16 }
-  const layouts = pipelines.layouts ?? null
+  const seedBinding = { buffer: seed, offset: 0, size: seedBytes }
+  const bind = (kind: JfaPassKind, pipeline: CommonPipelineLike, ...resources: unknown[]) =>
+    device.createBindGroup({
+      layout: layouts ? layouts[`${kind}Group`] : pipeline.getBindGroupLayout(0),
+      entries: [paramsBinding, ...resources].map((resource, binding) => ({ binding, resource })),
+    })
 
-  const groupsX = Math.ceil(width / pipelines.workgroupDim)
-  const groupsY = Math.ceil(height / pipelines.workgroupDim)
+  const groupsX = Math.ceil(width / workgroupDim)
+  const groupsY = Math.ceil(height / workgroupDim)
   const flood = encoder.beginComputePass()
+  flood.setPipeline(first)
 
-  if (tiledStore) {
+  if (!second) {
     const finalView = output.createView({ mipLevelCount: 1 })
-    flood.setPipeline(tiledStore)
-    flood.setBindGroup(
-      0,
-      device.createBindGroup({
-        layout: layouts ? layouts.tiledGroup : tiledStore.getBindGroupLayout(0),
-        entries: [
-          { binding: 0, resource: paramsBinding },
-          { binding: 1, resource: uploadView },
-          { binding: 2, resource: finalView },
-        ],
-      }),
-    )
+    flood.setBindGroup(0, bind('tiled', first, uploadView, finalView))
     flood.dispatchWorkgroups(groupsX, groupsY)
     flood.end()
     return upload
   }
 
-  const sepHoriz = (useSep12 ? pipelines.sepHorizPx12 : pipelines.sepHoriz)!
-  flood.setPipeline(sepHoriz)
-  flood.setBindGroup(
-    0,
-    device.createBindGroup({
-      layout: layouts ? layouts.sepHorizGroup : sepHoriz.getBindGroupLayout(0),
-      entries: [
-        { binding: 0, resource: paramsBinding },
-        { binding: 1, resource: uploadView },
-        { binding: 2, resource: { buffer: seed!, offset: 0, size: seedBytes } },
-      ],
-    }),
-  )
-  flood.dispatchWorkgroups(Math.ceil(width / 64), useSep12 ? Math.ceil(height / 4) : height)
-  const sepVert = useSep12
-    ? (pipelines.sepVertPx12 ?? pipelines.sepVertStore)
-    : pipelines.sepVertStore
-  if (pipelines.directStore && sepVert) {
+  flood.setBindGroup(0, bind('sepHoriz', first, uploadView, seedBinding))
+  flood.dispatchWorkgroups(Math.ceil(width / 64), mode === 'sep12' ? Math.ceil(height / 4) : height)
+  if (directStore) {
     const finalView = output.createView({ mipLevelCount: 1 })
-    flood.setPipeline(sepVert)
-    flood.setBindGroup(
-      0,
-      device.createBindGroup({
-        layout: layouts ? layouts.sepVertStoreGroup : sepVert.getBindGroupLayout(0),
-        entries: [
-          { binding: 0, resource: paramsBinding },
-          { binding: 1, resource: { buffer: seed!, offset: 0, size: seedBytes } },
-          { binding: 2, resource: finalView },
-        ],
-      }),
-    )
+    flood.setPipeline(second)
+    flood.setBindGroup(0, bind('sepVertStore', second, seedBinding, finalView))
     flood.dispatchWorkgroups(groupsX, groupsY)
     flood.end()
   } else {
@@ -810,17 +765,8 @@ export function encodeJfaWork(
         { view: output.createView({ mipLevelCount: 1 }), loadOp: 'clear', storeOp: 'store' },
       ],
     })
-    resolve.setPipeline(pipelines.resolve!)
-    resolve.setBindGroup(
-      0,
-      device.createBindGroup({
-        layout: layouts ? layouts.resolveGroup : pipelines.resolve!.getBindGroupLayout(0),
-        entries: [
-          { binding: 0, resource: paramsBinding },
-          { binding: 1, resource: { buffer: seed!, offset: 0, size: seedBytes } },
-        ],
-      }),
-    )
+    resolve.setPipeline(second)
+    resolve.setBindGroup(0, bind('resolve', second, seedBinding))
     resolve.draw(3)
     resolve.end()
   }
@@ -882,18 +828,29 @@ export function takeReadyGpuColorTexture(data: Uint8Array): CommonTextureLike | 
   return tex
 }
 
-export interface ColorBleedDeviceLike extends CommonJfaDeviceLike {
+interface ComputePassDescriptor {
+  layout: unknown
+  compute: { module: unknown; entryPoint: string }
+}
+
+interface ResolvePassDescriptor {
+  layout: unknown
+  vertex: { module: unknown; entryPoint: string }
+  fragment: { module: unknown; entryPoint: string; targets: { format: string }[] }
+}
+
+export interface JfaDeviceFull extends CommonJfaDeviceLike {
   createShaderModule(descriptor: { label?: string; code: string }): unknown
-  createComputePipeline(descriptor: {
-    layout: unknown
-    compute: { module: unknown; entryPoint: string }
-  }): CommonPipelineLike
-  createRenderPipeline(descriptor: {
-    layout: unknown
-    vertex: { module: unknown; entryPoint: string }
-    fragment: { module: unknown; entryPoint: string; targets: { format: string }[] }
-  }): CommonPipelineLike
-  createCommandEncoder(): CommonCommandEncoderLike & { finish(): unknown }
+  createComputePipeline(descriptor: ComputePassDescriptor): CommonPipelineLike
+  createRenderPipeline(descriptor: ResolvePassDescriptor): CommonPipelineLike
+}
+
+/** The device calls of the colour bleed and of the mip passes. */
+export interface ColorBleedDeviceLike extends JfaDeviceFull {
+  createSampler(descriptor?: {
+    minFilter?: 'nearest' | 'linear'
+    magFilter?: 'nearest' | 'linear'
+  }): unknown
   readonly queue: CommonJfaDeviceLike['queue'] & {
     writeTexture(
       destination: { texture: CommonTextureLike; mipLevel?: number },
@@ -901,214 +858,148 @@ export interface ColorBleedDeviceLike extends CommonJfaDeviceLike {
       dataLayout: { offset?: number; bytesPerRow: number; rowsPerImage?: number },
       size: [number, number],
     ): void
-    submit(commandBuffers: unknown[]): void
   }
 }
 
-export interface JfaDeviceFull extends CommonJfaDeviceLike {
-  createShaderModule(descriptor: { label?: string; code: string }): unknown
-  createComputePipeline(descriptor: {
-    layout: unknown
-    compute: { module: unknown; entryPoint: string }
-  }): CommonPipelineLike
-  createRenderPipeline(descriptor: {
-    layout: unknown
-    vertex: { module: unknown; entryPoint: string }
-    fragment: { module: unknown; entryPoint: string; targets: { format: string }[] }
-  }): CommonPipelineLike
-}
-
-export interface JfaDeviceCache<
-  P extends CommonPipelineLike = CommonPipelineLike,
-  R extends CommonPipelineLike = CommonPipelineLike,
-> {
+/** A device's atlas passes: one shader module, and the passes of each mode made from it so far. */
+export interface JfaDeviceCache {
   readonly workgroupDim: 8 | 16
   readonly directStore: boolean
   readonly includeWideTiled: boolean
   readonly layouts: JfaPipelineLayouts | null
   readonly module: unknown
-  sep12?: { readonly sepHorizPx12: P; readonly sepVertPx12: P }
-  sep12Promise?: Promise<CommonJfaPipelines<P, R>> | undefined
-  tiledStore?: P
-  tiledPromise?: Promise<CommonJfaPipelines<P, R>> | undefined
-  tiledWide?: P
-  tiledWidePromise?: Promise<CommonJfaPipelines<P, R>> | undefined
-  multi?: { readonly sepHoriz: P; readonly sepVertStore: P | null; readonly resolve: R | null }
-  multiPromise?: Promise<CommonJfaPipelines<P, R>> | undefined
+  readonly built: Partial<Record<AtlasModeKind, CommonJfaPipelines>>
+  readonly pending: Partial<Record<AtlasModeKind, Promise<CommonJfaPipelines> | undefined>>
 }
 
 const jfaDeviceCaches = new WeakMap<object, JfaDeviceCache>()
 
-export function asAtlasPipelines<P extends CommonPipelineLike, R extends CommonPipelineLike>(
-  workgroupDim: 8 | 16,
-  directStore: boolean,
-  layouts: JfaPipelineLayouts | null,
-  tiledStore: P | null,
-  tiledStoreWide: P | null,
-  multi?: { readonly sepHoriz: P; readonly sepVertStore: P | null; readonly resolve: R | null },
-  sep12?: { readonly sepHorizPx12: P; readonly sepVertPx12: P },
-): CommonJfaPipelines<P, R> {
-  return {
-    workgroupDim,
-    directStore,
-    layouts,
-    sepHoriz: multi?.sepHoriz ?? null,
-    sepVertStore: multi?.sepVertStore ?? null,
-    sepHorizPx12: sep12?.sepHorizPx12 ?? null,
-    sepVertPx12: sep12?.sepVertPx12 ?? null,
-    tiledStore,
-    tiledStoreWide,
-    resolve: multi?.resolve ?? null,
-  }
+/** The WGSL that only some devices and modes need, once {@link loadJfaWgsl} has fetched it. */
+let fallbackWgsl: typeof buildFallbackJfaWgsl | undefined
+
+function needsWideTiled(device: CommonJfaDeviceLike, mode: AtlasModeKind): boolean {
+  return mode === 'tiled32' || !storageBufferFits(device.limits, 4096, 4096)
 }
 
-export function getJfaDeviceEntry<
-  P extends CommonPipelineLike = CommonPipelineLike,
-  R extends CommonPipelineLike = CommonPipelineLike,
->(device: object): JfaDeviceCache<P, R> | undefined {
-  return jfaDeviceCaches.get(device) as JfaDeviceCache<P, R> | undefined
+/**
+ * Fetches the WGSL of the passes a device makes for `mode` when the core module does not hold it:
+ * the resolve render pass, or the wide tiled kernel. `undefined` when there is nothing to wait for.
+ */
+export function loadJfaWgsl(
+  device: CommonJfaDeviceLike,
+  directStore: boolean,
+  mode: AtlasModeKind,
+): Promise<void> | undefined {
+  if (fallbackWgsl || (directStore && !needsWideTiled(device, mode))) return undefined
+  return import('./jfaWgslFallback.js').then((mod) => {
+    fallbackWgsl = mod.buildFallbackJfaWgsl
+  })
+}
+
+/** The device's passes, if it has any and they were made for the same limits and features. */
+export function getJfaDeviceCache(
+  device: object,
+  workgroupDim: 8 | 16,
+  directStore: boolean,
+): JfaDeviceCache | undefined {
+  const cache = jfaDeviceCaches.get(device)
+  return cache?.workgroupDim === workgroupDim && cache.directStore === directStore
+    ? cache
+    : undefined
 }
 
 export function deleteJfaDeviceCache(device: object): void {
   jfaDeviceCaches.delete(device)
 }
 
-export function getCachedJfaPipelines<P extends CommonPipelineLike, R extends CommonPipelineLike>(
-  device: object,
-  workgroupDim: 8 | 16,
-  directStore: boolean,
-  mode: AtlasModeKind,
-): CommonJfaPipelines<P, R> | undefined {
-  const cache = getJfaDeviceEntry<P, R>(device)
-  if (cache?.workgroupDim !== workgroupDim || cache.directStore !== directStore) return undefined
-  if (mode === 'sep12') {
-    return cache.sep12
-      ? asAtlasPipelines(
-          workgroupDim,
-          directStore,
-          cache.layouts,
-          null,
-          null,
-          undefined,
-          cache.sep12,
-        )
-      : undefined
-  }
-  if (mode === 'tiled12') {
-    return cache.tiledStore
-      ? asAtlasPipelines<P, R>(workgroupDim, directStore, cache.layouts, cache.tiledStore, null)
-      : undefined
-  }
-  if (mode === 'tiled32') {
-    return cache.tiledWide
-      ? asAtlasPipelines<P, R>(workgroupDim, directStore, cache.layouts, null, cache.tiledWide)
-      : undefined
-  }
-  return cache.multi
-    ? asAtlasPipelines(workgroupDim, directStore, cache.layouts, null, null, cache.multi)
-    : undefined
-}
-
-export function getOrCreateJfaDeviceCache<
-  P extends CommonPipelineLike = CommonPipelineLike,
-  R extends CommonPipelineLike = CommonPipelineLike,
->(
+export function getOrCreateJfaDeviceCache(
   device: JfaDeviceFull,
   workgroupDim: 8 | 16,
   directStore: boolean,
-  needWideTiled = false,
-  buildFallback?: (
-    workgroupSize: 8 | 16,
-    directStore: boolean,
-    includeTiled?: boolean,
-    includeWideTiled?: boolean,
-  ) => string,
-): JfaDeviceCache<P, R> {
-  const existing = getJfaDeviceEntry<P, R>(device)
-  if (
-    existing?.workgroupDim === workgroupDim &&
-    existing.directStore === directStore &&
-    (!needWideTiled || existing.includeWideTiled)
-  ) {
-    return existing
-  }
-  const includeWideTiled = needWideTiled || !storageBufferFits(device.limits, 4096, 4096)
+  mode: AtlasModeKind,
+): JfaDeviceCache {
+  const existing = getJfaDeviceCache(device, workgroupDim, directStore)
+  if (existing && (mode !== 'tiled32' || existing.includeWideTiled)) return existing
+  const includeWideTiled = needsWideTiled(device, mode)
   const code =
     directStore && !includeWideTiled
-      ? buildTier1JfaWgsl(workgroupDim, true)
-      : buildFallback!(workgroupDim, directStore, true, includeWideTiled)
-  const cache: JfaDeviceCache<P, R> = {
+      ? buildTier1JfaWgsl(workgroupDim)
+      : fallbackWgsl!(workgroupDim, directStore, includeWideTiled)
+  const cache: JfaDeviceCache = {
     workgroupDim,
     directStore,
     includeWideTiled,
     layouts: getJfaLayouts(device),
     module: device.createShaderModule({ label: 'ultra-text atlas', code }),
+    built: {},
+    pending: {},
   }
   jfaDeviceCaches.set(device, cache)
   return cache
 }
 
-export function getSyncJfaPipelines<
-  P extends CommonPipelineLike = CommonPipelineLike,
-  R extends CommonPipelineLike = CommonPipelineLike,
->(
+/** The passes of each mode in order: what they bind, and their entry point. */
+const MODE_PASSES: Record<AtlasModeKind, readonly (readonly [JfaPassKind, string])[]> = {
+  sep12: [
+    ['sepHoriz', 'sepHorizPx12'],
+    ['sepVertStore', 'sepVertPx12'],
+  ],
+  tiled12: [['tiled', 'tiledStoreMain']],
+  tiled32: [['tiled', 'tiledStoreWideMain']],
+  multi: [
+    ['sepHoriz', 'sepHorizMain'],
+    ['sepVertStore', 'sepVertStoreMain'],
+  ],
+}
+
+/** Makes the passes of `mode` in order, through the sync or async pipeline calls of the device. */
+export function makeJfaPasses<T>(
+  { directStore, layouts, module }: JfaDeviceCache,
+  mode: AtlasModeKind,
+  compute: (descriptor: ComputePassDescriptor) => T,
+  render: (descriptor: ResolvePassDescriptor) => T,
+): T[] {
+  return MODE_PASSES[mode].map(([kind, entryPoint]) => {
+    if (kind !== 'sepVertStore' || directStore) {
+      return compute({
+        layout: layouts ? layouts[`${kind}Pipeline`] : 'auto',
+        compute: { module, entryPoint },
+      })
+    }
+    return render({
+      layout: layouts ? layouts.resolvePipeline : 'auto',
+      vertex: { module, entryPoint: 'fullscreenVert' },
+      fragment: { module, entryPoint: 'resolveFrag', targets: [{ format: 'r8unorm' }] },
+    })
+  })
+}
+
+export function keepJfaPasses(
+  { workgroupDim, directStore, layouts, built }: JfaDeviceCache,
+  mode: AtlasModeKind,
+  passes: readonly CommonPipelineLike[],
+): CommonJfaPipelines {
+  return (built[mode] = { mode, workgroupDim, directStore, layouts, passes })
+}
+
+export function getSyncJfaPipelines(
   device: JfaDeviceFull,
   workgroupDim: 8 | 16,
   directStore: boolean,
   mode: AtlasModeKind,
-  buildFallback?: (
-    workgroupSize: 8 | 16,
-    directStore: boolean,
-    includeTiled?: boolean,
-    includeWideTiled?: boolean,
-  ) => string,
-): CommonJfaPipelines<P, R> {
-  const cached = getCachedJfaPipelines<P, R>(device, workgroupDim, directStore, mode)
-  if (cached) return cached
-  const cache = getOrCreateJfaDeviceCache<P, R>(
-    device,
-    workgroupDim,
-    directStore,
-    mode === 'tiled32',
-    buildFallback,
-  )
-  const { layouts, module } = cache
-  const compute = (entryPoint: string, layout: unknown) =>
-    device.createComputePipeline({ layout, compute: { module, entryPoint } }) as P
-
-  if (mode === 'sep12') {
-    const sep12 = (cache.sep12 = {
-      sepHorizPx12: compute('sepHorizPx12', layouts ? layouts.sepHorizPipeline : 'auto'),
-      sepVertPx12: compute('sepVertPx12', layouts ? layouts.sepVertStorePipeline : 'auto'),
-    })
-    return asAtlasPipelines(workgroupDim, directStore, layouts, null, null, undefined, sep12)
-  }
-  if (mode === 'tiled12' || mode === 'tiled32') {
-    const isWide = mode === 'tiled32'
-    const entryPoint = isWide ? 'tiledStoreWideMain' : 'tiledStoreMain'
-    const pipe = compute(entryPoint, layouts ? layouts.tiledPipeline : 'auto')
-    if (isWide) cache.tiledWide = pipe
-    else cache.tiledStore = pipe
-    return asAtlasPipelines(
-      workgroupDim,
-      directStore,
-      layouts,
-      isWide ? null : pipe,
-      isWide ? pipe : null,
+): CommonJfaPipelines {
+  const cache = getOrCreateJfaDeviceCache(device, workgroupDim, directStore, mode)
+  return (
+    cache.built[mode] ??
+    keepJfaPasses(
+      cache,
+      mode,
+      makeJfaPasses(
+        cache,
+        mode,
+        (descriptor) => device.createComputePipeline(descriptor),
+        (descriptor) => device.createRenderPipeline(descriptor),
+      ),
     )
-  }
-  const horizLayout = layouts ? layouts.sepHorizPipeline : 'auto'
-  const vertLayout = directStore && layouts ? layouts.sepVertStorePipeline : 'auto'
-  const multi = (cache.multi = {
-    sepHoriz: compute('sepHorizMain', horizLayout),
-    sepVertStore: directStore ? compute('sepVertStoreMain', vertLayout) : null,
-    resolve: directStore
-      ? null
-      : (device.createRenderPipeline({
-          layout: layouts ? layouts.resolvePipeline : 'auto',
-          vertex: { module, entryPoint: 'fullscreenVert' },
-          fragment: { module, entryPoint: 'resolveFrag', targets: [{ format: 'r8unorm' }] },
-        }) as R),
-  })
-  return asAtlasPipelines(workgroupDim, directStore, layouts, null, null, multi)
+  )
 }

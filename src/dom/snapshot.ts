@@ -10,6 +10,7 @@ import {
   DEFAULT_RECT_SELECTOR,
   DEFAULT_TEXT_SELECTOR,
   SNAPSHOT_FLAG_IMMUTABLE_DOM,
+  SNAPSHOT_FLAG_NO_DECORATIONS,
   SNAPSHOT_FLAG_RUN_MOTION,
   isImmutableCapture,
   snapshotFlags,
@@ -132,9 +133,20 @@ interface CachedBlockTemplate {
 type MetricsContext = Pick<CanvasRenderingContext2D, 'font' | 'measureText'>
 const INV_2_22 = 2 ** -22
 const MAX_SHARED_FONT_CACHES = 256
+const MAX_WIDTHS_PER_FONT = 4096
 const SINGLE_CHAR: readonly string[] = Array.from({ length: 128 }, (_, i) => String.fromCharCode(i))
 const sameBox = (a: BlockBox, b: BlockBox | undefined): boolean =>
   !!b && a.left === b.left && a.top === b.top && a.width === b.width && a.height === b.height
+
+const sameRect = (
+  rects: Float64Array,
+  at: number,
+  left: number,
+  top: number,
+  width: number,
+  height: number,
+): boolean =>
+  rects[at] === left && rects[at + 1] === top && rects[at + 3] === width && rects[at + 4] === height
 
 let sharedKerningContext: OffscreenCanvasRenderingContext2D | null | undefined
 let sharedWidthsByFont = new Map<string, Map<string, number>>()
@@ -153,21 +165,22 @@ let fastWEnd = new Int32Array(FAST_BUF_INIT)
 let fastWWidth = new Float64Array(FAST_BUF_INIT)
 let fastLineEndWord = new Int32Array(256)
 
-function ensureFastBuffers(charCount: number, lineCount: number): void {
-  if (charCount > fastXs.length) {
-    let cap = fastXs.length
-    while (cap < charCount) cap *= 2
-    fastXs = new Float64Array(cap)
-    fastCharW = new Float64Array(cap)
-    fastWStart = new Int32Array(cap)
-    fastWEnd = new Int32Array(cap)
-    fastWWidth = new Float64Array(cap)
-  }
-  if (lineCount > fastLineEndWord.length) {
-    let cap = fastLineEndWord.length
-    while (cap < lineCount) cap *= 2
-    fastLineEndWord = new Int32Array(cap)
-  }
+function ensureCharBuffers(charCount: number): void {
+  if (charCount <= fastXs.length) return
+  let cap = fastXs.length
+  while (cap < charCount) cap *= 2
+  fastXs = new Float64Array(cap)
+  fastCharW = new Float64Array(cap)
+  fastWStart = new Int32Array(cap)
+  fastWEnd = new Int32Array(cap)
+  fastWWidth = new Float64Array(cap)
+}
+
+function ensureLineBuffer(lineCount: number): void {
+  if (lineCount <= fastLineEndWord.length) return
+  let cap = fastLineEndWord.length
+  while (cap < lineCount) cap *= 2
+  fastLineEndWord = new Int32Array(cap)
 }
 
 const isSafeFastChar = (c0: number): boolean =>
@@ -352,7 +365,13 @@ function layoutDescents(
 
 type MutableGlyph = { -readonly [K in keyof GlyphLayout]: GlyphLayout[K] }
 
-interface SlowRangeInline {
+/**
+ * What a text node takes from its parent element. A block routinely holds many text nodes per
+ * element (inline markup, text split around <strong>), so each parent is resolved once; `null`
+ * marks a skipped one.
+ */
+interface InlineStyle {
+  readonly decorations: readonly TextDecorationLayout[]
   readonly font: FontStyleSnapshot
   readonly keys: Map<string, string>
   readonly asciiKeys: (string | undefined)[]
@@ -363,12 +382,47 @@ interface SlowRangeInline {
   readonly pairWidths: Map<number, number>
   readonly letterSpacing: number
   readonly wordSpacing: number
+  /**
+   * One space in this style, with its letter and word spacing: what reflow puts between the
+   * words a whitespace run joins. Zero where Canvas cannot measure it (jsdom).
+   */
   readonly space: number
+  /** Whether `white-space` keeps each space of a run instead of collapsing it to one. */
   readonly keepsSpaces: boolean
   readonly color: readonly [number, number, number, number]
   readonly z: number
-  readonly decorations: readonly TextDecorationLayout[]
+  /** Computed `text-transform`; null when it leaves the text as written. */
+  readonly transform: TextTransform | null
   readonly runKey: string
+  tk?: string
+}
+
+interface BlockStyle {
+  readonly overflowX: string
+  readonly overflowY: string
+  readonly insetLeft: number
+  readonly insetRight: number
+  readonly insetTop: number
+  readonly textIndent: string
+  readonly rtl: boolean
+  readonly align: TextAlign
+  readonly lastAlign: TextAlign
+  readonly justified: boolean
+  readonly lineHeightRaw: string
+  tk?: string
+}
+
+const blockStyleKey = (b: BlockStyle): string =>
+  (b.tk ??= `${b.overflowX}|${b.overflowY}|${b.insetLeft}|${b.insetRight}|${b.insetTop}|${b.textIndent}|${b.rtl}|${b.align}|${b.lastAlign}|${b.lineHeightRaw}`)
+
+/** What a capture still has to learn about the layout grid, shared with the text walkers. */
+interface LayoutGrid {
+  /** Whether a glyph edge of the whole capture decides nothing any more. */
+  done: boolean
+  /** Whether the current block's own edges are wanted, for its template. */
+  block: boolean
+  blockOffCss: boolean
+  blockOffDev: boolean
 }
 
 interface RangeSnapCtx {
@@ -389,9 +443,12 @@ interface RangeSnapCtx {
   readonly lineTops: number[]
   readonly textRuns: (readonly [FontStyleSnapshot, number, number])[]
   readonly boxHeights: Map<FontStyleSnapshot, number>
+  readonly grid: LayoutGrid
   block: Element
   blockIndex: number
-  blockRunKey: string
+  blockStyle: BlockStyle
+  /** The block's share of a run's cache key; the slow path builds it once it needs it. */
+  blockRunKey: string | undefined
   relBlockRect: BlockBox
   clip: [number, number, number, number]
   align: TextAlign
@@ -414,10 +471,6 @@ interface RangeSnapCtx {
   minTop: number
   maxBottom: number
   templateBoxHeight: number
-  trackBlockGrid: boolean
-  blockOffCss: boolean
-  blockOffDev: boolean
-  gridDone: boolean
   trackLayoutGrid: (left: number, width: number) => void
   nextSequence: (lineKey: number, count?: number) => number
   requestKey: (
@@ -532,7 +585,7 @@ function recordRunMetrics(
 
 function runFastTextNode(
   s: RangeSnapCtx,
-  inline: SlowRangeInline,
+  inline: InlineStyle,
   textNode: Text,
   textData: string,
   runStart: number,
@@ -585,7 +638,7 @@ function runFastTextNode(
     return false
   }
   const len = textData.length
-  ensureFastBuffers(len, 0)
+  ensureCharBuffers(len)
   const spaceCss =
     asciiWidths[32]! >= 0
       ? asciiWidths[32]!
@@ -684,7 +737,7 @@ function runFastTextNode(
       fastWWidth[w] = x + fastCharW[we - 1]! + letterSpacing
     }
   }
-  ensureFastBuffers(len, lineLen)
+  ensureLineBuffer(lineLen)
   let wi = 0
   for (let li = 0; li < lineLen; li++) {
     const lr = clientRects[li]!
@@ -714,10 +767,11 @@ function runFastTextNode(
   let curForced = s.forced
   let wiStart = 0
   let boxHeight = 0
+  const { grid } = s
   const needGrid =
     s.measuresBaselines &&
-    (!s.gridDone ||
-      (s.trackBlockGrid && (!s.blockOffCss || (s.deviceScale !== 1 && !s.blockOffDev))))
+    (!grid.done ||
+      (grid.block && (!grid.blockOffCss || (s.deviceScale !== 1 && !grid.blockOffDev))))
   for (let li = 0; li < lineLen; li++) {
     const lr = clientRects[li]!
     const pTop = lr.top
@@ -806,7 +860,7 @@ function runFastTextNode(
 
 function runSlowRangeTextNode(
   s: RangeSnapCtx,
-  inline: SlowRangeInline,
+  inline: InlineStyle,
   textNode: Text,
   parent: HTMLElement | null,
   nodeIndex: number,
@@ -826,6 +880,8 @@ function runSlowRangeTextNode(
     range,
     glyphs,
     paintLines,
+    grid,
+    measuresBaselines,
     measuresKerning,
     requestKey,
     canvasWidth,
@@ -866,6 +922,7 @@ function runSlowRangeTextNode(
   let clusters: Iterable<string>
   let rawString: boolean
   if (s.cacheRangeRuns && !shown) {
+    s.blockRunKey ??= `${relBlockRect.width}|${s.block.scrollLeft}|${s.block.scrollTop}|${blockStyleKey(s.blockStyle)}`
     const styleKey = `${nodeIndex}|${s.blockRunKey}|${inline.runKey}`
     const prevHit = cachedTextRuns.get(textNode)
     if (
@@ -1034,12 +1091,7 @@ function runSlowRangeTextNode(
         const rLeft = bLeft - rootLeft
         const rTop = bTop - rootTop
         const rBottom = bBottom - rootTop
-        const sameAt = (arr: Float64Array, off: number): boolean =>
-          arr[off] === rLeft &&
-          arr[off + 1] === rTop &&
-          arr[off + 3] === bWidth &&
-          arr[off + 4] === bHeight
-        if (canSync && sameAt(rects, boxOff)) {
+        if (canSync && sameRect(rects, boxOff, rLeft, rTop, bWidth, bHeight)) {
           synced = true
           syncSource = rects
           syncDelta = 0
@@ -1058,7 +1110,7 @@ function runSlowRangeTextNode(
             if (
               (newLine || (s.align === 'left' && !s.rtl)) &&
               pOff >= 0 &&
-              sameAt(prevRects, pOff)
+              sameRect(prevRects, pOff, rLeft, rTop, bWidth, bHeight)
             ) {
               synced = true
               syncSource = prevRects
@@ -1069,7 +1121,7 @@ function runSlowRangeTextNode(
       }
     }
     utf16Offset = nextOffset
-    if (s.measuresBaselines && (!s.gridDone || s.trackBlockGrid)) s.trackLayoutGrid(bLeft, bWidth)
+    if (measuresBaselines && (!grid.done || grid.block)) s.trackLayoutGrid(bLeft, bWidth)
     const parts =
       !shown || share === cluster
         ? undefined
@@ -1310,25 +1362,10 @@ function collectDomSnapshotSync(
 
   const glyphs: MutableGlyph[] = []
   const blockLayouts: TextBlockLayout[] = []
-  let afterSpace = true
   let hasAnyDecorations = false as boolean
   const rects: RectLayout[] = []
   const requests = new Map<string, GlyphRequest>()
   let lineCount = 0
-  interface BlockStyle {
-    readonly overflowX: string
-    readonly overflowY: string
-    readonly insetLeft: number
-    readonly insetRight: number
-    readonly insetTop: number
-    readonly textIndent: string
-    readonly rtl: boolean
-    readonly align: TextAlign
-    readonly lastAlign: TextAlign
-    readonly justified: boolean
-    readonly lineHeightRaw: string
-    tk?: string
-  }
   interface NodeRecord {
     readonly el: Element
     readonly u: NodeRecord | null
@@ -1424,11 +1461,7 @@ function collectDomSnapshotSync(
           attrFlags |= attrFlagOf(name)
           if (buildK) {
             const value = a.value
-            k = `${k}\u0001${name}=${
-              name === 'style' && value
-                ? (strippedStyleCache.get(value) ?? stripStyleInsets(value))
-                : value
-            }`
+            k = `${k}\u0001${name}=${name === 'style' && value ? stripStyleInsets(value) : value}`
           }
         }
       }
@@ -1606,37 +1639,29 @@ function collectDomSnapshotSync(
   const EMPTY_GLYPHS: readonly GlyphLayout[] = []
   const snapTmplPrefix = `${rootRect.height}|${rootLeft}|${deviceScale}|${invScale}|${bakeSize}|${!!options.cjkLineBreaking}|${!!options.rtlReflow}|${options.textBackend ?? 'sdf'}`
   let rs: RangeSnapCtx | undefined
-  let trackBlockGrid = false
-  let blockOffCss = false
-  let blockOffDev = false
   const boxHeights = new Map<FontStyleSnapshot, number>()
+  const grid: LayoutGrid = { done: false, block: false, blockOffCss: false, blockOffDev: false }
   let offCssGrid = false
   let offDeviceGrid = false
-  let gridDone = false
   const absRootLeft = Math.abs(rootLeft)
   const scale64Device = 64 * deviceScale
   const offBox = (l: number, w: number, scale64: number): boolean =>
     offLayoutGrid(l, rootLeft, scale64, absRootLeft) ||
     offLayoutGrid(l + w, rootLeft, scale64, absRootLeft)
   const trackLayoutGrid = (l: number, w: number): void => {
-    if (((trackBlockGrid && !blockOffCss) || (!gridDone && !offCssGrid)) && offBox(l, w, 64)) {
-      if (trackBlockGrid) blockOffCss = true
-      if (!gridDone) offCssGrid = true
+    if (((grid.block && !grid.blockOffCss) || (!grid.done && !offCssGrid)) && offBox(l, w, 64)) {
+      if (grid.block) grid.blockOffCss = true
+      if (!grid.done) offCssGrid = true
     }
     if (
       deviceScale !== 1 &&
-      ((trackBlockGrid && !blockOffDev) || (!gridDone && !offDeviceGrid)) &&
+      ((grid.block && !grid.blockOffDev) || (!grid.done && !offDeviceGrid)) &&
       offBox(l, w, scale64Device)
     ) {
-      if (trackBlockGrid) blockOffDev = true
-      if (!gridDone) offDeviceGrid = true
+      if (grid.block) grid.blockOffDev = true
+      if (!grid.done) offDeviceGrid = true
     }
-    if (!gridDone && offCssGrid && (deviceScale === 1 || offDeviceGrid)) gridDone = true
-    if (rs) {
-      rs.blockOffCss = blockOffCss
-      rs.blockOffDev = blockOffDev
-      rs.gridDone = gridDone
-    }
+    if (!grid.done && offCssGrid && (deviceScale === 1 || offDeviceGrid)) grid.done = true
   }
   // A layout pixel can only be the device's or the CSS one where every glyph edge is whole
   // on that grid; text laid out at a device scale leaves edges between CSS grid lines.
@@ -1712,35 +1737,6 @@ function collectDomSnapshotSync(
     }
     return result
   }
-  // Every value below depends only on the text node's parent element, but a
-  // block routinely holds many text nodes per element (inline markup, text split
-  // around <strong>), so resolve each parent once. `null` marks a skipped one.
-  interface InlineStyle {
-    readonly decorations: readonly TextDecorationLayout[]
-    readonly font: FontStyleSnapshot
-    readonly keys: Map<string, string>
-    readonly asciiKeys: (string | undefined)[]
-    readonly fontSize: number
-    readonly layoutFont: string
-    readonly widths: Map<string, number>
-    readonly asciiWidths: Float64Array
-    readonly pairWidths: Map<number, number>
-    readonly letterSpacing: number
-    readonly wordSpacing: number
-    /**
-     * One space in this style, with its letter and word spacing: what reflow puts between the
-     * words a whitespace run joins. Zero where Canvas cannot measure it (jsdom).
-     */
-    readonly space: number
-    /** Whether `white-space` keeps each space of a run instead of collapsing it to one. */
-    readonly keepsSpaces: boolean
-    readonly color: readonly [number, number, number, number]
-    readonly z: number
-    /** Computed `text-transform`; null when it leaves the text as written. */
-    readonly transform: TextTransform | null
-    readonly runKey: string
-    tk?: string
-  }
   type FontEntry = readonly [
     FontStyleSnapshot,
     Map<string, string>,
@@ -1786,6 +1782,13 @@ function collectDomSnapshotSync(
     return ctx.measureText(text).width
   }
 
+  const measureInto = (cssFont: string, widths: Map<string, number>, text: string): number => {
+    if (widths.size >= MAX_WIDTHS_PER_FONT) widths.clear()
+    const width = measureCanvasWidth(cssFont, text)
+    widths.set(text, width)
+    return width
+  }
+
   const canvasWidth = (
     cssFont: string,
     widths: Map<string, number>,
@@ -1797,9 +1800,7 @@ function collectDomSnapshotSync(
       const width = asciiWidths[code]!
       return width >= 0 ? width : (asciiWidths[code] = measureCanvasWidth(cssFont, text))
     }
-    let width = widths.get(text)
-    if (width === undefined) widths.set(text, (width = measureCanvasWidth(cssFont, text)))
-    return width
+    return widths.get(text) ?? measureInto(cssFont, widths, text)
   }
 
   const canvasPairWidth = (
@@ -1820,9 +1821,7 @@ function collectDomSnapshotSync(
       return width
     }
     const text = first + second
-    let width = widths.get(text)
-    if (width === undefined) widths.set(text, (width = measureCanvasWidth(cssFont, text)))
-    return width
+    return widths.get(text) ?? measureInto(cssFont, widths, text)
   }
 
   const resolveFont = (style: CSSStyleDeclaration): FontEntry => {
@@ -2078,8 +2077,6 @@ function collectDomSnapshotSync(
       overflowY,
       insetLeft,
       insetRight,
-      insetTop,
-      textIndent,
       rtl,
       align,
       lastAlign,
@@ -2097,9 +2094,7 @@ function collectDomSnapshotSync(
     let tmplInlineTk = ''
     let tmplBlkTk = ''
     let templateBoxHeight = 0
-    trackBlockGrid = false
-    blockOffCss = false
-    blockOffDev = false
+    grid.block = grid.blockOffCss = grid.blockOffDev = false
     const canTemplate =
       cacheRangeRuns &&
       !options.pixelSnap &&
@@ -2123,9 +2118,7 @@ function collectDomSnapshotSync(
         tmplInlineTk =
           inline.tk ??
           (inline.tk = `${inline.layoutFont}|${templateFont.key}|${inline.letterSpacing}|${inline.wordSpacing}|${inline.z}|${inline.keepsSpaces}|${c[0]},${c[1]},${c[2]},${c[3]}`)
-        tmplBlkTk =
-          blockStyle.tk ??
-          (blockStyle.tk = `${overflowX}|${overflowY}|${insetLeft}|${insetRight}|${insetTop}|${textIndent}|${rtl}|${align}|${lastAlign}|${lineHeightRaw}`)
+        tmplBlkTk = blockStyleKey(blockStyle)
         tmplScrollLeft = block.scrollLeft
         tmplScrollTop = block.scrollTop
         const tmpl = cachedBlockTemplates.get(block)
@@ -2161,7 +2154,7 @@ function collectDomSnapshotSync(
           if (measuresBaselines) {
             if (tmpl.oc) offCssGrid = true
             if (tmpl.od) offDeviceGrid = true
-            if (offCssGrid && (deviceScale === 1 || offDeviceGrid)) gridDone = true
+            if (offCssGrid && (deviceScale === 1 || offDeviceGrid)) grid.done = true
             if (tmpl.bh > 0) {
               const prevHitRun = hitRuns[hitRuns.length - 1]
               if (
@@ -2182,11 +2175,10 @@ function collectDomSnapshotSync(
               ? tmpl.bl
               : { ...tmpl.bl, clip: toRect(blockRect) }
           }
-          afterSpace = true
           continue
         }
         tmplReady = true
-        trackBlockGrid = measuresBaselines
+        grid.block = measuresBaselines
       }
     }
 
@@ -2202,14 +2194,12 @@ function collectDomSnapshotSync(
     let maxRight = blockRect.right
     let minTop = blockRect.top
     let maxBottom = blockRect.bottom
-    const includeTextBox = (left: number, top: number, bottom: number, width: number): void => {
+    const includeTextBox = ({ left, top, bottom, width }: GlyphBox): void => {
       if (left < minLeft) minLeft = left
       if (left + width > maxRight) maxRight = left + width
       if (top < minTop) minTop = top
       if (bottom > maxBottom) maxBottom = bottom
     }
-    const includeTextBoxObj = (box: GlyphBox): void =>
-      includeTextBox(box.left, box.top, box.bottom, box.width)
     let blockLeft = clip[0] + insetLeft * invScale
     let blockWidth = clip[2] - clip[0] - (insetLeft + insetRight) * invScale
 
@@ -2239,7 +2229,7 @@ function collectDomSnapshotSync(
             }
           : {}),
         box: (font, box) => {
-          includeTextBoxObj(box)
+          includeTextBox(box)
           if (measuresBaselines) {
             trackLayoutGrid(box.left, box.width)
             if (!boxHeights.has(font)) boxHeights.set(font, box.height)
@@ -2266,20 +2256,18 @@ function collectDomSnapshotSync(
         !useNativeWalk && hasElementChild
           ? document.createTreeWalker(block, SHOW_TEXT | SHOW_ELEMENT, nestedBlockFilter)
           : null
-      const blockRunKey = cacheRangeRuns
-        ? `${blockRect.width}|${block.scrollLeft}|${block.scrollTop}|${insetLeft}|${insetRight}|${insetTop}|${textIndent}|${rtl}|${align}|${lastAlign}|${lineHeightRaw}`
-        : ''
       let nodeIndex = 0
       const blockPatch = {
         block,
         blockIndex,
-        blockRunKey,
+        blockStyle,
+        blockRunKey: undefined,
         relBlockRect,
         clip,
         align,
         rtl,
         justified,
-        afterSpace,
+        afterSpace: true,
         gap: 0,
         forced: false,
         blockSynced: true,
@@ -2295,11 +2283,7 @@ function collectDomSnapshotSync(
         maxRight,
         minTop,
         maxBottom,
-        templateBoxHeight,
-        trackBlockGrid,
-        blockOffCss,
-        blockOffDev,
-        gridDone,
+        templateBoxHeight: 0,
       }
       if (!rs) {
         rs = {
@@ -2320,6 +2304,7 @@ function collectDomSnapshotSync(
           lineTops,
           textRuns,
           boxHeights,
+          grid,
           trackLayoutGrid,
           nextSequence,
           requestKey,
@@ -2459,7 +2444,7 @@ function collectDomSnapshotSync(
         styleOf(block),
         blockRect,
         clip,
-        includeTextBoxObj,
+        includeTextBox,
         align,
         lastAlign,
       )
@@ -2475,7 +2460,6 @@ function collectDomSnapshotSync(
       clip[1] = (rootBottom - maxBottom) * invScale
       clip[3] = (rootBottom - minTop) * invScale
     }
-    afterSpace = true
     if (svgRunner) lineCount = svgRunner.finishBlock(blockStart, lineCountBefore, lineCount)
 
     // Line pitch comes straight from the captured baselines, so re-wrapping needs
@@ -2538,8 +2522,8 @@ function collectDomSnapshotSync(
           bt: tmplBlkTk,
           g: EMPTY_GLYPHS,
           req: tReq,
-          oc: blockOffCss,
-          od: blockOffDev,
+          oc: grid.blockOffCss,
+          od: grid.blockOffDev,
           bh: templateBoxHeight,
           l: lineCount - lineCountBefore,
           c: [clip[0], clip[1], clip[2], clip[3]],
@@ -2551,7 +2535,7 @@ function collectDomSnapshotSync(
       ])
     }
   }
-  trackBlockGrid = false
+  grid.block = false
   if (textRuns.length > 0 || hitRuns.length > 0) {
     const scales = layoutScales()
     const probe = scales.length > 0 ? ensureFontProbe() : null
@@ -2699,7 +2683,7 @@ function collectDomSnapshotSync(
     snapshot,
     (hasRunMotion ? SNAPSHOT_FLAG_RUN_MOTION : 0) |
       SNAPSHOT_FLAG_IMMUTABLE_DOM |
-      (hasAnyDecorations ? 0 : 4),
+      (hasAnyDecorations ? 0 : SNAPSHOT_FLAG_NO_DECORATIONS),
   )
   return snapshot
 }

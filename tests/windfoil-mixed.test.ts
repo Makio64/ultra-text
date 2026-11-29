@@ -27,7 +27,7 @@ import { buildWindfoilBackend, type WindfoilBackend } from '../src/windfoil/runt
 import { buildSlugBackend } from '../src/slug/runtime.js'
 import { createExtraTextParts } from '../src/windfoil/mixed.js'
 import { SdfTextMaterial } from '../src/text/SdfTextMaterial.js'
-import { glyphRectTable } from '../src/text/decorations.js'
+import { glyphRectTable } from '../src/text/geometryUtils.js'
 import { disposeShaderRenderer, fragmentWgsl, shaderRenderer } from './helpers/wgsl-build.js'
 
 const font: FontStyleSnapshot = {

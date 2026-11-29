@@ -1,4 +1,4 @@
-export const wgslSeedCell = (src: string, dst: string, s: number, onSeed: string): string =>
+const wgslSeedCell = (src: string, dst: string, s: number, onSeed: string): string =>
   `let ai=(sy+1)*${s}+sx+1;let u=${src}[ai];if(u==0u){${dst}[i]=U0;continue;}` +
   `let n0=${src}[ai-${s + 1}];let n1=${src}[ai-${s}];let n2=${src}[ai-${s - 1}];` +
   `let n3=${src}[ai-1];let n5=${src}[ai+1];` +
@@ -12,32 +12,25 @@ const horizArm = (arr: string, idx: string, op: '-' | '+', ins: string): string 
   return `let ${v}=${arr}[u32(${idx}${op}k)];if((${v}|1u)!=U1){let s=up(${v});let vx=s.x${op}k*128;let d2=vx*vx+s.y*s.y;if(d2<bd){bd=d2;best=pk(vx,s.y,${ins});}}`
 }
 
-export const wgslHorizScan = (
-  arr: string,
-  idx: string,
-  ins: string,
-  init: string,
-  rExpr = 'r',
-): string =>
+export const wgslHorizScan = (arr: string, idx: string, ins: string, init: string): string =>
   `let c=${arr}[u32(${idx})];var bd=0x7fffffff;var best=${init};` +
   `if((c|1u)!=U1){let s=up(c);bd=s.x*s.x+s.y*s.y;best=pk(s.x,s.y,${ins});}` +
-  `for(var k=1;k<=${rExpr};k++){let lb=k*128-80;if(lb*lb>=bd){break;}` +
+  `for(var k=1;k<=r;k++){let lb=k*128-80;if(lb*lb>=bd){break;}` +
   `${horizArm(arr, idx, '-', ins)}${horizArm(arr, idx, '+', ins)}}`
 
 const wgslVertStep = (arr: string, shift: string, op: '-' | '+', d: string): string =>
   `let v=up(${arr}[(u32(cy${op}${d})<<${shift})+tx]);let vy=v.y${op}${d}*128;let d2=u32(v.x*v.x+vy*vy);if(d2<bd){bd=d2;}`
 
-export const wgslVertBitmask = (
+const wgslVertBitmask = (
   arr: string,
   shift: string,
-  rExpr: string,
   um: string,
   dm: string,
   umPrefix = '',
 ): string =>
   `var bd=0xffffffffu;if((c|1u)!=U1){let v=up(c);bd=u32(v.x*v.x+v.y*v.y);}` +
   `${umPrefix}var um=${um};` +
-  `while(um!=0u){let b=firstLeadingBit(um);let k=${rExpr}-i32(b);let lb=k*128-80;if(u32(lb*lb)>=bd){break;}${wgslVertStep(arr, shift, '-', 'k')}um^=1u<<b;}` +
+  `while(um!=0u){let b=firstLeadingBit(um);let k=r-i32(b);let lb=k*128-80;if(u32(lb*lb)>=bd){break;}${wgslVertStep(arr, shift, '-', 'k')}um^=1u<<b;}` +
   `var dm=${dm};` +
   `while(dm!=0u){let dy=i32(firstTrailingBit(dm))+1;let lb=dy*128-80;if(u32(lb*lb)>=bd){break;}${wgslVertStep(arr, shift, '+', 'dy')}dm&=dm-1u;}` +
   `textureStore(oa,vec2i(id.xy),vec4f(ed(bd,ins),0.0,0.0,1.0));`
@@ -115,7 +108,7 @@ function wgslSepVertBody(
     `workgroupBarrier();if(id.x>=w||id.y>=h){return;}` +
     `let tx=lid3.x;let cy=i32(lid3.y)+${padExpr};let c=${arr}[(u32(cy)<<4u)+tx];let ins=(c&1u)!=0u;` +
     `${maskInit}if(${emptyCond}){${STORE_INS}}` +
-    wgslVertBitmask(arr, '4u', 'r', um, dm, bitmaskPrefix)
+    wgslVertBitmask(arr, '4u', um, dm, bitmaskPrefix)
   )
 }
 function buildTiled12Wgsl(wgSize: 8 | 16): string {
@@ -175,13 +168,7 @@ function buildTiled12Wgsl(wgSize: 8 | 16): string {
     `if(id.x<w&&id.y<h){let tx=lid3.x;let cy=i32(lid3.y)+${R};let ins=(ws12[u32(cy*${sw}+i32(tx)+${R})]&1u)!=0u;` +
     `let cm=atomicLoad(&cm12[tx]);if(cm==0u){${STORE_INS}}` +
     `let c=wb12[(u32(cy)<<${ts})+tx];` +
-    wgslVertBitmask(
-      'wb12',
-      ts,
-      'r',
-      'extractBits(cm,u32(cy-r),ur)',
-      'extractBits(cm,u32(cy+1),ur)',
-    ) +
+    wgslVertBitmask('wb12', ts, 'extractBits(cm,u32(cy-r),ur)', 'extractBits(cm,u32(cy+1),ur)') +
     `}}\n`
   )
 }
@@ -253,18 +240,12 @@ function buildSepVertStoreWgsl(workgroupSize: 8 | 16): string {
   )
 }
 
-export function buildTier1JfaWgsl(
-  workgroupSize: 8 | 16,
-  includeTiled = true,
-  extraTiled = '',
-): string {
+export function buildTier1JfaWgsl(workgroupSize: 8 | 16, extraTiled = ''): string {
   return (
     jfaHeaderWgsl(true) +
     buildSepVertStoreWgsl(workgroupSize) +
-    (includeTiled
-      ? buildTiled12Wgsl(workgroupSize) +
-        extraTiled +
-        (workgroupSize === 16 ? buildSep12Wgsl() : '')
-      : '')
+    buildTiled12Wgsl(workgroupSize) +
+    extraTiled +
+    (workgroupSize === 16 ? buildSep12Wgsl() : '')
   )
 }

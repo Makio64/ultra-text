@@ -2,21 +2,27 @@ import { InstancedBufferAttribute, InstancedBufferGeometry } from 'three/webgpu'
 import { atlasRootOf } from '../dom/markup.js'
 import {
   attrOf,
-  batchSummary,
   byte,
-  clamp16,
   flushAttributeUpdate,
   instanceAttribute,
   isDomSnapshot,
   metaSize,
   needsRunMotion,
-  prevBatchCache,
   setBounds,
   setUnitQuad,
   writeDirty4,
 } from './geometryUtils.js'
 
 import type { DomLayoutSnapshot, GlyphLayout, GlyphSlot, SdfAtlas } from '../types.js'
+
+const prevBatchCache = new WeakMap<
+  InstancedBufferGeometry,
+  readonly [readonly GlyphLayout[], ReadonlyMap<string, unknown>, number, number]
+>()
+
+const clamp16 = (v: number): number => Math.min(65535, Math.max(0, v))
+
+const batchSummary: [number, number, number, number] = [0, 0, 0, 0]
 
 const dirtyBounds = new Int32Array(14)
 

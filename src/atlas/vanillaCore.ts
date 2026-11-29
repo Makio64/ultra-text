@@ -24,20 +24,16 @@ import {
   encodeJfaWork,
   flushDeferredColorBleed,
   getDeviceGpuPool,
-  getJfaDeviceEntry,
+  getJfaDeviceCache,
   getSyncJfaPipelines,
+  loadJfaWgsl,
   openErrorScopes,
   peekDeferredColorBleed,
   selectAtlasMode,
   selectWorkgroupDimension,
-  storageBufferFits,
   supportsDirectStore as hasDirectStoreFeature,
   takeDeferredColorBleed,
-  type AtlasModeKind,
-  type CommonJfaPipelines,
 } from './gpuCommon.js'
-import type { GpuMipmapsModule } from './gpuMipmaps.js'
-import type { FallbackWgslBuilder } from './jfaWgslFallback.js'
 import { isColorCandidate, rasterizeGlyphAtlas, type ShapeRows } from './rasterize.js'
 import type * as VanillaExtrasMod from './vanillaExtras.js'
 import {
@@ -74,35 +70,28 @@ export {
   type VanillaSdfColorLayer,
 }
 
-type ComputePipeline = ReturnType<VanillaGpuDevice['createComputePipeline']>
-type RenderPipeline = ReturnType<VanillaGpuDevice['createRenderPipeline']>
-type CachedDevicePipelines = CommonJfaPipelines<ComputePipeline, RenderPipeline>
-
-let fallbackWgsl: FallbackWgslBuilder | undefined
-let fallbackWgslPromise: Promise<FallbackWgslBuilder> | undefined
-let mipModCache: GpuMipmapsModule | undefined
-let mipModPromise: Promise<GpuMipmapsModule> | undefined
-
-function loadFallbackWgsl(): Promise<FallbackWgslBuilder> {
-  if (fallbackWgsl) return Promise.resolve(fallbackWgsl)
-  return (fallbackWgslPromise ??= import('./jfaWgslFallback.js').then(
-    (mod) => (fallbackWgsl = mod.buildFallbackJfaWgsl),
-  ))
-}
-
-function loadMipmaps(): Promise<GpuMipmapsModule> {
-  if (mipModCache) return Promise.resolve(mipModCache)
-  return (mipModPromise ??= import('./gpuMipmaps.js').then((mod) => (mipModCache = mod)))
-}
-
-function getDevicePipelines(device: VanillaGpuDevice, mode: AtlasModeKind): CachedDevicePipelines {
-  return getSyncJfaPipelines<ComputePipeline, RenderPipeline>(
-    device,
-    selectWorkgroupDimension(device.limits),
-    hasDirectStoreFeature(device.features),
-    mode,
-    fallbackWgsl,
-  )
+/** Starts what a device's first atlas waits for, while the caller reads the DOM. */
+function prepareAtlasPasses(
+  device: VanillaGpuDevice,
+  pxRange: number | undefined,
+  mipmaps: boolean,
+): void {
+  if (mipmaps) import('./gpuMipmaps.js').catch(() => undefined)
+  const directStore = hasDirectStoreFeature(device.features)
+  const workgroupDim = selectWorkgroupDimension(device.limits)
+  const mode = selectAtlasMode(directStore, pxRange, device.limits)
+  if (getJfaDeviceCache(device, workgroupDim, directStore)?.built[mode]) return
+  const compile = (): void => {
+    try {
+      getSyncJfaPipelines(device, workgroupDim, directStore, mode)
+      device.queue.submit([])
+    } catch {
+      // Deferred to buildVanillaSdfAtlas error handling.
+    }
+  }
+  const loading = loadJfaWgsl(device, directStore, mode)
+  if (loading) void loading.then(compile, () => undefined)
+  else compile()
 }
 
 export async function buildVanillaGpuSdfAtlas(
@@ -126,37 +115,27 @@ export async function buildVanillaGpuSdfAtlas(
     mode,
   )
 
+  const mipmaps = options.mipmaps === true
+  const mipLevelCount = mipCount(width, height, mipmaps)
+  const deferredBleed = raster.colorBand ? peekDeferredColorBleed(raster.colorBand.data) : undefined
+  const [, mipMod, bleedMod] = await Promise.all([
+    loadJfaWgsl(device, directStore, mode),
+    mipmaps ? import('./gpuMipmaps.js') : undefined,
+    deferredBleed ? import('./gpuColorBleed.js') : undefined,
+  ])
+
   const bufUsage = bufUsageOf()
   const texUsage = texUsageOf()
   const scopes = openErrorScopes(device)
-  const mipmaps = options.mipmaps === true
-  const mipLevelCount = mipCount(width, height, mipmaps)
-
   const pool = getDeviceGpuPool(device)
   const retainPool = pool.beginBuild()
   let outputTexture: VanillaGpuTexture | undefined
   let gpuColorLayer: VanillaSdfColorLayer | undefined
   const transient: { destroy(): void }[] = []
-  const deferredBleed = raster.colorBand ? peekDeferredColorBleed(raster.colorBand.data) : undefined
-  const needsFallback =
-    !directStore || mode === 'tiled32' || !storageBufferFits(device.limits, 4096, 4096)
-  const needsMipMod =
-    mipLevelCount > 1 ||
-    (Boolean(raster.colorBand) && mipCount(width, raster.colorBand!.height, mipmaps) > 1)
-  let mipMod: GpuMipmapsModule | undefined
 
   try {
-    const [, loadedMip, bleedMod] = await Promise.all([
-      needsFallback && !fallbackWgsl ? loadFallbackWgsl() : undefined,
-      needsMipMod ? loadMipmaps() : undefined,
-      deferredBleed && raster.colorBand ? import('./gpuColorBleed.js') : undefined,
-    ])
-    mipMod = loadedMip
     const workgroupDim = selectWorkgroupDimension(device.limits)
-    const useSpdMips =
-      mipLevelCount > 1 && Boolean(mipMod?.canUseSpdMips(device, directStore, workgroupDim))
-    const pipelines = getDevicePipelines(device, mode)
-    const spd = useSpdMips && mipMod ? mipMod.getDeviceSpdMipPipeline(device) : null
+    const pipelines = getSyncJfaPipelines(device, workgroupDim, directStore, mode)
     outputTexture = device.createTexture({
       size: [width, height],
       mipLevelCount,
@@ -185,44 +164,32 @@ export async function buildVanillaGpuSdfAtlas(
       pool,
     )
 
-    if (mipLevelCount > 1 && mipMod) {
-      if (spd) {
-        mipMod.encodeSpdMipmapChain(
-          device,
-          encoder,
-          outputTexture,
-          width,
-          height,
-          mipLevelCount,
-          spd,
-          pool,
-        )
-      } else {
-        const mip = mipMod.getDeviceMipPipeline(device, 'r8unorm')
-        mipMod.encodeMipmapChain(
-          device,
-          encoder,
-          outputTexture,
-          mipLevelCount,
-          mip.pipeline,
-          mip.sampler,
-          mip.layout,
-        )
-      }
+    if (mipMod?.canUseSpdMips(device, directStore, workgroupDim)) {
+      mipMod.encodeSpdMipmapChain(
+        device,
+        encoder,
+        outputTexture,
+        width,
+        height,
+        mipLevelCount,
+        mipMod.getDeviceSpdMipPipeline(device),
+        pool,
+      )
+    } else {
+      mipMod?.encodeMipmapChain(device, encoder, outputTexture, mipLevelCount, 'r8unorm')
     }
 
     if (deferredBleed && raster.colorBand && bleedMod) {
-      gpuColorLayer = bleedMod.encodeVanillaGpuColorLayer(
+      const { data, top, height: bandHeight } = raster.colorBand
+      const gpuTexture = bleedMod.encodeGpuColorBleed(
         device,
         encoder,
-        width,
-        raster.colorBand,
         deferredBleed,
-        mipmaps,
         pool,
         transient,
         mipMod,
       )
+      gpuColorLayer = { data, gpuTexture, width, top, height: bandHeight }
     }
 
     device.queue.submit([encoder.finish()])
@@ -252,9 +219,7 @@ export async function buildVanillaGpuSdfAtlas(
     options.signal?.throwIfAborted()
     colorLayer =
       gpuColorLayer ??
-      (raster.colorBand
-        ? createGpuColorLayer(device, width, raster.colorBand, mipmaps, mipMod)
-        : undefined)
+      (raster.colorBand ? createGpuColorLayer(device, width, raster.colorBand, mipMod) : undefined)
     const retainedTexture = outputTexture
     let disposed = false
     const { shapeTop } = raster as RasterAtlas & ShapeRows
@@ -1029,45 +994,14 @@ export class VanillaDomText {
       const sharedAtlas = opts.sharedAtlas
       const currentAtlas = this.#a as VanillaSdfAtlas | undefined
       const gpuUpload = opts.atlasMode !== 'cpu' && typeof device?.createShaderModule === 'function'
-      const directStorePrewarm = gpuUpload && hasDirectStoreFeature(device.features)
-      const prewarmMode = gpuUpload
-        ? selectAtlasMode(directStorePrewarm, opts.padding, device.limits)
-        : 'multi'
-      const cached = gpuUpload ? getJfaDeviceEntry(device) : undefined
-      const needsPrepare =
-        gpuUpload &&
-        (prewarmMode === 'tiled32'
-          ? !cached?.tiledWide
-          : prewarmMode === 'sep12'
-            ? !cached?.sep12
-            : prewarmMode === 'tiled12'
-              ? !cached?.tiledStore
-              : !cached?.multi)
-      if (needsPrepare && !sharedAtlas && !currentAtlas) {
-        try {
-          if (
-            (!directStorePrewarm ||
-              prewarmMode === 'tiled32' ||
-              !storageBufferFits(device.limits, 4096, 4096)) &&
-            !fallbackWgsl
-          ) {
-            await loadFallbackWgsl()
-          }
-          getDevicePipelines(device, prewarmMode)
-          device.queue.submit([])
-        } catch {
-          // Deferred to buildVanillaSdfAtlas error handling.
+      if (!sharedAtlas && !currentAtlas) {
+        if (gpuUpload) {
+          prepareAtlasPasses(device, opts.padding, opts.quality === 'high')
+        } else if (opts.cpuWorker !== false && typeof Worker !== 'undefined') {
+          preparedWorkerPromise = import('./cpuWorker.js')
+            .then((mod) => mod.prepareCpuWorker())
+            .catch(() => null)
         }
-      } else if (
-        !gpuUpload &&
-        !sharedAtlas &&
-        !currentAtlas &&
-        opts.cpuWorker !== false &&
-        typeof Worker !== 'undefined'
-      ) {
-        preparedWorkerPromise = import('./cpuWorker.js')
-          .then((mod) => mod.prepareCpuWorker())
-          .catch(() => null)
       }
 
       const layoutStart = nowMs()

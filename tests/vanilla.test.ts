@@ -314,6 +314,7 @@ describe('ultra-text/vanilla module boundary', () => {
       'src/atlas/vanillaCpuAtlas.ts',
       'src/atlas/vanillaExtras.ts',
       'src/atlas/vanillaBounds.ts',
+      'src/atlas/vanillaRects.ts',
       'src/atlas/vanillaGpuHelpers.ts',
       'src/atlas/gpuCommon.ts',
     ]) {

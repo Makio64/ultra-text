@@ -1,3 +1,9 @@
+import type {
+  ColorBleedDeviceLike,
+  CommonCommandEncoderLike,
+  CommonPipelineLike,
+  CommonTextureLike,
+} from './gpuCommon.js'
 import {
   bufUsageOf,
   texUsageOf,
@@ -36,28 +42,28 @@ export const MIP_SPD_WGSL =
   `if(gx<(S.srcW>>(s+1u))&&gy<(S.srcH>>(s+1u))){let stride=dim<<1u;let i=(2u*lid.y)*stride+2u*lid.x;var p:f32;` +
   `if((s&1u)==1u){p=0.25*(wg_px[i]+wg_px[i+1u]+wg_px[i+stride]+wg_px[i+stride+1u]);}else{p=0.25*(wg_px2[i]+wg_px2[i+1u]+wg_px2[i+stride]+wg_px2[i+stride+1u]);}` +
   `let pos=vec2i(i32(gx),i32(gy));if(s==1u){textureStore(dst1,pos,vec4f(p,0.0,0.0,1.0));}else if(s==2u){textureStore(dst2,pos,vec4f(p,0.0,0.0,1.0));}else{textureStore(dst3,pos,vec4f(p,0.0,0.0,1.0));}` +
-  `if(s+1u<S.count){let o=lid.y*dim+lid.x;if((s&1u)==1u){wg_px2[o]=p;}else{wg_px[o]=p;}}}}}\n`
+  `if(s+1u<S.count){let o=lid.y*dim+lid.x;if((s&1u)==1u){wg_px2[o]=p;}else{wg_px[o]=p;}}}}}}\n`
 
 interface CachedMipPipelines {
   readonly module: unknown
   readonly sampler: unknown
   readonly groupLayout: unknown
   readonly pipelineLayout: unknown
-  r8?: ReturnType<VanillaGpuDevice['createRenderPipeline']>
-  rgba?: ReturnType<VanillaGpuDevice['createRenderPipeline']>
+  r8?: CommonPipelineLike
+  rgba?: CommonPipelineLike
 }
 
-export const vanillaMipPipelines = new WeakMap<VanillaGpuDevice, CachedMipPipelines>()
+const mipPipelines = new WeakMap<object, CachedMipPipelines>()
 
-export function getDeviceMipPipeline(
-  device: VanillaGpuDevice,
+function getDeviceMipPipeline(
+  device: ColorBleedDeviceLike,
   format: 'r8unorm' | 'rgba8unorm-srgb',
 ): {
-  readonly pipeline: ReturnType<VanillaGpuDevice['createRenderPipeline']>
+  readonly pipeline: CommonPipelineLike
   readonly sampler: unknown
   readonly layout: unknown
 } {
-  let cached = vanillaMipPipelines.get(device)
+  let cached = mipPipelines.get(device)
   if (!cached) {
     let groupLayout: unknown = null
     let pipelineLayout: unknown = 'auto'
@@ -79,7 +85,7 @@ export function getDeviceMipPipeline(
       groupLayout,
       pipelineLayout,
     }
-    vanillaMipPipelines.set(device, cached)
+    mipPipelines.set(device, cached)
   }
   const key = format === 'r8unorm' ? 'r8' : 'rgba'
   let pipeline = cached[key]
@@ -99,15 +105,14 @@ export function getDeviceMipPipeline(
 }
 
 export function encodeMipmapChain(
-  device: VanillaGpuDevice,
-  encoder: ReturnType<VanillaGpuDevice['createCommandEncoder']>,
-  texture: VanillaGpuTexture,
+  device: ColorBleedDeviceLike,
+  encoder: CommonCommandEncoderLike,
+  texture: CommonTextureLike,
   mipLevelCount: number,
-  pipeline: ReturnType<VanillaGpuDevice['createRenderPipeline']>,
-  sampler: unknown,
-  layout: unknown = pipeline.getBindGroupLayout(0),
+  format: 'r8unorm' | 'rgba8unorm-srgb',
 ): void {
   if (mipLevelCount <= 1) return
+  const { pipeline, sampler, layout } = getDeviceMipPipeline(device, format)
   const view = (baseMipLevel: number) => texture.createView({ baseMipLevel, mipLevelCount: 1 })
   let source = view(0)
   for (let level = 1; level < mipLevelCount; level++) {
@@ -132,20 +137,20 @@ export function encodeMipmapChain(
   }
 }
 
-interface CachedSpdMipPipeline {
-  readonly pipeline?: ReturnType<VanillaGpuDevice['createComputePipeline']>
-  readonly promise?: Promise<CachedSpdMipPipeline>
-  readonly groupLayout: unknown
+/** The compiled SPD pass, and the scratch views bound where a dispatch writes fewer levels. */
+interface SpdMipPipeline {
+  readonly pipeline: ReturnType<VanillaGpuDevice['createComputePipeline']>
+  readonly layout: unknown
   readonly dummyViews: readonly unknown[]
   readonly dummyTexture: VanillaGpuTexture
 }
 
-export const vanillaSpdPipelines = new WeakMap<VanillaGpuDevice, CachedSpdMipPipeline>()
+const spdPipelines = new WeakMap<VanillaGpuDevice, SpdMipPipeline>()
 
 export function clearDeviceMipPipelines(device: VanillaGpuDevice): void {
-  vanillaMipPipelines.delete(device)
-  vanillaSpdPipelines.get(device)?.dummyTexture.destroy()
-  vanillaSpdPipelines.delete(device)
+  mipPipelines.delete(device)
+  spdPipelines.get(device)?.dummyTexture.destroy()
+  spdPipelines.delete(device)
 }
 
 export function canUseSpdMips(
@@ -181,19 +186,9 @@ function buildSpdDummy(device: VanillaGpuDevice): {
   return { dummyTexture, dummyViews }
 }
 
-export function getDeviceSpdMipPipeline(device: VanillaGpuDevice): {
-  readonly pipeline: ReturnType<VanillaGpuDevice['createComputePipeline']>
-  readonly layout: unknown
-  readonly dummyViews: readonly unknown[]
-} {
-  const existing = vanillaSpdPipelines.get(device)
-  if (existing?.pipeline) {
-    return {
-      pipeline: existing.pipeline,
-      layout: existing.groupLayout ?? existing.pipeline.getBindGroupLayout(0),
-      dummyViews: existing.dummyViews,
-    }
-  }
+export function getDeviceSpdMipPipeline(device: VanillaGpuDevice): SpdMipPipeline {
+  const existing = spdPipelines.get(device)
+  if (existing) return existing
 
   let groupLayout: unknown = null
   let pipelineLayout: unknown = 'auto'
@@ -229,12 +224,14 @@ export function getDeviceSpdMipPipeline(device: VanillaGpuDevice): {
     layout: pipelineLayout,
     compute: { module, entryPoint: 'mipSpdMain' },
   })
-  vanillaSpdPipelines.set(device, { pipeline, groupLayout, dummyViews, dummyTexture })
-  return {
+  const built = {
     pipeline,
     layout: groupLayout ?? pipeline.getBindGroupLayout(0),
     dummyViews,
+    dummyTexture,
   }
+  spdPipelines.set(device, built)
+  return built
 }
 
 export function encodeSpdMipmapChain(
@@ -244,11 +241,7 @@ export function encodeSpdMipmapChain(
   width: number,
   height: number,
   mipLevelCount: number,
-  spd: {
-    readonly pipeline: ReturnType<VanillaGpuDevice['createComputePipeline']>
-    readonly layout: unknown
-    readonly dummyViews: readonly unknown[]
-  },
+  spd: Omit<SpdMipPipeline, 'dummyTexture'>,
   pool: {
     ringAlloc(bytes: number, usage: number): { buffer: { destroy(): void }; offset: number }
   },
@@ -314,13 +307,4 @@ export function encodeSpdMipmapChain(
     k += steps
   }
   pass.end()
-}
-
-export interface GpuMipmapsModule {
-  readonly getDeviceMipPipeline: typeof getDeviceMipPipeline
-  readonly encodeMipmapChain: typeof encodeMipmapChain
-  readonly canUseSpdMips: typeof canUseSpdMips
-  readonly getDeviceSpdMipPipeline: typeof getDeviceSpdMipPipeline
-  readonly encodeSpdMipmapChain: typeof encodeSpdMipmapChain
-  readonly clearDeviceMipPipelines: typeof clearDeviceMipPipelines
 }

@@ -1,6 +1,6 @@
 import { buildTier1JfaWgsl, jfaHeaderWgsl, wgslHorizScan } from './jfaWgslCore.js'
 
-export function buildTiledWideWgsl(wgSize: 8 | 16): string {
+function buildTiledWideWgsl(wgSize: 8 | 16): string {
   const R = 17
   const wg = `${wgSize},${wgSize}`
   const th = wgSize * wgSize
@@ -56,14 +56,12 @@ export function buildTiledWideWgsl(wgSize: 8 | 16): string {
 export function buildFallbackJfaWgsl(
   workgroupSize: 8 | 16,
   directStore: boolean,
-  includeTiled = true,
-  includeWideTiled = includeTiled,
+  includeWideTiled = true,
 ): string {
   if (directStore) {
     return buildTier1JfaWgsl(
       workgroupSize,
-      includeTiled,
-      includeTiled && includeWideTiled ? buildTiledWideWgsl(workgroupSize) : '',
+      includeWideTiled ? buildTiledWideWgsl(workgroupSize) : '',
     )
   }
   return (
@@ -74,8 +72,3 @@ export function buildFallbackJfaWgsl(
     `let px=vec2i(pos.xy);return vec4f(sv(px.x,px.y,pm.w,pm.h,pm.s),0.0,0.0,1.0);}`
   )
 }
-
-export type FallbackWgslBuilder = typeof buildFallbackJfaWgsl
-
-/** @internal Default compatibility-mode (`8×8`, Core WebGPU 1.0) WGSL atlas shader. */
-export const JFA_WGSL = /* @__PURE__ */ buildFallbackJfaWgsl(8, false)

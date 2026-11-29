@@ -11,37 +11,34 @@ import {
 
 import type { BuildSdfAtlasOptions, RasterAtlas, SdfAtlas } from '../types.js'
 import {
-  asAtlasPipelines,
   checkCommonAtlasLimits,
   deleteJfaDeviceCache,
   edtRadius,
   encodeJfaWork,
-  getCachedJfaPipelines,
   getDeviceGpuPool,
-  getJfaDeviceEntry,
+  getJfaDeviceCache,
   getOrCreateJfaDeviceCache,
   getSyncJfaPipelines,
+  keepJfaPasses,
+  loadJfaWgsl,
+  makeJfaPasses,
   openErrorScopes,
   peekDeferredColorBleed,
   putReadyGpuColorTexture,
   selectAtlasMode,
   selectWorkgroupDimension,
-  storageBufferFits,
   supportsDirectStore as hasDirectStoreFeature,
   takeDeferredColorBleed,
   takeReadyGpuColorTexture,
   type AtlasDeviceLimitsLike,
   type AtlasErrorFilter,
   type AtlasModeKind,
-  type ColorBleedDeviceLike,
-  type CommonJfaPipelines,
   type CommonTextureLike,
   type DeferredColorBleed,
   type UsageGlobals,
 } from './gpuCommon.js'
-import type { FallbackWgslBuilder } from './jfaWgslFallback.js'
 import type { ShapeRows } from './rasterize.js'
-import { mipCount, type VanillaGpuDevice } from './vanillaGpuHelpers.js'
+import { mipCount } from './vanillaGpuHelpers.js'
 
 type AtlasDeviceLimits = AtlasDeviceLimitsLike & {
   readonly maxStorageBufferBindingSize: number
@@ -125,6 +122,10 @@ export interface AtlasDevice {
     entries: { binding: number; resource: unknown }[]
   }): unknown
   createCommandEncoder(): AtlasEncoder
+  createSampler(descriptor?: {
+    minFilter?: 'nearest' | 'linear'
+    magFilter?: 'nearest' | 'linear'
+  }): unknown
   readonly queue: {
     copyExternalImageToTexture(
       source: { source: HTMLCanvasElement; flipY: boolean },
@@ -132,30 +133,16 @@ export interface AtlasDevice {
       size: [number, number],
     ): void
     writeBuffer(buffer: AtlasGpuBuffer, offset: number, data: BufferSource | ArrayBufferView): void
+    writeTexture(
+      destination: { texture: CommonTextureLike; mipLevel?: number },
+      data: BufferSource | ArrayBufferView,
+      dataLayout: { offset?: number; bytesPerRow: number; rowsPerImage?: number },
+      size: [number, number],
+    ): void
     submit(commandBuffers: unknown[]): void
   }
   readonly pushErrorScope?: (filter: AtlasErrorFilter) => void
   readonly popErrorScope?: () => Promise<{ readonly message?: string } | null>
-}
-
-type AtlasPipelines = CommonJfaPipelines<AtlasPipeline, AtlasPipeline>
-
-let fallbackWgsl: FallbackWgslBuilder | undefined
-let fallbackWgslPromise: Promise<FallbackWgslBuilder> | undefined
-
-function loadFallbackWgsl(): Promise<FallbackWgslBuilder> {
-  if (fallbackWgsl) return Promise.resolve(fallbackWgsl)
-  return (fallbackWgslPromise ??= import('./jfaWgslFallback.js').then(
-    (mod) => (fallbackWgsl = mod.buildFallbackJfaWgsl),
-  ))
-}
-
-function needsFallbackWgsl(
-  device: AtlasDevice,
-  directStore: boolean,
-  mode: AtlasModeKind,
-): boolean {
-  return !directStore || mode === 'tiled32' || !storageBufferFits(device.limits, 4096, 4096)
 }
 
 function supportsAsyncAtlasPipelines(device: AtlasDevice, directStore: boolean): boolean {
@@ -165,146 +152,43 @@ function supportsAsyncAtlasPipelines(device: AtlasDevice, directStore: boolean):
   )
 }
 
-function inFlightPromise(
-  device: AtlasDevice,
-  workgroupDim: 8 | 16,
-  directStore: boolean,
-  mode: AtlasModeKind,
-): Promise<AtlasPipelines> | undefined {
-  const entry = getJfaDeviceEntry<AtlasPipeline, AtlasPipeline>(device)
-  if (entry?.workgroupDim !== workgroupDim || entry.directStore !== directStore) return undefined
-  return mode === 'sep12'
-    ? entry.sep12Promise
-    : mode === 'tiled12'
-      ? entry.tiledPromise
-      : mode === 'tiled32'
-        ? entry.tiledWidePromise
-        : entry.multiPromise
-}
-
 function buildAsyncAtlasPipelines(
   device: AtlasDevice,
   workgroupDim: 8 | 16,
   directStore: boolean,
   mode: AtlasModeKind,
-): Promise<AtlasPipelines> {
-  const cached = getCachedJfaPipelines<AtlasPipeline, AtlasPipeline>(
-    device,
-    workgroupDim,
-    directStore,
-    mode,
-  )
-  if (cached) return Promise.resolve(cached)
-  const existing = inFlightPromise(device, workgroupDim, directStore, mode)
-  if (existing) return existing
-
-  const cache = getOrCreateJfaDeviceCache<AtlasPipeline, AtlasPipeline>(
-    device,
-    workgroupDim,
-    directStore,
-    mode === 'tiled32',
-    fallbackWgsl,
-  )
-  const { module, layouts } = cache
-  const computeAsync = (entryPoint: string, layout: unknown) =>
-    device.createComputePipelineAsync!({ layout, compute: { module, entryPoint } })
-
-  if (mode === 'sep12') {
-    const promise = Promise.all([
-      computeAsync('sepHorizPx12', layouts ? layouts.sepHorizPipeline : 'auto'),
-      computeAsync('sepVertPx12', layouts ? layouts.sepVertStorePipeline : 'auto'),
-    ]).then(
-      ([sepHorizPx12, sepVertPx12]) => {
-        const sep12 = (cache.sep12 = { sepHorizPx12, sepVertPx12 })
-        return asAtlasPipelines(workgroupDim, directStore, layouts, null, null, undefined, sep12)
-      },
-      (error: unknown) => {
-        if (cache.sep12Promise === promise) cache.sep12Promise = undefined
-        throw error
-      },
-    )
-    cache.sep12Promise = promise
-    return promise
-  }
-
-  if (mode === 'tiled12' || mode === 'tiled32') {
-    const isWide = mode === 'tiled32'
-    const promise = computeAsync(
-      isWide ? 'tiledStoreWideMain' : 'tiledStoreMain',
-      layouts ? layouts.tiledPipeline : 'auto',
-    ).then(
-      (pipeline) => {
-        if (isWide) cache.tiledWide = pipeline
-        else cache.tiledStore = pipeline
-        return asAtlasPipelines(
-          workgroupDim,
-          directStore,
-          layouts,
-          isWide ? null : pipeline,
-          isWide ? pipeline : null,
-        )
-      },
-      (error: unknown) => {
-        if (isWide) {
-          if (cache.tiledWidePromise === promise) cache.tiledWidePromise = undefined
-        } else if (cache.tiledPromise === promise) {
-          cache.tiledPromise = undefined
-        }
-        throw error
-      },
-    )
-    if (isWide) cache.tiledWidePromise = promise
-    else cache.tiledPromise = promise
-    return promise
-  }
-
-  const resolveDesc = {
-    layout: layouts ? layouts.resolvePipeline : ('auto' as const),
-    vertex: { module, entryPoint: 'fullscreenVert' },
-    fragment: { module, entryPoint: 'resolveFrag', targets: [{ format: 'r8unorm' }] },
-  }
-  const promise = Promise.all([
-    computeAsync('sepHorizMain', layouts ? layouts.sepHorizPipeline : 'auto'),
-    directStore
-      ? computeAsync('sepVertStoreMain', layouts ? layouts.sepVertStorePipeline : 'auto')
-      : Promise.resolve(null),
-    directStore ? Promise.resolve(null) : device.createRenderPipelineAsync!(resolveDesc),
-  ]).then(
-    ([sepHoriz, sepVertStore, resolve]) => {
-      const multi = (cache.multi = { sepHoriz, sepVertStore, resolve })
-      return asAtlasPipelines(workgroupDim, directStore, layouts, null, null, multi)
-    },
+): void {
+  const cache = getOrCreateJfaDeviceCache(device, workgroupDim, directStore, mode)
+  const building = Promise.all(
+    makeJfaPasses(
+      cache,
+      mode,
+      (descriptor) => device.createComputePipelineAsync!(descriptor),
+      (descriptor) => device.createRenderPipelineAsync!(descriptor),
+    ),
+  ).then(
+    (passes) => keepJfaPasses(cache, mode, passes),
     (error: unknown) => {
-      if (cache.multiPromise === promise) cache.multiPromise = undefined
+      if (cache.pending[mode] === building) cache.pending[mode] = undefined
       throw error
     },
   )
-  cache.multiPromise = promise
-  return promise
+  cache.pending[mode] = building
+  building.catch(() => undefined)
 }
 
 function compilePreparedPasses(
   device: AtlasDevice,
-  workgroupDim: 8 | 16,
   directStore: boolean,
   mode: AtlasModeKind,
 ): void {
-  if (
-    getCachedJfaPipelines<AtlasPipeline, AtlasPipeline>(device, workgroupDim, directStore, mode) ||
-    inFlightPromise(device, workgroupDim, directStore, mode)
-  ) {
-    return
-  }
+  const workgroupDim = selectWorkgroupDimension(device.limits)
+  const cache = getJfaDeviceCache(device, workgroupDim, directStore)
+  if (cache?.built[mode] ?? cache?.pending[mode]) return
   if (supportsAsyncAtlasPipelines(device, directStore)) {
-    void buildAsyncAtlasPipelines(device, workgroupDim, directStore, mode).catch(() => undefined)
+    buildAsyncAtlasPipelines(device, workgroupDim, directStore, mode)
   } else {
-    getSyncJfaPipelines<AtlasPipeline, AtlasPipeline>(
-      device,
-      workgroupDim,
-      directStore,
-      mode,
-      fallbackWgsl,
-    )
+    getSyncJfaPipelines(device, workgroupDim, directStore, mode)
   }
   device.queue.submit([])
 }
@@ -317,24 +201,18 @@ export function prepareAtlasPasses(renderer: WebGPURenderer, pxRange?: number): 
   const device = atlasDevice(renderer)
   if (!device?.createShaderModule) return
   const directStore = hasDirectStoreFeature(device.features)
-  const workgroupDim = selectWorkgroupDimension(device.limits)
   const mode = selectAtlasMode(directStore, pxRange, device.limits)
-  if (
-    getCachedJfaPipelines<AtlasPipeline, AtlasPipeline>(device, workgroupDim, directStore, mode) ||
-    inFlightPromise(device, workgroupDim, directStore, mode)
-  ) {
-    return
-  }
-  if (needsFallbackWgsl(device, directStore, mode) && !fallbackWgsl) {
-    void loadFallbackWgsl().then(
+  const loading = loadJfaWgsl(device, directStore, mode)
+  if (loading) {
+    void loading.then(
       () => {
-        compilePreparedPasses(device, workgroupDim, directStore, mode)
+        compilePreparedPasses(device, directStore, mode)
       },
       () => undefined,
     )
-    return
+  } else {
+    compilePreparedPasses(device, directStore, mode)
   }
-  compilePreparedPasses(device, workgroupDim, directStore, mode)
 }
 
 /**
@@ -391,17 +269,12 @@ export async function encodeGpuSdf(
     mode,
   )
   const workgroupDim = selectWorkgroupDimension(device.limits)
-  if (needsFallbackWgsl(device, directStore, mode) && !fallbackWgsl) {
-    await loadFallbackWgsl()
-  }
-  let prebuilt = getCachedJfaPipelines<AtlasPipeline, AtlasPipeline>(
-    device,
-    workgroupDim,
-    directStore,
-    mode,
-  )
-  const inFlight = prebuilt ? undefined : inFlightPromise(device, workgroupDim, directStore, mode)
-  if (inFlight) {
+  const loading = loadJfaWgsl(device, directStore, mode)
+  if (loading) await loading
+  const cache = getJfaDeviceCache(device, workgroupDim, directStore)
+  let prebuilt = cache?.built[mode]
+  const inFlight = cache?.pending[mode]
+  if (!prebuilt && inFlight) {
     try {
       prebuilt = await inFlight
     } catch (error: unknown) {
@@ -421,15 +294,7 @@ export async function encodeGpuSdf(
     const scopes = openErrorScopes(device)
     let reported: Promise<string | null>
     try {
-      const pipelines =
-        prebuilt ??
-        getSyncJfaPipelines<AtlasPipeline, AtlasPipeline>(
-          device,
-          workgroupDim,
-          directStore,
-          mode,
-          fallbackWgsl,
-        )
+      const pipelines = prebuilt ?? getSyncJfaPipelines(device, workgroupDim, directStore, mode)
       output = device.createTexture({
         size: [width, height],
         mipLevelCount,
@@ -504,7 +369,7 @@ export async function buildGpuSdfAtlas(
   }
   const { width, height } = raster
   const mipmaps = options.mipmaps === true
-  const levels = mipmaps ? Math.floor(Math.log2(Math.max(width, height))) + 1 : 1
+  const levels = mipCount(width, height, mipmaps)
   const { shapeTop } = raster as RasterAtlas & ShapeRows
   const maxAnisotropy = mipmaps ? renderer.getMaxAnisotropy() : 1
   const wrapAtlas = (gpuTexture: AtlasGpuTexture) => {
@@ -579,43 +444,18 @@ export async function buildGpuSdfAtlas(
     }
   }
 
-  const bleedMods =
-    bleed && device
-      ? await Promise.all([
-          import('./gpuColorBleed.js'),
-          mipCount(width, bleed.height, mipmaps) > 1 ? import('./gpuMipmaps.js') : undefined,
-        ])
-      : undefined
+  const [bleedMod, mipMod] = bleed
+    ? await Promise.all([
+        import('./gpuColorBleed.js'),
+        mipmaps ? import('./gpuMipmaps.js') : undefined,
+      ])
+    : []
   const extraTransient: { destroy(): void }[] = []
   let colorGpuTex: CommonTextureLike | undefined
   const encodeBleed = (encoder: AtlasEncoder) => {
-    if (!bleed || !device || !bleedMods) return
-    const [bleedMod, mipMod] = bleedMods
-    const colorMips = mipCount(width, bleed.height, mipmaps)
-    const res = bleedMod.encodeGpuColorBleed(
-      device as unknown as ColorBleedDeviceLike,
-      encoder,
-      bleed,
-      colorMips,
-      getDeviceGpuPool(device),
-    )
-    colorGpuTex = res.texture
-    extraTransient.push(...res.transient)
-    if (colorMips > 1 && mipMod) {
-      const mip = mipMod.getDeviceMipPipeline(
-        device as unknown as VanillaGpuDevice,
-        'rgba8unorm-srgb',
-      )
-      mipMod.encodeMipmapChain(
-        device as unknown as VanillaGpuDevice,
-        encoder,
-        colorGpuTex,
-        colorMips,
-        mip.pipeline,
-        mip.sampler,
-        mip.layout,
-      )
-    }
+    if (!bleed || !device || !bleedMod) return
+    const pool = getDeviceGpuPool(device)
+    colorGpuTex = bleedMod.encodeGpuColorBleed(device, encoder, bleed, pool, extraTransient, mipMod)
   }
   let gpuTexture: AtlasGpuTexture
   try {

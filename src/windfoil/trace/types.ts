@@ -48,11 +48,3 @@ export interface TraceScratch {
   polyStarts: Int32Array
   result: Float32Array
 }
-
-/** `fitClosedPolyline`: a closed chain of quadratics in the polyline's own units. */
-export interface FittedOutline {
-  /** `[x0, y0, cx, cy, x1, y1, ...]`: each piece starts where the previous one ended. */
-  readonly quadratics: Float64Array
-  /** Largest distance from a resampled point to the curve. */
-  readonly maxError: number
-}

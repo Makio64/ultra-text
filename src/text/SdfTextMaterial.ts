@@ -39,6 +39,7 @@ import type {
 import {
   blendsWithoutDiscard,
   GlyphTextMaterial,
+  runBeautyClipDiffuseColor,
   type GlyphTextMaterialOptions,
   type GlyphPaintExtension,
 } from './GlyphTextMaterial.js'
@@ -162,27 +163,9 @@ export class SdfTextMaterial extends GlyphTextMaterial {
    * multiple-output passes keep `maskNode` early discard.
    */
   override setupDiffuseColor(builder: NodeBuilder): void {
-    const dropMask = blendsWithoutDiscard(this, builder)
-    const savedMask = dropMask ? this.maskNode : null
-    const savedColor = dropMask ? this.colorNode : null
-    if (dropMask) {
-      this.maskNode = null
-      if (savedColor && !this.#vc) {
-        const color = savedColor as Node<'vec4'>
-        this.colorNode = vec4(
-          color.rgb,
-          this.insideClip.select(color.a, 0).context({ uniformFlow: true }),
-        )
-      }
-    }
-    try {
+    runBeautyClipDiffuseColor(this, builder, this.#vc ? null : this.insideClip, () => {
       super.setupDiffuseColor(builder)
-    } finally {
-      if (dropMask) {
-        this.maskNode = savedMask
-        this.colorNode = savedColor
-      }
-    }
+    })
   }
 
   constructor(options: SdfTextMaterialOptions) {

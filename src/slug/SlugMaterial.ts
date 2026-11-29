@@ -19,8 +19,8 @@ import {
 } from 'three/tsl'
 
 import {
-  blendsWithoutDiscard,
   GlyphTextMaterial,
+  runBeautyClipDiffuseColor,
   srgbAttributeToWorking,
   type GlyphVertexExtension,
 } from '../text/GlyphTextMaterial.js'
@@ -29,6 +29,7 @@ import type { SlugStorage } from '../windfoil/storage.js'
 import type { WindfoilMaterialOptions, WindfoilStorage } from '../windfoil/WindfoilMaterial.js'
 import {
   createSlugCoverage,
+  perBuilder,
   slugPixelMetrics,
   slugVertexExtension,
   type SlugVertexClip,
@@ -107,14 +108,9 @@ export class SlugMaterial extends GlyphTextMaterial {
    * multiple-output draws still keep `maskNode` early discard.
    */
   override setupDiffuseColor(builder: NodeBuilder): void {
-    const dropMask = blendsWithoutDiscard(this, builder)
-    const saved = dropMask ? this.maskNode : null
-    if (dropMask) this.maskNode = null
-    try {
+    runBeautyClipDiffuseColor(this, builder, null, () => {
       super.setupDiffuseColor(builder)
-    } finally {
-      if (dropMask) this.maskNode = saved
-    }
+    })
   }
 
   /**
@@ -193,16 +189,16 @@ export class SlugMaterial extends GlyphTextMaterial {
       curves: options.curves,
       rows: options.rows,
     })
-    let sharedDy: Node<'vec2'> | undefined
-    let sharedMetrics: Node<'vec4'> | undefined
-    const getDy = (): Node<'vec2'> => (sharedDy ??= dFdy(glyphPosition).toVar())
-    const getMetrics = (): Node<'vec4'> =>
-      (sharedMetrics ??= slugPixelMetrics(glyphPosition, dilation ? getDy() : undefined).toVar())
+    // Share derivative variables within one NodeBuilder build, never across passes/builders.
+    const getDy = perBuilder<Node<'vec2'>>(() => dFdy(glyphPosition).toVar())
+    const getMetrics = perBuilder<Node<'vec4'>>((builder) =>
+      slugPixelMetrics(glyphPosition, dilation ? getDy(builder) : undefined).toVar(),
+    )
     const coverageOf = (grown: Node<'float'> | null): Node<'float'> =>
-      Fn<Node<'float'>>(() => {
+      Fn<Node<'float'>>((builder) => {
         // Screen-space derivatives must run in uniform control flow outside `If(this.insideClip)`.
-        const metrics = getMetrics()
-        const dy = grown ? getDy() : null
+        const metrics = getMetrics(builder)
+        const dy = grown ? getDy(builder) : null
         const cov = float(0).toVar()
         If(this.insideClip, () => {
           if (!grown) {

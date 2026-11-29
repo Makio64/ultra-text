@@ -7,12 +7,10 @@ import {
   Uint16BufferAttribute,
 } from 'three/webgpu'
 
-import {
-  SNAPSHOT_FLAG_IMMUTABLE_DOM,
-  SNAPSHOT_FLAG_RUN_MOTION,
-  snapshotFlags,
-} from '../dom/markup.js'
-import type { DomLayoutSnapshot, GlyphLayout } from '../types.js'
+import { isDomSnapshot } from '../dom/markup.js'
+import type { DomLayoutSnapshot } from '../types.js'
+
+export { hasDecorations, isDomSnapshot, needsRunMotion } from '../dom/markup.js'
 
 export const GLYPH_RECTS_KEY = 'ultraGlyphRects'
 
@@ -66,35 +64,6 @@ export function instanceAttribute(
   return attribute?.itemSize === itemSize && attribute.count === geometry.instanceCount
 }
 
-/** Whether a snapshot needs shared animation centres and drawable ordinals. */
-export function needsRunMotion(snapshot: DomLayoutSnapshot): boolean {
-  const flags = snapshotFlags.get(snapshot)
-  if (flags !== undefined) return (flags & SNAPSHOT_FLAG_RUN_MOTION) !== 0
-  if (snapshot.textShaping === 'browser') return true
-  const glyphs = snapshot.glyphs
-  for (let i = 0, len = glyphs.length; i < len; i++) {
-    if (glyphs[i]!.motionOrigin !== undefined) return true
-  }
-  return false
-}
-
-/** Whether a snapshot came unmodified from `collectDomSnapshotSync` (safe for pointer-skip caches). */
-export function isDomSnapshot(snapshot: DomLayoutSnapshot): boolean {
-  return ((snapshotFlags.get(snapshot) ?? 0) & SNAPSHOT_FLAG_IMMUTABLE_DOM) !== 0
-}
-
-const SNAPSHOT_FLAG_NO_DECORATIONS = 4
-
-/** Whether any glyph in a snapshot carries inline text decorations. */
-export function hasDecorations(snapshot: DomLayoutSnapshot): boolean {
-  const flags = snapshotFlags.get(snapshot)
-  if (flags !== undefined && (flags & SNAPSHOT_FLAG_NO_DECORATIONS) !== 0) return false
-  for (const glyph of snapshot.glyphs) {
-    if (glyph.decorations && glyph.decorations.length > 0) return true
-  }
-  return false
-}
-
 const UNIT_QUAD_POSITIONS = new Float32Array([0, 0, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0])
 const UNIT_QUAD_NORMALS = new Float32Array([0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1])
 const UNIT_QUAD_INDICES = new Uint16Array([0, 1, 2, 0, 2, 3])
@@ -125,18 +94,6 @@ export function metaSize(snapshot: DomLayoutSnapshot): 2 | 3 {
     if (glyphs[i]!.switchEm !== undefined) return 3
   }
   return 2
-}
-
-export function writeMeta(
-  target: Float32Array,
-  index: number,
-  size: number,
-  glyph: GlyphLayout,
-): void {
-  const o = index * size
-  target[o] = glyph.sequence
-  target[o + 1] = glyph.z
-  if (size === 3) target[o + 2] = glyph.switchEm ?? 0
 }
 
 export function setBounds(
@@ -195,15 +152,3 @@ export function flushAttributeUpdate(
   attribute.needsUpdate = true
   lastRangeVersion.set(attribute, attribute.version)
 }
-
-/** @internal */
-export const prevBatchCache = new WeakMap<
-  InstancedBufferGeometry,
-  readonly [readonly GlyphLayout[], ReadonlyMap<string, unknown>, number, number]
->()
-
-/** @internal */
-export const clamp16 = (v: number): number => Math.min(65535, Math.max(0, v))
-
-/** @internal */
-export const batchSummary: [number, number, number, number] = [0, 0, 0, 0]

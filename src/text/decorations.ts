@@ -1,30 +1,22 @@
-import {
-  InstancedBufferAttribute,
-  InstancedBufferGeometry,
-  type Node,
-  type NodeBuilder,
-} from 'three/webgpu'
-import { attribute, float, mix, vec4 } from 'three/tsl'
+import { InstancedBufferAttribute, InstancedBufferGeometry, type NodeBuilder } from 'three/webgpu'
+import { attribute, float, mix } from 'three/tsl'
 
 import { sameDecoration } from '../dom/snapshotsEqual.js'
 import type { DomLayoutSnapshot, TextDecorationLayout } from '../types.js'
 import {
-  blendsWithoutDiscard,
   GlyphTextMaterial,
+  runBeautyClipDiffuseColor,
   type GlyphTextMaterialOptions,
 } from './GlyphTextMaterial.js'
 import {
   byte,
   flushAttributeUpdate,
-  GLYPH_RECTS_KEY,
   glyphRectTable,
   hasDecorations,
   setBounds,
   setUnitQuad,
   writeDirty4,
 } from './geometryUtils.js'
-
-export { GLYPH_RECTS_KEY, glyphRectTable }
 
 /** Decoration quads share their source glyph's motion center, index, and clip. */
 export class TextDecorationMaterial extends GlyphTextMaterial {
@@ -34,27 +26,9 @@ export class TextDecorationMaterial extends GlyphTextMaterial {
    * `maskNode` discard.
    */
   override setupDiffuseColor(builder: NodeBuilder): void {
-    const dropMask = blendsWithoutDiscard(this, builder)
-    const savedMask = dropMask ? this.maskNode : null
-    const savedColor = dropMask ? this.colorNode : null
-    if (dropMask) {
-      this.maskNode = null
-      if (savedColor) {
-        const color = savedColor as Node<'vec4'>
-        this.colorNode = vec4(
-          color.rgb,
-          this.insideClip.select(color.a, 0).context({ uniformFlow: true }),
-        )
-      }
-    }
-    try {
+    runBeautyClipDiffuseColor(this, builder, this.insideClip, () => {
       super.setupDiffuseColor(builder)
-    } finally {
-      if (dropMask) {
-        this.maskNode = savedMask
-        this.colorNode = savedColor
-      }
-    }
+    })
   }
 
   constructor(options: GlyphTextMaterialOptions) {

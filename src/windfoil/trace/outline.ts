@@ -2,7 +2,7 @@
 // glyph's own frame. Pure: no canvas, no DOM, no module state.
 import type { WindfoilBoundingBox } from '../../types.js'
 import { marchingSquaresFlat } from './contours.js'
-import { fitClosedPolylineScratch } from './fit.js'
+import { fitClosedPolyline } from './fit.js'
 import type { CoverageMask, TraceScratch } from './types.js'
 
 /** Fresh working memory for `traceCoverage`; reuse it across the glyphs of one tracer. */
@@ -124,15 +124,10 @@ export function traceCoverage(
     const end = scratch.polyStarts[c * 2 + 1]!
     const points = scratch.poly.subarray(start, end)
     const area = polylineArea(points)
-    let q: Float64Array | undefined = fitClosedPolylineScratch(
-      points,
-      tolerance,
-      scratch,
-    )?.quadratics
+    let q = fitClosedPolyline(points, tolerance, scratch)
     if (q) {
       const fitted = quadraticsArea(q)
-      if (!sound(q) || !(fitted * area > 0) || Math.abs(fitted) < 0.25 * Math.abs(area))
-        q = undefined
+      if (!sound(q) || !(fitted * area > 0) || Math.abs(fitted) < 0.25 * Math.abs(area)) q = null
     }
     if (!q) {
       const needed = points.length * 3

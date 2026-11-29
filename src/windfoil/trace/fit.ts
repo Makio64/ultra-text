@@ -1,5 +1,5 @@
 // Outline tracer: curve fitter, a closed polyline to few quadratic Béziers.
-import type { FittedOutline, TraceScratch } from './types.js'
+import type { TraceScratch } from './types.js'
 
 const MERGE_STRAIGHT = Math.sin((5 * Math.PI) / 180)
 const CORNER_ANGLE = (45 * Math.PI) / 180
@@ -660,7 +660,6 @@ function evaluateSpan(
   last: SpanEnd,
   tol: number,
   canSplit: boolean,
-  measErr: boolean,
   sc: TraceScratch,
 ): SpanFit {
   const closed = first === null
@@ -685,7 +684,6 @@ function evaluateSpan(
       break
     }
     const inv = 1 / (k1 - k0)
-    const cut = splittable && (willSplit || !measErr)
     const po = p * 6
     const x0 = poly[po]!
     const y0 = poly[po + 1]!
@@ -699,7 +697,7 @@ function evaluateSpan(
     const nextOff = (p + 1 < m ? p + 1 : 0) * 6
     const limit = p < m - 1 ? k1 : Infinity
     let cur = 0
-    let skip = cut ? tolSq : 0
+    let skip = splittable ? tolSq : 0
     for (let d = i * 2; i < uLen; i++, d += 2) {
       const ui = u[i]!
       if (ui >= limit) break
@@ -728,7 +726,7 @@ function evaluateSpan(
         }
         if (dSq > skip) {
           cur = skip = dSq
-          if (splittable && dSq > tolSq) {
+          if (splittable) {
             willSplit = true
             if (p < m - 1) {
               i++
@@ -847,10 +845,9 @@ function fitSpan(
   first: SpanEnd,
   last: SpanEnd,
   tol: number,
-  measErr: boolean,
   sc: TraceScratch,
-  mergeScale = 1,
-): { quads: Float64Array; error: number } {
+  mergeScale: number,
+): Float64Array {
   const minP = first === null ? 4 : 1
   let m = Math.max(minP, Math.round(range / INITIAL_PIECE))
   if (range > 32 && uLen >= 8) {
@@ -887,19 +884,7 @@ function fitSpan(
   for (let k = 0; k <= m; k++) knots[k] = (k * range) / m
   let fit: SpanFit
   for (let r = 0; ; r++) {
-    fit = evaluateSpan(
-      data,
-      u,
-      uLen,
-      knots,
-      m,
-      first,
-      last,
-      tol,
-      r < 12 && m * 2 <= MAX_PIECES,
-      measErr,
-      sc,
-    )
+    fit = evaluateSpan(data, u, uLen, knots, m, first, last, tol, r < 12 && m * 2 <= MAX_PIECES, sc)
     if (r === 12 || fit.worst <= tol) break
     const next = (sc.nextKnots = grow(sc.nextKnots, m * 2 + 1))
     let nLen = 0
@@ -942,7 +927,6 @@ function fitSpan(
   const nP = qd.length / 6
   const bd = knots
   const bSq = Math.max(tol * mergeScale, fit.worst) ** 2
-  let worst = fit.worst
   let low = 0
   const work = (sc.matrix = grow(sc.matrix, 12))
   const cand = work.subarray(0, 6)
@@ -986,8 +970,6 @@ function fitSpan(
       }
       if (eSq <= bSq) {
         copyQuad(qd, wO, cand, 0)
-        const err = Math.sqrt(eSq)
-        if (err > worst) worst = err
         live--
         merged = true
       }
@@ -1025,22 +1007,23 @@ function fitSpan(
       eSq = spanSliceErrorSq(data, u, 0, hEnd, s0 - range, inv, cPoly, bSq, eSq)
       if (eSq <= bSq) {
         copyQuad(qd, 0, cand, 0)
-        const err = Math.sqrt(eSq)
-        if (err > worst) worst = err
         fP--
       }
     }
   }
-  return { quads: qd.subarray(0, fP * 6), error: worst }
+  return qd.subarray(0, fP * 6)
 }
 
-function fitClosedPolylineInternal(
+/**
+ * A closed polyline as a closed chain of quadratics `[x0, y0, cx, cy, x1, y1, ...]` in the
+ * polyline's own units, each piece starting where the previous one ended. Zero-copy: the result
+ * is a view of `sc`; consume it before the next call with the same scratch.
+ */
+export function fitClosedPolyline(
   points: ArrayLike<number>,
   tol: number,
   sc: TraceScratch,
-  measErr: boolean,
-  own: boolean,
-): FittedOutline | null {
+): Float64Array | null {
   if (points.length < 6) return null
   const {
     samples: q,
@@ -1052,7 +1035,6 @@ function fitClosedPolylineInternal(
   if (!(length > 1e-6)) return null
   const corners = findCorners(q, count, length, sp, sc)
   let quads: Float64Array
-  let maxErr = 0
   const uBuf = sc.work.subarray(2 * count, 3 * count)
   const dBuf = sc.work.subarray(3 * count, 5 * count)
   if (!corners.length) {
@@ -1073,9 +1055,7 @@ function fitClosedPolylineInternal(
     } else {
       for (let i = 0; i < count; i++) uBuf[i] = i * sp
     }
-    const fit = fitSpan(src, uBuf, fLen, length, null, null, tol, measErr, sc, st > 1 ? 1.02 : 1)
-    maxErr = fit.error
-    quads = own ? fit.quads.slice() : fit.quads
+    quads = fitSpan(src, uBuf, fLen, length, null, null, tol, sc, st > 1 ? 1.02 : 1)
   } else {
     const trim = Math.max(1, Math.round(CORNER_TRIM / sp))
     let oq = sc.outQuads
@@ -1116,11 +1096,7 @@ function fitClosedPolylineInternal(
               if (++qi0 === count) qi0 = 0
             }
           }
-          if (mSq <= tolSq) {
-            const err = Math.sqrt(mSq)
-            if (err > maxErr) maxErr = err
-            straight = true
-          }
+          if (mSq <= tolSq) straight = true
         }
       }
       if (straight) {
@@ -1150,49 +1126,17 @@ function fitClosedPolylineInternal(
         idx += st
         if (idx > lastI) idx = lastI
       }
-      const fit = fitSpan(
-        dBuf,
-        uBuf,
-        fLen,
-        range,
-        [fx, fy],
-        [lx, ly],
-        tol,
-        measErr,
-        sc,
-        st > 1 ? 1.02 : 1,
-      )
-      if (fit.error > maxErr) maxErr = fit.error
-      const fq = fit.quads
+      const fq = fitSpan(dBuf, uBuf, fLen, range, [fx, fy], [lx, ly], tol, sc, st > 1 ? 1.02 : 1)
       oq = sc.outQuads = growKeep(oq, oLen, oLen + fq.length)
       oq.set(fq, oLen)
       oLen += fq.length
     }
-    const view = oq.subarray(0, oLen)
-    quads = own ? view.slice() : view
+    quads = oq.subarray(0, oLen)
   }
   for (let i = 0, n = quads.length; i < n; i += 6) {
     const prev = (i || n) - 6
     quads[i] = quads[prev + 4]!
     quads[i + 1] = quads[prev + 5]!
   }
-  return { quadratics: quads, maxError: maxErr }
-}
-
-/** Zero-copy variant for `traceCoverage`; caller consumes `.quadratics` before mutating `scratch`. */
-export function fitClosedPolylineScratch(
-  points: ArrayLike<number>,
-  tolerance: number,
-  scratch: TraceScratch,
-): FittedOutline | null {
-  return fitClosedPolylineInternal(points, tolerance, scratch, false, false)
-}
-
-export function fitClosedPolyline(
-  points: ArrayLike<number>,
-  tolerance: number,
-  scratch: TraceScratch,
-  measureError = true,
-): FittedOutline | null {
-  return fitClosedPolylineInternal(points, tolerance, scratch, measureError, true)
+  return quads
 }

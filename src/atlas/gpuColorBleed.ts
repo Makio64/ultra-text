@@ -1,21 +1,13 @@
-import type { RasterColorBand } from '../types.js'
-import {
-  getDeviceGpuPool,
-  type AtlasGpuPool,
-  type ColorBleedDeviceLike,
-  type CommonCommandEncoderLike,
-  type CommonPipelineLike,
-  type CommonTextureLike,
-  type DeferredColorBleed,
-  type UsageGlobals,
+import type {
+  AtlasGpuPool,
+  ColorBleedDeviceLike,
+  CommonCommandEncoderLike,
+  CommonPipelineLike,
+  CommonTextureLike,
+  DeferredColorBleed,
 } from './gpuCommon.js'
-import type { GpuMipmapsModule } from './gpuMipmaps.js'
-import {
-  mipCount,
-  type VanillaGpuDevice,
-  type VanillaGpuTexture,
-  type VanillaSdfColorLayer,
-} from './vanillaGpuHelpers.js'
+import type * as MipMod from './gpuMipmaps.js'
+import { bufUsageOf, mipCount, texUsageOf } from './vanillaGpuHelpers.js'
 
 /**
  * @internal GPU colour-band classifier + separable nearest-ink bleed shader writing directly
@@ -139,23 +131,19 @@ function getBleedPipelines(device: ColorBleedDeviceLike): CachedBleedPipelines {
   return built
 }
 
+/** Encodes a deferred colour band into a new texture: the bleed, then its mips with `mipMod`. */
 export function encodeGpuColorBleed(
   device: ColorBleedDeviceLike,
   encoder: CommonCommandEncoderLike,
   bleed: DeferredColorBleed,
-  mipLevelCount: number,
-  pool: AtlasGpuPool = getDeviceGpuPool(device),
-): { texture: CommonTextureLike; transient: { destroy(): void }[] } {
+  pool: AtlasGpuPool,
+  transient: { destroy(): void }[],
+  mipMod: typeof MipMod | undefined,
+): CommonTextureLike {
   const { width, height, pxRange, white, black } = bleed
-  const globals = globalThis as UsageGlobals
-  const bufUsage = globals.GPUBufferUsage ?? { COPY_DST: 8, UNIFORM: 64, STORAGE: 128 }
-  const texUsage = globals.GPUTextureUsage ?? {
-    COPY_SRC: 1,
-    COPY_DST: 2,
-    TEXTURE_BINDING: 4,
-    RENDER_ATTACHMENT: 16,
-  }
-  const transient: { destroy(): void }[] = []
+  const bufUsage = bufUsageOf()
+  const texUsage = texUsageOf()
+  const mipLevelCount = mipCount(width, height, mipMod !== undefined)
   const pipes = getBleedPipelines(device)
   const wTex = pool.uploadTexture(
     width,
@@ -256,47 +244,6 @@ export function encodeGpuColorBleed(
   )
   ren.draw(3)
   ren.end()
-  return { texture, transient }
-}
-
-export function encodeVanillaGpuColorLayer(
-  device: VanillaGpuDevice,
-  encoder: ReturnType<VanillaGpuDevice['createCommandEncoder']>,
-  width: number,
-  band: RasterColorBand,
-  bleed: DeferredColorBleed,
-  mipmaps: boolean,
-  pool: AtlasGpuPool,
-  transient: { destroy(): void }[],
-  mipMod?: GpuMipmapsModule,
-): VanillaSdfColorLayer {
-  const mipLevelCount = mipCount(width, band.height, mipmaps)
-  const { texture, transient: bleedTransient } = encodeGpuColorBleed(
-    device,
-    encoder,
-    bleed,
-    mipLevelCount,
-    pool,
-  )
-  transient.push(...bleedTransient)
-  const gpuTexture = texture as VanillaGpuTexture
-  if (mipLevelCount > 1 && mipMod) {
-    const mip = mipMod.getDeviceMipPipeline(device, 'rgba8unorm-srgb')
-    mipMod.encodeMipmapChain(
-      device,
-      encoder,
-      gpuTexture,
-      mipLevelCount,
-      mip.pipeline,
-      mip.sampler,
-      mip.layout,
-    )
-  }
-  return {
-    data: band.data,
-    gpuTexture,
-    width,
-    top: band.top,
-    height: band.height,
-  }
+  mipMod?.encodeMipmapChain(device, encoder, texture, mipLevelCount, 'rgba8unorm-srgb')
+  return texture
 }

@@ -557,12 +557,12 @@ function buildSlugBands(
     vActivePieces += vActive >>> 1
   }
 
+  const hBandCount = chooseBandCount(Math.max(hActivePieces, 1), targetPiecesPerBand)
+  const vBandCount = chooseBandCount(Math.max(vActivePieces, 1), targetPiecesPerBand)
   const width = bbox[2] - bbox[0]
   const height = bbox[3] - bbox[1]
   const invSpanX = width > 0 ? 1 / width : 0
   const invSpanY = height > 0 ? 1 / height : 0
-  const hBandCount = chooseBandCount(Math.max(hActivePieces, 1), targetPiecesPerBand)
-  const vBandCount = chooseBandCount(Math.max(vActivePieces, 1), targetPiecesPerBand)
   const invW = vBandCount * invSpanX
   const invH = hBandCount * invSpanY
   const epsX = width > 0 ? width * 1e-4 : 0

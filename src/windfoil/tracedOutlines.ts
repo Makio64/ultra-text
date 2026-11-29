@@ -162,7 +162,6 @@ function touchesEdge(
 }
 
 const MAX_SHEET = 2048
-const SHEET_GAP = 0
 
 /**
  * The outline provider `DomSdf` and `DomSlug` use for Windfoil and Slug text when the caller gives
@@ -352,7 +351,6 @@ export function createTracedOutlineProvider(
             const metrics = context.measureText(request.character)
             if (
               !mockedCanvas &&
-              'actualBoundingBoxAscent' in metrics &&
               metrics.actualBoundingBoxLeft === 0 &&
               metrics.actualBoundingBoxRight === 0 &&
               metrics.actualBoundingBoxAscent === 0 &&
@@ -556,15 +554,16 @@ export function createTracedOutlineProvider(
             await finishGlyph(glyph, box, false)
           }
         } else {
-          interface Tile {
+          interface Item {
             readonly glyph: Measured
             readonly box: ReturnType<typeof boxOf>
+          }
+          interface Tile extends Item {
             readonly x: number
             readonly y: number
           }
-          const plain: { readonly glyph: Measured; readonly box: ReturnType<typeof boxOf> }[] = []
-          const oversized: { readonly glyph: Measured; readonly box: ReturnType<typeof boxOf> }[] =
-            []
+          const plain: Item[] = []
+          const oversized: Item[] = []
           const retries: Measured[] = []
           const sheetMargin = Math.max(2, Math.round(size / 128))
           for (const glyph of measured) {
@@ -580,12 +579,6 @@ export function createTracedOutlineProvider(
           }
 
           const shardCount = shardCountFor(plain.length)
-          if (useWorker && plain.length >= 2) {
-            for (let i = preparedWorkers.length; i < shardCount; i++) {
-              const worker = prepareTraceWorker()
-              if (worker) preparedWorkers.push(worker)
-            }
-          }
 
           const drawSheet = (
             sheet: readonly Tile[],
@@ -727,9 +720,7 @@ export function createTracedOutlineProvider(
             readonly sheetW: number
             readonly sheetH: number
           }
-          const packSkyline = (
-            items: readonly { readonly glyph: Measured; readonly box: ReturnType<typeof boxOf> }[],
-          ): PackedSheet[] => {
+          const packSkyline = (items: readonly Item[]): PackedSheet[] => {
             let totalArea = 0
             let maxItemW = 0
             for (const { box } of items) {
@@ -742,23 +733,16 @@ export function createTracedOutlineProvider(
               let tiles: Tile[] = []
               let sheetW = 0
               let sheetH = 0
-              const placeItem = (
-                glyph: Measured,
-                box: ReturnType<typeof boxOf>,
-                limitW: number,
-              ): boolean => {
+              const placeItem = (glyph: Measured, box: ReturnType<typeof boxOf>): boolean => {
                 const width = box[2]
                 const height = box[3]
-                const bw = width + SHEET_GAP
-                const bh = height + SHEET_GAP
                 let bestY = Infinity
-                let bestIdx = -1
                 let bestX = 0
                 for (let i = 0; i < sky.length; i++) {
                   const sx = sky[i]!.x
-                  if (sx + width > limitW) break
+                  if (sx + width > targetW) break
                   let maxY = 0
-                  let rem = bw
+                  let rem = width
                   let j = i
                   while (j < sky.length && rem > 0) {
                     if (sky[j]!.y > maxY) maxY = sky[j]!.y
@@ -767,16 +751,14 @@ export function createTracedOutlineProvider(
                   }
                   if (maxY + height <= MAX_SHEET && maxY < bestY) {
                     bestY = maxY
-                    bestIdx = i
                     bestX = sx
                   }
                 }
-                if (bestIdx === -1) return false
+                if (bestY === Infinity) return false
                 tiles.push({ glyph, box, x: bestX, y: bestY })
                 sheetW = Math.max(sheetW, bestX + width)
                 sheetH = Math.max(sheetH, bestY + height)
-                const newW = Math.min(bw, limitW - bestX)
-                const nEnd = bestX + newW
+                const nEnd = bestX + width
                 const next: { x: number; y: number; w: number }[] = []
                 for (const seg of sky) {
                   const sEnd = seg.x + seg.w
@@ -787,7 +769,7 @@ export function createTracedOutlineProvider(
                     if (sEnd > nEnd) next.push({ x: nEnd, y: seg.y, w: sEnd - nEnd })
                   }
                 }
-                next.push({ x: bestX, y: bestY + bh, w: newW })
+                next.push({ x: bestX, y: bestY + height, w: width })
                 next.sort((a, b) => a.x - b.x)
                 sky = [next[0]!]
                 for (let i = 1; i < next.length; i++) {
@@ -799,13 +781,13 @@ export function createTracedOutlineProvider(
                 return true
               }
               for (const { glyph, box } of items) {
-                if (!placeItem(glyph, box, targetW)) {
+                if (!placeItem(glyph, box)) {
                   if (tiles.length > 0) sheets.push({ tiles, sheetW, sheetH })
                   sky = [{ x: 0, y: 0, w: targetW }]
                   tiles = []
                   sheetW = 0
                   sheetH = 0
-                  placeItem(glyph, box, targetW)
+                  placeItem(glyph, box)
                 }
               }
               if (tiles.length > 0) sheets.push({ tiles, sheetW, sheetH })
@@ -846,11 +828,7 @@ export function createTracedOutlineProvider(
               } else {
                 // Front-load earlier shards (draw+post serially feeds workers 0..k-1), weighting
                 // tile complexity by box perimeter so every worker finishes near the last sheet's draw.
-                const shards = Array.from(
-                  { length: shardCount },
-                  () =>
-                    [] as { readonly glyph: Measured; readonly box: ReturnType<typeof boxOf> }[],
-                )
+                const shards = Array.from({ length: shardCount }, (): Item[] => [])
                 const load = new Float64Array(shardCount)
                 let totalWeight = 0
                 for (const item of plain) totalWeight += item.box[2] + item.box[3]
@@ -893,7 +871,7 @@ export function createTracedOutlineProvider(
                 if (sheet.sheetW > maxW) maxW = sheet.sheetW
                 if (sheet.sheetH > maxH) maxH = sheet.sheetH
               }
-              if (maxW > 0 && maxH > 0) resize(maxW, maxH)
+              resize(maxW, maxH)
               for (const sheet of packedSheets) {
                 await flushSheet(sheet.tiles, sheet.sheetW, sheet.sheetH)
               }
@@ -907,7 +885,6 @@ export function createTracedOutlineProvider(
               await finishGlyph(glyph, boxOf(glyph.reach, margin + size / 2), true)
             }
           } catch (error) {
-            for (const worker of preparedWorkers) worker.dispose()
             if (inFlight.length > 0) await Promise.allSettled(inFlight)
             throw error
           }

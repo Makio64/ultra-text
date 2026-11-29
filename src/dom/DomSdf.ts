@@ -603,8 +603,8 @@ export class DomSdf extends Group {
       atlas: null,
       ms: 0,
     }
-    const clearStaged = (disposeContent = false): void => {
-      if (disposeContent) staged.content?.d()
+    const clearStaged = (): void => {
+      staged.content?.d()
       staged.content = null
       staged.atlas = null
       staged.ms = 0
@@ -804,12 +804,9 @@ export class DomSdf extends Group {
         ownsNextRetained = false
       } else {
         const atlasStarted = now()
-        // A partial shared atlas still overlaps private pipeline or worker startup with rasterization.
-        if (sharedAtlas && !retained) {
-          if (gpuUpload) prewarmGpu()
-          else if (opts.atlasMode === 'cpu') {
-            preparedWorkerPromise = prepareCpuAtlas(opts.cpuWorker)
-          }
+        // Beside a partial shared atlas, the worker still starts before the raster it waits for.
+        if (sharedAtlas && !retained && opts.atlasMode === 'cpu') {
+          preparedWorkerPromise = prepareCpuAtlas(opts.cpuWorker)
         }
         if (
           isAnalyticOption &&
@@ -897,7 +894,13 @@ export class DomSdf extends Group {
                 atlasOptions,
                 {
                   stage: (provisionalAtlas) => {
-                    if (signal.aborted || generation !== this.#g || staged.content || extrasPromise)
+                    const waitsForExtras = extrasPromise !== null && !this.#em
+                    if (
+                      signal.aborted ||
+                      generation !== this.#g ||
+                      staged.content ||
+                      waitsForExtras
+                    )
                       return
                     const geometryT0 = now()
                     try {
@@ -912,12 +915,10 @@ export class DomSdf extends Group {
                       staged.atlas = provisionalAtlas
                       staged.ms = now() - geometryT0
                     } catch {
-                      staged.content = null
-                      staged.atlas = null
-                      staged.ms = 0
+                      clearStaged()
                     }
                   },
-                  rollback: () => clearStaged(true),
+                  rollback: clearStaged,
                 },
                 preparedWorkerPromise ?? undefined,
               )
@@ -988,7 +989,7 @@ export class DomSdf extends Group {
         staged.atlas = null
         geometryBuildMs = staged.ms
       } else {
-        if (staged.content) clearStaged(true)
+        clearStaged()
         await ensureLazyMods()
         const geometryStarted = now()
         if (isWindfoilBackend(nextRetained)) {

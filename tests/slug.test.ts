@@ -1078,7 +1078,7 @@ describe('Ultra-Slug preprocessing and runtime', () => {
         frag.indexOf('vUltraTextLocal.x >= vUltraTextClip.x', mainBodyStart),
       )
 
-      // 2. Pre-unpacked bandRows (uvec2) + bandScale (vec4) omits slug_band_info in fragment across passes.
+      // 2. Pre-unpacked bandRows (uvec2) + bandScale (vec4) bind rows and curves in every pass.
       const { evaluateFace, evaluateShadow } = createSlugCoverage({
         curves: storage.curves,
         rows: storage.rows,
@@ -1121,7 +1121,6 @@ describe('Ultra-Slug preprocessing and runtime', () => {
       const preFrag1 = buildFrag(preMat)
       const preFrag2 = buildFrag(preMat)
       for (const f of [preFrag1, preFrag2]) {
-        expect(f).not.toContain('slug_band_info')
         expect(f).toMatch(/var<storage, read> ultraWindfoilRows\b/)
         expect(f).toMatch(/var<storage, read> ultraWindfoilCurves\b/)
       }

@@ -24,8 +24,7 @@ import {
   registerDeferredColorBleed,
   trimDeviceGpuPool,
 } from '../src/atlas/gpuCommon.js'
-import { buildJfaWgsl } from '../src/atlas/jfaWgsl.js'
-import { JFA_WGSL } from '../src/atlas/jfaWgslFallback.js'
+import { buildFallbackJfaWgsl as buildJfaWgsl } from '../src/atlas/jfaWgslFallback.js'
 import type { ShapeRows } from '../src/atlas/rasterize.js'
 import type { RasterAtlas, SdfAtlas } from '../src/types.js'
 
@@ -298,7 +297,7 @@ describe('buildGpuSdfAtlas', () => {
     ])
     atlases.push(await buildGpuSdfAtlas(h.renderer, raster(5, 7, 12)))
     expect(h.device.createShaderModule).toHaveBeenCalledOnce()
-    expect(h.device.createShaderModule.mock.calls[0]![0].code).toBe(JFA_WGSL)
+    expect(h.device.createShaderModule.mock.calls[0]![0].code).toBe(buildJfaWgsl(8, false))
     expect(h.device.createComputePipeline).toHaveBeenCalledTimes(1)
     expect(h.device.createRenderPipeline).toHaveBeenCalledOnce()
     for (const atlas of atlases) atlas.dispose()
