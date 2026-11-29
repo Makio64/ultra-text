@@ -45,19 +45,20 @@ All copy-once starters support **both** declarative string text (`Text`) and liv
 
 ## Migrating from `troika-three-text` / `@react-three/drei <Text>`
 
-With the starters' default `pixelsPerUnit: 100`, `1` world unit = `100` CSS px:
+With the starters' default `pixelsPerUnit: 100`, `1` world unit = `100` CSS px. Outline and shadow lengths are local units
+too (`width: 0.02` = 2 CSS px), never CSS px; `padding` is in atlas texels and caps how wide they can grow:
 
-| `troika` / `drei <Text>`            | `ultra-text` equivalent                                                      |
-| ----------------------------------- | ---------------------------------------------------------------------------- |
-| `fontSize={0.48}`                   | `css={{ fontSize: 48 }}`                                                     |
-| `color="#ff5500"`                   | `css={{ color: '#ff5500' }}`                                                 |
-| `maxWidth={4}`                      | `css={{ width: 400 }}` (add `options={{ reflowable: true }}` for `reflow()`) |
-| `textAlign="center"`                | `css={{ textAlign: 'center' }}`                                              |
-| `outlineWidth={0.02}`               | `options={{ outline: { width: 2 }, padding: 24 }}`                           |
-| `outlineColor="#000"`               | `options={{ outline: { color: '#000', opacity: 1 } }}`                       |
-| `outlineBlur`                       | `options={{ outline: { width: 2, blur: 1, color: '#000' }, padding: 24 }}`   |
-| `anchorX="center" anchorY="middle"` | `center={true}` (default on starters) or `position.set(-w * ax, -h * ay, 0)` |
-| `onSync={fn}`                       | `await text.ready` / `await DomText.create(...)` / `await text.rebuild()`    |
+| `troika` / `drei <Text>`            | `ultra-text` equivalent                                                          |
+| ----------------------------------- | -------------------------------------------------------------------------------- |
+| `fontSize={0.48}`                   | `css={{ fontSize: 48 }}`                                                         |
+| `color="#ff5500"`                   | `css={{ color: '#ff5500' }}`                                                     |
+| `maxWidth={4}`                      | `css={{ width: 400 }}` (add `options={{ reflowable: true }}` for `reflow()`)     |
+| `textAlign="center"`                | `css={{ textAlign: 'center' }}`                                                  |
+| `outlineWidth={0.02}`               | `options={{ outline: { width: 0.02 }, padding: 24 }}`                            |
+| `outlineColor="#000"`               | `options={{ outline: { color: '#000', opacity: 1 } }}`                           |
+| `outlineBlur`                       | `options={{ outline: { width: 0.02, blur: 0.01, color: '#000' }, padding: 24 }}` |
+| `anchorX="center" anchorY="middle"` | `center={true}` (default on starters) or `position.set(-w * ax, -h * ay, 0)`     |
+| `onSync={fn}`                       | `await text.ready` / `await DomText.create(...)` / `await text.rebuild()`        |
 
 ## Lifecycle & correctness rules for frameworks
 

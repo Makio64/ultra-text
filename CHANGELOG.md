@@ -48,6 +48,11 @@ All notable changes to this project are documented here. The format follows
   reflections drew a box around every letter that floats over a surface. The SDF, Windfoil, Slug
   and decoration materials keep their `discard` in a pass with several outputs; every other pass
   keeps the shader it had.
+- Docs: in the `troika` / drei migration tables, outline lengths are local units, so with the
+  starters' `pixelsPerUnit: 100`, `outlineWidth={0.02}` becomes `outline: { width: 0.02 }` (it
+  said `2`, a 200 px ring). Vanilla TypeScript samples now cast `GPUDevice` and name the real
+  `VanillaGlyphInstances` fields; the agent skill adds install lines, how hiding the source
+  affects capture, the looping default motion and the cleanup order.
 
 ## [1.0.3] - 2026-11-28
 

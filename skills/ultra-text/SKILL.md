@@ -13,9 +13,22 @@ description: >-
 
 `ultra-text` captures real HTML/CSS laid out by the browser and renders it as retained WebGPU instanced geometry—either from a compact single-channel SDF atlas or analytic Slug/Windfoil quadratic outlines—with zero DOM reads in the render loop.
 
+## Install
+
+```sh
+# Three.js, React Three Fiber and TresJS apps
+npm install ultra-text three@0.187
+npm install --save-dev @types/three@0.187
+
+# Mini3 and raw WebGPU apps: no Three.js
+npm install ultra-text
+```
+
+The package is ESM only and ships its types: when something is not covered here, read `node_modules/ultra-text/dist/types.d.ts` rather than guess.
+
 ## Choose the right entry point
 
-Never import internal module paths or `THREE.WebGLRenderer` (unsupported). Do not invent framework subpaths like `ultra-text/r3f`, `ultra-text/tres`, or `ultra-text/mini3`.
+Never import internal module paths or use `THREE.WebGLRenderer`: the library needs `WebGPURenderer`, whose own WebGL2 fallback is supported and draws SDF text. Do not invent framework subpaths like `ultra-text/r3f`, `ultra-text/tres`, or `ultra-text/mini3`.
 
 | Entry point               | Stack                       | Renderer / device                 | Coverage backend                                                            |
 | ------------------------- | --------------------------- | --------------------------------- | --------------------------------------------------------------------------- |
@@ -30,22 +43,27 @@ Never import internal module paths or `THREE.WebGLRenderer` (unsupported). Do no
 ## Non-negotiable DOM & lifecycle invariants
 
 1. **Await renderer init and fonts before capture**: run `await renderer.init()` and `await document.fonts.ready` so CSS faces and line metrics settle before reading the DOM.
-2. **Keep the source connected, accessible, and measurable**: pass a real element with a non-zero layout box. Never use `display: none` or the `hidden` attribute on the captured source; keep semantic HTML in the accessibility tree and mark the WebGPU `<canvas aria-hidden="true">`.
+2. **Keep the source connected, measurable and painted**: pass a real element with a non-zero layout box, keep its semantic HTML in the accessibility tree, and mark the WebGPU `<canvas aria-hidden="true">`. How it is hidden decides what is captured:
+   - `clip-path: inset(100%)`, `left: -9999px`, or `z-index: -1` behind an opaque canvas: captured exactly. **Use `clip-path: inset(100%)`** to show only the 3D copy.
+   - `opacity: 0` or `visibility: hidden`, on the source or an ancestor: **nothing is drawn, without an error** (`copy.stats.glyphs === 0`); opacity is captured as the ink's alpha.
+   - `display: none` or the `hidden` attribute: `create()` throws. A 1px "screen-reader only" box clips the copy to 1px.
 3. **Mark only what crosses into 3D**:
    - `data-text-block` — capture text and inline descendants (legacy `data-sdf-block` also works)
    - `data-text-rect` — capture solid background, opacity, box, and uniform border radius (`data-sdf-rect`)
    - `data-text-ignore` — exclude a subtree (`data-sdf-ignore`)
    - `data-text-depth="n"` — inherited Z depth (`data-sdf-depth`)
    - `data-text-receive-shadow` — put the rectangle in the shadow-receiving batch (`data-sdf-receive-shadow`)
-4. **Never capture or rebuild inside the frame loop**: `DomText` observes DOM text, style, and resize changes by default (`observe: true`). Call `await copy.rebuild()` only after external stylesheet changes, or pass `{ reflowable: true }` and call `copy.reflow(widthPx)` for fast width-only re-wrapping without DOM reads.
+4. **Never capture or rebuild inside the frame loop**: `DomText` observes DOM text, style, and resize changes by default (`observe: true`). Call `await copy.rebuild()` only after external stylesheet changes, or pass `{ reflowable: true }` and call `copy.reflow(widthPx)` for fast width-only re-wrapping without DOM reads. `reflow()` moves the text only: captured rectangles keep their size, and the next observed edit re-captures at the element's own CSS width, so set that too if the width should last.
 5. **Respect `DomText.create` argument order**:
    - Three.js entries (`ultra-text`, `ultra-text/slug`): `DomText.create(renderer, source, options)`
    - Vanilla entries (`ultra-text/vanilla`, `ultra-text/slug-vanilla`): `DomText.create(source, gpuDevice, options)`
 6. **Handle origin, scale, cancellation, and disposal**:
-   - Local `(0, 0)` is the bottom-left corner; center with `copy.position.set(-copy.width / 2, -copy.height / 2, 0)`.
+   - Local `(0, 0)` is the bottom-left corner; center with `copy.position.set(-copy.width / 2, -copy.height / 2, 0)`. Rebuilds and `reflow()` change `width` / `height` without an event: set the position in the frame loop (it reads no DOM), as the framework starters do.
    - `pixelsPerUnit` divides X/Y positions, **not** Z depths or motion strength (`18 / pixelsPerUnit`, `panelDepth: -1 / pixelsPerUnit`).
    - Pass an `AbortSignal` in async components; dispose late results if aborted after `await`, and call idempotent `copy.dispose()` on unmount (never dispose shared caller renderers, scenes, or `sharedAtlas`).
    - In SSR frameworks (Next.js, Nuxt, Astro), guard browser capture and mount the WebGPU canvas on the client only.
+7. **Text moves by default**: `motion` defaults to a `slide-up` that loops. Pass `motion: { mode: 'none' }` for still text (the framework starters already keep it off), and change it live with `copy.setMotion()`.
+8. **Other options are fixed at creation**: `options` is frozen. To change `textBackend`, `quality`, `fill`, `outline` or any other, create a new instance and dispose the old one.
 
 ## Minimal Three.js WebGPU quickstart
 
@@ -70,12 +88,40 @@ await document.fonts.ready
 const source = document.querySelector<HTMLElement>('#profile')
 if (!source) throw new Error('Missing #profile')
 
-const copy = await DomText.create(renderer, source, { quality: 'high' })
-copy.position.set(-copy.width / 2, -copy.height / 2, 0)
+const copy = await DomText.create(renderer, source, {
+  quality: 'high',
+  motion: { mode: 'none' }, // the default is a looping slide-up
+})
 scene.add(copy)
 
-renderer.setAnimationLoop(() => renderer.render(scene, camera))
-// Cleanup: scene.remove(copy); copy.dispose()
+renderer.setAnimationLoop(() => {
+  copy.position.set(-copy.width / 2, -copy.height / 2, 0) // stays centered after edits
+  renderer.render(scene, camera)
+})
+
+// Cleanup, in this order:
+function dispose(): void {
+  renderer.setAnimationLoop(null)
+  scene.remove(copy)
+  copy.dispose()
+  renderer.dispose()
+  renderer.domElement.remove()
+}
+```
+
+```html
+<article id="profile" data-text-rect>
+  <h1 data-text-block>Browser layout, GPU ink.</h1>
+  <p data-text-block>Marked blocks keep their <strong>inline</strong> styles.</p>
+</article>
+<style>
+  /* Optional: only the 3D copy shows. The HTML stays laid out, captured and accessible. */
+  #profile {
+    position: absolute;
+    width: 480px;
+    clip-path: inset(100%);
+  }
+</style>
 ```
 
 ### Direct string text (`Text`)
@@ -89,14 +135,15 @@ const label = await Text.create('Hello, WebGPU!', {
   renderer,
   css: { fontFamily: 'sans-serif', fontSize: 48, color: '#ffcc00', width: 320 },
   cssClass: 'headline',
+  motion: { mode: 'none' },
+  tone: { backdrop: '#0b0b0d' }, // the scene's background behind the text
 })
 scene.add(label)
 
-label.text = 'Updated text'
-await label.rebuild()
+label.text = 'Updated text' // observed; `await label.rebuild()` only with observe: false
 ```
 
-Note: every entry supports both `await Text.create(...)` and `new Text(...)` (`await label.ready`). Pass `textBackend: 'auto'` to use hybrid Slug + SDF on WebGPU and fall back automatically to `'sdf'` on WebGL2.
+Note: every entry supports both `await Text.create(...)` and `new Text(...)` (`await label.ready`). `Text` owns its clipped source element and removes it in `dispose()`. Pass `textBackend: 'auto'` to use hybrid Slug + SDF on WebGPU and fall back automatically to `'sdf'` on WebGL2.
 
 ## Read deeper references by task
 
@@ -110,4 +157,6 @@ Load only the reference matching the user's stack:
 
 - Confirm `tsc --noEmit` (or `vue-tsc`) passes with matching Three.js types.
 - In a WebGPU-capable browser, verify initial render, normal DOM text edit, source swap, mobile viewport layout, and unmount cleanup (including React Strict Mode double-mount).
+- Look at the pixels as well as the console. A blank canvas without an error: the source or an ancestor is transparent or `visibility: hidden` (`copy.stats.glyphs` is 0), no element carries `data-text-block`, or the camera does not frame `copy.width` × `copy.height` units.
+- A 1×1 hidden `<canvas>` on `<html>` is the library's shared scratch canvas, kept on purpose: it is not a leak.
 - `ultra-text`, its docs, and the starter components under `/integrations/` are **MIT licensed**. The showcase scenes on `ultra-text.makio.io` (`/`, `/demo`, `/konami`, `/text-effects`) are **all rights reserved**—never clone or port them; build original scenes with the library.

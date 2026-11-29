@@ -212,9 +212,9 @@ scene.add(text)
 | `color="#ff5500"`                   | `css={{ color: '#ff5500' }}`                                                               |
 | `maxWidth={4}`                      | `css={{ width: 400 }}` (add `reflowable: true` for fast width-only `reflow(width)`)        |
 | `textAlign="center"`                | `css={{ textAlign: 'center' }}` (`'left' \| 'center' \| 'right' \| 'justify'`)             |
-| `outlineWidth={0.02}`               | `outline: { width: 2 }` + `padding: 24` (local units)                                      |
+| `outlineWidth={0.02}`               | `outline: { width: 0.02 }` + `padding: 24` (local units, like `fontSize`: 2 CSS px)        |
 | `outlineColor="#000"`               | `outline: { color: '#000', opacity: 1 }`                                                   |
-| `outlineBlur`                       | `outline: { width: 2, blur: 1, color: '#000' }` + `padding: 24`                            |
+| `outlineBlur`                       | `outline: { width: 0.02, blur: 0.01, color: '#000' }` + `padding: 24`                      |
 | `anchorX="center" anchorY="middle"` | `center={true}` on framework starters, or `text.position.set(-w * ax, -h * ay, 0)`         |
 | `onSync={fn}`                       | `await text.ready`, `await DomText.create(...)`, or `await text.rebuild()`                 |
 | `font="/Inter.ttf"`                 | Browser CSS `@font-face` (`document.fonts.ready`), or `slug: { outlineProvider }`          |
@@ -224,9 +224,10 @@ scene.add(text)
 No Three.js dependency (**34.7 kB** brotli / **38.8 kB** min+gzip for `DomText + Text`):
 
 ```ts
-import { DomText } from 'ultra-text/vanilla'
+import { DomText, type VanillaGpuDevice } from 'ultra-text/vanilla'
 
-const domText = await DomText.create(source, gpuDevice, {
+// TypeScript's own GPUDevice type is narrower than the library's structural one: cast once.
+const domText = await DomText.create(source, gpuDevice as unknown as VanillaGpuDevice, {
   quality: 'high',
   reflowable: true,
   onChange(instance, reason) {
