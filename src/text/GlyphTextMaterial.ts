@@ -185,6 +185,33 @@ class WireframeNode extends Node {
   }
 }
 
+/**
+ * Whether this draw can go without `discard`, which costs TBDR GPUs their hidden surface removal:
+ * it is blended, so a fragment of no coverage leaves the picture as it was. Opaque,
+ * depth-writing, wireframe and shadow passes need the mask. So does a pass with more outputs
+ * than the picture (`mrt()`): three does not blend those, and the whole quad of a glyph would
+ * overwrite the normal, the velocity or whatever else they hold.
+ */
+export function blendsWithoutDiscard(
+  material: { maskNode: Node | null; maskShadowNode: Node | null },
+  builder: NodeBuilder,
+): boolean {
+  const drawn = builder.material as {
+    depthWrite?: boolean
+    wireframe?: boolean
+    transparent?: boolean
+    isShadowPassMaterial?: boolean
+  }
+  return (
+    drawn.transparent !== false &&
+    !drawn.depthWrite &&
+    !drawn.wireframe &&
+    !drawn.isShadowPassMaterial &&
+    material.maskNode !== material.maskShadowNode &&
+    !builder.renderer.getRenderTarget()?.textures[1]
+  )
+}
+
 const WIREFRAME_LINE_LUMINANCE = 0.4
 
 /** `solid`, giving way to `lines` when the material draws wireframe. */

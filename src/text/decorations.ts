@@ -8,7 +8,11 @@ import { attribute, float, mix, vec4 } from 'three/tsl'
 
 import { sameDecoration } from '../dom/snapshotsEqual.js'
 import type { DomLayoutSnapshot, TextDecorationLayout } from '../types.js'
-import { GlyphTextMaterial, type GlyphTextMaterialOptions } from './GlyphTextMaterial.js'
+import {
+  blendsWithoutDiscard,
+  GlyphTextMaterial,
+  type GlyphTextMaterialOptions,
+} from './GlyphTextMaterial.js'
 import {
   byte,
   flushAttributeUpdate,
@@ -26,21 +30,11 @@ export { GLYPH_RECTS_KEY, glyphRectTable }
 export class TextDecorationMaterial extends GlyphTextMaterial {
   /**
    * Keeps beauty alpha-blended draws discard-free on TBDR GPUs (`insideClip` gates `colorNode.a`
-   * to 0), while depth-writing, wireframe, opaque, and shadow passes retain `maskNode` discard.
+   * to 0), while depth-writing, wireframe, opaque, shadow, and multiple-output passes retain
+   * `maskNode` discard.
    */
   override setupDiffuseColor(builder: NodeBuilder): void {
-    const mat = builder.material as {
-      depthWrite?: boolean
-      wireframe?: boolean
-      transparent?: boolean
-      isShadowPassMaterial?: boolean
-    }
-    const dropMask =
-      mat.transparent !== false &&
-      !mat.depthWrite &&
-      !mat.wireframe &&
-      !mat.isShadowPassMaterial &&
-      this.maskNode !== this.maskShadowNode
+    const dropMask = blendsWithoutDiscard(this, builder)
     const savedMask = dropMask ? this.maskNode : null
     const savedColor = dropMask ? this.colorNode : null
     if (dropMask) {

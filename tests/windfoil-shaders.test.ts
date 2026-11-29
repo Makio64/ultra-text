@@ -20,6 +20,7 @@ import type {
   TextToneOptions,
   WindfoilGlyphOutline,
 } from '../src/types.js'
+import { drawInto } from './helpers/multi-target.js'
 import { readyForShaderGeneration } from './helpers/shader-renderer.js'
 const outline: WindfoilGlyphOutline = {
   unitsPerEm: 10,
@@ -80,6 +81,8 @@ async function generate(
   // Whether each instance carries its font size, as a size-switch layout does.
   sized = false,
   depthWrite = false,
+  // Draws into a target with this many colour outputs instead of the canvas.
+  outputs?: 1 | 2,
 ) {
   vi.stubGlobal('GPUShaderStage', { VERTEX: 1, FRAGMENT: 2, COMPUTE: 4 })
   const renderer = readyForShaderGeneration(
@@ -163,6 +166,7 @@ async function generate(
   const mesh = new Mesh(geometry, selected),
     scene = new Scene()
   scene.add(mesh)
+  const target = outputs ? drawInto(renderer, outputs) : null
   const builder = new WGSLNodeBuilder(mesh, renderer) as unknown as {
     scene: Scene
     camera: OrthographicCamera
@@ -187,6 +191,7 @@ async function generate(
   if (clone) source.dispose()
   shadowMaterial.dispose()
   geometry.dispose()
+  target?.dispose()
   backend!.dispose()
   return result
 }
@@ -260,6 +265,25 @@ describe('Windfoil shader graphs', () => {
       depthShader.fragment.indexOf('for ('),
     )
   })
+  // Three blends only the picture of a pass with several outputs: without `discard`, a glyph's
+  // whole quad overwrites the normal under it.
+  it.each([
+    ['plain outlines', false, 'layers'],
+    ['colour layers', true, 'layers'],
+    ['the compositor', true, 'shader'],
+  ] as const)(
+    'keeps discard where a pass has outputs three does not blend, for %s',
+    async (_, layered, compositing) => {
+      const drawn = (outputs: 1 | 2) =>
+        generate(layered, compositing, false, false, false, false, undefined, false, false, outputs)
+      const several = await drawn(2)
+      // Before the coverage loops, as a depth-writing pass has it.
+      expect(several.fragment.indexOf('discard;')).toBeGreaterThan(-1)
+      expect(several.fragment.indexOf('discard;')).toBeLessThan(several.fragment.indexOf('for ('))
+      // A pass with the picture alone is blended whole, and stays discard-free.
+      expect((await drawn(1)).fragment).not.toContain('discard')
+    },
+  )
   it('reads every per-glyph integer through a flat varying', async () => {
     // Rows, band counts, layer lists and paints are integers per instance. Interpolated, a
     // constant can arrive a hair under itself (Safari's relaxed math on Apple GPUs), and u32()

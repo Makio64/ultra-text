@@ -23,6 +23,7 @@ import { TextTone, resolveTextTone } from '../src/text/tone.js'
 import { createGlyphGeometry } from '../src/text/geometry.js'
 import type { DomLayoutSnapshot, SdfAtlas, TextFill, TextVertex } from '../src/types.js'
 import baseline from './fixtures/sdf-shader-baseline.json'
+import { drawInto } from './helpers/multi-target.js'
 import { readyForShaderGeneration } from './helpers/shader-renderer.js'
 
 const hash = (text: string) => createHash('sha256').update(text).digest('hex')
@@ -98,6 +99,8 @@ interface Variant {
   wireframe?: boolean
   /** Writes depth, retaining `maskNode` early discard in fragment passes. */
   depthWrite?: boolean
+  /** Draws into a target with this many colour outputs instead of the canvas. */
+  outputs?: 1 | 2
 }
 
 /** A texture sampled at level 0, as `buildSdfAtlas` makes one by default. */
@@ -210,6 +213,7 @@ function generate(options: Partial<SdfTextMaterialOptions>, variant: Variant = {
   const mesh = new Mesh(geometry, selected)
   const scene = new Scene()
   scene.add(mesh)
+  const target = variant.outputs ? drawInto(renderer, variant.outputs) : null
   const Builder = variant.webgl ? GLSLNodeBuilder : WGSLNodeBuilder
   const builder = new Builder(mesh, renderer) as unknown as {
     scene: Scene
@@ -233,6 +237,7 @@ function generate(options: Partial<SdfTextMaterialOptions>, variant: Variant = {
     if (selected !== material) selected.dispose()
     atlas.texture.dispose()
     layer?.dispose()
+    target?.dispose()
     vi.spyOn(renderer, 'setAnimationLoop').mockResolvedValue(undefined)
     void renderer.dispose()
   }
@@ -877,6 +882,32 @@ describe('SDF beauty discard-free, saturate, and varying reduction', () => {
     },
   )
 
+  // Three blends only the picture of a pass with several outputs: without `discard`, a glyph's
+  // whole quad overwrites the normal under it, and the ambient occlusion shows its box.
+  it.each(cases)(
+    'keeps discard where a pass has outputs three does not blend, for %s',
+    (_, options, variant) => {
+      for (const webgl of [false, true]) {
+        const several = generate(options, { ...variant, webgl, outputs: 2 })
+        expect(several.fragment).toContain('discard')
+        // The mask holds the clip, so the fragment reads its varyings again.
+        expect(several.fragment).toContain('vUltraTextLocal')
+        expect(several.fragment).toContain('vUltraTextClip')
+        if (!webgl) {
+          expect(redeclared(several.vertex)).toEqual([])
+          expect(redeclared(several.fragment)).toEqual([])
+        }
+        // A pass with the picture alone is blended whole, and stays discard-free.
+        const picture = generate(options, { ...variant, webgl, outputs: 1 })
+        expect(picture.fragment).not.toContain('discard')
+        const canvas = generate(options, { ...variant, webgl })
+        expect(picture.vertex.includes('vUltraTextClip')).toBe(
+          canvas.vertex.includes('vUltraTextClip'),
+        )
+      }
+    },
+  )
+
   it('clips static non-effect quads in vertex stage and omits unused vUltraTextLocal / vUltraTextClip', () => {
     for (const webgl of [false, true]) {
       for (const options of [
@@ -1011,6 +1042,16 @@ describe('SDF beauty discard-free, saturate, and varying reduction', () => {
       expect(beautyFrag).not.toContain('discard')
       expect(beautyFrag).toMatch(/select\( 0\.0, .*, .*vUltraTextLocal\.x >= vUltraTextClip\.x/)
       expect(redeclared(beautyFrag)).toEqual([])
+
+      for (const outputs of [1, 2] as const) {
+        const target = drawInto(renderer, outputs)
+        const frag = compile(beautyMat)
+        if (outputs === 2) expect(frag).toContain('discard;')
+        else expect(frag).not.toContain('discard')
+        renderer.setRenderTarget(null)
+        renderer.setMRT(null)
+        target.dispose()
+      }
 
       const depthMat = new TextDecorationMaterial({ motion: false })
       depthMat.depthWrite = true

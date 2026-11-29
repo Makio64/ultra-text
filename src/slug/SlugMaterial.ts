@@ -19,6 +19,7 @@ import {
 } from 'three/tsl'
 
 import {
+  blendsWithoutDiscard,
   GlyphTextMaterial,
   srgbAttributeToWorking,
   type GlyphVertexExtension,
@@ -102,22 +103,11 @@ export class SlugMaterial extends GlyphTextMaterial {
 
   /**
    * Keeps alpha-blended beauty draws discard-free on TBDR GPUs (`insideClip` gates coverage to 0),
-   * while opaque cutout (`transparent: false`), depth-writing, wireframe, and shadow draws still
-   * keep `maskNode` early discard.
+   * while opaque cutout (`transparent: false`), depth-writing, wireframe, shadow, and
+   * multiple-output draws still keep `maskNode` early discard.
    */
   override setupDiffuseColor(builder: NodeBuilder): void {
-    const mat = builder.material as {
-      depthWrite?: boolean
-      wireframe?: boolean
-      transparent?: boolean
-      isShadowPassMaterial?: boolean
-    }
-    const dropMask =
-      mat.transparent !== false &&
-      !mat.depthWrite &&
-      !mat.wireframe &&
-      !mat.isShadowPassMaterial &&
-      this.maskNode !== this.maskShadowNode
+    const dropMask = blendsWithoutDiscard(this, builder)
     const saved = dropMask ? this.maskNode : null
     if (dropMask) this.maskNode = null
     try {

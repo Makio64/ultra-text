@@ -26,6 +26,7 @@ import {
 } from 'three/tsl'
 
 import {
+  blendsWithoutDiscard,
   GlyphTextMaterial,
   srgbAttributeToWorking,
   type GlyphTextMaterialOptions,
@@ -53,7 +54,7 @@ export interface WindfoilMaterialOptions extends WindfoilStorage, GlyphTextMater
   }
 }
 
-/** @internal Keeps alpha-blended beauty draws discard-free on TBDR GPUs while preserving mask discard on depth-writing, wireframe, opaque, and shadow passes. */
+/** @internal Keeps alpha-blended beauty draws discard-free on TBDR GPUs while preserving mask discard on depth-writing, wireframe, opaque, shadow, and multiple-output passes. */
 export function runBeautyClipDiffuseColor(
   material: {
     maskNode: Node | null
@@ -64,18 +65,7 @@ export function runBeautyClipDiffuseColor(
   insideClip: Node<'bool'>,
   runSuper: () => void,
 ): void {
-  const mat = builder.material as {
-    depthWrite?: boolean
-    wireframe?: boolean
-    transparent?: boolean
-    isShadowPassMaterial?: boolean
-  }
-  const dropMask =
-    mat.transparent !== false &&
-    !mat.depthWrite &&
-    !mat.wireframe &&
-    !mat.isShadowPassMaterial &&
-    material.maskNode !== material.maskShadowNode
+  const dropMask = blendsWithoutDiscard(material, builder)
   const savedMask = dropMask ? material.maskNode : null
   const savedColor = dropMask ? material.colorNode : null
   if (dropMask) {

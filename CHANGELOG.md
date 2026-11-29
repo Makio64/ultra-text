@@ -41,6 +41,14 @@ All notable changes to this project are documented here. The format follows
     **43.2 / 45.4 kB** vanilla, **64.6 / 67.9 kB** slug, **54.1 / 56.9 kB** slug-vanilla, **8.5 /
     8.9 kB** trace worker).
 
+### Fixed
+
+- Text writing its glyphs' whole quads into the other outputs of a pass (`mrt()`: normals,
+  velocity, roughness), which Three.js does not blend: since 1.0.3, ambient occlusion and
+  reflections drew a box around every letter that floats over a surface. The SDF, Windfoil, Slug
+  and decoration materials keep their `discard` in a pass with several outputs; every other pass
+  keeps the shader it had.
+
 ## [1.0.3] - 2026-11-28
 
 ### Added

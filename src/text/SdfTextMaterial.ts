@@ -37,6 +37,7 @@ import type {
   SdfTextQuality,
 } from '../types.js'
 import {
+  blendsWithoutDiscard,
   GlyphTextMaterial,
   type GlyphTextMaterialOptions,
   type GlyphPaintExtension,
@@ -150,34 +151,18 @@ export class SdfTextMaterial extends GlyphTextMaterial {
     target.stemDarkening.value = this.#sd.value
   }
 
-  #isBeautyPass(builder: NodeBuilder): boolean {
-    const mat = builder.material as {
-      depthWrite?: boolean
-      wireframe?: boolean
-      transparent?: boolean
-      isShadowPassMaterial?: boolean
-    }
-    return (
-      mat.transparent !== false &&
-      !mat.depthWrite &&
-      !mat.wireframe &&
-      !mat.isShadowPassMaterial &&
-      this.maskNode !== this.maskShadowNode
-    )
-  }
-
   /** @internal Skips `vUltraTextLocal` when vertex clipping covers the clip and fills do not read it. */
   protected override needsLocalVarying(builder: NodeBuilder): boolean {
-    return !(this.#vc && !this.#rl && this.#isBeautyPass(builder))
+    return !(this.#vc && !this.#rl && blendsWithoutDiscard(this, builder))
   }
 
   /**
    * Keeps beauty alpha-blended draws discard-free on TBDR GPUs (`insideClip` gates `colorNode.a`
-   * to 0 unless already clipped in vertex), while depth-writing, wireframe, and shadow passes
-   * keep `maskNode` early discard.
+   * to 0 unless already clipped in vertex), while depth-writing, wireframe, shadow, and
+   * multiple-output passes keep `maskNode` early discard.
    */
   override setupDiffuseColor(builder: NodeBuilder): void {
-    const dropMask = this.#isBeautyPass(builder)
+    const dropMask = blendsWithoutDiscard(this, builder)
     const savedMask = dropMask ? this.maskNode : null
     const savedColor = dropMask ? this.colorNode : null
     if (dropMask) {
@@ -387,7 +372,7 @@ export class SdfTextMaterial extends GlyphTextMaterial {
       this.positionNode = new GeometryProbeNode(graph, (geometry, builder) => {
         built.geometry = geometry
         built.cast = false
-        built.clipInVertex = this.#vc && this.#isBeautyPass(builder)
+        built.clipInVertex = this.#vc && blendsWithoutDiscard(this, builder)
       })
       this.castShadowPositionNode = new GeometryProbeNode(graph, (geometry) => {
         built.geometry = geometry

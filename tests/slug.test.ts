@@ -55,6 +55,7 @@ import {
 import { createSlugStorage, createWindfoilStorage } from '../src/windfoil/storage.js'
 import { createTracedOutlineProvider } from '../src/windfoil/tracedOutlines.js'
 import { installFakeFonts, installFakeGlyphCanvas } from './helpers/fake-glyph-canvas.js'
+import { drawInto } from './helpers/multi-target.js'
 import { readyForShaderGeneration } from './helpers/shader-renderer.js'
 
 const font = {
@@ -459,6 +460,17 @@ describe('Ultra-Slug preprocessing and runtime', () => {
         expect(beautyFragment).not.toContain('* 4.0')
         expect(beautyFragment).not.toContain('slug_solve_shadow_straddle')
         expect(beautyFragment).not.toContain('discard;')
+      }
+
+      // Three blends only the picture of a pass with several outputs: there the discard stays.
+      for (const outputs of [1, 2] as const) {
+        const target = drawInto(renderer, outputs)
+        const { fragmentShader } = buildWgsl(material)
+        if (outputs === 2) expect(fragmentShader).toContain('discard;')
+        else expect(fragmentShader).not.toContain('discard;')
+        renderer.setRenderTarget(null)
+        renderer.setMRT(null)
+        target.dispose()
       }
 
       const depthMaterial = material.clone()
