@@ -905,4 +905,70 @@ describe('VanillaDomText and VanillaText lifecycle', () => {
     cpuAtlas.dispose()
     destroyDeviceGpuPool(badDevice)
   })
+
+  it('compiles JFA, SPD mipmaps, and colour bleed passes asynchronously when *PipelineAsync exists', async () => {
+    vi.stubGlobal('GPUTextureUsage', {
+      COPY_SRC: 1,
+      COPY_DST: 2,
+      TEXTURE_BINDING: 4,
+      STORAGE_BINDING: 8,
+      RENDER_ATTACHMENT: 16,
+    })
+    vi.stubGlobal('GPUBufferUsage', { COPY_DST: 8, UNIFORM: 64, STORAGE: 128 })
+    try {
+      const base = makeRaster(true)
+      const data = base.colorBand!.data
+      registerDeferredColorBleed(data, {
+        white: new Uint8ClampedArray(base.width * 8 * 4),
+        black: new Uint8ClampedArray(base.width * 8 * 4),
+        width: base.width,
+        height: 8,
+        pxRange: 4,
+        applyCpu: vi.fn(),
+      })
+      const { device } = makeMockGpuDevice({ limits: { maxComputeInvocationsPerWorkgroup: 256 } })
+      const syncCompute: string[] = []
+      const asyncCompute: string[] = []
+      const syncRender: string[] = []
+      const asyncRender: string[] = []
+      type ComputeDesc = Parameters<typeof device.createComputePipeline>[0]
+      type RenderDesc = Parameters<typeof device.createRenderPipeline>[0]
+      const origCompute = device.createComputePipeline.bind(device)
+      const origRender = device.createRenderPipeline.bind(device)
+      Object.assign(device, {
+        features: { has: (name: string) => name === 'texture-formats-tier1' },
+        createComputePipeline: vi.fn((desc: ComputeDesc) => {
+          syncCompute.push(desc.compute.entryPoint)
+          return origCompute(desc)
+        }),
+        createRenderPipeline: vi.fn((desc: RenderDesc) => {
+          syncRender.push(desc.fragment.entryPoint)
+          return origRender(desc)
+        }),
+        createComputePipelineAsync: vi.fn(async (desc: ComputeDesc) => {
+          asyncCompute.push(desc.compute.entryPoint)
+          await Promise.resolve()
+          return origCompute(desc)
+        }),
+        createRenderPipelineAsync: vi.fn(async (desc: RenderDesc) => {
+          asyncRender.push(desc.fragment.entryPoint)
+          await Promise.resolve()
+          return origRender(desc)
+        }),
+      })
+      const atlas = await buildVanillaGpuSdfAtlas(device, base, { mipmaps: true })
+      expect(syncCompute).toEqual([])
+      expect(syncRender).toEqual([])
+      expect(asyncCompute).toContain('tiledStoreMain')
+      expect(asyncCompute).toContain('mipSpdMain')
+      expect(asyncCompute).toContain('classifyMain')
+      expect(asyncCompute).toContain('horizMain')
+      expect(asyncRender).toContain('bleedResolveFrag')
+      expect(asyncRender).toContain('mipFrag')
+      atlas.dispose()
+      destroyDeviceGpuPool(device)
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
 })

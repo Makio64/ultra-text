@@ -29,8 +29,11 @@ import {
   loadJfaWgsl,
   openErrorScopes,
   peekDeferredColorBleed,
+  prepareJfaDevicePasses,
   selectAtlasMode,
   selectWorkgroupDimension,
+  startAsyncJfaPipelines,
+  supportsAsyncAtlasPipelines,
   supportsDirectStore as hasDirectStoreFeature,
   takeDeferredColorBleed,
 } from './gpuCommon.js'
@@ -76,15 +79,23 @@ function prepareAtlasPasses(
   pxRange: number | undefined,
   mipmaps: boolean,
 ): void {
-  if (mipmaps) import('./gpuMipmaps.js').catch(() => undefined)
   const directStore = hasDirectStoreFeature(device.features)
   const workgroupDim = selectWorkgroupDimension(device.limits)
+  if (mipmaps) {
+    void import('./gpuMipmaps.js')
+      .then((mipMod) =>
+        mipMod.canUseSpdMips(device, directStore, workgroupDim)
+          ? mipMod.prepareSpdMipPipelineAsync(device)
+          : mipMod.prepareMipPipelineAsync(device, 'r8unorm'),
+      )
+      .catch(() => undefined)
+  }
   const mode = selectAtlasMode(directStore, pxRange, device.limits)
-  if (getJfaDeviceCache(device, workgroupDim, directStore)?.built[mode]) return
   const compile = (): void => {
     try {
-      getSyncJfaPipelines(device, workgroupDim, directStore, mode)
-      device.queue.submit([])
+      if (prepareJfaDevicePasses(device, workgroupDim, directStore, mode)) {
+        device.queue.submit([])
+      }
     } catch {
       // Deferred to buildVanillaSdfAtlas error handling.
     }
@@ -124,6 +135,27 @@ export async function buildVanillaGpuSdfAtlas(
     deferredBleed ? import('./gpuColorBleed.js') : undefined,
   ])
 
+  const workgroupDim = selectWorkgroupDimension(device.limits)
+  const useSpdMips = !!mipMod?.canUseSpdMips(device, directStore, workgroupDim)
+  const jfaCache = getJfaDeviceCache(device, workgroupDim, directStore)
+  let prebuiltJfa = jfaCache?.built[mode]
+  const jfaInFlight =
+    jfaCache?.pending[mode] ??
+    (!prebuiltJfa && supportsAsyncAtlasPipelines(device, directStore)
+      ? startAsyncJfaPipelines(device, workgroupDim, directStore, mode)
+      : undefined)
+  const [resolvedJfa] = await Promise.all([
+    jfaInFlight,
+    mipMod
+      ? useSpdMips
+        ? mipMod.prepareSpdMipPipelineAsync(device)
+        : mipMod.prepareMipPipelineAsync(device, 'r8unorm')
+      : undefined,
+    bleedMod ? bleedMod.prepareBleedPipelinesAsync(device) : undefined,
+    bleedMod && mipMod ? mipMod.prepareMipPipelineAsync(device, 'rgba8unorm-srgb') : undefined,
+  ])
+  if (resolvedJfa) prebuiltJfa = resolvedJfa
+
   const bufUsage = bufUsageOf()
   const texUsage = texUsageOf()
   const scopes = openErrorScopes(device)
@@ -134,8 +166,7 @@ export async function buildVanillaGpuSdfAtlas(
   const transient: { destroy(): void }[] = []
 
   try {
-    const workgroupDim = selectWorkgroupDimension(device.limits)
-    const pipelines = getSyncJfaPipelines(device, workgroupDim, directStore, mode)
+    const pipelines = prebuiltJfa ?? getSyncJfaPipelines(device, workgroupDim, directStore, mode)
     outputTexture = device.createTexture({
       size: [width, height],
       mipLevelCount,

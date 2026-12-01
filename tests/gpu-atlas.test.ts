@@ -18,6 +18,7 @@ import {
   destroyDeviceGpuPool,
   getDeviceGpuPool,
   getGpuPoolStats,
+  openErrorScopes,
   POOL_IDLE_TRIM_MS,
   POOL_RING_BYTES,
   poolSizeClass,
@@ -1294,5 +1295,122 @@ describe('atlas GPU resource pool and explicit layouts', () => {
     expect(cpuApply).toHaveBeenCalledOnce()
     expect(cpuData[3]).toBe(255)
     cpuLayer.texture.dispose()
+  })
+
+  it('warms Three.js r8unorm mipmap pipeline asynchronously without synchronous createRenderPipeline', async () => {
+    for (const legacy of [true, false]) {
+      const h = rendererHarness()
+      const transferPipelines: Record<string, unknown> = {}
+      const passUtils = legacy
+        ? { mipmapShaderModule: { id: 'mip-shader' }, transferPipelines }
+        : { transferShaderModule: { id: 'transfer-shader' }, transferPipelines }
+      Object.assign(h.renderer.backend, {
+        textureUtils: { _getPassUtils: () => passUtils },
+      })
+      const createRenderPipelineAsync = vi.fn(
+        (desc: Parameters<typeof h.device.createRenderPipeline>[0]) =>
+          Promise.resolve(h.device.createRenderPipeline(desc)),
+      )
+      Object.assign(h.device, {
+        createComputePipelineAsync: vi.fn(
+          (desc: Parameters<typeof h.device.createComputePipeline>[0]) =>
+            Promise.resolve(h.device.createComputePipeline(desc)),
+        ),
+        createRenderPipelineAsync,
+      })
+      prepareAtlasPasses(h.renderer, undefined, true)
+      await vi.dynamicImportSettled()
+      const key = legacy ? 'r8unorm-2d-array' : 'r8unorm-2d-array-false'
+      expect(transferPipelines[key]).toBeDefined()
+      const asyncCallsBeforeMips = createRenderPipelineAsync.mock.calls.length
+      // `buildGpuSdfAtlas` with mipmaps must reuse the warmed entry rather than compiling again.
+      const atlas = await buildGpuSdfAtlas(h.renderer, raster(16, 16), { mipmaps: true })
+      expect(createRenderPipelineAsync.mock.calls.length).toBe(asyncCallsBeforeMips)
+      atlas.dispose()
+      destroyDeviceGpuPool(h.device)
+    }
+  })
+
+  it('compiles JFA and bleed pipelines asynchronously even on un-prewarmed mode switches', async () => {
+    vi.stubGlobal('GPUTextureUsage', { ...TEXTURE_USAGE, STORAGE_BINDING: 8 })
+    const h = rendererHarness()
+    const syncComputeCalls: string[] = []
+    const asyncComputeCalls: string[] = []
+    const syncRenderCalls: string[] = []
+    const asyncRenderCalls: string[] = []
+    Object.assign(h.device, {
+      limits: {
+        ...h.device.limits,
+        maxComputeInvocationsPerWorkgroup: 256,
+        maxComputeWorkgroupSizeX: 256,
+        maxComputeWorkgroupSizeY: 256,
+      },
+      features: { has: (name: string) => name === 'texture-formats-tier1' },
+      createComputePipeline: vi.fn((desc: { compute: { entryPoint: string } }) => {
+        syncComputeCalls.push(desc.compute.entryPoint)
+        return { entryPoint: desc.compute.entryPoint, getBindGroupLayout: () => ({}) }
+      }),
+      createRenderPipeline: vi.fn((desc: { fragment: { entryPoint: string } }) => {
+        syncRenderCalls.push(desc.fragment.entryPoint)
+        return { entryPoint: desc.fragment.entryPoint, getBindGroupLayout: () => ({}) }
+      }),
+      createComputePipelineAsync: vi.fn(async (desc: { compute: { entryPoint: string } }) => {
+        asyncComputeCalls.push(desc.compute.entryPoint)
+        await Promise.resolve()
+        return { entryPoint: desc.compute.entryPoint, getBindGroupLayout: () => ({}) }
+      }),
+      createRenderPipelineAsync: vi.fn(async (desc: { fragment: { entryPoint: string } }) => {
+        asyncRenderCalls.push(desc.fragment.entryPoint)
+        await Promise.resolve()
+        return { entryPoint: desc.fragment.entryPoint, getBindGroupLayout: () => ({}) }
+      }),
+    })
+    Object.assign(h.device.queue, { writeTexture: vi.fn() })
+    // Warm `tiled12` first, then run a >450k raster (`sep12`) + deferred bleed: both must compile async.
+    prepareAtlasPasses(h.renderer, 12)
+    await vi.dynamicImportSettled()
+    const data = new Uint8Array(16 * 8 * 4)
+    registerDeferredColorBleed(data, {
+      white: new Uint8ClampedArray(16 * 8 * 4),
+      black: new Uint8ClampedArray(16 * 8 * 4),
+      width: 16,
+      height: 8,
+      pxRange: 4,
+      applyCpu: vi.fn(),
+    })
+    const bigRaster: RasterAtlas = {
+      ...raster(1024, 512),
+      colorBand: { top: 0, height: 8, data },
+    }
+    const atlas = await buildGpuSdfAtlas(h.renderer, bigRaster)
+    expect(syncComputeCalls).toEqual([])
+    expect(syncRenderCalls).toEqual([])
+    expect(asyncComputeCalls).toEqual([
+      'tiledStoreMain',
+      'classifyMain',
+      'horizMain',
+      'sepHorizPx12',
+      'sepVertPx12',
+    ])
+    expect(asyncRenderCalls).toEqual(['bleedResolveFrag'])
+    atlas.dispose()
+    destroyDeviceGpuPool(h.device)
+  })
+
+  it('pops already-pushed error scopes if a later pushErrorScope throws', () => {
+    const pushed: string[] = []
+    let popped = 0
+    const device = {
+      pushErrorScope(filter: string) {
+        if (filter === 'internal') throw new Error('push failed')
+        pushed.push(filter)
+      },
+      popErrorScope: () => {
+        popped++
+        return Promise.resolve(null)
+      },
+    }
+    expect(() => openErrorScopes(device)).toThrow('push failed')
+    expect(popped).toBe(pushed.length)
   })
 })

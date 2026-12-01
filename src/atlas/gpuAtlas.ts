@@ -17,16 +17,16 @@ import {
   encodeJfaWork,
   getDeviceGpuPool,
   getJfaDeviceCache,
-  getOrCreateJfaDeviceCache,
   getSyncJfaPipelines,
-  keepJfaPasses,
   loadJfaWgsl,
-  makeJfaPasses,
   openErrorScopes,
   peekDeferredColorBleed,
+  prepareJfaDevicePasses,
   putReadyGpuColorTexture,
   selectAtlasMode,
   selectWorkgroupDimension,
+  startAsyncJfaPipelines,
+  supportsAsyncAtlasPipelines,
   supportsDirectStore as hasDirectStoreFeature,
   takeDeferredColorBleed,
   takeReadyGpuColorTexture,
@@ -145,59 +145,108 @@ export interface AtlasDevice {
   readonly popErrorScope?: () => Promise<{ readonly message?: string } | null>
 }
 
-function supportsAsyncAtlasPipelines(device: AtlasDevice, directStore: boolean): boolean {
-  return (
-    typeof device.createComputePipelineAsync === 'function' &&
-    (directStore || typeof device.createRenderPipelineAsync === 'function')
-  )
-}
-
-function buildAsyncAtlasPipelines(
-  device: AtlasDevice,
-  workgroupDim: 8 | 16,
-  directStore: boolean,
-  mode: AtlasModeKind,
-): void {
-  const cache = getOrCreateJfaDeviceCache(device, workgroupDim, directStore, mode)
-  const building = Promise.all(
-    makeJfaPasses(
-      cache,
-      mode,
-      (descriptor) => device.createComputePipelineAsync!(descriptor),
-      (descriptor) => device.createRenderPipelineAsync!(descriptor),
-    ),
-  ).then(
-    (passes) => keepJfaPasses(cache, mode, passes),
-    (error: unknown) => {
-      if (cache.pending[mode] === building) cache.pending[mode] = undefined
-      throw error
-    },
-  )
-  cache.pending[mode] = building
-  building.catch(() => undefined)
-}
-
 function compilePreparedPasses(
   device: AtlasDevice,
   directStore: boolean,
   mode: AtlasModeKind,
 ): void {
   const workgroupDim = selectWorkgroupDimension(device.limits)
-  const cache = getJfaDeviceCache(device, workgroupDim, directStore)
-  if (cache?.built[mode] ?? cache?.pending[mode]) return
-  if (supportsAsyncAtlasPipelines(device, directStore)) {
-    buildAsyncAtlasPipelines(device, workgroupDim, directStore, mode)
-  } else {
-    getSyncJfaPipelines(device, workgroupDim, directStore, mode)
+  if (prepareJfaDevicePasses(device, workgroupDim, directStore, mode)) {
+    device.queue.submit([])
   }
-  device.queue.submit([])
+}
+
+const threeMipWarmPromises = new WeakMap<object, Promise<void>>()
+
+interface PassUtilsLike {
+  mipmapShaderModule?: unknown
+  transferShaderModule?: unknown
+  transferPipelines?: Record<string, unknown>
+}
+
+/**
+ * Warms Three.js's `r8unorm` transfer/mipmap render pipeline via `createRenderPipelineAsync`
+ * so `renderer.backend.generateMipmaps` does not trigger a synchronous pipeline stall.
+ */
+function warmThreeMipmapPipeline(renderer: WebGPURenderer): Promise<void> {
+  const existing = threeMipWarmPromises.get(renderer)
+  if (existing) return existing
+  const device = atlasDevice(renderer)
+  const textureUtils = (
+    renderer.backend as unknown as {
+      textureUtils?: { _getPassUtils?: () => PassUtilsLike | null | undefined }
+    }
+  ).textureUtils
+  if (
+    !device ||
+    typeof device.createRenderPipelineAsync !== 'function' ||
+    typeof textureUtils?._getPassUtils !== 'function'
+  ) {
+    return Promise.resolve()
+  }
+  const passUtils = textureUtils._getPassUtils()
+  const shaderModule = passUtils?.mipmapShaderModule ?? passUtils?.transferShaderModule
+  const cache = passUtils?.transferPipelines
+  if (!shaderModule || !cache || typeof cache !== 'object') return Promise.resolve()
+
+  const isCompat = device.features?.has('core-features-and-limits') === false
+  const isLegacyMipmap = !!passUtils.mipmapShaderModule && !passUtils.transferShaderModule
+  // Compatibility devices may bind either '2d' or '2d-array' views depending on Three.js version.
+  const dims = isCompat ? (['2d', '2d-array'] as const) : (['2d-array'] as const)
+  const jobs: Promise<void>[] = []
+  for (const dim of dims) {
+    const key = isLegacyMipmap ? `r8unorm-${dim}` : `r8unorm-${dim}-false`
+    if (cache[key] !== undefined) continue
+    const entryPoint = `main_${dim.replace('-', '_')}`
+    const descriptor = isLegacyMipmap
+      ? {
+          label: `mipmap-r8unorm-${dim}`,
+          vertex: { module: shaderModule },
+          fragment: { module: shaderModule, entryPoint, targets: [{ format: 'r8unorm' }] },
+          layout: 'auto',
+        }
+      : {
+          label: `transfer-r8unorm-${dim}`,
+          vertex: { module: shaderModule, entryPoint: 'mainVS' },
+          fragment: {
+            module: shaderModule,
+            entryPoint,
+            targets: [{ format: 'r8unorm', writeMask: 0xf }],
+          },
+          primitive: {},
+          multisample: { alphaToCoverageEnabled: false, count: 1, mask: 0xffffffff },
+          layout: 'auto',
+        }
+    jobs.push(
+      device
+        .createRenderPipelineAsync(
+          descriptor as unknown as Parameters<
+            NonNullable<AtlasDevice['createRenderPipelineAsync']>
+          >[0],
+        )
+        .then(
+          (pipeline) => {
+            cache[key] ??= pipeline
+          },
+          () => undefined,
+        ),
+    )
+  }
+  const job = Promise.all(jobs).then(() => undefined)
+  threeMipWarmPromises.set(renderer, job)
+  return job
 }
 
 /**
  * @internal Starts the native compile of the device's atlas passes ahead of its first atlas,
  * while the caller reads the DOM.
  */
-export function prepareAtlasPasses(renderer: WebGPURenderer, pxRange?: number): void {
+export function prepareAtlasPasses(
+  renderer: WebGPURenderer,
+  pxRange?: number,
+  mipmaps = false,
+): void {
+  if (mipmaps) void warmThreeMipmapPipeline(renderer)
   const device = atlasDevice(renderer)
   if (!device?.createShaderModule) return
   const directStore = hasDirectStoreFeature(device.features)
@@ -220,6 +269,7 @@ export function prepareAtlasPasses(renderer: WebGPURenderer, pxRange?: number): 
  * pass, as three does for a render target, after the submissions that wrote it.
  */
 export async function generateAtlasMips(renderer: WebGPURenderer, texture: Texture): Promise<void> {
+  await warmThreeMipmapPipeline(renderer)
   const scopes = openErrorScopes(atlasDevice(renderer)!)
   let reported: Promise<string | null>
   try {
@@ -273,7 +323,11 @@ export async function encodeGpuSdf(
   if (loading) await loading
   const cache = getJfaDeviceCache(device, workgroupDim, directStore)
   let prebuilt = cache?.built[mode]
-  const inFlight = cache?.pending[mode]
+  const inFlight =
+    cache?.pending[mode] ??
+    (!prebuilt && supportsAsyncAtlasPipelines(device, directStore)
+      ? startAsyncJfaPipelines(device, workgroupDim, directStore, mode)
+      : undefined)
   if (!prebuilt && inFlight) {
     try {
       prebuilt = await inFlight
@@ -450,6 +504,13 @@ export async function buildGpuSdfAtlas(
         mipmaps ? import('./gpuMipmaps.js') : undefined,
       ])
     : []
+  if (mipmaps) void warmThreeMipmapPipeline(renderer)
+  if (device && (bleedMod || mipMod)) {
+    await Promise.all([
+      bleedMod?.prepareBleedPipelinesAsync(device),
+      mipMod?.prepareMipPipelineAsync(device, 'rgba8unorm-srgb'),
+    ])
+  }
   const extraTransient: { destroy(): void }[] = []
   let colorGpuTex: CommonTextureLike | undefined
   const encodeBleed = (encoder: AtlasEncoder) => {

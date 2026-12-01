@@ -51,18 +51,13 @@ interface CachedMipPipelines {
   readonly pipelineLayout: unknown
   r8?: CommonPipelineLike
   rgba?: CommonPipelineLike
+  r8Pending?: Promise<void> | undefined
+  rgbaPending?: Promise<void> | undefined
 }
 
 const mipPipelines = new WeakMap<object, CachedMipPipelines>()
 
-function getDeviceMipPipeline(
-  device: ColorBleedDeviceLike,
-  format: 'r8unorm' | 'rgba8unorm-srgb',
-): {
-  readonly pipeline: CommonPipelineLike
-  readonly sampler: unknown
-  readonly layout: unknown
-} {
+function ensureMipCache(device: ColorBleedDeviceLike): CachedMipPipelines {
   let cached = mipPipelines.get(device)
   if (!cached) {
     let groupLayout: unknown = null
@@ -87,14 +82,30 @@ function getDeviceMipPipeline(
     }
     mipPipelines.set(device, cached)
   }
+  return cached
+}
+
+function mipPipelineDescriptor(cached: CachedMipPipelines, format: 'r8unorm' | 'rgba8unorm-srgb') {
+  return {
+    layout: cached.pipelineLayout,
+    vertex: { module: cached.module, entryPoint: 'mipVert' },
+    fragment: { module: cached.module, entryPoint: 'mipFrag', targets: [{ format }] },
+  }
+}
+
+function getDeviceMipPipeline(
+  device: ColorBleedDeviceLike,
+  format: 'r8unorm' | 'rgba8unorm-srgb',
+): {
+  readonly pipeline: CommonPipelineLike
+  readonly sampler: unknown
+  readonly layout: unknown
+} {
+  const cached = ensureMipCache(device)
   const key = format === 'r8unorm' ? 'r8' : 'rgba'
   let pipeline = cached[key]
   if (!pipeline) {
-    pipeline = device.createRenderPipeline({
-      layout: cached.pipelineLayout,
-      vertex: { module: cached.module, entryPoint: 'mipVert' },
-      fragment: { module: cached.module, entryPoint: 'mipFrag', targets: [{ format }] },
-    })
+    pipeline = device.createRenderPipeline(mipPipelineDescriptor(cached, format))
     cached[key] = pipeline
   }
   return {
@@ -102,6 +113,31 @@ function getDeviceMipPipeline(
     sampler: cached.sampler,
     layout: cached.groupLayout ?? pipeline.getBindGroupLayout(0),
   }
+}
+
+export function prepareMipPipelineAsync(
+  device: ColorBleedDeviceLike,
+  format: 'r8unorm' | 'rgba8unorm-srgb',
+): Promise<void> {
+  if (typeof device.createRenderPipelineAsync !== 'function') return Promise.resolve()
+  const cached = ensureMipCache(device)
+  const key = format === 'r8unorm' ? 'r8' : 'rgba'
+  const pendingKey = format === 'r8unorm' ? 'r8Pending' : 'rgbaPending'
+  if (cached[key]) return Promise.resolve()
+  const inflight = cached[pendingKey]
+  if (inflight) return inflight
+  const job = device.createRenderPipelineAsync(mipPipelineDescriptor(cached, format)).then(
+    (pipeline) => {
+      if (mipPipelines.get(device) === cached) cached[key] ??= pipeline
+    },
+    (error: unknown) => {
+      if (cached[pendingKey] === job) cached[pendingKey] = undefined
+      throw error
+    },
+  )
+  cached[pendingKey] = job
+  job.catch(() => undefined)
+  return job
 }
 
 export function encodeMipmapChain(
@@ -146,9 +182,11 @@ interface SpdMipPipeline {
 }
 
 const spdPipelines = new WeakMap<VanillaGpuDevice, SpdMipPipeline>()
+const spdPending = new WeakMap<VanillaGpuDevice, Promise<SpdMipPipeline>>()
 
 export function clearDeviceMipPipelines(device: VanillaGpuDevice): void {
   mipPipelines.delete(device)
+  spdPending.delete(device)
   spdPipelines.get(device)?.dummyTexture.destroy()
   spdPipelines.delete(device)
 }
@@ -186,10 +224,7 @@ function buildSpdDummy(device: VanillaGpuDevice): {
   return { dummyTexture, dummyViews }
 }
 
-export function getDeviceSpdMipPipeline(device: VanillaGpuDevice): SpdMipPipeline {
-  const existing = spdPipelines.get(device)
-  if (existing) return existing
-
+function createSpdSetup(device: VanillaGpuDevice) {
   let groupLayout: unknown = null
   let pipelineLayout: unknown = 'auto'
   if (
@@ -219,19 +254,56 @@ export function getDeviceSpdMipPipeline(device: VanillaGpuDevice): SpdMipPipelin
   }
   const module = device.createShaderModule({ code: MIP_SPD_WGSL })
   const { dummyTexture, dummyViews } = buildSpdDummy(device)
-  const pipeline = device.createComputePipeline({
+  const descriptor = {
     label: 'ultra-text spd-mips',
     layout: pipelineLayout,
     compute: { module, entryPoint: 'mipSpdMain' },
-  })
-  const built = {
-    pipeline,
-    layout: groupLayout ?? pipeline.getBindGroupLayout(0),
-    dummyViews,
-    dummyTexture,
   }
-  spdPipelines.set(device, built)
-  return built
+  const finish = (pipeline: CommonPipelineLike): SpdMipPipeline => {
+    const built = {
+      pipeline,
+      layout: groupLayout ?? pipeline.getBindGroupLayout(0),
+      dummyViews,
+      dummyTexture,
+    }
+    spdPipelines.set(device, built)
+    return built
+  }
+  return { descriptor, dummyTexture, finish }
+}
+
+export function getDeviceSpdMipPipeline(device: VanillaGpuDevice): SpdMipPipeline {
+  const existing = spdPipelines.get(device)
+  if (existing) return existing
+  const setup = createSpdSetup(device)
+  return setup.finish(device.createComputePipeline(setup.descriptor))
+}
+
+export function prepareSpdMipPipelineAsync(device: VanillaGpuDevice): Promise<void> {
+  if (spdPipelines.has(device) || typeof device.createComputePipelineAsync !== 'function') {
+    return Promise.resolve()
+  }
+  const inflight = spdPending.get(device)
+  if (inflight) return inflight.then(() => undefined)
+  const setup = createSpdSetup(device)
+  const job = device.createComputePipelineAsync(setup.descriptor).then(
+    (pipeline) => {
+      if (spdPending.get(device) !== job) {
+        setup.dummyTexture.destroy()
+        return spdPipelines.get(device) ?? setup.finish(pipeline)
+      }
+      spdPending.delete(device)
+      return setup.finish(pipeline)
+    },
+    (error: unknown) => {
+      if (spdPending.get(device) === job) spdPending.delete(device)
+      setup.dummyTexture.destroy()
+      throw error
+    },
+  )
+  spdPending.set(device, job)
+  job.catch(() => undefined)
+  return job.then(() => undefined)
 }
 
 export function encodeSpdMipmapChain(

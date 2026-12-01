@@ -685,7 +685,7 @@ export class DomSdf extends Group {
       const prewarmGpu = (): void => {
         if (gpuUpload && !this.#gp) {
           this.#gp = true
-          prepareAtlasPasses(this.renderer, opts.padding)
+          prepareAtlasPasses(this.renderer, opts.padding, opts.quality === 'high')
         }
       }
       if (prewarm) prewarmGpu()

@@ -50,10 +50,9 @@ interface CachedBleedPipelines {
 }
 
 const bleedPipelineCache = new WeakMap<object, CachedBleedPipelines>()
+const bleedPipelinePending = new WeakMap<object, Promise<CachedBleedPipelines>>()
 
-function getBleedPipelines(device: ColorBleedDeviceLike): CachedBleedPipelines {
-  const existing = bleedPipelineCache.get(device)
-  if (existing) return existing
+function createBleedSetup(device: ColorBleedDeviceLike) {
   const module = device.createShaderModule({
     label: 'ultra-text color bleed',
     code: COLOR_BLEED_WGSL,
@@ -106,29 +105,77 @@ function getBleedPipelines(device: ColorBleedDeviceLike): CachedBleedPipelines {
     })
     resolvePipeLayout = device.createPipelineLayout({ bindGroupLayouts: [resolveLayout] })
   }
-  const classify = device.createComputePipeline({
+  const classifyDesc = {
     layout: classifyPipeLayout,
     compute: { module, entryPoint: 'classifyMain' },
-  })
-  const horiz = device.createComputePipeline({
+  }
+  const horizDesc = {
     layout: horizPipeLayout,
     compute: { module, entryPoint: 'horizMain' },
-  })
-  const resolve = device.createRenderPipeline({
+  }
+  const resolveDesc = {
     layout: resolvePipeLayout,
     vertex: { module, entryPoint: 'bleedVert' },
     fragment: { module, entryPoint: 'bleedResolveFrag', targets: [{ format: 'rgba8unorm-srgb' }] },
-  })
-  const built: CachedBleedPipelines = {
-    classify,
-    horiz,
-    resolve,
-    classifyLayout: classifyLayout === 'auto' ? classify.getBindGroupLayout(0) : classifyLayout,
-    horizLayout: horizLayout === 'auto' ? horiz.getBindGroupLayout(0) : horizLayout,
-    resolveLayout: resolveLayout === 'auto' ? resolve.getBindGroupLayout(0) : resolveLayout,
   }
-  bleedPipelineCache.set(device, built)
-  return built
+  const finish = (
+    classify: CommonPipelineLike,
+    horiz: CommonPipelineLike,
+    resolve: CommonPipelineLike,
+  ): CachedBleedPipelines => {
+    const built: CachedBleedPipelines = {
+      classify,
+      horiz,
+      resolve,
+      classifyLayout: classifyLayout === 'auto' ? classify.getBindGroupLayout(0) : classifyLayout,
+      horizLayout: horizLayout === 'auto' ? horiz.getBindGroupLayout(0) : horizLayout,
+      resolveLayout: resolveLayout === 'auto' ? resolve.getBindGroupLayout(0) : resolveLayout,
+    }
+    bleedPipelineCache.set(device, built)
+    return built
+  }
+  return { classifyDesc, horizDesc, resolveDesc, finish }
+}
+
+function getBleedPipelines(device: ColorBleedDeviceLike): CachedBleedPipelines {
+  const existing = bleedPipelineCache.get(device)
+  if (existing) return existing
+  const setup = createBleedSetup(device)
+  return setup.finish(
+    device.createComputePipeline(setup.classifyDesc),
+    device.createComputePipeline(setup.horizDesc),
+    device.createRenderPipeline(setup.resolveDesc),
+  )
+}
+
+export function prepareBleedPipelinesAsync(device: ColorBleedDeviceLike): Promise<void> {
+  if (
+    bleedPipelineCache.has(device) ||
+    typeof device.createComputePipelineAsync !== 'function' ||
+    typeof device.createRenderPipelineAsync !== 'function'
+  ) {
+    return Promise.resolve()
+  }
+  const inflight = bleedPipelinePending.get(device)
+  if (inflight) return inflight.then(() => undefined)
+  const setup = createBleedSetup(device)
+  const job = Promise.all([
+    device.createComputePipelineAsync(setup.classifyDesc),
+    device.createComputePipelineAsync(setup.horizDesc),
+    device.createRenderPipelineAsync(setup.resolveDesc),
+  ]).then(
+    ([classify, horiz, resolve]) => {
+      bleedPipelinePending.delete(device)
+      return setup.finish(classify, horiz, resolve)
+    },
+    (error: unknown) => {
+      if (bleedPipelinePending.get(device) === job) bleedPipelinePending.delete(device)
+      throw error
+    },
+  )
+  bleedPipelinePending.set(device, job)
+  job.catch(() => undefined)
+  return job.then(() => undefined)
 }
 
 /** Encodes a deferred colour band into a new texture: the bleed, then its mips with `mipMod`. */

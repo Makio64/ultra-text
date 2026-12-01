@@ -1077,4 +1077,21 @@ describe('SDF beauty discard-free, saturate, and varying reduction', () => {
       void renderer.dispose()
     }
   })
+
+  it('hoists high-quality effect derivatives once in uniform control flow without per-tap duplication', () => {
+    for (const opts of [
+      { quality: 'high', dropShadow: { offsetX: 2, offsetY: 2 } },
+      { quality: 'high', outline: { width: 1 }, dropShadow: { offsetX: 2, offsetY: 2, blur: 1 } },
+    ] as Partial<SdfTextMaterialOptions>[]) {
+      const { fragment } = generate(opts)
+      expect(fragment.match(/\bdpd[xy]\(/g) ?? []).toHaveLength(2)
+      expect(fragment.match(/\binverseSqrt\(/g) ?? []).toHaveLength(1)
+      expect(redeclared(fragment)).toEqual([])
+      // Every derivative call must happen before any `if (` conditional branch.
+      const firstIf = fragment.indexOf('if (')
+      const lastDpd = Math.max(fragment.lastIndexOf('dpdx('), fragment.lastIndexOf('dpdy('))
+      expect(lastDpd).toBeGreaterThan(-1)
+      if (firstIf !== -1) expect(lastDpd).toBeLessThan(firstIf)
+    }
+  })
 })

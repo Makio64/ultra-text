@@ -16,17 +16,21 @@ import {
   dFdy,
   dot,
   float,
+  getCurrentStack,
   max,
   min,
   mix,
   saturate,
+  setCurrentStack,
   smoothstep,
+  stack,
   step,
   texture,
   uniform,
   varying,
   varyingProperty,
   vec2,
+  vec3,
   vec4,
 } from 'three/tsl'
 
@@ -385,14 +389,6 @@ export class SdfTextMaterial extends GlyphTextMaterial {
     const uvDxFull = uvBounds ? dFdx(uvVarying).toConst() : null
     const uvDyFull = uvBounds ? dFdy(uvVarying).toConst() : null
     const squared = (derivative: typeof dFdx) => derivative(uvVarying).mul(derivative(uvVarying))
-    const screenTextureSize = squared(dFdx).add(squared(dFdy)).max(1e-18).inverseSqrt()
-    // Effect contours revisit shared coverage nodes in several conditional branches.
-    // Three r186 can redeclare a toConst() local twice in the same branch; mutable
-    // locals hoist that shared calculation. Keep the ordinary text graph unchanged.
-    const local = (node: Node<'float'>): Node<'float'> => (effects ? node.toVar() : node.toConst())
-    const screenPxRange = local(max(dot(this.unitRange, screenTextureSize).mul(0.5), 1))
-    const rawStemBoost = this.stemDarkening.mul(saturate(float(2).sub(screenPxRange)))
-    const stemBoost = local(inBand ? rawStemBoost.mul(inBand.oneMinus()) : rawStemBoost)
     // Colour glyphs sit a little inside the default contour; an explicit threshold moves both.
     const contour = inBand
       ? this.threshold.add(inBand.mul(uniform(options.threshold === undefined ? 0.015 : 0)))
@@ -410,101 +406,14 @@ export class SdfTextMaterial extends GlyphTextMaterial {
       colour && inShapes && inBand
         ? max(inShapes.mul(inBand.oneMinus()), colour)
         : (colour ?? inShapes)
-    // macOS font smoothing, for text ink below the size where the browser stops applying it:
-    // the outline grows by d = min(dilationEm ems, dilationPx pixels) to each side, by 2 d
-    // upwards and not at all downwards, which is a dilation by d and a rise by d. `smoothed`
-    // is 1 where that holds, `rise` is d in screen pixels. Other models add no node here.
     const tone = this.tone
-    let smoothed: Node<'float'> | undefined
-    let rise: Node<'float'> | undefined
-    if (tone?.dilates) {
-      const emPx = screenPxRange.mul(uniform((options.bakeSize ?? 96) / options.pxRange)).toConst()
-      const small = step(tone.dilation.z, emPx).oneMinus()
-      smoothed = local(exact ? small.mul(exact.oneMinus()) : small)
-      rise = local(min(emPx.mul(tone.dilation.x), tone.dilation.y).mul(smoothed))
-    }
-    // The ramp input where the field saturates to 0, the empty rest of the atlas cell, capped
-    // at the ramp's foot so that background keeps exactly zero coverage. Uncapped, a glyph a
-    // few pixels tall lifted its whole quad to ~3% alpha through stem darkening, and an outline
-    // near the range limit to over a third; the mask then kept every fragment of the quad.
-    // `lift` moves the contour outwards by that many screen pixels.
-    const rawTapScale: number | Node<'float'> =
-      this.quality === 'high'
-        ? local(
-            max(
-              clamp(
-                min(
-                  this.unitRange.x.mul(screenTextureSize.x),
-                  this.unitRange.y.mul(screenTextureSize.y),
-                )
-                  .sub(2.9)
-                  .mul(10),
-                0,
-                1,
-              ),
-              clamp(float(3.2).sub(screenPxRange).mul(0.8), 0, 1),
-            ).add(1),
-          )
-        : 1
-    const tapScale: number | Node<'float'> =
-      typeof rawTapScale === 'number'
-        ? rawTapScale
-        : colour
-          ? local(mix(rawTapScale, float(1), colour))
-          : rawTapScale
-    const rampAtEmptyField = (
-      edge: Node<'float'>,
-      lift: Node<'float'> = stemBoost,
-      steep?: Node<'float'>,
-      scale: number | Node<'float'> = 1,
-    ) =>
-      local(
-        min(
-          scale === 1
-            ? steep
-              ? steep.mul(lift.sub(screenPxRange.mul(edge))).add(0.5)
-              : lift.add(0.5).sub(screenPxRange.mul(edge))
-            : steep
-              ? steep
-                  .mul(lift.sub(screenPxRange.mul(edge)))
-                  .mul(scale)
-                  .add(0.5)
-              : lift.sub(screenPxRange.mul(edge)).mul(scale).add(0.5),
-          0,
-        ),
-      )
-    // Shadow maps keep the baked contour; only the beauty contour is dilated. A distance field
-    // has one offset for every edge: d, which is exact on upright and level strokes.
-    const lift = rise ? stemBoost.add(rise) : stemBoost
-    // The field reaches zero screenPxRange / 2 pixels outside the contour. Where that is less
-    // than the half pixel of ramp plus the dilation, the ramp steepens so that it still starts
-    // at the empty field and its middle still lies `rise` outside: s / (s - 2 rise) for s.
-    const invClamp = rise
-      ? local(float(1).div(clamp(screenPxRange.sub(rise.mul(2)), 0.25, 1)))
-      : undefined
-    const inkSlope = invClamp ? local(screenPxRange.mul(invClamp)) : undefined
-    const beautySlope =
-      tapScale === 1
-        ? (inkSlope ?? screenPxRange)
-        : local((inkSlope ?? screenPxRange).mul(tapScale))
-    const castRamp = rampAtEmptyField(contour)
-    const fillRamp =
-      rise || colour || tapScale !== 1
-        ? rampAtEmptyField(inkContour, lift, invClamp, tapScale)
-        : castRamp
-    const uvDx =
-      this.quality === 'high'
-        ? (uvDxFull ? uvDxFull.mul(0.125) : dFdx(uvVarying).mul(0.125)).toConst()
-        : null
-    const uvDy =
-      this.quality === 'high'
-        ? (uvDyFull ? uvDyFull.mul(0.125) : dFdy(uvVarying).mul(0.125)).toConst()
-        : null
-    // The rise samples the field that many pixels lower on screen.
-    const inkUv = rise ? uvVarying.sub((uvDyFull ?? dFdy(uvVarying)).mul(rise)) : uvVarying
-    const coverageAt = (sampleUv: Node<'vec2'>): Node<'float'> => {
-      return distanceCoverage(sampleUv, castRamp, inBand, screenPxRange, false)
-    }
+    // Effect quads reach past the glyph's cell; samples there read nothing.
+    const insideCell = (sampleUv: Node<'vec2'>, bounds: Node<'vec4'>): Node<'bool'> =>
+      sampleUv.x
+        .greaterThanEqual(bounds.x)
+        .and(sampleUv.y.greaterThanEqual(bounds.y))
+        .and(sampleUv.x.lessThanEqual(bounds.z))
+        .and(sampleUv.y.lessThanEqual(bounds.w))
     // The atlas texel under one sample, read with the glyph's own footprint.
     const fieldAt = (sampleUv: Node<'vec2'>, useHoistedGrad = true): Node<'float'> => {
       const halfTexel = vec2(0.5 / options.atlasWidth, 0.5 / options.atlasHeight)
@@ -526,117 +435,307 @@ export class SdfTextMaterial extends GlyphTextMaterial {
     // glyphs keep the eased ramp, whose shorter foot hides the ink colour around their texels.
     const contourAt = (
       field: Node<'float'>,
-      ramp: Node<'float'> = fillRamp,
+      ramp: Node<'float'>,
       eased: Node<'float'> | null = colour ?? inBand,
-      slope: Node<'float'> = beautySlope,
+      slope: Node<'float'>,
     ): Node<'float'> => {
       const across = slope.mul(field).add(ramp)
       const linear = saturate(across)
       return eased ? mix(linear, smoothstep(0, 1, across), eased) : linear
     }
-    // Effect quads reach past the glyph's cell; samples there read nothing.
-    const insideCell = (sampleUv: Node<'vec2'>, bounds: Node<'vec4'>): Node<'bool'> =>
-      sampleUv.x
-        .greaterThanEqual(bounds.x)
-        .and(sampleUv.y.greaterThanEqual(bounds.y))
-        .and(sampleUv.x.lessThanEqual(bounds.z))
-        .and(sampleUv.y.lessThanEqual(bounds.w))
     const distanceCoverage = (
       sampleUv: Node<'vec2'>,
-      ramp?: Node<'float'>,
+      ramp: Node<'float'>,
       eased: Node<'float'> | null = colour ?? inBand,
-      slope?: Node<'float'>,
+      slope: Node<'float'>,
       useHoistedGrad = true,
     ): Node<'float'> => {
       const alpha = contourAt(fieldAt(sampleUv, useHoistedGrad), ramp, eased, slope)
       return uvBounds ? insideCell(sampleUv, uvBounds).select(alpha, 0) : alpha
     }
-    // 'high' filters a contour over a 4-rook rotated grid (±1/8, ±3/8 px) so horizontal,
-    // vertical and diagonal strokes each see four distinct subpixel strata instead of two.
-    const tapsAround = (sampleUv: Node<'vec2'>): Node<'vec2'>[] =>
-      uvDx && uvDy
-        ? [
-            sampleUv.sub(uvDx).sub(uvDy.mul(3)),
-            sampleUv.add(uvDx.mul(3)).sub(uvDy),
-            sampleUv.sub(uvDx.mul(3)).add(uvDy),
-            sampleUv.add(uvDx).add(uvDy.mul(3)),
-          ]
-        : [sampleUv]
     const average = (taps: readonly Node<'float'>[]): Node<'float'> =>
       taps.length === 1 ? taps[0]! : taps[0]!.add(taps[1]!).add(taps[2]!).add(taps[3]!).mul(0.25)
+
+    // Builds ramp parameters in the active TSL stack (`hoistEffects`: `.toVar()` inside an
+    // active `stack()` evaluates once in uniform flow before any `insideCell` branch, keeping
+    // effects shaders free of per-tap derivative/ramp duplication; non-effects keeps `.toConst()`).
+    const buildRampParams = (hoistEffects: boolean, withBeauty: boolean) => {
+      const local = (node: Node<'float'>): Node<'float'> =>
+        hoistEffects || effects ? node.toVar() : node.toConst()
+      const screenTextureSizeRaw = (
+        hoistEffects && uvDxFull && uvDyFull
+          ? uvDxFull.mul(uvDxFull).add(uvDyFull.mul(uvDyFull))
+          : squared(dFdx).add(squared(dFdy))
+      )
+        .max(1e-18)
+        .inverseSqrt()
+      const screenTextureSize = hoistEffects ? screenTextureSizeRaw.toVar() : screenTextureSizeRaw
+      const screenPxRange = local(max(dot(this.unitRange, screenTextureSize).mul(0.5), 1))
+      const rawStemBoost = this.stemDarkening.mul(saturate(float(2).sub(screenPxRange)))
+      const stemBoost = local(inBand ? rawStemBoost.mul(inBand.oneMinus()) : rawStemBoost)
+      const rampAtEmptyField = (
+        edge: Node<'float'>,
+        lift: Node<'float'> = stemBoost,
+        steep?: Node<'float'>,
+        scale: number | Node<'float'> = 1,
+      ) =>
+        local(
+          min(
+            scale === 1
+              ? steep
+                ? steep.mul(lift.sub(screenPxRange.mul(edge))).add(0.5)
+                : lift.add(0.5).sub(screenPxRange.mul(edge))
+              : steep
+                ? steep
+                    .mul(lift.sub(screenPxRange.mul(edge)))
+                    .mul(scale)
+                    .add(0.5)
+                : lift.sub(screenPxRange.mul(edge)).mul(scale).add(0.5),
+            0,
+          ),
+        )
+      const castRamp = rampAtEmptyField(contour)
+      if (!withBeauty) {
+        return {
+          local,
+          screenPxRange,
+          rampAtEmptyField,
+          castRamp,
+        }
+      }
+      // macOS font smoothing, for text ink below the size where the browser stops applying it:
+      // the outline grows by d = min(dilationEm ems, dilationPx pixels) to each side, by 2 d
+      // upwards and not at all downwards, which is a dilation by d and a rise by d. `smoothed`
+      // is 1 where that holds, `rise` is d in screen pixels. Other models add no node here.
+      let smoothed: Node<'float'> | undefined
+      let rise: Node<'float'> | undefined
+      if (tone?.dilates) {
+        const emPx = screenPxRange
+          .mul(uniform((options.bakeSize ?? 96) / options.pxRange))
+          .toConst()
+        const small = step(tone.dilation.z, emPx).oneMinus()
+        smoothed = local(exact ? small.mul(exact.oneMinus()) : small)
+        rise = local(min(emPx.mul(tone.dilation.x), tone.dilation.y).mul(smoothed))
+      }
+      // The ramp input where the field saturates to 0, the empty rest of the atlas cell, capped
+      // at the ramp's foot so that background keeps exactly zero coverage. Uncapped, a glyph a
+      // few pixels tall lifted its whole quad to ~3% alpha through stem darkening, and an outline
+      // near the range limit to over a third; the mask then kept every fragment of the quad.
+      // `lift` moves the contour outwards by that many screen pixels.
+      const rawTapScale: number | Node<'float'> =
+        this.quality === 'high'
+          ? local(
+              max(
+                clamp(
+                  min(
+                    this.unitRange.x.mul(screenTextureSize.x),
+                    this.unitRange.y.mul(screenTextureSize.y),
+                  )
+                    .sub(2.9)
+                    .mul(10),
+                  0,
+                  1,
+                ),
+                clamp(float(3.2).sub(screenPxRange).mul(0.8), 0, 1),
+              ).add(1),
+            )
+          : 1
+      const tapScale: number | Node<'float'> =
+        typeof rawTapScale === 'number'
+          ? rawTapScale
+          : colour
+            ? local(mix(rawTapScale, float(1), colour))
+            : rawTapScale
+      // Shadow maps keep the baked contour; only the beauty contour is dilated. A distance field
+      // has one offset for every edge: d, which is exact on upright and level strokes.
+      const lift = rise ? stemBoost.add(rise) : stemBoost
+      // The field reaches zero screenPxRange / 2 pixels outside the contour. Where that is less
+      // than the half pixel of ramp plus the dilation, the ramp steepens so that it still starts
+      // at the empty field and its middle still lies `rise` outside: s / (s - 2 rise) for s.
+      const invClamp = rise
+        ? local(float(1).div(clamp(screenPxRange.sub(rise.mul(2)), 0.25, 1)))
+        : undefined
+      const inkSlope = invClamp ? local(screenPxRange.mul(invClamp)) : undefined
+      const beautySlope =
+        tapScale === 1
+          ? (inkSlope ?? screenPxRange)
+          : local((inkSlope ?? screenPxRange).mul(tapScale))
+      const fillRamp =
+        rise || colour || tapScale !== 1
+          ? rampAtEmptyField(inkContour, lift, invClamp, tapScale)
+          : castRamp
+      const uvDxRaw =
+        this.quality === 'high'
+          ? uvDxFull
+            ? uvDxFull.mul(0.125)
+            : dFdx(uvVarying).mul(0.125)
+          : null
+      const uvDyRaw =
+        this.quality === 'high'
+          ? uvDyFull
+            ? uvDyFull.mul(0.125)
+            : dFdy(uvVarying).mul(0.125)
+          : null
+      const uvDx = uvDxRaw ? (hoistEffects ? uvDxRaw.toVar() : uvDxRaw.toConst()) : null
+      const uvDy = uvDyRaw ? (hoistEffects ? uvDyRaw.toVar() : uvDyRaw.toConst()) : null
+      // The rise samples the field that many pixels lower on screen.
+      const inkUvRaw = rise ? uvVarying.sub((uvDyFull ?? dFdy(uvVarying)).mul(rise)) : uvVarying
+      const inkUv = rise && hoistEffects ? inkUvRaw.toVar() : inkUvRaw
+      // 'high' filters a contour over a 4-rook rotated grid (±1/8, ±3/8 px) so horizontal,
+      // vertical and diagonal strokes each see four distinct subpixel strata instead of two.
+      const tapsAround = (sampleUv: Node<'vec2'>): Node<'vec2'>[] =>
+        uvDx && uvDy
+          ? [
+              sampleUv.sub(uvDx).sub(uvDy.mul(3)),
+              sampleUv.add(uvDx.mul(3)).sub(uvDy),
+              sampleUv.sub(uvDx.mul(3)).add(uvDy),
+              sampleUv.add(uvDx).add(uvDy.mul(3)),
+            ]
+          : [sampleUv]
+      const filteredCoverage = (
+        sampleUv: Node<'vec2'>,
+        ramp: Node<'float'> = fillRamp,
+      ): Node<'float'> =>
+        average(
+          tapsAround(sampleUv).map((tap) =>
+            distanceCoverage(tap, ramp, colour ?? inBand, beautySlope),
+          ),
+        )
+      // Text ink is shown at the weight a browser gives it. Shapes, colour glyphs, outline rings,
+      // drop shadows and shadow maps keep the exact coverage. `fold` false where the result is
+      // composed with a ring and a drop shadow before the ink's alpha.
+      const ink = (baked: Node<'float'>, fold = true): Node<'float'> => {
+        const toned = this.toned(baked, this.fillNode?.rgb, smoothed, fold)
+        return exact && tone ? mix(toned, baked, exact) : toned
+      }
+      // The field encodes only half of pxRange outside the contour. Clamp the
+      // requested expansion so the outline's contour stays inside it; its ramp
+      // is capped at the empty field like the fill's.
+      const blurRamp = (edge: Node<'float'>, blurLocal: number) => {
+        const halfBlur = local(
+          min(
+            uvPerLocal!.x.abs().mul((options.atlasWidth * blurLocal) / options.pxRange),
+            max(edge.sub(0.01), 0),
+          ),
+        )
+        const slope = local(min(inkSlope ?? screenPxRange, float(0.5).div(max(halfBlur, 1e-6))))
+        const ramp = local(min(float(0.5).sub(slope.mul(edge)), 0))
+        return [slope, ramp] as const
+      }
+      return {
+        castRamp,
+        screenPxRange,
+        lift,
+        invClamp,
+        rise,
+        tapScale,
+        beautySlope,
+        fillRamp,
+        inkUv,
+        tapsAround,
+        filteredCoverage,
+        ink,
+        blurRamp,
+        rampAtEmptyField,
+      }
+    }
+
     const clamp01 = (v: number): number => Math.min(1, Math.max(0, v))
     const colorUniform = (c?: ColorRepresentation) => uniform(new Color(c ?? 0x000000))
-    // Filter every beauty contour alike: subtracting differently filtered
-    // silhouettes produces a jagged ring, even when its requested width is zero.
-    const filteredCoverage = (sampleUv: Node<'vec2'>, ramp?: Node<'float'>): Node<'float'> =>
-      average(tapsAround(sampleUv).map((tap) => distanceCoverage(tap, ramp)))
-    // Text ink is shown at the weight a browser gives it. Shapes, colour glyphs, outline rings,
-    // drop shadows and shadow maps keep the exact coverage. `fold` false where the result is
-    // composed with a ring and a drop shadow before the ink's alpha.
-    const ink = (baked: Node<'float'>, fold = true): Node<'float'> => {
-      const toned = this.toned(baked, this.fillNode?.rgb, smoothed, fold)
-      return exact && tone ? mix(toned, baked, exact) : toned
-    }
-    // The field encodes only half of pxRange outside the contour. Clamp the
-    // requested expansion so the outline's contour stays inside it; its ramp
-    // is capped at the empty field like the fill's.
-    const blurRamp = (edge: Node<'float'>, blurLocal: number) => {
-      const halfBlur = local(
-        min(
-          uvPerLocal!.x.abs().mul((options.atlasWidth * blurLocal) / options.pxRange),
-          max(edge.sub(0.01), 0),
-        ),
-      )
-      const slope = local(min(inkSlope ?? screenPxRange, float(0.5).div(max(halfBlur, 1e-6))))
-      const ramp = local(min(float(0.5).sub(slope.mul(edge)), 0))
-      return [slope, ramp] as const
-    }
     const expansion =
       outline && uvPerLocal
         ? min(uvPerLocal.x.abs().mul((options.atlasWidth * width) / options.pxRange), 0.49)
         : null
     const outlineEdge = expansion ? inkContour.sub(expansion) : inkContour
-    const softOutline =
-      outline && uvPerLocal && outlineBlur > 0 ? blurRamp(outlineEdge, outlineBlur) : null
-    const outlineRamp = softOutline
-      ? softOutline[1]
-      : expansion
-        ? rampAtEmptyField(outlineEdge, lift, invClamp, tapScale)
-        : fillRamp
-    let coverage: Node<'float'>
-    let outlined: Node<'float'> | null = null
-    if (expansion && uvBounds) {
-      // The fill and the outline's silhouette are two contours of the same taps. Each tap is
-      // read once, in the one branch that skips taps outside the glyph's cell (most of an
-      // effect quad), and gives both contours: component for component the sums of
-      // filteredCoverage, in the same order.
-      const pairs = tapsAround(inkUv).map((tap) => {
-        const field = fieldAt(tap)
-        const out = softOutline
-          ? smoothstep(0, 1, softOutline[0].mul(field).add(softOutline[1]))
-          : contourAt(field, outlineRamp)
-        return insideCell(tap, uvBounds).select(vec2(contourAt(field), out), vec2(0))
-      })
-      const sums = (
-        pairs.length === 1
-          ? pairs[0]!
-          : pairs[0]!.add(pairs[1]!).add(pairs[2]!).add(pairs[3]!).mul(0.25)
-      ).toVar()
-      coverage = sums.x
-      outlined = sums.y
-    } else coverage = filteredCoverage(inkUv)
-    // Shadow maps filter the finished silhouette; don't supersample that path.
+
     if (effects && uvPerLocal) {
-      coverage = coverage.toConst()
-      const inked = tone ? ink(coverage, false).toConst() : coverage
       const fillOpacity = this.fillNode ? saturate(this.fillNode.a) : float(1)
-      const fillAlpha = inked.mul(fillOpacity).toConst()
       const fillColor = this.fillNode?.rgb ?? this.baseColor
-      const silhouette = outlined ? outlined.toConst() : inked
       const ringOpacity = clamp01(outlineOpacity)
+      const shadowParams = buildRampParams(false, false)
+      const shadowFill = distanceCoverage(
+        uvVarying,
+        shadowParams.castRamp,
+        inBand,
+        shadowParams.screenPxRange,
+        false,
+      ).toConst()
+      const castOutlineRamp = expansion
+        ? shadowParams.rampAtEmptyField(contour.sub(expansion))
+        : shadowParams.castRamp
+      const shadowRing = outline
+        ? max(
+            distanceCoverage(
+              uvVarying,
+              castOutlineRamp,
+              inBand,
+              shadowParams.screenPxRange,
+              false,
+            ).sub(shadowFill),
+            0,
+          ).mul(ringOpacity)
+        : float(0)
+      const effectsStack = stack()
+      const previousStack = getCurrentStack()
+      setCurrentStack(effectsStack)
+      let b: ReturnType<typeof buildRampParams>
+      let softOutline: ReturnType<
+        NonNullable<ReturnType<typeof buildRampParams>['blurRamp']>
+      > | null
+      let outlineRamp: Node<'float'>
+      let shadowBlurRamp: ReturnType<
+        NonNullable<ReturnType<typeof buildRampParams>['blurRamp']>
+      > | null
+      let shadowUv: Node<'vec2'> | null
+      try {
+        b = buildRampParams(true, true)
+        softOutline = outline && outlineBlur > 0 ? b.blurRamp!(outlineEdge, outlineBlur) : null
+        outlineRamp = softOutline
+          ? softOutline[1]
+          : expansion
+            ? b.rampAtEmptyField(outlineEdge, b.lift, b.invClamp, b.tapScale)
+            : b.fillRamp!
+        shadowBlurRamp =
+          shadow && shadowBlur > 0 && uvBounds ? b.blurRamp!(inkContour, shadowBlur) : null
+        shadowUv = shadow ? b.inkUv!.sub(uvPerLocal.mul(vec2(offsetX, offsetY))).toVar() : null
+      } finally {
+        setCurrentStack(previousStack)
+      }
+
+      let coverage: Node<'float'>
+      let outlined: Node<'float'> | null = null
+      if (expansion && uvBounds) {
+        const outlineSlope = softOutline ? softOutline[0] : b.beautySlope!
+        // The fill and the outline's silhouette are two contours of the same taps. Each tap is
+        // read once, in the one branch that skips taps outside the glyph's cell (most of an
+        // effect quad), and gives both contours: component for component the sums of
+        // filteredCoverage, in the same order.
+        const pairs = b.tapsAround!(b.inkUv!).map((tap) => {
+          const field = fieldAt(tap)
+          const out = softOutline
+            ? smoothstep(0, 1, outlineSlope.mul(field).add(outlineRamp))
+            : contourAt(field, outlineRamp, colour ?? inBand, outlineSlope)
+          return insideCell(tap, uvBounds).select(
+            vec2(contourAt(field, b.fillRamp!, colour ?? inBand, b.beautySlope!), out),
+            vec2(0),
+          )
+        })
+        const sums = (
+          pairs.length === 1
+            ? pairs[0]!
+            : pairs[0]!.add(pairs[1]!).add(pairs[2]!).add(pairs[3]!).mul(0.25)
+        ).toVar()
+        coverage = sums.x
+        outlined = sums.y
+      } else {
+        coverage = b.filteredCoverage!(b.inkUv!).toConst()
+      }
+      const inked = tone ? b.ink!(coverage, false).toConst() : coverage
+      const fillAlpha = inked.mul(fillOpacity).toConst()
+      const silhouette = outlined ? outlined.toConst() : inked
       // The ring is what the exact silhouette shows around the fill as it is drawn.
-      let ring = max(silhouette.sub(inked), 0).mul(ringOpacity).toConst()
-      const glyphAlpha = fillAlpha.add(ring).toConst()
+      let ring = outline ? max(silhouette.sub(inked), 0).mul(ringOpacity).toConst() : float(0)
+      const glyphAlpha = outline ? fillAlpha.add(ring).toConst() : fillAlpha
       // An underlay draws the ring and shadow alone; analytic text then fills the glyph at the
       // alpha k this coverage gives, toned and folded with the ink's alpha as that fill is, and
       // hides k of whatever lies under it. Drawn over the rest, 1 - k, the two draws blend as
@@ -645,19 +744,19 @@ export class SdfTextMaterial extends GlyphTextMaterial {
       // leaves bare where the field rounds a corner.
       const rest = options.underlay
         ? float(1)
-            .sub(min((tone ? ink(coverage) : coverage).mul(this.inkAlpha()).mul(fillOpacity), 1))
+            .sub(min((tone ? b.ink!(coverage) : coverage).mul(this.inkAlpha()).mul(fillOpacity), 1))
             .toConst()
         : null
       const flood = rest?.lessThan(1e-3)
+      const isFlood = !!flood
       if (flood) ring = flood.select(outline ? silhouette.mul(ringOpacity) : 0, ring).toConst()
       let shadowAlpha: Node<'float'>
-      if (shadow) {
-        const shadowUv = inkUv.sub(uvPerLocal.mul(vec2(offsetX, offsetY)))
+      if (shadow && shadowUv) {
         let shadowCov: Node<'float'>
-        if (shadowBlur > 0 && uvBounds) {
-          const [shadowSlope, shadowRamp] = blurRamp(inkContour, shadowBlur)
+        if (shadowBlurRamp && uvBounds) {
+          const [shadowSlope, shadowRamp] = shadowBlurRamp
           shadowCov = average(
-            tapsAround(shadowUv).map((tap) =>
+            b.tapsAround!(shadowUv).map((tap) =>
               insideCell(tap, uvBounds).select(
                 smoothstep(0, 1, shadowSlope.mul(fieldAt(tap)).add(shadowRamp)),
                 0,
@@ -665,7 +764,7 @@ export class SdfTextMaterial extends GlyphTextMaterial {
             ),
           )
         } else {
-          shadowCov = filteredCoverage(shadowUv)
+          shadowCov = b.filteredCoverage!(shadowUv)
         }
         shadowAlpha = shadowCov
           .mul(clamp01(shadowOpacity))
@@ -675,38 +774,31 @@ export class SdfTextMaterial extends GlyphTextMaterial {
         shadowAlpha = float(0).toConst()
       }
       const alpha = (flood ? ring : glyphAlpha).add(shadowAlpha).toConst()
-      const outlineInk = colorUniform(outline?.color).mul(ring)
-      const rgb = (flood ? outlineInk : fillColor.mul(fillAlpha).add(outlineInk))
-        .add(colorUniform(shadow?.color).mul(shadowAlpha))
-        .div(max(alpha, 1e-6))
-      const shadowFill = coverageAt(uvVarying).toConst()
-      const castOutlineRamp =
-        expansion && (softOutline || rise || colour || tapScale !== 1)
-          ? rampAtEmptyField(contour.sub(expansion))
-          : outlineRamp
-      const shadowRing = outline
-        ? max(
-            distanceCoverage(uvVarying, castOutlineRamp, inBand, screenPxRange, false).sub(
-              shadowFill,
-            ),
-            0,
-          ).mul(ringOpacity)
-        : float(0)
+      const outlineInk = outline ? colorUniform(outline.color).mul(ring) : null
+      const baseRgb = flood
+        ? (outlineInk ?? fillColor.mul(0))
+        : outlineInk
+          ? fillColor.mul(fillAlpha).add(outlineInk)
+          : fillColor.mul(fillAlpha)
+      const rgbSum = shadow ? baseRgb.add(colorUniform(shadow.color).mul(shadowAlpha)) : baseRgb
+      const rgb = rgbSum.div(max(alpha, 1e-6))
+      const effectsPaint = vec4(
+        (vec3(0).bypass(effectsStack) as unknown as Node<'vec3'>).add(rgb),
+        flood && rest ? alpha.div(flood.select(1, rest)) : alpha,
+      )
       this.applyCoverage(
-        coverage,
+        float(0),
         shadowFill.mul(fillOpacity).add(shadowRing),
         this.shadowCutoff,
-        vec4(rgb, flood && rest ? alpha.div(flood.select(1, rest)) : alpha),
-        !!flood,
+        effectsPaint,
+        isFlood,
       )
     } else {
-      this.applyCoverage(
-        tone ? ink(coverage.toConst()) : coverage,
-        coverageAt(uvVarying),
-        this.shadowCutoff,
-        undefined,
-        !!tone,
-      )
+      const p = buildRampParams(false, true)
+      const coverage = p.filteredCoverage!(p.inkUv!)
+      const beauty = tone ? p.ink!(coverage.toConst()) : coverage
+      const shadowFill = distanceCoverage(uvVarying, p.castRamp, inBand, p.screenPxRange, false)
+      this.applyCoverage(beauty, shadowFill, this.shadowCutoff, undefined, !!tone)
     }
   }
 }

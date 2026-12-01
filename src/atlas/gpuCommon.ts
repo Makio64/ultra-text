@@ -265,10 +265,26 @@ export function openErrorScopes(device: {
   if (typeof push !== 'function' || typeof pop !== 'function') {
     return { close: () => Promise.resolve(null) }
   }
-  for (const filter of ERROR_FILTERS) push.call(device, filter)
+  let pushed = 0
+  try {
+    for (const filter of ERROR_FILTERS) {
+      push.call(device, filter)
+      pushed++
+    }
+  } catch (error: unknown) {
+    // Drain any already-pushed scopes in LIFO order before propagating so the device scope stack stays balanced.
+    for (let i = 0; i < pushed; i++) {
+      try {
+        void pop.call(device)
+      } catch {
+        // Ignore cleanup pop failures while already handling pushErrorScope error.
+      }
+    }
+    throw error
+  }
   return {
     close() {
-      return Promise.all(ERROR_FILTERS.map(() => pop.call(device))).then(
+      return Promise.all(Array.from({ length: pushed }, () => pop.call(device))).then(
         (errors) => {
           const error = errors.find(Boolean)
           return error ? (error.message ?? 'unknown GPU error') : null
@@ -843,6 +859,8 @@ export interface JfaDeviceFull extends CommonJfaDeviceLike {
   createShaderModule(descriptor: { label?: string; code: string }): unknown
   createComputePipeline(descriptor: ComputePassDescriptor): CommonPipelineLike
   createRenderPipeline(descriptor: ResolvePassDescriptor): CommonPipelineLike
+  createComputePipelineAsync?(descriptor: ComputePassDescriptor): Promise<CommonPipelineLike>
+  createRenderPipelineAsync?(descriptor: ResolvePassDescriptor): Promise<CommonPipelineLike>
 }
 
 /** The device calls of the colour bleed and of the mip passes. */
@@ -1002,4 +1020,57 @@ export function getSyncJfaPipelines(
       ),
     )
   )
+}
+
+export function supportsAsyncAtlasPipelines(device: JfaDeviceFull, directStore: boolean): boolean {
+  return (
+    typeof device.createComputePipelineAsync === 'function' &&
+    (directStore || typeof device.createRenderPipelineAsync === 'function')
+  )
+}
+
+export function startAsyncJfaPipelines(
+  device: JfaDeviceFull,
+  workgroupDim: 8 | 16,
+  directStore: boolean,
+  mode: AtlasModeKind,
+): Promise<CommonJfaPipelines> {
+  const cache = getOrCreateJfaDeviceCache(device, workgroupDim, directStore, mode)
+  const existing = cache.built[mode]
+  if (existing) return Promise.resolve(existing)
+  const pending = cache.pending[mode]
+  if (pending) return pending
+  const building = Promise.all(
+    makeJfaPasses(
+      cache,
+      mode,
+      (descriptor) => device.createComputePipelineAsync!(descriptor),
+      (descriptor) => device.createRenderPipelineAsync!(descriptor),
+    ),
+  ).then(
+    (passes) => keepJfaPasses(cache, mode, passes),
+    (error: unknown) => {
+      if (cache.pending[mode] === building) cache.pending[mode] = undefined
+      throw error
+    },
+  )
+  cache.pending[mode] = building
+  building.catch(() => undefined)
+  return building
+}
+
+export function prepareJfaDevicePasses(
+  device: JfaDeviceFull,
+  workgroupDim: 8 | 16,
+  directStore: boolean,
+  mode: AtlasModeKind,
+): boolean {
+  const cache = getJfaDeviceCache(device, workgroupDim, directStore)
+  if (cache?.built[mode] ?? cache?.pending[mode]) return false
+  if (supportsAsyncAtlasPipelines(device, directStore)) {
+    void startAsyncJfaPipelines(device, workgroupDim, directStore, mode)
+  } else {
+    getSyncJfaPipelines(device, workgroupDim, directStore, mode)
+  }
+  return true
 }
