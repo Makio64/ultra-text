@@ -441,7 +441,7 @@ describe('SDF shader text by tone', () => {
     }
   })
 
-  it('flags shape rows in every toned beauty pass that may trim, with or without shapes', () => {
+  it('flags shape rows in toned beauty passes only when shapeTop is present', () => {
     for (const layer of [false, true]) {
       const toned = generate({}, { layer, shapes: true })
       expect(toned.vertex).toContain('vUltraShapeGlyph')
@@ -450,10 +450,10 @@ describe('SDF shader text by tone', () => {
       expect(generate({ shapeTop: 40 }, { layer })).toEqual(toned)
       // A texture straight from `buildSdfAtlas` names the same rows without the option.
       expect(generate({}, { layer, shapes: 'texture' })).toEqual(toned)
-      // An atlas without shapes (`undefined` is no row) puts the row below the atlas, where
-      // the flag is 0: the same text again, so pages mixing both share one pipeline.
-      expect(generate({ shapeTop: undefined }, { layer })).toEqual(toned)
-      expect(generate({}, { layer })).toEqual(toned)
+      // Without shapes (`shapeTop: undefined`), no shape varying or mix is emitted.
+      const noShapes = generate({ shapeTop: undefined }, { layer })
+      expect(generate({}, { layer })).toEqual(noShapes)
+      expect(`${noShapes.vertex}\n${noShapes.fragment}`).not.toContain('vUltraShapeGlyph')
       // Without a tone, and in a shadow map, there is no flag at all.
       const untoned = generate({ tone: false }, { layer, shapes: true })
       expect(untoned).toEqual(generate({ tone: false }, { layer }))
@@ -461,8 +461,7 @@ describe('SDF shader text by tone', () => {
       const cast = generate({}, { layer, shapes: true, shadow: true })
       expect(cast).toEqual(generate({}, { layer, shadow: true }))
       expect(`${cast.vertex}\n${cast.fragment}`).not.toContain('vUltraShapeGlyph')
-      // Whole quads keep the text without the flag unless the atlas has shapes: there it would
-      // cost every fragment and repay nothing. Mipmaps, effects and run motion draw them.
+      // Mipmaps, effects and run motion also omit the flag unless the atlas has shapes.
       for (const [options, variant] of [
         [{}, { mipmaps: true }],
         [{ quality: 'high' }, { mipmaps: true }],
@@ -479,7 +478,7 @@ describe('SDF shader text by tone', () => {
     }
   })
 
-  it('puts the shape row of an atlas without shapes below its last texel row', () => {
+  it('omits the shape row uniform when shapeTop is undefined and emits it when shaped', () => {
     const material = new SdfTextMaterial({
       atlas: levelZero(),
       atlasWidth: 64,
@@ -493,7 +492,6 @@ describe('SDF shader text by tone', () => {
       pxRange: 12,
       shapeTop: 16,
     })
-    // Three's default texture samples through mipmaps: whole quads, and no flag without shapes.
     const mipmapped = new SdfTextMaterial({
       atlas: new Texture(),
       atlasWidth: 64,
@@ -510,8 +508,7 @@ describe('SDF shader text by tone', () => {
       return values
     }
     try {
-      // The flag is step(row, v) over v in [0, 1]: (64 + 0.5) / 64 lies above every glyph.
-      expect(rows(material)).toContain(64.5 / 64)
+      expect(rows(material)).not.toContain(64.5 / 64)
       expect(rows(shaped)).toContain(16.5 / 64)
       expect(rows(mipmapped)).not.toContain(64.5 / 64)
     } finally {

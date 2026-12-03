@@ -1287,7 +1287,10 @@ describe('Ultra-Slug preprocessing and runtime', () => {
       const frag1 = buildFrag(mat)
       const frag2 = buildFrag(mat)
       expect(frag1).toContain('slug_straddle_sign(')
-      expect(frag2).toContain('slug_straddle_sign(')
+      expect(frag2).toBe(frag1)
+      expect(frag2.indexOf('slug_pixel_metrics_auto(', frag2.indexOf('// code'))).toBeLessThan(
+        frag2.indexOf('vUltraTextLocal.x >= vUltraTextClip.x', frag2.indexOf('// code')),
+      )
       assertSlugHelpersDeclared(frag1)
       assertSlugHelpersDeclared(frag2)
 
@@ -1304,12 +1307,67 @@ describe('Ultra-Slug preprocessing and runtime', () => {
       const shadowFrag1 = buildFrag(shadowMat)
       const shadowFrag2 = buildFrag(shadowMat)
       expect(shadowFrag1).toContain('slug_straddle_sign(')
-      expect(shadowFrag2).toContain('slug_straddle_sign(')
+      expect(shadowFrag2).toBe(shadowFrag1)
       assertSlugHelpersDeclared(shadowFrag1)
       assertSlugHelpersDeclared(shadowFrag2)
 
       shadowMat.dispose()
       mat.dispose()
+      geometry.dispose()
+      storage.dispose()
+    } finally {
+      await renderer.dispose()
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('omits vUltraTextLocal, vUltraTextClip, and insideClip branch when clipped is false', async () => {
+    vi.stubGlobal('GPUShaderStage', { VERTEX: 1, FRAGMENT: 2, COMPUTE: 4 })
+    const renderer = readyForShaderGeneration(
+      new WebGPURenderer({ canvas: document.createElement('canvas') }),
+    )
+    vi.spyOn(renderer, 'init').mockResolvedValue(renderer)
+    vi.spyOn(renderer, 'setAnimationLoop').mockResolvedValue(undefined)
+    vi.spyOn(renderer, 'hasFeature').mockReturnValue(false)
+
+    try {
+      const req: GlyphRequest = { key: 'test-font\u0000A', character: 'A', font }
+      const prep = preprocessSlugGlyphs([{ request: req, outline: outline(rectangle()) }])
+      const storage = createSlugStorage(renderer, prep)
+      const { geometry } = createWindfoilGlyphGeometry(snapshot(req.key), prep.glyphs, 0)
+      const unclippedMat = new SlugMaterial({
+        curves: storage.curves,
+        rows: storage.rows,
+        motion: false,
+        tone: false,
+        clipped: false,
+      })
+      const mesh = new Mesh(geometry, unclippedMat)
+      const scene = new Scene()
+      scene.add(mesh)
+      const builder = new WGSLNodeBuilder(mesh, renderer) as unknown as {
+        scene: Scene
+        camera: OrthographicCamera
+        material: Material
+        context: { material: Material }
+        build(): void
+        vertexShader: string
+        fragmentShader: string
+      }
+      builder.scene = scene
+      builder.camera = new OrthographicCamera(0, 100, 40, 0, 0.1, 10)
+      builder.material = unclippedMat
+      builder.context.material = unclippedMat
+      builder.build()
+
+      expect(builder.vertexShader).not.toContain('vUltraTextLocal')
+      expect(builder.vertexShader).not.toContain('vUltraTextClip')
+      expect(builder.fragmentShader).not.toContain('vUltraTextLocal')
+      expect(builder.fragmentShader).not.toContain('vUltraTextClip')
+      expect(builder.fragmentShader).not.toContain('discard;')
+      expect(builder.fragmentShader).toContain('slug_pixel_metrics_auto(')
+
+      unclippedMat.dispose()
       geometry.dispose()
       storage.dispose()
     } finally {

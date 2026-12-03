@@ -5,9 +5,12 @@ import type {
   RasterAtlas,
   RasterColorBand,
 } from '../types.js'
+import type * as BrowserShapingModule from '../dom/browserShaping.js'
 import { isEmojiCandidate, isEmojiGrapheme } from '../dom/clusters.js'
 import { registerDeferredColorBleed } from './gpuCommon.js'
+import type * as ShapeRasterModule from './shapeRaster.js'
 import {
+  allFontsLoaded,
   createCanvas,
   isColorCandidate,
   setFontContext,
@@ -662,11 +665,18 @@ export async function rasterizeGlyphAtlas(
   }
 
   throwIfAborted(options.signal)
-  const [, shapingModule, shapes] = await Promise.all([
-    waitForFonts(document, requests, options.signal),
-    requests.some((request) => request.shaping) ? import('../dom/browserShaping.js') : undefined,
-    requests.some((request) => request.shape) ? import('./shapeRaster.js') : undefined,
-  ])
+  const fontsReady = allFontsLoaded(document)
+  const needsShaping = requests.some((request) => request.shaping)
+  const needsShapes = requests.some((request) => request.shape)
+  let shapingModule: typeof BrowserShapingModule | undefined
+  let shapes: typeof ShapeRasterModule | undefined
+  if (!fontsReady || needsShaping || needsShapes) {
+    ;[, shapingModule, shapes] = await Promise.all([
+      fontsReady ? undefined : waitForFonts(document, requests, options.signal),
+      needsShaping ? import('../dom/browserShaping.js') : undefined,
+      needsShapes ? import('./shapeRaster.js') : undefined,
+    ])
+  }
   const shaping = shapingModule?.setShapingContext
   throwIfAborted(options.signal)
 

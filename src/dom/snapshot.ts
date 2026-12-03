@@ -21,7 +21,7 @@ import {
   transformClusters,
   type TextTransform,
 } from './textTransform.js'
-import { parseCssColor } from './tone.js'
+import { capturedRootStyles, parseCssColor } from './tone.js'
 import type {
   DomLayoutSnapshot,
   DomSdfOptions,
@@ -110,6 +110,61 @@ interface CachedWidthRun {
   readonly clusters: Iterable<string>
   bmp: boolean
 }
+interface CachedFastWordLayout {
+  readonly data: string
+  readonly layoutFont: string
+  readonly letterSpacing: number
+  readonly wordCount: number
+  readonly leadSpace: boolean
+  readonly trailSpace: boolean
+  readonly wStart: Int32Array
+  readonly wEnd: Int32Array
+  readonly wWidth: Float64Array
+  readonly xs: Float64Array
+  readonly charW: Float64Array
+  kerned: boolean
+}
+interface CachedFastTextGlyphs {
+  readonly word: CachedFastWordLayout
+  readonly blockIndex: number
+  readonly rootLeft: number
+  readonly rootBottom: number
+  readonly invScale: number
+  readonly it: string
+  readonly dec: readonly TextDecorationLayout[]
+  readonly afterSpace: boolean
+  readonly gap: number
+  readonly forced: boolean
+  readonly sameBlock: boolean
+  readonly prevLineBottom: number
+  readonly firstLineSeq: number
+  readonly rtlReflow: boolean
+  readonly textBackend: string
+  readonly lineRects: Float64Array
+  readonly boxHeight: number
+  readonly lineGlyphCounts: Int32Array
+  readonly endAfterSpace: boolean
+  readonly endGap: number
+  readonly endForced: boolean
+  readonly endHasMarkAnchor: boolean
+  readonly endMarkAnchorLineKey: number
+  readonly endPrevTop: number
+  readonly endPrevBottom: number
+  readonly endPrevHeight: number
+  readonly minLeft: number
+  readonly maxRight: number
+  readonly minTop: number
+  readonly maxBottom: number
+  readonly blockClip: readonly [number, number, number, number]
+  clip: readonly [number, number, number, number]
+  g: readonly GlyphLayout[]
+  req: readonly GlyphRequest[] | undefined
+  src: readonly MutableGlyph[] | undefined
+  srcReq: ReadonlyMap<string, GlyphRequest> | undefined
+  readonly from: number
+  readonly to: number
+  bo: number | undefined
+}
 interface CachedBlockTemplate {
   readonly n: Text
   readonly s: string
@@ -121,7 +176,11 @@ interface CachedBlockTemplate {
   readonly it: string
   readonly bt: string
   g: readonly GlyphLayout[]
-  readonly req: readonly GlyphRequest[]
+  req: readonly GlyphRequest[] | undefined
+  src: readonly MutableGlyph[] | undefined
+  srcReq: ReadonlyMap<string, GlyphRequest> | undefined
+  readonly from: number
+  readonly to: number
   readonly oc: boolean
   readonly od: boolean
   readonly bh: number
@@ -135,8 +194,39 @@ const INV_2_22 = 2 ** -22
 const MAX_SHARED_FONT_CACHES = 256
 const MAX_WIDTHS_PER_FONT = 4096
 const SINGLE_CHAR: readonly string[] = Array.from({ length: 128 }, (_, i) => String.fromCharCode(i))
+const EMPTY_I32 = new Int32Array(0)
+const EMPTY_F64 = new Float64Array(0)
+const EMPTY_GLYPHS: readonly GlyphLayout[] = []
+const EMPTY_REQS: readonly GlyphRequest[] = []
 const sameBox = (a: BlockBox, b: BlockBox | undefined): boolean =>
   !!b && a.left === b.left && a.top === b.top && a.width === b.width && a.height === b.height
+
+const sameQuad = (
+  a: readonly [number, number, number, number],
+  b: readonly [number, number, number, number],
+): boolean => a[0] === b[0] && a[1] === b[1] && a[2] === b[2] && a[3] === b[3]
+
+function sameDecorations(
+  a: readonly TextDecorationLayout[],
+  b: readonly TextDecorationLayout[],
+): boolean {
+  if (a === b) return true
+  const len = a.length
+  if (len !== b.length) return false
+  for (let i = 0; i < len; i++) {
+    const da = a[i]!
+    const db = b[i]!
+    if (
+      da.line !== db.line ||
+      da.offset !== db.offset ||
+      da.thickness !== db.thickness ||
+      !sameQuad(da.color, db.color)
+    ) {
+      return false
+    }
+  }
+  return true
+}
 
 const sameRect = (
   rects: Float64Array,
@@ -153,10 +243,31 @@ let sharedWidthsByFont = new Map<string, Map<string, number>>()
 let sharedAsciiWidthsByFont = new Map<string, Float64Array>()
 let sharedPairWidthsByFont = new Map<string, Map<number, number>>()
 let cachedTextRuns = new WeakMap<Text, CachedWidthRun>()
+let cachedFastWords = new WeakMap<Text, CachedFastWordLayout>()
+let cachedFastGlyphs = new WeakMap<Text, CachedFastTextGlyphs>()
 let cachedBlockTemplates = new WeakMap<Element, CachedBlockTemplate>()
 let lastFontSetSize = -1
 
 const fastSeenReq = new Set<string>()
+function collectSliceRequests(
+  slice: readonly GlyphLayout[],
+  srcReq: ReadonlyMap<string, GlyphRequest>,
+): readonly GlyphRequest[] {
+  if (slice.length === 0) return EMPTY_REQS
+  fastSeenReq.clear()
+  const tReq: GlyphRequest[] = []
+  for (let i = 0, len = slice.length; i < len; i++) {
+    const key = slice[i]!.glyphKey
+    if (!fastSeenReq.has(key)) {
+      const req = srcReq.get(key)
+      if (req) {
+        fastSeenReq.add(key)
+        tReq.push(req)
+      }
+    }
+  }
+  return tReq
+}
 const FAST_BUF_INIT = 1024
 let fastXs = new Float64Array(FAST_BUF_INIT)
 let fastCharW = new Float64Array(FAST_BUF_INIT)
@@ -439,11 +550,17 @@ interface RangeSnapCtx {
   readonly deviceScale: number
   readonly range: Range
   readonly glyphs: MutableGlyph[]
+  readonly requests: Map<string, GlyphRequest>
   readonly paintLines: number[]
   readonly lineTops: number[]
   readonly textRuns: (readonly [FontStyleSnapshot, number, number])[]
+  readonly hitRuns: [FontStyleSnapshot, number, number, number | undefined][]
   readonly boxHeights: Map<FontStyleSnapshot, number>
   readonly grid: LayoutGrid
+  readonly pendingNodeCaches: [Text, CachedFastTextGlyphs][]
+  readonly blockCachedNodes: [CachedFastTextGlyphs, number, number][]
+  tmplReady: boolean
+  cachedEndGlyph: number
   block: Element
   blockIndex: number
   blockStyle: BlockStyle
@@ -472,6 +589,7 @@ interface RangeSnapCtx {
   maxBottom: number
   templateBoxHeight: number
   trackLayoutGrid: (left: number, width: number) => void
+  peekSequence: (lineKey: number) => number
   nextSequence: (lineKey: number, count?: number) => number
   requestKey: (
     font: FontStyleSnapshot,
@@ -504,6 +622,12 @@ interface RangeSnapCtx {
   ) => (GlyphBox & { readonly c: string })[] | undefined
 }
 
+const inlineStyleKey = (inline: InlineStyle): string => {
+  if (inline.tk !== undefined) return inline.tk
+  const c = inline.color
+  return (inline.tk = `${inline.layoutFont}|${inline.font.key}|${inline.letterSpacing}|${inline.wordSpacing}|${inline.z}|${inline.keepsSpaces}|${c[0]},${c[1]},${c[2]},${c[3]}`)
+}
+
 function pushRangeGlyph(
   s: RangeSnapCtx,
   key: string,
@@ -525,8 +649,21 @@ function pushRangeGlyph(
   const sameBlock = previous?.block === blockIndex
   const lineChanged = sameBlock && previous.lineBottom !== lineBottom
   if (sameBlock && !lineChanged && previous.shapeGroup === undefined) {
-    if (curGap || curAfterSpace || isCjkSoft) previous.decorationWidth ??= previous.advance
-    previous.advance = originX - previous.originX
+    const nextAdvance = originX - previous.originX
+    const setDecWidth =
+      (curGap || curAfterSpace || isCjkSoft) && previous.decorationWidth === undefined
+    if (nextAdvance !== previous.advance || setDecWidth) {
+      if (s.cachedEndGlyph === glyphs.length) {
+        glyphs[glyphs.length - 1] = {
+          ...previous,
+          advance: nextAdvance,
+          ...(setDecWidth ? { decorationWidth: previous.advance } : {}),
+        }
+      } else {
+        if (setDecWidth) previous.decorationWidth = previous.advance
+        previous.advance = nextAdvance
+      }
+    }
   }
   const soft = !sameBlock || isCjkSoft || (curAfterSpace && !(curForced && lineChanged))
   const glyph: MutableGlyph = {
@@ -638,7 +775,8 @@ function runFastTextNode(
     return false
   }
   const len = textData.length
-  ensureCharBuffers(len)
+  const canCacheWords = s.cacheRangeRuns
+  let wordCache = canCacheWords ? cachedFastWords.get(textNode) : undefined
   const spaceCss =
     asciiWidths[32]! >= 0
       ? asciiWidths[32]!
@@ -647,46 +785,89 @@ function runFastTextNode(
   let wordCount = 0
   let leadSpace = false
   let trailSpace = false
-  let inWord = false
-  let sumLone = 0
-  for (let i = 0; i < len; i++) {
-    const c0 = textData.charCodeAt(i)
-    if (c0 === 32 || (c0 >= 9 && c0 <= 13)) {
-      if (!inWord && wordCount === 0) leadSpace = true
-      else if (inWord) {
-        fastWEnd[wordCount] = i
-        fastWWidth[wordCount] = sumLone
-        wordCount++
-        inWord = false
+  let wStartArr: Int32Array
+  let wEndArr: Int32Array
+  let wWidthArr: Float64Array
+  let xsArr: Float64Array
+  let charWArr: Float64Array
+  if (
+    wordCache?.data === textData &&
+    wordCache.layoutFont === layoutFont &&
+    wordCache.letterSpacing === letterSpacing
+  ) {
+    wordCount = wordCache.wordCount
+    leadSpace = wordCache.leadSpace
+    trailSpace = wordCache.trailSpace
+    wStartArr = wordCache.wStart
+    wEndArr = wordCache.wEnd
+    wWidthArr = wordCache.wWidth
+    xsArr = wordCache.xs
+    charWArr = wordCache.charW
+  } else {
+    wordCache = undefined
+    ensureCharBuffers(len)
+    let inWord = false
+    let sumLone = 0
+    for (let i = 0; i < len; i++) {
+      const c0 = textData.charCodeAt(i)
+      if (c0 === 32 || (c0 >= 9 && c0 <= 13)) {
+        if (!inWord && wordCount === 0) leadSpace = true
+        else if (inWord) {
+          fastWEnd[wordCount] = i
+          fastWWidth[wordCount] = sumLone
+          wordCount++
+          inWord = false
+        }
+        trailSpace = true
+        continue
       }
-      trailSpace = true
-      continue
+      if (!isSafeFastChar(c0)) return false
+      trailSpace = false
+      const charW = canvasWidth(
+        layoutFont,
+        widths,
+        asciiWidths,
+        c0 < 128 ? SINGLE_CHAR[c0]! : textData[i]!,
+      )
+      fastCharW[i] = charW
+      if (!inWord) {
+        inWord = true
+        fastWStart[wordCount] = i
+        fastXs[i] = 0
+        sumLone = charW + letterSpacing
+      } else {
+        fastXs[i] = sumLone
+        sumLone += charW + letterSpacing
+      }
     }
-    if (!isSafeFastChar(c0)) return false
-    trailSpace = false
-    const charW = canvasWidth(
-      layoutFont,
-      widths,
-      asciiWidths,
-      c0 < 128 ? SINGLE_CHAR[c0]! : textData[i]!,
-    )
-    fastCharW[i] = charW
-    if (!inWord) {
-      inWord = true
-      fastWStart[wordCount] = i
-      fastXs[i] = 0
-      sumLone = charW + letterSpacing
-    } else {
-      fastXs[i] = sumLone
-      sumLone += charW + letterSpacing
+    if (inWord) {
+      fastWEnd[wordCount] = len
+      fastWWidth[wordCount] = sumLone
+      wordCount++
     }
-  }
-  if (inWord) {
-    fastWEnd[wordCount] = len
-    fastWWidth[wordCount] = sumLone
-    wordCount++
+    wStartArr = fastWStart
+    wEndArr = fastWEnd
+    wWidthArr = fastWWidth
+    xsArr = fastXs
+    charWArr = fastCharW
   }
   if (wordCount === 0) {
+    if (canCacheWords && !wordCache) {
+      cachedFastWords.set(textNode, {
+        data: textData,
+        layoutFont,
+        letterSpacing,
+        wordCount: 0,
+        leadSpace,
+        trailSpace,
+        wStart: EMPTY_I32,
+        wEnd: EMPTY_I32,
+        wWidth: EMPTY_F64,
+        xs: EMPTY_F64,
+        charW: EMPTY_F64,
+        kerned: true,
+      })
+    }
     if (!s.gap) s.gap += space
     s.afterSpace = true
     s.hasMarkAnchor = false
@@ -697,6 +878,142 @@ function runFastTextNode(
   const clientRects = range.getClientRects()
   const lineLen = clientRects.length
   if (lineLen <= 0) return false
+  const canCacheGlyphs = canCacheWords && !s.tmplReady && !options.pixelSnap
+  const it = canCacheGlyphs ? inlineStyleKey(inline) : ''
+  const cachedNode = canCacheGlyphs && wordCache ? cachedFastGlyphs.get(textNode) : undefined
+  if (cachedNode && cachedNode.word === wordCache) {
+    const prevGlyph = glyphs[glyphs.length - 1]
+    const sameBlock = prevGlyph?.block === s.blockIndex
+    const lr0 = clientRects[0]!
+    const lastLr = clientRects[lineLen - 1]!
+    if (
+      cachedNode.blockIndex === s.blockIndex &&
+      cachedNode.rootLeft === rootLeft &&
+      cachedNode.rootBottom === rootBottom &&
+      cachedNode.invScale === invScale &&
+      cachedNode.it === it &&
+      cachedNode.afterSpace === s.afterSpace &&
+      cachedNode.gap === s.gap &&
+      cachedNode.forced === s.forced &&
+      cachedNode.sameBlock === sameBlock &&
+      (!prevGlyph || !sameBlock || prevGlyph.lineBottom === cachedNode.prevLineBottom) &&
+      cachedNode.rtlReflow === !!options.rtlReflow &&
+      cachedNode.textBackend === (options.textBackend ?? 'sdf') &&
+      cachedNode.lineRects.length === lineLen * 4 &&
+      lr0.height === cachedNode.boxHeight &&
+      lastLr.height === cachedNode.endPrevHeight &&
+      sameDecorations(cachedNode.dec, decorations)
+    ) {
+      const lRects = cachedNode.lineRects
+      let rectsMatch = s.peekSequence(Math.round(lr0.top * 4)) === cachedNode.firstLineSeq
+      for (let li = 0, j = 0; rectsMatch && li < lineLen; li++, j += 4) {
+        const lr = clientRects[li]!
+        if (
+          lr.left !== lRects[j] ||
+          lr.top !== lRects[j + 1] ||
+          lr.bottom !== lRects[j + 2] ||
+          lr.width !== lRects[j + 3] ||
+          (li > 0 && s.peekSequence(Math.round(lr.top * 4)) !== 0)
+        ) {
+          rectsMatch = false
+        }
+      }
+      if (rectsMatch) {
+        if (cachedNode.src !== undefined) {
+          cachedNode.g =
+            cachedNode.from === cachedNode.to
+              ? EMPTY_GLYPHS
+              : cachedNode.src.slice(cachedNode.from, cachedNode.to)
+          cachedNode.src = undefined
+        }
+        if (cachedNode.req === undefined) {
+          cachedNode.req = collectSliceRequests(cachedNode.g, cachedNode.srcReq!)
+          cachedNode.srcReq = undefined
+        }
+        const tGlyphs = cachedNode.g
+        if (
+          tGlyphs.length > 0 &&
+          prevGlyph?.block === s.blockIndex &&
+          prevGlyph.shapeGroup === undefined
+        ) {
+          const firstG = tGlyphs[0]!
+          if (prevGlyph.lineBottom === firstG.lineBottom) {
+            const nextAdvance = firstG.originX - prevGlyph.originX
+            const setDecWidth =
+              (s.gap !== 0 || s.afterSpace) && prevGlyph.decorationWidth === undefined
+            if (nextAdvance !== prevGlyph.advance || setDecWidth) {
+              if (s.cachedEndGlyph === glyphs.length) {
+                glyphs[glyphs.length - 1] = {
+                  ...prevGlyph,
+                  advance: nextAdvance,
+                  ...(setDecWidth ? { decorationWidth: prevGlyph.advance } : {}),
+                }
+              } else {
+                if (setDecWidth) prevGlyph.decorationWidth = prevGlyph.advance
+                prevGlyph.advance = nextAdvance
+              }
+            }
+          }
+        }
+        if (isImmutableCapture()) {
+          for (let i = 0, n = tGlyphs.length; i < n; i++) glyphs.push(tGlyphs[i]!)
+          s.blockCachedNodes.push([cachedNode, runStart, glyphs.length])
+          s.cachedEndGlyph = glyphs.length
+        } else {
+          const hitClip = s.clip
+          for (let i = 0, n = tGlyphs.length; i < n; i++) {
+            glyphs.push({ ...tGlyphs[i]!, clip: hitClip })
+          }
+          s.cachedEndGlyph = -1
+        }
+        const tReq = cachedNode.req
+        for (let i = 0, n = tReq.length; i < n; i++) {
+          const req = tReq[i]!
+          if (!s.requests.has(req.key)) s.requests.set(req.key, req)
+        }
+        if (cachedNode.minLeft < s.minLeft) s.minLeft = cachedNode.minLeft
+        if (cachedNode.maxRight > s.maxRight) s.maxRight = cachedNode.maxRight
+        if (cachedNode.minTop < s.minTop) s.minTop = cachedNode.minTop
+        if (cachedNode.maxBottom > s.maxBottom) s.maxBottom = cachedNode.maxBottom
+        const { grid } = s
+        if (s.measuresBaselines && !grid.done) {
+          for (let li = 0; li < lineLen; li++) {
+            const lr = clientRects[li]!
+            s.trackLayoutGrid(lr.left, lr.width)
+          }
+        }
+        const lCounts = cachedNode.lineGlyphCounts
+        for (let li = 0, j = 0; li < lineLen; li++, j += 4) {
+          s.nextSequence(Math.round(lRects[j + 1]! * 4), lCounts[li])
+        }
+        s.hasPrevBounds = true
+        s.prevTop = cachedNode.endPrevTop
+        s.prevBottom = cachedNode.endPrevBottom
+        s.prevHeight = cachedNode.endPrevHeight
+        s.previousEmoji = false
+        s.markAnchorLineKey = cachedNode.endMarkAnchorLineKey
+        s.gap = cachedNode.endGap
+        s.afterSpace = cachedNode.endAfterSpace
+        s.forced = cachedNode.endForced
+        s.hasMarkAnchor = cachedNode.endHasMarkAnchor
+        if (s.measuresBaselines && cachedNode.boxHeight > 0) {
+          s.templateBoxHeight = cachedNode.boxHeight
+          const prevHitRun = s.hitRuns[s.hitRuns.length - 1]
+          if (
+            prevHitRun?.[0] === font &&
+            prevHitRun[2] === runStart &&
+            prevHitRun[3] === cachedNode.bo
+          ) {
+            prevHitRun[2] = glyphs.length
+          } else {
+            s.hitRuns.push([font, runStart, glyphs.length, cachedNode.bo])
+          }
+          if (!s.boxHeights.has(font)) s.boxHeights.set(font, cachedNode.boxHeight)
+        }
+        return true
+      }
+    }
+  }
   const hasLeadGap = leadSpace && !s.afterSpace
   const matchLineW = (w: number, target: number, tol: number): boolean =>
     Math.abs(w - target) <= tol ||
@@ -707,17 +1024,17 @@ function runFastTextNode(
     const lr0 = clientRects[0]!
     if (lr0.width > 0 && lr0.height > 0) {
       let loneLineW = (hasLeadGap ? spaceAdvanceCss : 0) + (wordCount - 1) * spaceAdvanceCss
-      for (let w = 0; w < wordCount; w++) loneLineW += fastWWidth[w]!
+      for (let w = 0; w < wordCount; w++) loneLineW += wWidthArr[w]!
       skipWordKern = matchLineW(loneLineW, lr0.width, 0.04)
     }
   }
-  if (!skipWordKern) {
+  if (!skipWordKern && !wordCache?.kerned) {
     for (let w = 0; w < wordCount; w++) {
-      const ws = fastWStart[w]!
-      const we = fastWEnd[w]!
+      const ws = wStartArr[w]!
+      const we = wEndArr[w]!
       const wLen = we - ws
       if (wLen < 2) continue
-      const loneSumNoSpacing = fastWWidth[w]! - wLen * letterSpacing
+      const loneSumNoSpacing = wWidthArr[w]! - wLen * letterSpacing
       const wholeW = canvasWidth(layoutFont, widths, asciiWidths, textData.slice(ws, we))
       if (Math.abs(wholeW - loneSumNoSpacing) <= 0.02) continue
       let x = 0
@@ -731,11 +1048,12 @@ function runFastTextNode(
           p0 < 128 ? SINGLE_CHAR[p0]! : textData[i - 1]!,
           c1 < 128 ? SINGLE_CHAR[c1]! : textData[i]!,
         )
-        x += pairTotal - fastCharW[i]! + letterSpacing
-        fastXs[i] = x
+        x += pairTotal - charWArr[i]! + letterSpacing
+        xsArr[i] = x
       }
-      fastWWidth[w] = x + fastCharW[we - 1]! + letterSpacing
+      wWidthArr[w] = x + charWArr[we - 1]! + letterSpacing
     }
+    if (wordCache) wordCache.kerned = true
   }
   ensureLineBuffer(lineLen)
   let wi = 0
@@ -746,12 +1064,12 @@ function runFastTextNode(
     let firstOnLine = true
     if (lineLen === 1) {
       for (; wi < wordCount; wi++) {
-        curW += (firstOnLine ? 0 : spaceAdvanceCss) + fastWWidth[wi]!
+        curW += (firstOnLine ? 0 : spaceAdvanceCss) + wWidthArr[wi]!
         firstOnLine = false
       }
     } else {
       while (wi < wordCount) {
-        const add = (firstOnLine ? 0 : spaceAdvanceCss) + fastWWidth[wi]!
+        const add = (firstOnLine ? 0 : spaceAdvanceCss) + wWidthArr[wi]!
         if (!firstOnLine && curW + add > lr.width + 0.25) break
         curW += add
         firstOnLine = false
@@ -762,9 +1080,40 @@ function runFastTextNode(
     fastLineEndWord[li] = wi
   }
   if (wi !== wordCount) return false
+  if (canCacheWords && !wordCache) {
+    wordCache = {
+      data: textData,
+      layoutFont,
+      letterSpacing,
+      wordCount,
+      leadSpace,
+      trailSpace,
+      wStart: fastWStart.slice(0, wordCount),
+      wEnd: fastWEnd.slice(0, wordCount),
+      wWidth: fastWWidth.slice(0, wordCount),
+      xs: fastXs.slice(0, len),
+      charW: fastCharW.slice(0, len),
+      kerned: !skipWordKern,
+    }
+    cachedFastWords.set(textNode, wordCache)
+  }
+  const startPrevGlyph = glyphs[glyphs.length - 1]
+  const startSameBlock = startPrevGlyph?.block === s.blockIndex
+  const startPrevLineBottom = startPrevGlyph && startSameBlock ? startPrevGlyph.lineBottom : 0
   let curAfterSpace = s.afterSpace
   let curGap = s.gap
   let curForced = s.forced
+  const startAfterSpace = curAfterSpace
+  const startGap = curGap
+  const startForced = curForced
+  let canSaveNodeCache = canCacheGlyphs && !!wordCache
+  const firstLineSeq = canSaveNodeCache ? s.peekSequence(Math.round(clientRects[0]!.top * 4)) : 0
+  const nodeLineRects = canSaveNodeCache ? new Float64Array(lineLen * 4) : null
+  const nodeLineCounts = canSaveNodeCache ? new Int32Array(lineLen) : null
+  let nodeMinLeft = Infinity
+  let nodeMaxRight = -Infinity
+  let nodeMinTop = Infinity
+  let nodeMaxBottom = -Infinity
   let wiStart = 0
   let boxHeight = 0
   const { grid } = s
@@ -777,13 +1126,30 @@ function runFastTextNode(
     const pTop = lr.top
     const pBottom = lr.bottom
     const pHeight = lr.height
+    const pLeft = lr.left
+    const pRight = pLeft + lr.width
     boxHeight ||= pHeight
-    markBox(s, lr.left, pTop, pBottom, lr.left + lr.width)
-    if (needGrid) s.trackLayoutGrid(lr.left, lr.width)
+    markBox(s, pLeft, pTop, pBottom, pRight)
+    if (needGrid) s.trackLayoutGrid(pLeft, lr.width)
     const lineKey = Math.round(pTop * 4)
+    if (canSaveNodeCache) {
+      if (li > 0 && s.peekSequence(lineKey) !== 0) canSaveNodeCache = false
+      else {
+        const j = li * 4
+        nodeLineRects![j] = pLeft
+        nodeLineRects![j + 1] = pTop
+        nodeLineRects![j + 2] = pBottom
+        nodeLineRects![j + 3] = lr.width
+        if (pLeft < nodeMinLeft) nodeMinLeft = pLeft
+        if (pRight > nodeMaxRight) nodeMaxRight = pRight
+        if (pTop < nodeMinTop) nodeMinTop = pTop
+        if (pBottom > nodeMaxBottom) nodeMaxBottom = pBottom
+      }
+    }
     const lineBottom = (rootBottom - pBottom) * invScale
-    let penCss = lr.left + (li === 0 && hasLeadGap ? spaceAdvanceCss : 0)
+    let penCss = pLeft + (li === 0 && hasLeadGap ? spaceAdvanceCss : 0)
     const wiEnd = fastLineEndWord[li]!
+    let lineGlyphCount = 0
     const pixelLine = options.pixelSnap
       ? snapPixelLine(
           s,
@@ -802,9 +1168,11 @@ function runFastTextNode(
         curAfterSpace = true
         curGap = space
       }
-      const wStart = fastWStart[w]!
-      const wEnd = fastWEnd[w]!
-      let seq = s.nextSequence(lineKey, wEnd - wStart)
+      const wStart = wStartArr[w]!
+      const wEnd = wEndArr[w]!
+      const wCount = wEnd - wStart
+      lineGlyphCount += wCount
+      let seq = s.nextSequence(lineKey, wCount)
       for (let ci = wStart; ci < wEnd; ci++) {
         const c0 = textData.charCodeAt(ci)
         const key =
@@ -815,9 +1183,9 @@ function runFastTextNode(
           s,
           key,
           fontSize,
-          (penCss + fastXs[ci]! - rootLeft) * invScale,
+          (penCss + xsArr[ci]! - rootLeft) * invScale,
           lineBottom,
-          (fastCharW[ci]! + letterSpacing) * invScale,
+          (charWArr[ci]! + letterSpacing) * invScale,
           color,
           seq++,
           z,
@@ -831,8 +1199,9 @@ function runFastTextNode(
         curForced = false
         curAfterSpace = false
       }
-      penCss += fastWWidth[w]!
+      penCss += wWidthArr[w]!
     }
+    if (canSaveNodeCache) nodeLineCounts![li] = lineGlyphCount
     wiStart = wiEnd
     curAfterSpace = true
     curGap = space
@@ -854,7 +1223,54 @@ function runFastTextNode(
     s.forced = false
     s.hasMarkAnchor = true
   }
+  s.cachedEndGlyph = -1
   recordRunMetrics(s, font, runStart, boxHeight)
+  if (canSaveNodeCache && glyphs.length > runStart) {
+    s.pendingNodeCaches.push([
+      textNode,
+      {
+        word: wordCache!,
+        blockIndex: s.blockIndex,
+        rootLeft,
+        rootBottom,
+        invScale,
+        it,
+        dec: decorations,
+        afterSpace: startAfterSpace,
+        gap: startGap,
+        forced: startForced,
+        sameBlock: startSameBlock,
+        prevLineBottom: startPrevLineBottom,
+        firstLineSeq,
+        rtlReflow: !!options.rtlReflow,
+        textBackend: options.textBackend ?? 'sdf',
+        lineRects: nodeLineRects!,
+        boxHeight,
+        lineGlyphCounts: nodeLineCounts!,
+        endAfterSpace: s.afterSpace,
+        endGap: s.gap,
+        endForced: s.forced,
+        endHasMarkAnchor: s.hasMarkAnchor,
+        endMarkAnchorLineKey: s.markAnchorLineKey,
+        endPrevTop: s.prevTop,
+        endPrevBottom: s.prevBottom,
+        endPrevHeight: s.prevHeight,
+        minLeft: nodeMinLeft,
+        maxRight: nodeMaxRight,
+        minTop: nodeMinTop,
+        maxBottom: nodeMaxBottom,
+        blockClip: s.clip,
+        clip: s.clip,
+        g: EMPTY_GLYPHS,
+        req: undefined,
+        src: undefined,
+        srcReq: undefined,
+        from: runStart,
+        to: glyphs.length,
+        bo: undefined,
+      },
+    ])
+  }
   return true
 }
 
@@ -922,7 +1338,8 @@ function runSlowRangeTextNode(
   let clusters: Iterable<string>
   let rawString: boolean
   if (s.cacheRangeRuns && !shown) {
-    s.blockRunKey ??= `${relBlockRect.width}|${s.block.scrollLeft}|${s.block.scrollTop}|${blockStyleKey(s.blockStyle)}`
+    const canScroll = s.blockStyle.overflowX !== 'visible' || s.blockStyle.overflowY !== 'visible'
+    s.blockRunKey ??= `${relBlockRect.width}|${canScroll ? s.block.scrollLeft : 0}|${canScroll ? s.block.scrollTop : 0}|${blockStyleKey(s.blockStyle)}`
     const styleKey = `${nodeIndex}|${s.blockRunKey}|${inline.runKey}`
     const prevHit = cachedTextRuns.get(textNode)
     if (
@@ -1380,6 +1797,8 @@ function collectDomSnapshotSync(
     b?: boolean
     o?: number
     h?: boolean
+    /** Which of its own contents it renders: 0 all, 1 none, 2 its first `<summary>` alone. */
+    cv?: 0 | 1 | 2
     dec?: readonly Element[]
     inline?: InlineStyle | null
     blk?: BlockStyle
@@ -1400,6 +1819,8 @@ function collectDomSnapshotSync(
     sharedAsciiWidthsByFont = new Map()
     sharedPairWidthsByFont = new Map()
     cachedTextRuns = new WeakMap()
+    cachedFastWords = new WeakMap()
+    cachedFastGlyphs = new WeakMap()
     cachedBlockTemplates = new WeakMap()
   }
   const getContextDescriptor = Object.getOwnPropertyDescriptor(
@@ -1499,11 +1920,31 @@ function collectDomSnapshotSync(
       ? opacityOf(rec.p.el, rec.p)
       : (Number.parseFloat(styleOf(el, rec).opacity) || 0) *
         (rec.u ? opacityOf(rec.u.el, rec.u) : 1))
+  // `content-visibility: hidden` (also `hidden="until-found"`) renders none of an element's
+  // contents, and a closed `<details>` its first `<summary>` child alone. Chrome still lays the
+  // rest out and reports its rects (it hides a closed `<details>`' insides that way too), so the
+  // capture would draw text the page does not show.
+  const contentsShown = (rec: NodeRecord): 0 | 1 | 2 =>
+    (rec.cv ??=
+      styleOf(rec.el, rec).contentVisibility === 'hidden'
+        ? 1
+        : rec.el.localName === 'details' && !rec.el.hasAttribute('open')
+          ? 2
+          : 0)
+  // Whether `parent` keeps `child` from being drawn (`null`: its own text).
+  const hidesChild = (parent: NodeRecord, child: Element | null): boolean => {
+    const shown = contentsShown(parent)
+    if (shown !== 2) return shown === 1
+    if (child?.localName !== 'summary') return true
+    let first = parent.el.firstElementChild
+    while (first && first.localName !== 'summary') first = first.nextElementSibling
+    return child !== first
+  }
+  // Its own ancestors, not its style twin's: whether a `<summary>` shows depends on its place.
   const displayNone = (el: Element, rec = nodeOf(el)): boolean =>
-    (rec.h ??= rec.p
-      ? displayNone(rec.p.el, rec.p)
-      : (rec.u !== null && displayNone(rec.u.el, rec.u)) ||
-        (rec.d ??= styleOf(el, rec).display) === 'none')
+    (rec.h ??=
+      (rec.u !== null && (hidesChild(rec.u, el) || displayNone(rec.u.el, rec.u))) ||
+      (rec.p ? displayNone(rec.p.el, rec.p) : (rec.d ??= styleOf(el, rec).display) === 'none'))
   const isInlineBox = (el: Element, rec = nodeOf(el)): boolean =>
     (rec.b ??= rec.p
       ? isInlineBox(rec.p.el, rec.p)
@@ -1635,8 +2076,9 @@ function collectDomSnapshotSync(
   const deviceScale = view.devicePixelRatio > 0 ? view.devicePixelRatio : 1
   const textRuns: (readonly [FontStyleSnapshot, number, number])[] = []
   const hitRuns: [FontStyleSnapshot, number, number, number | undefined][] = []
-  const pendingTemplates: [Element, CachedBlockTemplate, number, number][] = []
-  const EMPTY_GLYPHS: readonly GlyphLayout[] = []
+  const pendingTemplates: [Element, CachedBlockTemplate][] = []
+  const pendingNodeCaches: [Text, CachedFastTextGlyphs][] = []
+  const blockCachedNodes: [CachedFastTextGlyphs, number, number][] = []
   const snapTmplPrefix = `${rootRect.height}|${rootLeft}|${deviceScale}|${invScale}|${bakeSize}|${!!options.cjkLineBreaking}|${!!options.rtlReflow}|${options.textBackend ?? 'sdf'}`
   let rs: RangeSnapCtx | undefined
   const boxHeights = new Map<FontStyleSnapshot, number>()
@@ -1963,9 +2405,10 @@ function collectDomSnapshotSync(
     if (rec.inline === undefined) {
       if (rec.p) {
         if (rec.p.inline === undefined) resolveParent(rec.p.el as HTMLElement)
-        rec.inline = rec.ig ? null : rec.p.inline!
+        rec.inline = rec.ig || displayNone(parent, rec) ? null : rec.p.inline!
       } else {
-        rec.inline = rec.ig || displayNone(parent, rec) ? null : resolveInline(parent)
+        rec.inline =
+          rec.ig || displayNone(parent, rec) || hidesChild(rec, null) ? null : resolveInline(parent)
       }
       rec.paragraph =
         pretext && rec.owner && rec.inline ? paragraphOf(parent, rec, rec.owner) : null
@@ -2011,6 +2454,8 @@ function collectDomSnapshotSync(
   let hasLastSeq = false
   let lastSeqKey = 0
   let lastSeqNext = 0
+  const peekSequence = (lineKey: number): number =>
+    hasLastSeq && lineKey === lastSeqKey ? lastSeqNext : (sequences.get(lineKey) ?? 0)
   const nextSequence = (lineKey: number, count = 1): number => {
     if (hasLastSeq && lineKey === lastSeqKey) {
       const seq = lastSeqNext
@@ -2114,13 +2559,11 @@ function collectDomSnapshotSync(
         const templateFont = inline.font
         templateTextNode = block.firstChild as Text
         templateText = templateTextNode.data
-        const c = inline.color
-        tmplInlineTk =
-          inline.tk ??
-          (inline.tk = `${inline.layoutFont}|${templateFont.key}|${inline.letterSpacing}|${inline.wordSpacing}|${inline.z}|${inline.keepsSpaces}|${c[0]},${c[1]},${c[2]},${c[3]}`)
+        tmplInlineTk = inlineStyleKey(inline)
         tmplBlkTk = blockStyleKey(blockStyle)
-        tmplScrollLeft = block.scrollLeft
-        tmplScrollTop = block.scrollTop
+        const canScroll = overflowX !== 'visible' || overflowY !== 'visible'
+        tmplScrollLeft = canScroll ? block.scrollLeft : 0
+        tmplScrollTop = canScroll ? block.scrollTop : 0
         const tmpl = cachedBlockTemplates.get(block)
         if (
           tmpl?.n === templateTextNode &&
@@ -2136,6 +2579,14 @@ function collectDomSnapshotSync(
           tmpl.r.width === relWidth &&
           tmpl.r.height === relHeight
         ) {
+          if (tmpl.src !== undefined) {
+            tmpl.g = tmpl.from === tmpl.to ? EMPTY_GLYPHS : tmpl.src.slice(tmpl.from, tmpl.to)
+            tmpl.src = undefined
+          }
+          if (tmpl.req === undefined) {
+            tmpl.req = collectSliceRequests(tmpl.g, tmpl.srcReq!)
+            tmpl.srcReq = undefined
+          }
           const immutableHit = isImmutableCapture()
           const tGlyphs = tmpl.g
           if (immutableHit) {
@@ -2257,7 +2708,10 @@ function collectDomSnapshotSync(
           ? document.createTreeWalker(block, SHOW_TEXT | SHOW_ELEMENT, nestedBlockFilter)
           : null
       let nodeIndex = 0
+      blockCachedNodes.length = 0
       const blockPatch = {
+        tmplReady,
+        cachedEndGlyph: -1,
         block,
         blockIndex,
         blockStyle,
@@ -2300,12 +2754,17 @@ function collectDomSnapshotSync(
           deviceScale,
           range,
           glyphs,
+          requests,
           paintLines,
           lineTops,
           textRuns,
+          hitRuns,
           boxHeights,
           grid,
+          pendingNodeCaches,
+          blockCachedNodes,
           trackLayoutGrid,
+          peekSequence,
           nextSequence,
           requestKey,
           measureCanvasWidth,
@@ -2460,6 +2919,16 @@ function collectDomSnapshotSync(
       clip[1] = (rootBottom - maxBottom) * invScale
       clip[3] = (rootBottom - minTop) * invScale
     }
+    if (blockCachedNodes.length > 0) {
+      for (const [cachedNode, from, to] of blockCachedNodes) {
+        if (!sameQuad(clip, cachedNode.clip)) {
+          for (let gi = from; gi < to; gi++) {
+            glyphs[gi] = { ...glyphs[gi]!, clip }
+          }
+        }
+      }
+      blockCachedNodes.length = 0
+    }
     if (svgRunner) lineCount = svgRunner.finishBlock(blockStart, lineCountBefore, lineCount)
 
     // Line pitch comes straight from the captured baselines, so re-wrapping needs
@@ -2496,18 +2965,6 @@ function collectDomSnapshotSync(
       }
     }
     if (tmplReady && templateTextNode && !svg) {
-      fastSeenReq.clear()
-      const tReq: GlyphRequest[] = []
-      for (let i = blockStart; i < glyphs.length; i++) {
-        const key = glyphs[i]!.glyphKey
-        if (!fastSeenReq.has(key)) {
-          const req = requests.get(key)
-          if (req) {
-            fastSeenReq.add(key)
-            tReq.push(req)
-          }
-        }
-      }
       pendingTemplates.push([
         block,
         {
@@ -2521,7 +2978,11 @@ function collectDomSnapshotSync(
           it: tmplInlineTk,
           bt: tmplBlkTk,
           g: EMPTY_GLYPHS,
-          req: tReq,
+          req: undefined,
+          src: undefined,
+          srcReq: undefined,
+          from: blockStart,
+          to: glyphs.length,
           oc: grid.blockOffCss,
           od: grid.blockOffDev,
           bh: templateBoxHeight,
@@ -2530,8 +2991,6 @@ function collectDomSnapshotSync(
           bl: blockLayouts[blockIndex]!,
           bo: undefined,
         },
-        blockStart,
-        glyphs.length,
       ])
     }
   }
@@ -2564,16 +3023,35 @@ function collectDomSnapshotSync(
     }
   }
   const cloneForTemplate = !isImmutableCapture()
-  for (const [el, tmpl, from, to] of pendingTemplates) {
-    tmpl.bo = glyphs[from]?.baselineOffset
-    const slice = glyphs.slice(from, to)
-    if (cloneForTemplate) {
-      const copyClip: [number, number, number, number] = [...tmpl.c]
-      tmpl.g = slice.map((g) => ({ ...g, clip: copyClip }))
+  for (const [el, tmpl] of pendingTemplates) {
+    const { from, to } = tmpl
+    if (to > from) {
+      tmpl.bo = glyphs[from]!.baselineOffset
+      if (cloneForTemplate) {
+        const copyClip: [number, number, number, number] = [...tmpl.c]
+        tmpl.g = glyphs.slice(from, to).map((g) => ({ ...g, clip: copyClip }))
+      } else {
+        tmpl.src = glyphs
+      }
+      tmpl.srcReq = requests
     } else {
-      tmpl.g = slice
+      tmpl.req = EMPTY_REQS
     }
     cachedBlockTemplates.set(el, tmpl)
+  }
+  for (const [textNode, entry] of pendingNodeCaches) {
+    const { from, to } = entry
+    entry.bo = glyphs[from]?.baselineOffset
+    const finalClip = entry.blockClip
+    entry.clip = [finalClip[0], finalClip[1], finalClip[2], finalClip[3]]
+    if (cloneForTemplate) {
+      const copyClip: [number, number, number, number] = [...entry.clip]
+      entry.g = glyphs.slice(from, to).map((g) => ({ ...g, clip: copyClip }))
+    } else {
+      entry.src = glyphs
+    }
+    entry.srcReq = requests
+    cachedFastGlyphs.set(textNode, entry)
   }
   // `pixelSnap`: every text glyph moves from its layout position to the one the browser paints
   // it at. A text box is a whole number of layout pixels tall, so rounding its captured bottom
@@ -2685,5 +3163,7 @@ function collectDomSnapshotSync(
       SNAPSHOT_FLAG_IMMUTABLE_DOM |
       (hasAnyDecorations ? 0 : SNAPSHOT_FLAG_NO_DECORATIONS),
   )
+  const rootStyle = rootRec?.s
+  if (rootStyle) capturedRootStyles.set(glyphs, [root, rootStyle])
   return snapshot
 }

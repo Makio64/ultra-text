@@ -160,13 +160,6 @@ export function slugPixelMetrics(glyphPosition: Node<'vec2'>, dy?: Node<'vec2'>)
   return pixelMetricsFromDy({ p: glyphPosition, dy }) as unknown as Node<'vec4'>
 }
 
-const selectC2 = wgslFn<{
-  c2Pair: Node<'vec4'>
-  idx: Node<'uint'>
-}>(
-  'fn slug_select_c2(c2Pair: vec4f, idx: u32) -> vec2f {return select(c2Pair.xy, c2Pair.zw, (idx & 1u) != 0u);}',
-)
-
 const straddleSign = wgslFn<{
   dy1: Node<'float'>
   dy3: Node<'float'>
@@ -208,18 +201,6 @@ const solveLinearStraddle = wgslFn<{
     'let t = dy1 / (dy1 - dy3);\n' +
     'let u = saturate(fma(c3.x - c1.x, t, c1.x - xLo) * invDiam);\n' +
     'return vec2f(s * u, fma(-u, u, u));\n}',
-)
-
-const facePrep = wgslFn<{
-  bandScale: Node<'vec4'>
-  bandOrigin: Node<'vec4'>
-  center: Node<'vec2'>
-  metrics: Node<'vec4'>
-}>(
-  'fn slug_face_prep(bandScale: vec4f, bandOrigin: vec4f, center: vec2f, metrics: vec4f) -> vec4f {' +
-    'let bf = vec2f(fma(center.y, bandScale.y, bandOrigin.x), fma(-center.x, bandScale.x, bandOrigin.y));' +
-    'let halfBand = fma(metrics.yx, bandScale.yx, vec2f(1e-4));' +
-    'return vec4f(bf, halfBand);}',
 )
 
 const bandActive = wgslFn<{
@@ -295,7 +276,6 @@ function wgslInclude(fn: (params: never) => unknown): Node {
   return (fn({} as never) as { readonly functionNode: Node }).functionNode
 }
 
-const selectC2Node = wgslInclude(selectC2)
 const straddleSignNode = wgslInclude(straddleSign)
 const solveStraddleNode = wgslInclude(solveStraddle)
 const solveLinearStraddleNode = wgslInclude(solveLinearStraddle)
@@ -385,7 +365,7 @@ export function createSlugCoverage(
   const readControl = (c2Base: Node<'uint'>, i: Node<'uint'>): Node<'vec2'> => {
     if (vec2Curves) return vec2(vec2Curves.element(c2Base.add(i))).toConst()
     const c2Pair = vec4(vec4Curves!.element(c2Base.add(i.shiftRight(uint(1))))).toConst()
-    return selectC2({ c2Pair, idx: i }) as unknown as Node<'vec2'>
+    return i.bitAnd(uint(1)).notEqual(uint(0)).select(c2Pair.zw, c2Pair.xy)
   }
 
   const loopBandCurves = (
@@ -463,17 +443,11 @@ export function createSlugCoverage(
   }
 
   const gatherIncludes: readonly Node[] = isVec2
-    ? [straddleSignNode, solveStraddleNode, selectC2Node]
-    : [straddleSignNode, solveLinearStraddleNode, solveStraddleNode, selectC2Node]
+    ? [straddleSignNode, solveStraddleNode]
+    : [straddleSignNode, solveLinearStraddleNode, solveStraddleNode]
   const shadowIncludes: readonly Node[] = isVec2
-    ? [bandActiveNode, straddleSignNode, solveShadowStraddleNode, selectC2Node]
-    : [
-        bandActiveNode,
-        straddleSignNode,
-        solveLinearShadowStraddleNode,
-        solveShadowStraddleNode,
-        selectC2Node,
-      ]
+    ? [bandActiveNode, straddleSignNode, solveShadowStraddleNode]
+    : [bandActiveNode, straddleSignNode, solveLinearShadowStraddleNode, solveShadowStraddleNode]
 
   const makeGatherBandFn = () =>
     Fn(
@@ -564,14 +538,13 @@ export function createSlugCoverage(
     [Node<'vec4'>, Node<'vec4'>, Node<'vec2'>, Node<'vec4'>, Node<'uvec2'>],
     Node<'float'>
   >(([bandScale, bandOrigin, center, metrics, bandRows]) => {
-    const prep = (
-      facePrep({ bandScale, bandOrigin, center, metrics }) as unknown as Node<'vec4'>
-    ).toConst()
+    const bfH = center.y.mul(bandScale.y).add(bandOrigin.x).toConst()
+    const bfV = bandOrigin.y.sub(center.x.mul(bandScale.x)).toConst()
+    const halfBand = metrics.yx.mul(bandScale.yx).add(1e-4).toConst()
     const cov = float(0).toVar()
     const xc = vec2(0).toVar()
     const skipV = bool(false).toVar()
 
-    const bfH = prep.x
     const maxH = bandScale.z
     If(bfH.greaterThanEqual(-1e-4).and(bfH.lessThanEqual(maxH.add(1.0001))), () => {
       const bi = uint(clamp(bfH, 0, maxH)).toConst()
@@ -579,8 +552,8 @@ export function createSlugCoverage(
       If(
         bandActive({
           packedRow,
-          bf: prep.y,
-          halfB: prep.w,
+          bf: bfV,
+          halfB: halfBand.y,
           scale16: bandOrigin.w,
           flip: bool(true),
         }),
@@ -591,14 +564,14 @@ export function createSlugCoverage(
             res.z
               .equal(0)
               .and(packedRow.bitAnd(uint(63)).lessThan(uint(63)))
-              .and(hEarlyOut({ bfX: bfH, bi, halfBandX: prep.z }) as unknown as Node<'bool'>),
+              .and(hEarlyOut({ bfX: bfH, bi, halfBandX: halfBand.x }) as unknown as Node<'bool'>),
             () => {
               skipV.assign(true)
             },
           )
         },
       ).Else(() => {
-        If(hEarlyOut({ bfX: bfH, bi, halfBandX: prep.z }), () => {
+        If(hEarlyOut({ bfX: bfH, bi, halfBandX: halfBand.x }), () => {
           skipV.assign(true)
         })
       })
@@ -608,7 +581,6 @@ export function createSlugCoverage(
       cov.assign(min(xc.x.abs(), 1))
     }).Else(() => {
       const yc = vec2(0).toVar()
-      const bfV = prep.y
       const maxV = bandScale.w
       If(bfV.greaterThanEqual(-1e-4).and(bfV.lessThanEqual(maxV.add(1.0001))), () => {
         const bi = uint(clamp(bfV, 0, maxV)).toConst()
@@ -616,8 +588,8 @@ export function createSlugCoverage(
         If(
           bandActive({
             packedRow,
-            bf: prep.x,
-            halfB: prep.z,
+            bf: bfH,
+            halfB: halfBand.x,
             scale16: bandOrigin.z,
             flip: bool(false),
           }),

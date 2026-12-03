@@ -135,7 +135,7 @@
     {
       "name": "public entry",
       "path": "dist/index.js",
-      "limit": "55.9 kB",
+      "limit": "60.5 kB",
       "ignore": [
         "three",
         "@chenglou/pretext",

@@ -542,7 +542,8 @@ export function createGpuPool(
       const h = round
         ? Math.min(maxDim, Math.ceil(height / POOL_STAGING_ROUND) * POOL_STAGING_ROUND)
         : Math.min(maxDim, height)
-      return lendOut(`t|${format}|${usage}|${w}|${h}`, w * h * 4, 'Textures', () =>
+      const bpp = format === 'r8unorm' ? 1 : 4
+      return lendOut(`t|${format}|${usage}|${w}|${h}`, w * h * bpp, 'Textures', () =>
         device.createTexture({ size: [w, h], format, usage }),
       )
     },

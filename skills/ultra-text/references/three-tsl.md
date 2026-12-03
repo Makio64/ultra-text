@@ -51,7 +51,7 @@ const copy = await DomText.create(renderer, source, {
 ## Analytic Slug & Windfoil outlines
 
 - **Pure Slug bundle (`ultra-text/slug`)**: exports `DomSlug` (aliased `DomText`), `SlugText` (aliased `Text`), `SlugMaterial`, `parseFont` / `createFontOutlineProvider` (alongside `parseTrueTypeFont` / `createTrueTypeOutlineProvider`), `createTracedOutlineProvider`, `createSvgEmojiOutlineProvider`, and omits all SDF rasterizer/AA-EDT/worker code.
-- **No font file needed by default**: if `outlineProvider` is omitted, `DomSlug` / `textBackend: 'slug'` / `'windfoil'` traces the browser's rendered glyphs on Canvas 2D (`traceSize: 256`, `traceTolerance: 0.25`, `worker: true` background worker pool by default — `9.475 ms` vs `13.14 ms` single-thread on 64-glyph 256 px trace, `48.0 ms` main-thread / `69.4 ms` TTFF on 1,000-glyph cold trace on Apple M3 Max). Colour glyphs use an SDF companion on `ultra-text` (`fallback: 'sdf-glyphs'`) or `missingGlyphs: 'skip' | 'error'` on `ultra-text/slug`.
+- **No font file needed by default**: if `outlineProvider` is omitted, `DomSlug` / `textBackend: 'slug'` / `'windfoil'` traces the browser's rendered glyphs on Canvas 2D (`traceSize: 256`, `traceTolerance: 0.25`, `worker: true` background worker pool by default — `9.475 ms` vs `13.14 ms` single-thread on 64-glyph 256 px trace, `50.1 ms` main-thread / `71.5 ms` preloaded C2 TTFF on 1,000-glyph trace on Apple M3 Max). Colour glyphs use an SDF companion on `ultra-text` (`fallback: 'sdf-glyphs'`) or `missingGlyphs: 'skip' | 'error'` on `ultra-text/slug`.
 - **Exact TTF & OTF (CFF) curves + optional WOFF2 hook**: when bundling a `.ttf` or `.otf` font (or `.woff2` with caller-supplied `decodeWoff2`), parse it once and reuse the provider:
 
 ```ts
@@ -75,6 +75,6 @@ const copy = await DomSlug.create(renderer, source, { outlineProvider })
 ## Runtime updates & shared atlases
 
 - Motion uniforms update without rebuilding shaders or DOM: `copy.setMotion({ mode: 'offset', speed: 0.8 })`.
-- Width-only re-wrap: create with `{ reflowable: true }`, then call `copy.reflow(widthPx)` (`0.032 ms` standalone CPU median on Apple M3 Max at 1,000 glyphs, `0.236 ms` at 10,000 glyphs, `1.48 ms` end-to-end with GPU completion vs `2.32 ms` full DOM `rebuild()`).
+- Width-only re-wrap: create with `{ reflowable: true }`, then call `copy.reflow(widthPx)` (`0.032 ms` standalone CPU median on Apple M3 Max at 1,000 glyphs, `0.236 ms` at 10,000 glyphs, `1.83 ms` end-to-end with GPU completion vs `2.69 ms` full DOM `rebuild()`).
 - Force rebuild: `await copy.rebuild()` (re-reads DOM, reuses retained atlas if glyph signature matches) or `await copy.rebuild({ atlas: true })`. Both SDF (`DomSdf`/`DomText`) and analytic (`DomSlug`, `DomSdf` with `textBackend: 'slug' | 'windfoil'`) allocate tight storage on `create()` and switch to headroom on the first unseen glyph so subsequent unseen glyphs append in place without recreating materials or pipelines.
 - Lower-level SDF stages (`collectDomSnapshot`, `rasterizeGlyphAtlas`, `buildSdfAtlas`, `createGlyphGeometry`, `SdfTextMaterial`, `createRectGeometry`, `createRectMaterial`, `reflowSnapshot`) let multiple meshes share one `SdfAtlas`; pass `sharedAtlas` (matching `quality` and `colorGlyphs` mode) and dispose `sharedAtlas` only after every consumer has been disposed.

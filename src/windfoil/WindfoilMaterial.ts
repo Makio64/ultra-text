@@ -28,6 +28,7 @@ import {
 import {
   blendsWithoutDiscard,
   GlyphTextMaterial,
+  isBatchedGlyphGeometry,
   srgbAttributeToWorking,
   type GlyphTextMaterialOptions,
   type GlyphVertexExtension,
@@ -101,10 +102,13 @@ class WindfoilClipSpaceNode extends Node {
   override setup(builder: NodeBuilder): Node {
     const clip = this.clipBox.current
     const mat = builder.material as { isShadowPassMaterial?: boolean; fog?: boolean }
+    const geometry = (builder as { geometry?: { hasAttribute(name: string): boolean } | null })
+      .geometry
     if (
       clip &&
       !mat.isShadowPassMaterial &&
-      !((builder as { fogNode?: Node | null }).fogNode && mat.fog)
+      !((builder as { fogNode?: Node | null }).fogNode && mat.fog) &&
+      !isBatchedGlyphGeometry(geometry)
     ) {
       return clip.clip0.add(clip.colX.mul(clip.offset.x)).add(clip.colY.mul(clip.offset.y))
     }

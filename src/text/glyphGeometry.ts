@@ -1,4 +1,10 @@
-import { InstancedBufferAttribute, InstancedBufferGeometry } from 'three/webgpu'
+import {
+  Box3,
+  InstancedBufferAttribute,
+  InstancedBufferGeometry,
+  Sphere,
+  StorageBufferAttribute,
+} from 'three/webgpu'
 import { atlasRootOf } from '../dom/markup.js'
 import {
   attrOf,
@@ -13,7 +19,13 @@ import {
   writeDirty4,
 } from './geometryUtils.js'
 
-import type { DomLayoutSnapshot, GlyphLayout, GlyphSlot, SdfAtlas } from '../types.js'
+import type {
+  BatchedGlyphPlacement,
+  DomLayoutSnapshot,
+  GlyphLayout,
+  GlyphSlot,
+  SdfAtlas,
+} from '../types.js'
 
 const prevBatchCache = new WeakMap<
   InstancedBufferGeometry,
@@ -40,7 +52,8 @@ function writeGlyphBatch(
   colors: Uint8Array | undefined,
   maxCount: number,
   dirty: Int32Array | null,
-  cache: InstancedBufferGeometry,
+  cache: InstancedBufferGeometry | null,
+  base = 0,
 ): boolean {
   const glyphs = snapshot.glyphs
   const total = glyphs.length
@@ -80,7 +93,9 @@ function writeGlyphBatch(
   const dom = isDomSnapshot(snapshot)
   const root = dom ? atlasRootOf(atlasGlyphs) : null
   const flags = (shaped ? 1 : 0) | (runMotion !== null ? 2 : 0) | (metaItemSize << 2)
-  const prev = dirty && dom ? prevBatchCache.get(cache) : undefined
+  // A batch writes many snapshots into one geometry and keeps no per-snapshot skip cache.
+  const prev = dirty && dom && cache !== null ? prevBatchCache.get(cache) : undefined
+  const limit = maxCount - base
   let canSkip = !!prev && prev[1] === root && prev[2] === atlas.bakeSize && prev[3] === flags
   const prevGlyphs = canSkip ? prev![0] : undefined
   if (dirty) {
@@ -104,8 +119,8 @@ function writeGlyphBatch(
       ordinal < prevGlyphs!.length &&
       glyph === prevGlyphs![ordinal]
     ) {
-      if (count >= maxCount) {
-        prevBatchCache.delete(cache)
+      if (count >= limit) {
+        if (cache !== null) prevBatchCache.delete(cache)
         return false
       }
       count++
@@ -121,11 +136,11 @@ function writeGlyphBatch(
       canSkip = false
       continue
     }
-    if (count >= maxCount) {
-      prevBatchCache.delete(cache)
+    if (count >= limit) {
+      if (cache !== null) prevBatchCache.delete(cache)
       return false
     }
-    const index = count++
+    const index = base + count++
     const offset = index * 4
 
     const scale = glyph.fontSize * invBakeSize
@@ -267,19 +282,21 @@ function writeGlyphBatch(
     if (z < minZ) minZ = z
     if (z > maxZ) maxZ = z
   }
-  if (dom && count === total) prevBatchCache.set(cache, [glyphs, root!, atlas.bakeSize, flags])
-  else prevBatchCache.delete(cache)
   batchSummary[0] = count
   batchSummary[1] = maxSequence
   batchSummary[2] = minZ
   batchSummary[3] = maxZ
+  if (cache !== null) {
+    if (dom && count === total) prevBatchCache.set(cache, [glyphs, root!, atlas.bakeSize, flags])
+    else prevBatchCache.delete(cache)
+  }
   return true
 }
 
 function setInstancedAttr(
   geometry: InstancedBufferGeometry,
   name: string,
-  array: Float32Array | Uint16Array | Uint8Array,
+  array: Float32Array | Uint32Array | Uint16Array | Uint8Array,
   count: number,
   total: number,
   size: number,
@@ -506,4 +523,419 @@ export function updateGlyphContent(
     batchSummary[3],
   )
   return batchSummary[1]
+}
+interface BatchedData {
+  readonly texts: number
+  readonly ranges: Int32Array
+  readonly boxes: Float32Array
+  readonly padding: number
+  readonly transforms: StorageBufferAttribute & { array: Float32Array }
+  lastFlushVersion: number
+}
+
+const batchedDataMap = new WeakMap<InstancedBufferGeometry, BatchedData>()
+
+/**
+ * One text's placement as eight floats: position, uniform scale and a unit quaternion. The
+ * quaternion is normalized here, because the vertex stage rotates with the unit-quaternion form.
+ * Returns whether any stored float changed.
+ */
+function resolvePlacement(
+  placement: BatchedGlyphPlacement | undefined,
+  out: Float32Array,
+  at: number,
+): boolean {
+  const position = placement?.position
+  const quaternion = placement?.quaternion
+  const px = position ? position[0] : 0
+  const py = position ? position[1] : 0
+  const pz = position ? position[2] : 0
+  const scale = placement?.scale ?? 1
+  let qx = 0
+  let qy = 0
+  let qz = 0
+  let qw = 1
+  if (quaternion) {
+    qx = quaternion[0]
+    qy = quaternion[1]
+    qz = quaternion[2]
+    qw = quaternion[3]
+    const lenSq = qx * qx + qy * qy + qz * qz + qw * qw
+    if (lenSq !== 1) {
+      const length = Math.sqrt(lenSq)
+      if (!Number.isFinite(px + py + pz + scale + length) || length === 0) {
+        throw new RangeError(
+          'ultra-text: a batched glyph placement must be finite, with a non-zero quaternion',
+        )
+      }
+      const inv = 1 / length
+      qx *= inv
+      qy *= inv
+      qz *= inv
+      qw *= inv
+    } else if (!Number.isFinite(px + py + pz + scale)) {
+      throw new RangeError('ultra-text: a batched glyph placement must be finite')
+    }
+  } else if (!Number.isFinite(px + py + pz + scale)) {
+    throw new RangeError('ultra-text: a batched glyph placement must be finite')
+  }
+  const p0 = out[at]!
+  const p1 = out[at + 1]!
+  const p2 = out[at + 2]!
+  const p3 = out[at + 3]!
+  const p4 = out[at + 4]!
+  const p5 = out[at + 5]!
+  const p6 = out[at + 6]!
+  const p7 = out[at + 7]!
+  out[at] = px
+  out[at + 1] = py
+  out[at + 2] = pz
+  out[at + 3] = scale
+  out[at + 4] = qx
+  out[at + 5] = qy
+  out[at + 6] = qz
+  out[at + 7] = qw
+  return (
+    out[at] !== p0 ||
+    out[at + 1] !== p1 ||
+    out[at + 2] !== p2 ||
+    out[at + 3] !== p3 ||
+    out[at + 4] !== p4 ||
+    out[at + 5] !== p5 ||
+    out[at + 6] !== p6 ||
+    out[at + 7] !== p7
+  )
+}
+
+/**
+ * Grows `box` by the axis-aligned extent of one text's placed capture-local box.
+ * Returns whether `box` expanded.
+ */
+function expandTextBounds(
+  box: Box3,
+  index: number,
+  boxes: Float32Array,
+  placements: Float32Array,
+  padding: number,
+): boolean {
+  const b = index * 4
+  const at = index * 8
+  const px = placements[at]!
+  const py = placements[at + 1]!
+  const pz = placements[at + 2]!
+  const scale = placements[at + 3]!
+  const qx = placements[at + 4]!
+  const qy = placements[at + 5]!
+  const qz = placements[at + 6]!
+  const qw = placements[at + 7]!
+
+  const x0 = -padding * scale
+  const x1 = (boxes[b]! + padding) * scale
+  const y0 = -padding * scale
+  const y1 = (boxes[b + 1]! + padding) * scale
+  const z0 = (boxes[b + 2]! - padding) * scale
+  const z1 = (boxes[b + 3]! + padding) * scale
+
+  let minX: number
+  let maxX: number
+  let minY: number
+  let maxY: number
+  let minZ: number
+  let maxZ: number
+
+  if (qx === 0 && qy === 0 && qz === 0) {
+    if (scale >= 0) {
+      minX = px + x0
+      maxX = px + x1
+      minY = py + y0
+      maxY = py + y1
+      minZ = pz + z0
+      maxZ = pz + z1
+    } else {
+      minX = px + x1
+      maxX = px + x0
+      minY = py + y1
+      maxY = py + y0
+      minZ = pz + z1
+      maxZ = pz + z0
+    }
+  } else {
+    // Arvo's rotated-AABB transform: exact tight bounds of all 8 rotated corners.
+    const xx = 2 * qx * qx
+    const yy = 2 * qy * qy
+    const zz = 2 * qz * qz
+    const xy = 2 * qx * qy
+    const xz = 2 * qx * qz
+    const yz = 2 * qy * qz
+    const wx = 2 * qw * qx
+    const wy = 2 * qw * qy
+    const wz = 2 * qw * qz
+
+    const r00 = 1 - yy - zz
+    const r01 = xy - wz
+    const r02 = xz + wy
+    const r10 = xy + wz
+    const r11 = 1 - xx - zz
+    const r12 = yz - wx
+    const r20 = xz - wy
+    const r21 = yz + wx
+    const r22 = 1 - xx - yy
+
+    const cx = (x0 + x1) * 0.5
+    const cy = (y0 + y1) * 0.5
+    const cz = (z0 + z1) * 0.5
+    const hx = Math.abs(x1 - x0) * 0.5
+    const hy = Math.abs(y1 - y0) * 0.5
+    const hz = Math.abs(z1 - z0) * 0.5
+
+    const rcx = px + r00 * cx + r01 * cy + r02 * cz
+    const rcy = py + r10 * cx + r11 * cy + r12 * cz
+    const rcz = pz + r20 * cx + r21 * cy + r22 * cz
+
+    const ehx = Math.abs(r00) * hx + Math.abs(r01) * hy + Math.abs(r02) * hz
+    const ehy = Math.abs(r10) * hx + Math.abs(r11) * hy + Math.abs(r12) * hz
+    const ehz = Math.abs(r20) * hx + Math.abs(r21) * hy + Math.abs(r22) * hz
+
+    minX = rcx - ehx
+    maxX = rcx + ehx
+    minY = rcy - ehy
+    maxY = rcy + ehy
+    minZ = rcz - ehz
+    maxZ = rcz + ehz
+  }
+
+  const bmin = box.min
+  const bmax = box.max
+  let grown = false
+  if (minX < bmin.x) {
+    bmin.x = minX
+    grown = true
+  }
+  if (minY < bmin.y) {
+    bmin.y = minY
+    grown = true
+  }
+  if (minZ < bmin.z) {
+    bmin.z = minZ
+    grown = true
+  }
+  if (maxX > bmax.x) {
+    bmax.x = maxX
+    grown = true
+  }
+  if (maxY > bmax.y) {
+    bmax.y = maxY
+    grown = true
+  }
+  if (maxZ > bmax.z) {
+    bmax.z = maxZ
+    grown = true
+  }
+  return grown
+}
+
+function updateBoundingSphere(box: Box3, sphere: Sphere): void {
+  const min = box.min
+  const max = box.max
+  const dx = max.x - min.x
+  const dy = max.y - min.y
+  const dz = max.z - min.z
+  sphere.center.set((min.x + max.x) * 0.5, (min.y + max.y) * 0.5, (min.z + max.z) * 0.5)
+  sphere.radius = Math.sqrt(dx * dx + dy * dy + dz * dz) * 0.5
+}
+
+function setBatchedBounds(
+  geometry: InstancedBufferGeometry,
+  ranges: Int32Array,
+  boxes: Float32Array,
+  placements: Float32Array,
+  texts: number,
+  padding: number,
+): void {
+  const box = (geometry.boundingBox ??= new Box3())
+  box.makeEmpty()
+  for (let index = 0; index < texts; index++) {
+    if (ranges[index * 2 + 1] === ranges[index * 2]) continue
+    expandTextBounds(box, index, boxes, placements, padding)
+  }
+  if (box.isEmpty()) {
+    box.min.set(0, 0, 0)
+    box.max.set(0, 0, 0)
+  }
+  updateBoundingSphere(box, (geometry.boundingSphere ??= new Sphere()))
+}
+
+function flushStorageUpdate(data: BatchedData, start: number, end: number): void {
+  const attr = data.transforms
+  const ranges = attr.updateRanges
+  const callerUpdated = attr.version > 0 && attr.version !== data.lastFlushVersion
+  if (ranges.length === 1 && !callerUpdated) {
+    const existing = ranges[0]!
+    if (existing.count >= 0) {
+      const prevEnd = existing.start + existing.count
+      if (start < existing.start) existing.start = start
+      if (end > prevEnd) existing.count = end - existing.start
+      else existing.count = prevEnd - existing.start
+      return
+    }
+  }
+  flushAttributeUpdate(attr, start, end)
+  data.lastFlushVersion = attr.version
+}
+
+/**
+ * Builds the glyph geometry of many texts that share one atlas and one material, so the batch
+ * draws in a single call instead of one per text. Each text keeps its own capture-local
+ * coordinates, clipping and motion; its placement (`BatchedGlyphPlacement`) moves it into the
+ * batch's space through the per-instance `sdfGroupIndex` attribute and per-text
+ * `sdfGroupTransforms` storage buffer, which every text material applies where a geometry carries
+ * them.
+ *
+ * The glyph order is the snapshot order, so a text's instances stay contiguous. Glyphs whose
+ * atlas slot is missing are skipped, as in `createGlyphGeometry`. Bounds cover every placed
+ * text; move texts with `updateBatchedGlyphPlacement` and tighten the bounds afterwards with
+ * `refitBatchedGlyphBounds`. Text content changes need a new batch.
+ *
+ * Motion staggers across the whole batch: without run motion a material indexes glyphs by their
+ * global instance, where one mesh per text restarts at zero. Browser-shaped texts keep their own
+ * per-text indices through `sdfRunMotion`.
+ */
+export function createBatchedGlyphGeometry(
+  snapshots: readonly DomLayoutSnapshot[],
+  atlas: SdfAtlas,
+  placements: readonly BatchedGlyphPlacement[],
+  motionPadding = 0,
+): { geometry: InstancedBufferGeometry; maxSequence: number } {
+  if (placements.length !== snapshots.length) {
+    throw new RangeError(
+      `createBatchedGlyphGeometry: ${placements.length} placements for ${snapshots.length} snapshots`,
+    )
+  }
+  let capacity = 0
+  let meta: 2 | 3 = 2
+  let hasRunMotion = false
+  for (const snapshot of snapshots) {
+    capacity += snapshot.glyphs.length
+    if (metaSize(snapshot) === 3) meta = 3
+    if (needsRunMotion(snapshot)) hasRunMotion = true
+  }
+  const rects = new Float32Array(capacity * 4)
+  const uvRects = new Uint16Array(capacity * 4)
+  const clips = new Float32Array(capacity * 4)
+  const colors = new Uint8Array(capacity * 4)
+  const metadata = new Float32Array(capacity * meta)
+  const runMotion = hasRunMotion ? new Float32Array(capacity * 3) : null
+  const trims = runMotion ? null : new Uint16Array(capacity * 4)
+  const groupIndices = new Uint32Array(capacity)
+  const texts = snapshots.length
+  const ranges = new Int32Array(texts * 2)
+  const boxes = new Float32Array(texts * 4)
+  const transforms = new Float32Array(Math.max(texts, 1) * 8)
+  if (texts === 0) transforms[3] = transforms[7] = 1
+  const geometry = new InstancedBufferGeometry()
+  let count = 0
+  let maxSequence = 0
+  for (let index = 0; index < texts; index++) {
+    const snapshot = snapshots[index]!
+    const start = count
+    writeGlyphBatch(
+      snapshot,
+      atlas,
+      rects,
+      clips,
+      metadata,
+      meta,
+      runMotion,
+      undefined,
+      uvRects,
+      trims,
+      colors,
+      Infinity,
+      null,
+      null,
+      count,
+    )
+    count = start + batchSummary[0]
+    ranges[index * 2] = start
+    ranges[index * 2 + 1] = count
+    const b = index * 4
+    boxes[b] = snapshot.width
+    boxes[b + 1] = snapshot.height
+    boxes[b + 2] = batchSummary[2]
+    boxes[b + 3] = batchSummary[3]
+    if (batchSummary[1] > maxSequence) maxSequence = batchSummary[1]
+    resolvePlacement(placements[index], transforms, index * 8)
+    if (count > start) groupIndices.fill(index, start, count)
+  }
+
+  geometry.name = 'ultra-text batched instanced glyph quads'
+  setUnitQuad(geometry)
+  setInstancedAttr(geometry, 'sdfRect', rects, count, capacity, 4, false)
+  setInstancedAttr(geometry, 'sdfUvRect', uvRects, count, capacity, 4, true)
+  setInstancedAttr(geometry, 'sdfClip', clips, count, capacity, 4, false)
+  setInstancedAttr(geometry, 'sdfColor', colors, count, capacity, 4, true)
+  setInstancedAttr(geometry, 'sdfMeta', metadata, count, capacity, meta, false)
+  if (runMotion) setInstancedAttr(geometry, 'sdfRunMotion', runMotion, count, capacity, 3, false)
+  if (trims) setInstancedAttr(geometry, 'sdfTrim', trims, count, capacity, 4, true)
+  setInstancedAttr(geometry, 'sdfGroupIndex', groupIndices, count, capacity, 1, false)
+  const transformBuffer = new StorageBufferAttribute(transforms, 4) as StorageBufferAttribute & {
+    array: Float32Array
+  }
+  geometry.setAttribute('sdfGroupTransforms', transformBuffer)
+  geometry.instanceCount = count
+  batchedDataMap.set(geometry, {
+    texts,
+    ranges,
+    boxes,
+    padding: motionPadding,
+    transforms: transformBuffer,
+    lastFlushVersion: 0,
+  })
+  setBatchedBounds(geometry, ranges, boxes, transforms, texts, motionPadding)
+  return { geometry, maxSequence }
+}
+
+/**
+ * Moves one text of a batch: updates its eight-float transform entry in the per-text storage
+ * buffer and uploads only the dirty span. Bounds grow to hold the new placement when the text
+ * draws glyphs, which keeps frustum culling correct and is cheap to call every frame;
+ * `refitBatchedGlyphBounds` tightens them afterwards.
+ * Returns false for a geometry that is not a batch or an index outside it.
+ */
+export function updateBatchedGlyphPlacement(
+  geometry: InstancedBufferGeometry,
+  index: number,
+  placement: BatchedGlyphPlacement,
+): boolean {
+  const data = batchedDataMap.get(geometry)
+  if (!data) return false
+  if (!Number.isInteger(index) || index < 0 || index >= data.texts) return false
+  const at = index * 8
+  const transforms = data.transforms.array
+  const changed = resolvePlacement(placement, transforms, at)
+  const start = data.ranges[index * 2]!
+  const end = data.ranges[index * 2 + 1]!
+  if (end > start && changed) {
+    flushStorageUpdate(data, at, at + 8)
+    const box = geometry.boundingBox
+    if (box && expandTextBounds(box, index, data.boxes, transforms, data.padding)) {
+      updateBoundingSphere(box, (geometry.boundingSphere ??= new Sphere()))
+    }
+  }
+  return true
+}
+
+/** Recomputes a batch's bounds from every text's current placement. */
+export function refitBatchedGlyphBounds(geometry: InstancedBufferGeometry): boolean {
+  const data = batchedDataMap.get(geometry)
+  if (!data) return false
+  setBatchedBounds(
+    geometry,
+    data.ranges,
+    data.boxes,
+    data.transforms.array,
+    data.texts,
+    data.padding,
+  )
+  return true
 }

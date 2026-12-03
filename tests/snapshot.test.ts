@@ -1,8 +1,12 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { layoutSignatureOf } from '../src/dom/layoutSignature.js'
+import { withImmutableCapture } from '../src/dom/markup.js'
 import { collectDomSnapshot, physicalAlign } from '../src/dom/snapshot.js'
+import { createGlyphGeometry, updateGlyphContent } from '../src/text/glyphGeometry.js'
 import { reflowSnapshot } from '../src/text/reflow.js'
+import { Texture } from 'three/webgpu'
+import type { GlyphSlot, SdfAtlas } from '../src/types.js'
 
 interface Box {
   readonly left: number
@@ -304,6 +308,63 @@ describe('collectDomSnapshot', () => {
     expect(setStart.mock.calls.map(([node]) => node)).toEqual([visibleText])
     hidden.style.display = 'inline'
     expect(collectDomSnapshot(root, { includeRootBackground: false }).glyphs).toHaveLength(7)
+  })
+
+  // Chrome lays a closed <details>' insides out (content-visibility) and reports their rects.
+  it('draws a closed <details> by its first <summary> alone, and all of it once open', () => {
+    const root = document.body.appendChild(document.createElement('div'))
+    root.dataset['sdfBlock'] = ''
+    root.innerHTML = '<details><summary>S</summary>Tx<p>Body</p><summary>Q</summary></details>'
+    const details = root.querySelector('details')!
+    const [first, second] = root.querySelectorAll('summary')
+    setBox(root, { left: 0, top: 0, width: 200, height: 100 })
+    installRangeLayout(
+      new Map([
+        [first!.firstChild as Text, { left: 0, top: 0, width: 10, height: 20 }],
+        [first!.nextSibling as Text, { left: 0, top: 20, width: 20, height: 20 }],
+        [root.querySelector('p')!.firstChild as Text, { left: 0, top: 40, width: 40, height: 20 }],
+        [second!.firstChild as Text, { left: 20, top: 0, width: 10, height: 20 }],
+      ]),
+    )
+    const drawn = (): string =>
+      collectDomSnapshot(root, { includeRootBackground: false })
+        .glyphs.map(({ glyphKey }) => glyphKey.at(-1))
+        .join('')
+    expect(drawn()).toBe('S')
+    details.open = true
+    expect(drawn()).toBe('STxBodyQ')
+  })
+
+  it('draws none of the contents of an element with content-visibility: hidden', () => {
+    const root = document.body.appendChild(document.createElement('div'))
+    root.dataset['sdfBlock'] = ''
+    root.innerHTML =
+      '<div style="content-visibility: hidden">A<b>B</b></div><i>V</i>' +
+      '<div data-sdf-rect style="content-visibility: hidden; background: red">' +
+      '<div data-sdf-rect style="background: blue"></div></div>'
+    const [shut, outer] = root.querySelectorAll('div')
+    setBox(root, { left: 0, top: 0, width: 200, height: 100 })
+    setBox(outer!, { left: 0, top: 60, width: 40, height: 20 })
+    setBox(outer!.firstElementChild!, { left: 0, top: 60, width: 20, height: 20 })
+    installRangeLayout(
+      new Map([
+        [shut!.firstChild as Text, { left: 0, top: 0, width: 10, height: 20 }],
+        [shut!.querySelector('b')!.firstChild as Text, { left: 10, top: 0, width: 10, height: 20 }],
+        [root.querySelector('i')!.firstChild as Text, { left: 0, top: 20, width: 10, height: 20 }],
+      ]),
+    )
+    const capture = () =>
+      collectDomSnapshot(root, { includeRootBackground: false, rectSelector: '[data-sdf-rect]' })
+    const snapshot = capture()
+    expect(snapshot.glyphs.map(({ glyphKey }) => glyphKey.at(-1)).join('')).toBe('V')
+    // The element's own box shows; what is inside it does not.
+    expect(snapshot.rects).toHaveLength(1)
+    shut!.style.contentVisibility = 'visible'
+    expect(
+      capture()
+        .glyphs.map(({ glyphKey }) => glyphKey.at(-1))
+        .join(''),
+    ).toBe('ABV')
   })
 
   it('shares font metrics within a capture and refreshes them after fonts or CSS change', () => {
@@ -2626,5 +2687,229 @@ describe('emoji cluster capture', () => {
     expect(shaped.glyphs).toHaveLength(1)
     expect(shaped.requests).toHaveLength(1)
     expect(shaped.requests[0]!.shaping).toMatchObject({ direction: 'rtl', language: 'ar' })
+  })
+
+  it('caches per-Text-node word layouts and immutable glyph slices across mixed-inline rebuilds', () => {
+    const originalFonts = Object.getOwnPropertyDescriptor(document, 'fonts')
+    const originalCanvas2D = Object.getOwnPropertyDescriptor(window, 'CanvasRenderingContext2D')
+    const offscreenContext = {
+      font: '',
+      letterSpacing: '0px',
+      measureText: (text: string) => ({ width: Array.from(text).length * 10 }),
+    }
+    class MockOffscreenCanvas {
+      getContext() {
+        return offscreenContext
+      }
+    }
+    const NativeLikeOffscreen = function () {
+      return new MockOffscreenCanvas()
+    }.bind(null)
+    Object.defineProperty(window, 'CanvasRenderingContext2D', {
+      configurable: true,
+      value: function CanvasRenderingContext2D() {
+        return undefined
+      },
+    })
+    Object.defineProperty(window, 'OffscreenCanvas', {
+      configurable: true,
+      value: NativeLikeOffscreen,
+    })
+    let fontSetSize = 2
+    Object.defineProperty(document, 'fonts', {
+      configurable: true,
+      get: () => ({ status: 'loaded', size: fontSetSize }),
+    })
+    try {
+      const root = document.body.appendChild(document.createElement('section'))
+      root.innerHTML =
+        '<p id="mix" data-sdf-block style="font: 17px TestMixFont; color: rgb(10, 20, 30)">HEAD <span id="val">10</span> TAIL</p>'
+      const block = root.querySelector<HTMLElement>('#mix')!
+      const span = root.querySelector<HTMLElement>('#val')!
+      const headNode = block.firstChild as Text
+      const spanNode = span.firstChild as Text
+      const tailNode = block.lastChild as Text
+
+      let blockWidth = 300
+      let spanWidth = 20
+      let spanLeft = 60
+      let multiLineTail = false
+      let slowRangeReads = 0
+      const updateBoxes = () => {
+        setBox(root, { left: 0, top: 0, width: 400, height: 200 })
+        setBox(block, { left: 10, top: 10, width: blockWidth, height: 60 })
+      }
+      updateBoxes()
+
+      const createRange = document.createRange.bind(document)
+      vi.spyOn(document, 'createRange').mockImplementation(() => {
+        const range = createRange()
+        Object.defineProperty(range, 'getBoundingClientRect', {
+          configurable: true,
+          value: () => {
+            slowRangeReads++
+            return domRect({ left: 0, top: 0, width: 0, height: 0 })
+          },
+        })
+        Object.defineProperty(range, 'getClientRects', {
+          configurable: true,
+          value: () => {
+            const node = range.startContainer
+            if (node === headNode) {
+              return [domRect({ left: 10, top: 10, width: headNode.data.length * 10, height: 20 })]
+            }
+            if (node === spanNode) {
+              return [domRect({ left: spanLeft, top: 10, width: spanWidth, height: 20 })]
+            }
+            if (node === tailNode) {
+              if (multiLineTail) {
+                return [
+                  domRect({ left: spanLeft + spanWidth, top: 10, width: 20, height: 20 }),
+                  domRect({ left: 10, top: 32, width: 20, height: 20 }),
+                ]
+              }
+              return [
+                domRect({
+                  left: spanLeft + spanWidth,
+                  top: 10,
+                  width: tailNode.data.length * 10,
+                  height: 20,
+                }),
+              ]
+            }
+            return []
+          },
+        })
+        return range
+      })
+
+      const snap1 = withImmutableCapture(() =>
+        collectDomSnapshot(root, { includeRootBackground: false }),
+      )
+      expect(slowRangeReads).toBe(0)
+      expect(snap1.glyphs.map((g) => g.glyphKey.split('\u0000')[1]).join('')).toBe('HEAD10TAIL')
+
+      // Build InstancedBufferGeometry to verify prevBatchCache pointer hits in glyphGeometry.ts.
+      const atlasGlyphs = new Map<string, GlyphSlot>()
+      const addSlot = (key: string, character: string, fontKey: string, u0 = 0, planeX1 = 8) => {
+        atlasGlyphs.set(key, {
+          key,
+          character,
+          fontKey,
+          u0,
+          v0: 0,
+          u1: 0.5,
+          v1: 0.5,
+          planeX0: 0,
+          planeY0: 0,
+          planeX1,
+          planeY1: 16,
+          descent: 0,
+          advance: 10,
+        })
+      }
+      for (const req of snap1.requests) addSlot(req.key, req.character, req.font.key)
+      const digitFont = snap1.requests[0]!.font.key
+      addSlot(`${digitFont}\u00002`, '2', digitFont, 0.25, 12)
+      const mockAtlas: SdfAtlas = {
+        texture: new Texture(),
+        width: 16,
+        height: 16,
+        pxRange: 4,
+        bakeSize: 16,
+        glyphs: atlasGlyphs,
+        mode: 'gpu',
+        dispose: () => undefined,
+      }
+      const { geometry } = createGlyphGeometry(snap1, mockAtlas, 18)
+
+      // 1. Edit only <span> with same width ('10' -> '21'): HEAD (0..3) and TAIL (6..9) keep exact identity.
+      spanNode.nodeValue = '21'
+      const snap2 = withImmutableCapture(() =>
+        collectDomSnapshot(root, { includeRootBackground: false }),
+      )
+      expect(slowRangeReads).toBe(0)
+      for (const idx of [0, 1, 2, 3, 6, 7, 8, 9]) {
+        expect(snap2.glyphs[idx]).toBe(snap1.glyphs[idx])
+      }
+      expect(snap2.glyphs[4]).not.toBe(snap1.glyphs[4])
+      expect(snap2.glyphs[5]).not.toBe(snap1.glyphs[5])
+
+      const rectAttr = geometry.getAttribute('sdfRect') as {
+        clearUpdateRanges: () => void
+        updateRanges: { start: number; count: number }[]
+      }
+      const uvAttr = geometry.getAttribute('sdfUvRect') as {
+        clearUpdateRanges: () => void
+        updateRanges: { start: number; count: number }[]
+      }
+      rectAttr.clearUpdateRanges()
+      uvAttr.clearUpdateRanges()
+      updateGlyphContent(geometry, snap2, mockAtlas, 18, undefined, true)
+      // Index 4 ('1' -> '2') updates sdfRect & sdfUvRect; 0..3 HEAD and 6..9 TAIL are skipped!
+      expect(rectAttr.updateRanges).toEqual([{ start: 16, count: 4 }])
+      expect(uvAttr.updateRanges).toEqual([{ start: 16, count: 4 }])
+
+      // 2. Next-glyph advance protection + overflow:visible clip expansion when <span> shifts & widens.
+      const prevHeadLastAdvance = snap1.glyphs[3]!.advance
+      const prevHeadClipRight = snap1.glyphs[0]!.clip[2]
+      spanLeft = 75
+      spanWidth = 280
+      spanNode.nodeValue = '1234567890123456789012345678'
+      multiLineTail = true
+      tailNode.nodeValue = 'AA BB'
+      const snapWrap1 = withImmutableCapture(() =>
+        collectDomSnapshot(root, { includeRootBackground: false }),
+      )
+      // snap1.glyphs[3] must NOT be mutated by span shifting right, and HEAD clip expands for overflow:visible!
+      expect(snap1.glyphs[3]!.advance).toBe(prevHeadLastAdvance)
+      expect(snap1.glyphs[0]!.clip[2]).toBe(prevHeadClipRight)
+      expect(snapWrap1.glyphs[3]!.advance).toBe(75 - snapWrap1.glyphs[3]!.originX)
+      expect(snapWrap1.glyphs[0]!.clip[2]).toBeGreaterThan(prevHeadClipRight)
+
+      // 3. Width-only CSS resize on TAIL misses GlyphLayout cache, hits CachedFastWordLayout, and matches uncached capture.
+      blockWidth = 240
+      updateBoxes()
+      spanLeft = 65
+      spanWidth = 20
+      spanNode.nodeValue = '21'
+      const snapWrap2 = withImmutableCapture(() =>
+        collectDomSnapshot(root, { includeRootBackground: false }),
+      )
+      expect(slowRangeReads).toBe(0)
+      expect(snapWrap2.glyphs[6]!.originX).toBe(65 + 20)
+      fontSetSize++
+      const snapWrapFresh = withImmutableCapture(() =>
+        collectDomSnapshot(root, { includeRootBackground: false }),
+      )
+      expect(snapWrap2).toEqual(snapWrapFresh)
+
+      // 4. Text or style change invalidates HEAD cache.
+      headNode.nodeValue = 'FOOT '
+      const snapRetexted = withImmutableCapture(() =>
+        collectDomSnapshot(root, { includeRootBackground: false }),
+      )
+      expect(snapRetexted.glyphs[0]!.glyphKey.endsWith('\u0000F')).toBe(true)
+      block.style.color = 'rgb(200, 10, 10)'
+      const snapRecolored = withImmutableCapture(() =>
+        collectDomSnapshot(root, { includeRootBackground: false }),
+      )
+      expect(snapRecolored.glyphs[0]!.color[0]).toBeCloseTo(200 / 255, 4)
+
+      // 5. Non-immutable capture clones returned glyphs so caller mutation never corrupts cache.
+      const mutable1 = collectDomSnapshot(root, { includeRootBackground: false })
+      ;(mutable1.glyphs[0] as { originX: number }).originX = -999
+      ;(mutable1.glyphs[0]!.clip as unknown as number[])[0] = -999
+      const mutable2 = collectDomSnapshot(root, { includeRootBackground: false })
+      expect(mutable2.glyphs[0]!.originX).not.toBe(-999)
+      expect(mutable2.glyphs[0]!.clip[0]).not.toBe(-999)
+    } finally {
+      Reflect.deleteProperty(window, 'OffscreenCanvas')
+      if (originalCanvas2D)
+        Object.defineProperty(window, 'CanvasRenderingContext2D', originalCanvas2D)
+      else Reflect.deleteProperty(window, 'CanvasRenderingContext2D')
+      if (originalFonts) Object.defineProperty(document, 'fonts', originalFonts)
+      else Reflect.deleteProperty(document, 'fonts')
+    }
   })
 })

@@ -1,8 +1,10 @@
 import {
   Box3,
+  type BufferAttribute,
   Float32BufferAttribute,
   type InstancedBufferAttribute,
   type InstancedBufferGeometry,
+  type InterleavedBuffer,
   Sphere,
   Uint16BufferAttribute,
 } from 'three/webgpu'
@@ -110,11 +112,11 @@ export function setBounds(
   box.getBoundingSphere((geometry.boundingSphere ??= new Sphere()))
 }
 
-const lastRangeVersion = new WeakMap<InstancedBufferAttribute, number>()
+const lastRangeVersion = new WeakMap<BufferAttribute | InterleavedBuffer, number>()
 
 /** Uploads only the coalesced dirty element span, preserving the first and subsequent edits before draw. */
 export function flushAttributeUpdate(
-  attribute: InstancedBufferAttribute | undefined,
+  attribute: BufferAttribute | InterleavedBuffer | undefined,
   dirtyStart: number,
   dirtyEnd: number,
 ): void {
@@ -136,6 +138,19 @@ export function flushAttributeUpdate(
   if (callerUpdated && attribute.updateRanges.length === 0) {
     start = 0
     end = attribute.array.length
+  }
+  if (attribute.updateRanges.length === 1 && !callerUpdated) {
+    const existing = attribute.updateRanges[0]!
+    if (existing.count >= 0) {
+      const existingEnd = existing.start + existing.count
+      if (existing.start < start) start = existing.start
+      if (existingEnd > end) end = existingEnd
+      existing.start = start
+      existing.count = end - start
+      attribute.needsUpdate = true
+      lastRangeVersion.set(attribute, attribute.version)
+      return
+    }
   }
   for (const range of attribute.updateRanges) {
     if (range.count < 0) {

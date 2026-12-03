@@ -38,6 +38,60 @@ export interface TracedOutlineOptions {
   readonly worker?: boolean
 }
 
+/** Handle for early-spawned trace workers; disposes any not yet claimed by a trace batch. */
+export interface PrewarmedTraceWorkers {
+  dispose(): void
+}
+
+const pendingPrewarm: PreparedTraceWorker[] = []
+
+function isMockedCanvas(document?: Document): boolean {
+  const view = document?.defaultView
+  const getContextFn = view
+    ? (Object.getOwnPropertyDescriptor(view.HTMLCanvasElement.prototype, 'getContext')?.value as
+        object | undefined)
+    : undefined
+  return !getContextFn || 'mock' in getContextFn
+}
+
+const NOOP_DISPOSE: PrewarmedTraceWorkers = {
+  dispose: () => undefined,
+}
+
+/**
+ * @internal Spawns trace module workers ahead of `collectDomSnapshot` so worker startup
+ * overlaps DOM layout capture. Unclaimed workers are terminated when `dispose()` runs.
+ */
+export function prewarmTraceWorkers(document?: Document, count = 2): PrewarmedTraceWorkers {
+  if (typeof Worker === 'undefined' || (document && isMockedCanvas(document))) {
+    return NOOP_DISPOSE
+  }
+  const hw = typeof navigator !== 'undefined' ? navigator.hardwareConcurrency || 2 : 2
+  const maxShards = Math.max(1, Math.min(4, hw))
+  const target = Math.max(0, Math.min(count, maxShards))
+  const owned: PreparedTraceWorker[] = []
+  const already = warmTraceWorkerCount() + pendingPrewarm.length
+  for (let i = already; i < target; i++) {
+    const worker = prepareTraceWorker()
+    if (!worker) break
+    pendingPrewarm.push(worker)
+    owned.push(worker)
+  }
+  let disposed = false
+  return {
+    dispose() {
+      if (disposed) return
+      disposed = true
+      for (const worker of owned) {
+        const index = pendingPrewarm.indexOf(worker)
+        if (index >= 0) pendingPrewarm.splice(index, 1)
+        worker.dispose()
+      }
+      owned.length = 0
+    },
+  }
+}
+
 /** A `WindfoilOutlineProvider` that traces the browser's own glyphs, and its cache. */
 export interface TracedOutlines {
   readonly provider: WindfoilOutlineProvider
@@ -227,16 +281,11 @@ export function createTracedOutlineProvider(
       group[1].push(tracedReq)
       waitList.push(tracedReq)
     }
-    const view = document.defaultView
-    const getContextFn = view
-      ? (Object.getOwnPropertyDescriptor(view.HTMLCanvasElement.prototype, 'getContext')?.value as
-          object | undefined)
-      : undefined
-    const mockedCanvas = !getContextFn || 'mock' in getContextFn
+    const mockedCanvas = isMockedCanvas(document)
     const useWorker = workerEnabled && !mockedCanvas && typeof Worker !== 'undefined'
     const hw = typeof navigator !== 'undefined' ? navigator.hardwareConcurrency || 2 : 2
     const maxShards = useWorker ? Math.max(1, Math.min(4, hw)) : 1
-    const earlyWarmCount = warmTraceWorkerCount()
+    const earlyWarmCount = warmTraceWorkerCount() + pendingPrewarm.length
     const shardCountFor = (count: number): number =>
       useWorker && count >= 16 && maxShards > 1
         ? Math.min(
@@ -247,7 +296,15 @@ export function createTracedOutlineProvider(
     const preparedWorkers: PreparedTraceWorker[] = []
     if (useWorker && waitList.length >= 2) {
       const prewarmCount = shardCountFor(waitList.length)
-      for (let i = 0; i < prewarmCount; i++) {
+      while (preparedWorkers.length < prewarmCount && pendingPrewarm.length > 0) {
+        const claimed = pendingPrewarm.shift()!
+        if (claimed.error !== undefined) {
+          claimed.dispose()
+          continue
+        }
+        preparedWorkers.push(claimed)
+      }
+      for (let i = preparedWorkers.length; i < prewarmCount; i++) {
         const worker = prepareTraceWorker()
         if (worker) preparedWorkers.push(worker)
       }
@@ -727,63 +784,100 @@ export function createTracedOutlineProvider(
               totalArea += box[2] * box[3]
               if (box[2] > maxItemW) maxItemW = box[2]
             }
+            // Each placed glyph splits at most 2 segments, so 2 * items.length + 4 bounds skyLen.
+            const segCap = Math.max(64, items.length * 2 + 4)
+            let sky = new Int32Array(segCap * 3)
+            let next = new Int32Array(segCap * 3)
             const packWithWidth = (targetW: number): PackedSheet[] => {
               const sheets: PackedSheet[] = []
-              let sky: { x: number; y: number; w: number }[] = [{ x: 0, y: 0, w: targetW }]
+              sky[0] = 0
+              sky[1] = 0
+              sky[2] = targetW
+              let skyLen = 1
               let tiles: Tile[] = []
               let sheetW = 0
               let sheetH = 0
               const placeItem = (glyph: Measured, box: ReturnType<typeof boxOf>): boolean => {
                 const width = box[2]
                 const height = box[3]
-                let bestY = Infinity
+                let bestY = 0x7fffffff
                 let bestX = 0
-                for (let i = 0; i < sky.length; i++) {
-                  const sx = sky[i]!.x
+                const skyEnd = skyLen * 3
+                for (let off = 0; off < skyEnd; off += 3) {
+                  const sx = sky[off]!
                   if (sx + width > targetW) break
                   let maxY = 0
                   let rem = width
-                  let j = i
-                  while (j < sky.length && rem > 0) {
-                    if (sky[j]!.y > maxY) maxY = sky[j]!.y
-                    rem -= sky[j]!.w
-                    j++
+                  let j = off
+                  while (j < skyEnd && rem > 0) {
+                    const sy = sky[j + 1]!
+                    if (sy > maxY) maxY = sy
+                    rem -= sky[j + 2]!
+                    j += 3
                   }
                   if (maxY + height <= MAX_SHEET && maxY < bestY) {
                     bestY = maxY
                     bestX = sx
                   }
                 }
-                if (bestY === Infinity) return false
+                if (bestY === 0x7fffffff) return false
                 tiles.push({ glyph, box, x: bestX, y: bestY })
                 sheetW = Math.max(sheetW, bestX + width)
                 sheetH = Math.max(sheetH, bestY + height)
                 const nEnd = bestX + width
-                const next: { x: number; y: number; w: number }[] = []
-                for (const seg of sky) {
-                  const sEnd = seg.x + seg.w
-                  if (sEnd <= bestX || seg.x >= nEnd) {
-                    next.push(seg)
+                const newY = bestY + height
+                let nextLen = 0
+                let inserted = false
+                const pushSeg = (x: number, y: number, w: number): void => {
+                  if (nextLen > 0) {
+                    const prevOff = (nextLen - 1) * 3
+                    if (next[prevOff + 1] === y) {
+                      next[prevOff + 2] = next[prevOff + 2]! + w
+                      return
+                    }
+                  }
+                  const dst = nextLen * 3
+                  next[dst] = x
+                  next[dst + 1] = y
+                  next[dst + 2] = w
+                  nextLen++
+                }
+                for (let off = 0; off < skyEnd; off += 3) {
+                  const sx = sky[off]!
+                  const sy = sky[off + 1]!
+                  const sw = sky[off + 2]!
+                  const sEnd = sx + sw
+                  if (sEnd <= bestX) {
+                    pushSeg(sx, sy, sw)
+                  } else if (sx >= nEnd) {
+                    if (!inserted) {
+                      pushSeg(bestX, newY, width)
+                      inserted = true
+                    }
+                    pushSeg(sx, sy, sw)
                   } else {
-                    if (seg.x < bestX) next.push({ x: seg.x, y: seg.y, w: bestX - seg.x })
-                    if (sEnd > nEnd) next.push({ x: nEnd, y: seg.y, w: sEnd - nEnd })
+                    if (sx < bestX) pushSeg(sx, sy, bestX - sx)
+                    if (!inserted) {
+                      pushSeg(bestX, newY, width)
+                      inserted = true
+                    }
+                    if (sEnd > nEnd) pushSeg(nEnd, sy, sEnd - nEnd)
                   }
                 }
-                next.push({ x: bestX, y: bestY + height, w: width })
-                next.sort((a, b) => a.x - b.x)
-                sky = [next[0]!]
-                for (let i = 1; i < next.length; i++) {
-                  const seg = next[i]!
-                  const prev = sky[sky.length - 1]!
-                  if (seg.y === prev.y) prev.w += seg.w
-                  else sky.push(seg)
-                }
+                if (!inserted) pushSeg(bestX, newY, width)
+                const tmp = sky
+                sky = next
+                next = tmp
+                skyLen = nextLen
                 return true
               }
               for (const { glyph, box } of items) {
                 if (!placeItem(glyph, box)) {
                   if (tiles.length > 0) sheets.push({ tiles, sheetW, sheetH })
-                  sky = [{ x: 0, y: 0, w: targetW }]
+                  sky[0] = 0
+                  sky[1] = 0
+                  sky[2] = targetW
+                  skyLen = 1
                   tiles = []
                   sheetW = 0
                   sheetH = 0

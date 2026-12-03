@@ -44,6 +44,8 @@ export interface TextToneCapture extends Pick<DomLayoutSnapshot, 'glyphs' | 'rec
    * rectangle of the capture makes the backdrop known. Defaults to true.
    */
   readonly page?: boolean
+  /** Already-computed style for `root`, reused to skip a redundant `getComputedStyle`. */
+  readonly rootStyle?: CSSStyleDeclaration | undefined
 }
 
 type Rgb = readonly [red: number, green: number, blue: number]
@@ -278,7 +280,11 @@ export function parseCssColor(
 
 const prop = (s: CSSStyleDeclaration, k: string): string => s.getPropertyValue(k).trim()
 
-function domBackdrop(root: Element, above: boolean): readonly [Rgb, boolean] | null {
+function domBackdrop(
+  root: Element,
+  above: boolean,
+  readRootStyle?: (view: Window) => CSSStyleDeclaration,
+): readonly [Rgb, boolean] | null {
   let layer0: Rgba | undefined
   let layers: Rgba[] | undefined
   let known = false
@@ -298,7 +304,8 @@ function domBackdrop(root: Element, above: boolean): readonly [Rgb, boolean] | n
         (element.getRootNode() as Partial<ShadowRoot>).host ??
         null
     ) {
-      const style = view.getComputedStyle(element)
+      const style =
+        element === root && readRootStyle ? readRootStyle(view) : view.getComputedStyle(element)
       if (prop(style, 'display') === 'contents') continue
       if (
         element !== rootDocEl &&
@@ -406,7 +413,10 @@ function captureBackdrop(
   return [baseLightness, false, true]
 }
 
-function domModel(root: Element): Exclude<TextToneModel, 'auto'> {
+function domModel(
+  root: Element,
+  readRootStyle?: (view: Window) => CSSStyleDeclaration,
+): Exclude<TextToneModel, 'auto'> {
   try {
     const view = root.ownerDocument.defaultView
     if (!view) return 'outline'
@@ -427,7 +437,7 @@ function domModel(root: Element): Exclude<TextToneModel, 'auto'> {
         : brand !== 'macOS'
     )
       return 'outline'
-    const style = view.getComputedStyle(root)
+    const style = readRootStyle ? readRootStyle(view) : view.getComputedStyle(root)
     return /^(antialiased|none)$/i.test(prop(style, '-webkit-font-smoothing')) ||
       /^grayscale$/i.test(prop(style, '-moz-osx-font-smoothing')) ||
       /^geometricprecision$/i.test(prop(style, 'text-rendering'))
@@ -437,6 +447,9 @@ function domModel(root: Element): Exclude<TextToneModel, 'auto'> {
     return 'outline'
   }
 }
+
+/** Root styles recorded during `collectDomSnapshot` (keyed by `snapshot.glyphs`) to avoid re-reading. */
+export const capturedRootStyles = new WeakMap<object, readonly [Element, CSSStyleDeclaration]>()
 
 /**
  * Resolves a `tone` option against the page that holds `root`: `'auto'` values come from the
@@ -456,12 +469,19 @@ export function resolveDomTextTone(
 ): ResolvedTextTone | null {
   if (option === false) return null
   const auto = (value: unknown): boolean => (value ?? 'auto') === 'auto'
-  const model = auto(option?.model) ? domModel(root) : undefined
+  const cachedEntry =
+    !capture?.rootStyle && capture ? capturedRootStyles.get(capture.glyphs) : undefined
+  let sharedRootStyle =
+    capture?.rootStyle ?? (cachedEntry?.[0] === root ? cachedEntry[1] : undefined)
+  const readRootStyle = (view: Window): CSSStyleDeclaration =>
+    (sharedRootStyle ??= view.getComputedStyle(root))
+  const model = auto(option?.model) ? domModel(root, readRootStyle) : undefined
   let backdrop: number | undefined
   let framed = false
   let table = true
   if (auto(option?.backdrop)) {
-    const read = capture?.page === false ? null : domBackdrop(root, !!capture?.rootRect)
+    const read =
+      capture?.page === false ? null : domBackdrop(root, !!capture?.rootRect, readRootStyle)
     const page = read && (read[1] || (model ?? option?.model) === 'outline') ? read[0] : null
     if (capture) [backdrop, framed, table] = captureBackdrop(page, capture)
     else backdrop = page ? lightnessOf(page) : undefined

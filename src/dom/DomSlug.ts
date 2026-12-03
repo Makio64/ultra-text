@@ -17,7 +17,7 @@ import type {
   SdfMotionOptions,
 } from '../types.js'
 import type * as TracedOutlinesModule from '../windfoil/tracedOutlines.js'
-import type { TracedOutlines } from '../windfoil/tracedOutlines.js'
+import type { PrewarmedTraceWorkers, TracedOutlines } from '../windfoil/tracedOutlines.js'
 import type * as DomExtrasModule from './domExtras.js'
 import type { ContentExtrasController, StagedExtras } from './domExtras.js'
 import { DEFAULT_RECT_SELECTOR, withImmutableCapture } from './markup.js'
@@ -56,6 +56,7 @@ interface SlugContentBundle {
   st(tone: ResolvedTextTone | null): boolean
   ud(snapshot: DomLayoutSnapshot, backend: StandaloneSlugBackend, motion: SdfMotionOptions): void
   rg(geometry: InstancedBufferGeometry): void
+  nc(): boolean
   u(
     snapshot: DomLayoutSnapshot,
     backend: StandaloneSlugBackend,
@@ -78,6 +79,26 @@ function throwIfAborted(signal: AbortSignal): void {
   if (signal.aborted) throw signal.reason ?? abortError()
 }
 
+function hasClippedGlyphs(geometry: InstancedBufferGeometry): boolean {
+  const rectAttr = geometry.getAttribute('sdfRect') as { array: ArrayLike<number> } | undefined
+  const clipAttr = geometry.getAttribute('sdfClip') as { array: ArrayLike<number> } | undefined
+  if (!rectAttr || !clipAttr) return false
+  const rects = rectAttr.array
+  const clips = clipAttr.array
+  const limit = Math.min(geometry.instanceCount * 4, rects.length, clips.length)
+  for (let i = 0; i + 3 < limit; i += 4) {
+    if (
+      rects[i]! < clips[i]! ||
+      rects[i + 1]! < clips[i + 1]! ||
+      rects[i + 2]! > clips[i + 2]! ||
+      rects[i + 3]! > clips[i + 3]!
+    ) {
+      return true
+    }
+  }
+  return false
+}
+
 function createSlugContent(
   snapshot: DomLayoutSnapshot,
   backend: StandaloneSlugBackend,
@@ -86,7 +107,6 @@ function createSlugContent(
   tone: ResolvedTextTone | null,
   extrasMod?: typeof DomExtrasModule | null,
 ): SlugContentBundle {
-  const materialOptions = { ...options, tone: tone ?? (false as const) }
   const group = new Group()
   group.name = 'ultra-text generated DOM Slug content'
   group.matrixAutoUpdate = false
@@ -98,6 +118,16 @@ function createSlugContent(
     animated ? live : false
   const runMotion = needsRunMotion(snapshot)
   const { geometry: glyphGeometry, maxSequence } = backend.createGeometry(snapshot, strength)
+  let materialClipped =
+    animated ||
+    options.fill !== undefined ||
+    options.vertex !== undefined ||
+    hasClippedGlyphs(glyphGeometry)
+  const materialOptions = {
+    ...options,
+    tone: tone ?? (false as const),
+    clipped: materialClipped,
+  }
 
   let textMaterial: GlyphTextMaterial
   try {
@@ -190,7 +220,24 @@ function createSlugContent(
       ]
       const twins: GlyphTextMaterial[] = []
       try {
-        for (const mesh of meshes) twins.push(mesh.material.withMotion(live))
+        for (const mesh of meshes) {
+          if (mesh === text && !materialClipped) {
+            const nextMat = backend.createMaterial({
+              ...options,
+              tone: mesh.material.tone?.resolved ?? false,
+              maxSequence: mesh.material.maxSequence.value,
+              motion: live,
+              clipped: true,
+            } as Parameters<StandaloneSlugBackend['createMaterial']>[0])
+            nextMat.side = mesh.material.side
+            nextMat.shadowSide = mesh.material.shadowSide
+            nextMat.wireframe = mesh.material.wireframe
+            nextMat.visible = mesh.material.visible
+            twins.push(nextMat)
+          } else {
+            twins.push(mesh.material.withMotion(live))
+          }
+        }
       } catch (error) {
         for (const twin of twins) twin.dispose()
         throw error
@@ -201,6 +248,7 @@ function createSlugContent(
         previous.dispose()
       })
       textMaterial = twins[0]!
+      materialClipped = true
       animated = true
     },
     st: setTone,
@@ -216,6 +264,9 @@ function createSlugContent(
     },
     rg(geometry: InstancedBufferGeometry): void {
       swapGeometry(text, geometry)
+    },
+    nc(): boolean {
+      return !materialClipped && hasClippedGlyphs(text.geometry)
     },
     u(nextSnapshot, nextBackend, liveMotion, nextTone, knownHasExtras) {
       if (
@@ -244,7 +295,13 @@ function createSlugContent(
         stagedExtras?.dispose()
       }
       try {
-        if (!glyphsFit) built = nextBackend.createGeometry(nextSnapshot, nextStrength)
+        if (!glyphsFit) {
+          built = nextBackend.createGeometry(nextSnapshot, nextStrength)
+          if (!materialClipped && hasClippedGlyphs(built.geometry)) {
+            releaseStaged()
+            return false
+          }
+        }
         if (ce) {
           stagedExtras = ce.prepare(
             nextSnapshot,
@@ -274,6 +331,10 @@ function createSlugContent(
         if (updatedMax === null) {
           releaseStaged()
           throw new Error('DomSlug: glyph buffers changed during the update')
+        }
+        if (!materialClipped && hasClippedGlyphs(text.geometry)) {
+          releaseStaged()
+          return false
         }
         textMaterial.maxSequence.value = updatedMax
       }
@@ -334,6 +395,7 @@ export class DomSlug extends Group {
   #st: Readonly<DomSlugStats> = EMPTY_SLUG_STATS
   #m: SdfMotionOptions
   #to: TracedOutlines | null = null
+  #pw: PrewarmedTraceWorkers | null = null
 
   protected constructor(renderer: WebGPURenderer, source: HTMLElement, options: DomSlugOptions) {
     super()
@@ -419,6 +481,20 @@ export class DomSlug extends Group {
     }
     content.m.maxSequence.value = maxSequence
     content.ud(reflowed, retained, this.#m)
+    if (content.nc()) {
+      const rebuilt = createSlugContent(
+        reflowed,
+        retained,
+        this.options,
+        this.#m,
+        content.m.tone?.resolved ?? null,
+        this.#em,
+      )
+      this.remove(content.g)
+      this.add(rebuilt.g)
+      this.#c = rebuilt
+      content.d()
+    }
     this.#cm = false
     this.#ps = null
     this.#w = reflowed.width
@@ -447,12 +523,19 @@ export class DomSlug extends Group {
     }
 
     this.#a?.abort(abortError('Superseded by a newer DOM Slug build'))
+    this.#pw?.dispose()
+    this.#pw = null
     const controller = new AbortController()
     this.#a = controller
     const generation = ++this.#g
+    const cleanupPrewarm = (): void => {
+      this.#pw?.dispose()
+      this.#pw = null
+    }
     const forwardAbort = (): void => {
       controller.abort(externalSignal?.reason ?? abortError())
     }
+    controller.signal.addEventListener('abort', cleanupPrewarm, { once: true })
     externalSignal?.addEventListener('abort', forwardAbort, { once: true })
 
     let nextRetained: StandaloneSlugBackend | null = null
@@ -467,17 +550,26 @@ export class DomSlug extends Group {
           this.#rm = mod
         })
       }
-      await Promise.resolve()
+      const customProvider = opts.outlineProvider ?? opts.slug?.outlineProvider
+      const preloadTraced: Promise<typeof TracedOutlinesModule | null> | null =
+        !customProvider && !this.#to
+          ? import('../windfoil/tracedOutlines.js')
+              .then((mod) => {
+                if (!controller.signal.aborted && !this.#d && generation === this.#g) {
+                  this.#pw?.dispose()
+                  const prewarm = (mod as Partial<typeof TracedOutlinesModule>).prewarmTraceWorkers
+                  this.#pw = prewarm ? prewarm(this.source.ownerDocument, 2) : null
+                }
+                return mod
+              })
+              .catch(() => null)
+          : null
+      await (preloadTraced ?? Promise.resolve())
       throwIfAborted(controller.signal)
       if (generation !== this.#g) {
         throw abortError('Superseded by a newer DOM Slug build')
       }
 
-      const customProvider = opts.outlineProvider ?? opts.slug?.outlineProvider
-      const preloadTraced: Promise<typeof TracedOutlinesModule | null> | null =
-        !customProvider && !this.#to
-          ? import('../windfoil/tracedOutlines.js').catch(() => null)
-          : null
       const svgPromise =
         opts.svg && !this.#sm ? import('./svgCapture.js').then((m) => (this.#sm = m)) : null
 
@@ -679,6 +771,8 @@ export class DomSlug extends Group {
       if (ownsNextRetained) nextRetained?.dispose()
       throw error
     } finally {
+      cleanupPrewarm()
+      controller.signal.removeEventListener('abort', cleanupPrewarm)
       externalSignal?.removeEventListener('abort', forwardAbort)
       if (this.#a === controller) this.#a = null
     }
@@ -775,6 +869,8 @@ export class DomSlug extends Group {
       this.#c.d()
     }
     this.#r?.dispose()
+    this.#pw?.dispose()
+    this.#pw = null
     this.#to?.clear()
     this.#rf = null
     this.#a =

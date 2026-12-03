@@ -73,6 +73,24 @@ function isWindfoilBackend(backend: RetainedTextBackend): backend is WindfoilBac
   return 'kind' in backend
 }
 
+function isWebGpuSlugCapable(renderer: WebGPURenderer): boolean {
+  const backend = renderer.backend as
+    | {
+        readonly isWebGPUBackend?: boolean
+        readonly device?: { readonly limits?: { readonly maxVertexBuffers?: number } }
+      }
+    | undefined
+  return (
+    !!backend &&
+    (backend.isWebGPUBackend === true || backend instanceof WebGPUBackend) &&
+    ((
+      backend as {
+        readonly device?: { readonly limits?: { readonly maxVertexBuffers?: number } }
+      }
+    ).device?.limits?.maxVertexBuffers ?? 8) >= 7
+  )
+}
+
 function sdfStorageBytes(atlas: SdfAtlas, mipmaps: boolean): number {
   const count = (w: number, h: number, bpp: number): number =>
     w * h * bpp + (mipmaps && (w > 1 || h > 1) ? count(w >> 1 || 1, h >> 1 || 1, bpp) : 0)
@@ -161,6 +179,39 @@ function sameEffect(a: unknown, b: unknown): boolean {
   )
 }
 
+function canUpdateGeometryOnly(
+  prevSnapshot: DomLayoutSnapshot | null,
+  nextSnapshot: DomLayoutSnapshot,
+  prevBackend: SdfAtlas | null,
+  nextBackend: SdfAtlas,
+  prevAtlasSize: number,
+): boolean {
+  if (
+    prevSnapshot === null ||
+    prevBackend !== nextBackend ||
+    nextBackend.bakeSize !== prevBackend.bakeSize ||
+    nextBackend.glyphs.size !== prevAtlasSize
+  ) {
+    return false
+  }
+  const prevGlyphs = prevSnapshot.glyphs
+  const nextGlyphs = nextSnapshot.glyphs
+  const len = nextGlyphs.length
+  if (prevGlyphs.length !== len) return false
+  for (let i = 0; i < len; i++) {
+    const g = nextGlyphs[i]!
+    const pg = prevGlyphs[i]!
+    if (g === pg) continue
+    if (g.glyphKey !== pg.glyphKey || g.z !== pg.z || g.switchEm !== pg.switchEm) return false
+    const c1 = g.color
+    const c2 = pg.color
+    if (c1 !== c2 && (c1[0] !== c2[0] || c1[1] !== c2[1] || c1[2] !== c2[2] || c1[3] !== c2[3])) {
+      return false
+    }
+  }
+  return true
+}
+
 function createContent(
   snapshot: DomLayoutSnapshot,
   backend: SdfAtlas,
@@ -181,6 +232,9 @@ function createContent(
   const materialMotion = (live: SdfMotionOptions): SdfMotionOptions | false =>
     animated ? live : false
   const { geometry: glyphGeometry, maxSequence } = createGlyphGeometry(snapshot, backend, strength)
+  let prevSnapshot: DomLayoutSnapshot | null = snapshot
+  let prevBackend: SdfAtlas | null = backend
+  let prevAtlasSize = backend.glyphs.size
   const usesColor = (layout: DomLayoutSnapshot): boolean =>
     !!backend.colorLayer &&
     (options.colorGlyphs !== 'none' || layout.requests.some((request) => request.shape?.bitmap))
@@ -294,6 +348,7 @@ function createContent(
     },
     st: setTone,
     ud(layout, retained, liveMotion) {
+      prevSnapshot = null
       ce?.updateDec(
         layout,
         text.geometry,
@@ -307,6 +362,7 @@ function createContent(
       return text.geometry
     },
     rg(geometry: InstancedBufferGeometry): void {
+      prevSnapshot = null
       swapGeometry(text, geometry)
     },
     u(
@@ -368,7 +424,17 @@ function createContent(
         swapGeometry(text, built.geometry)
         textMaterial.maxSequence.value = built.maxSequence
       } else {
-        const maxSequence = updateGlyphContent(
+        const geometryOnly = canUpdateGeometryOnly(
+          prevSnapshot,
+          nextSnapshot,
+          prevBackend,
+          nextBackend,
+          prevAtlasSize,
+        )
+        let maxSequence = geometryOnly
+          ? updateGlyphGeometry(text.geometry, nextSnapshot, nextBackend, strength)
+          : null
+        maxSequence ??= updateGlyphContent(
           text.geometry,
           nextSnapshot,
           nextBackend,
@@ -392,6 +458,9 @@ function createContent(
         drawable,
         swapGeometry,
       )
+      prevSnapshot = nextSnapshot
+      prevBackend = nextBackend
+      prevAtlasSize = nextBackend.glyphs.size
       if (nextTone !== undefined) setTone(nextTone)
       return true
     },
@@ -621,15 +690,16 @@ export class DomSdf extends Group {
         requestedBackend === 'windfoil' || requestedBackend === 'slug'
           ? undefined
           : opts.sharedAtlas
-      const mayBuildSdf =
-        requestedBackend === 'sdf' ||
-        mayAutoAnalytic ||
+      const explicitSdfNeeds =
         opts.textShaping === 'browser' ||
-        (initialAnalytic?.fallback ??
-          (initialAnalytic?.outlineProvider ? 'error' : 'sdf-glyphs')) !== 'error' ||
-        initialAnalytic?.sdfBelowPx !== undefined ||
         opts.outline !== undefined ||
-        opts.dropShadow !== undefined
+        opts.dropShadow !== undefined ||
+        (initialAnalytic?.sdfBelowPx !== undefined && initialAnalytic.sdfBelowPx > 0) ||
+        (initialAnalytic?.fallback !== undefined && initialAnalytic.fallback !== 'error')
+      const autoKnowsSlug =
+        mayAutoAnalytic && this.renderer.initialized && isWebGpuSlugCapable(this.renderer)
+      const mayBuildSdf =
+        requestedBackend === 'sdf' || (mayAutoAnalytic && !autoKnowsSlug) || explicitSdfNeeds
       const prewarm = mayBuildSdf && !this.#r && !initialSharedAtlas
       if (prewarm && opts.atlasMode === 'cpu') {
         preparedWorkerPromise = prepareCpuAtlas(opts.cpuWorker)
@@ -638,6 +708,27 @@ export class DomSdf extends Group {
         reflowPromise = import('../text/reflow.js').then((mod) => {
           this.#rm = mod
         })
+      }
+
+      // The atlas passes' compile is the longest pole of a cold build, so it starts before the
+      // first await: the device compiles them while this call reads the DOM. The later
+      // `prewarmGpu()` still covers a renderer that only initialises after that await.
+      if (
+        prewarm &&
+        opts.atlasMode !== 'cpu' &&
+        this.renderer.initialized &&
+        !controller.signal.aborted
+      ) {
+        const backend = this.renderer.backend as { readonly isWebGPUBackend?: boolean } | undefined
+        if (backend?.isWebGPUBackend === true && !this.#gp) {
+          this.#gp = true
+          prepareAtlasPasses(
+            this.renderer,
+            opts.padding,
+            opts.quality === 'high',
+            controller.signal,
+          )
+        }
       }
 
       await Promise.resolve()
@@ -649,21 +740,7 @@ export class DomSdf extends Group {
           await this.renderer.init()
           guard()
         }
-        const backend = this.renderer.backend as
-          | {
-              readonly isWebGPUBackend?: boolean
-              readonly device?: { readonly limits?: { readonly maxVertexBuffers?: number } }
-            }
-          | undefined
-        const webgpu =
-          !!backend &&
-          (backend.isWebGPUBackend === true || backend instanceof WebGPUBackend) &&
-          ((
-            backend as {
-              readonly device?: { readonly limits?: { readonly maxVertexBuffers?: number } }
-            }
-          ).device?.limits?.maxVertexBuffers ?? 8) >= 7
-        backendKind = webgpu ? 'slug' : 'sdf'
+        backendKind = isWebGpuSlugCapable(this.renderer) ? 'slug' : 'sdf'
       } else {
         backendKind = requestedBackend
       }
@@ -683,9 +760,14 @@ export class DomSdf extends Group {
         this.renderer.initialized &&
         (this.renderer.backend as { isWebGPUBackend?: boolean }).isWebGPUBackend === true
       const prewarmGpu = (): void => {
-        if (gpuUpload && !this.#gp) {
+        if (gpuUpload && !this.#gp && !this.#d && !controller.signal.aborted) {
           this.#gp = true
-          prepareAtlasPasses(this.renderer, opts.padding, opts.quality === 'high')
+          prepareAtlasPasses(
+            this.renderer,
+            opts.padding,
+            opts.quality === 'high',
+            controller.signal,
+          )
         }
       }
       if (prewarm) prewarmGpu()

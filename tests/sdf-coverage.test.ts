@@ -916,18 +916,16 @@ describe('SDF tone', () => {
       // White ink on black is thinned by the tone: a shape drawn as text would lose ink.
       expect(toneCoverage(resolved, 1, 0.5)).toBeLessThan(0.25)
 
-      // The field is what carries the rows: without it this texture has no shapes to exempt,
-      // and the row lies below the atlas, where no glyph is.
-      expect(shapeRow(from(restored, undefined))).toBe((HEIGHT + 0.5) / HEIGHT)
+      // Without `shapeTop`, no shape exemption varying is emitted.
+      expect(shapeRow(from(restored, undefined))).toBeUndefined()
     })
 
-    it('are flagged in toned shaders whose quads may be trimmed, from a row no glyph reaches', () => {
-      // One shader text for atlases with and without shapes: the row is a uniform.
-      expect(shapeRow(create({}, levelZero()).material)).toBe((HEIGHT + 0.5) / HEIGHT)
-      expect(shapeRow(createLayered({}, levelZero()).material)).toBe((HEIGHT + 0.5) / HEIGHT)
+    it('are flagged in toned shaders only when shapeTop is present', () => {
+      expect(named(create({}, levelZero()).material.colorNode!, 'vUltraShapeGlyph')).toBe(false)
+      expect(named(createLayered({}, levelZero()).material.colorNode!, 'vUltraShapeGlyph')).toBe(
+        false,
+      )
       expect(shapeRow(createWithShapes().material)).toBe(16.5 / HEIGHT)
-      // Whole quads keep the shader without it, where it would cost every fragment and repay
-      // nothing: mipmaps, effects and run motion. An atlas with shapes is flagged everywhere.
       for (const whole of [
         create().material,
         createLayered().material,
@@ -941,10 +939,15 @@ describe('SDF tone', () => {
       expect(named(off.colorNode!, 'vUltraShapeGlyph')).toBe(false)
     })
 
-    it('keep the toned text exact where the flag of an atlas without shapes is 0', () => {
-      // mix(toned, baked, 0) is the toned coverage itself, whatever the probe.
+    it('keep the toned text exact where the flag of a shaped atlas is 0 and omit mix without shapes', () => {
+      // mix(toned, baked, 0) is the toned coverage itself on a shaped atlas; unshaped omits the mix.
       const option = { model: 'macos', backdrop: '#fff' } as const
-      const { atlas, material } = create({ tone: option }, levelZero())
+      const { atlas: plainAtlas, material: plainMat } = create({ tone: option }, levelZero())
+      expect(named(plainMat.colorNode!, 'vUltraShapeGlyph')).toBe(false)
+      expect(tonedNodes(plainMat, 'mix')).toEqual([])
+      const [plainMin] = tonedNodes(plainMat, 'min')
+      expect(plainMin).toBeDefined()
+      const { atlas, material } = createWithShapes({ tone: option })
       const resolved = resolveTextTone(option)!
       const [gated] = tonedNodes(material, 'mix')
       expect(gated).toBeDefined()
@@ -952,18 +955,18 @@ describe('SDF tone', () => {
         for (const field of [0.4, 0.5, 0.6]) {
           const terms = inkTerms(resolved, 0)
           const text = evaluator(material, atlas, { field, screenPxRange, terms, inShapes: 0 })
+          const plain = evaluator(plainMat, plainAtlas, { field, screenPxRange, terms })
           const emPx = (screenPxRange * BAKE_SIZE) / PX_RANGE
           const d =
             emPx < resolved.bigPx ? Math.min(resolved.dilationEm * emPx, resolved.dilationPx) : 0
           const table = d > 0 ? resolved.table : 0
-          expect(text(gated!).coverage).toBeCloseTo(
-            toneCoverage(
-              { ...resolved, table },
-              0,
-              clamp01(screenPxRange * (field - 0.5) + 0.5 + d),
-            ),
-            10,
+          const expected = toneCoverage(
+            { ...resolved, table },
+            0,
+            clamp01(screenPxRange * (field - 0.5) + 0.5 + d),
           )
+          expect(text(gated!).coverage).toBeCloseTo(expected, 10)
+          expect(plain(plainMin!).coverage).toBeCloseTo(expected, 10)
         }
     })
 

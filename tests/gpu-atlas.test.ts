@@ -12,7 +12,12 @@ import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vite
 import { encodeColorBand } from '../src/atlas/colorGlyphs.js'
 import { createColorLayer } from '../src/atlas/colorTexture.js'
 import { buildSdfAtlas } from '../src/atlas/buildAtlas.js'
-import { buildGpuSdfAtlas, encodeGpuSdf, prepareAtlasPasses } from '../src/atlas/gpuAtlas.js'
+import {
+  buildGpuSdfAtlas,
+  encodeGpuSdf,
+  encodeGpuSdfPatch,
+  prepareAtlasPasses,
+} from '../src/atlas/gpuAtlas.js'
 import {
   createGpuPool,
   destroyDeviceGpuPool,
@@ -1020,6 +1025,16 @@ describe('prepareAtlasPasses', () => {
     ).toEqual(['tiledStoreMain', 'sepHorizMain', 'sepVertStoreMain'])
     expect(h.device.queue.submit).toHaveBeenCalledTimes(2)
   })
+
+  it('skips compilation when the caller aborts prepareAtlasPasses', () => {
+    const h = rendererHarness()
+    const controller = new AbortController()
+    controller.abort()
+    prepareAtlasPasses(h.renderer, 12, false, controller.signal)
+    expect(h.device.createShaderModule).not.toHaveBeenCalled()
+    expect(h.device.createComputePipeline).not.toHaveBeenCalled()
+    expect(h.device.queue.submit).not.toHaveBeenCalled()
+  })
 })
 
 describe('encodeGpuSdf', () => {
@@ -1412,5 +1427,75 @@ describe('atlas GPU resource pool and explicit layouts', () => {
     }
     expect(() => openErrorScopes(device)).toThrow('push failed')
     expect(popped).toBe(pushed.length)
+  })
+
+  it('pools r8unorm patch textures in encodeGpuSdfPatch and avoids blocking on popErrorScope once mode is proven', async () => {
+    // 1. On an unproven device, encodeGpuSdfPatch still awaits popErrorScope and rejects on error.
+    const hUnproven = rendererHarness()
+    hUnproven.report.mockImplementation((filter) =>
+      Promise.resolve(filter === 'validation' ? { message: 'patch invalid' } : null),
+    )
+    const unprovenDevice = hUnproven.device as unknown as Parameters<typeof encodeGpuSdfPatch>[0]
+    await expect(
+      encodeGpuSdfPatch(unprovenDevice, raster(16, 16), () => undefined),
+    ).rejects.toThrow('patch invalid')
+    expect(hUnproven.scopes).toEqual([])
+    destroyDeviceGpuPool(hUnproven.device)
+
+    // 2. Once buildGpuSdfAtlas proves mode on the device, subsequent encodeGpuSdfPatch calls
+    // pool the transient r8unorm patch texture and skip redundant error scope IPC roundtrips.
+    const h = rendererHarness()
+    const atlas = await buildGpuSdfAtlas(h.renderer, raster(17, 33))
+    expect(h.device.pushErrorScope).toHaveBeenCalledTimes(3)
+    expect(h.device.popErrorScope).toHaveBeenCalledTimes(3)
+
+    const liveTex = output(h) as unknown as Parameters<Parameters<typeof encodeGpuSdfPatch>[2]>[1]
+    const dev = h.device as unknown as Parameters<typeof encodeGpuSdfPatch>[0]
+    const ok1 = await encodeGpuSdfPatch(dev, raster(24, 24), (encoder, patch) => {
+      encoder.copyTextureToTexture(
+        { texture: patch, origin: [0, 0] },
+        { texture: liveTex, origin: [0, 0] },
+        [24, 24],
+      )
+    })
+    expect(ok1).toBe(true)
+    expect(h.scopes).toEqual([])
+    expect(h.device.pushErrorScope).toHaveBeenCalledTimes(3)
+    expect(h.device.popErrorScope).toHaveBeenCalledTimes(3)
+    expect(h.textures.filter((t) => t.format === 'r8unorm')).toHaveLength(2)
+
+    // Second patch reuses both pooled rgba8unorm upload and pooled r8unorm patch textures.
+    const ok2 = await encodeGpuSdfPatch(dev, raster(32, 32), (encoder, patch) => {
+      encoder.copyTextureToTexture(
+        { texture: patch, origin: [0, 0] },
+        { texture: liveTex, origin: [0, 0] },
+        [32, 32],
+      )
+    })
+    expect(ok2).toBe(true)
+    expect(h.device.pushErrorScope).toHaveBeenCalledTimes(3)
+    expect(h.device.popErrorScope).toHaveBeenCalledTimes(3)
+    expect(h.textures.filter((t) => t.format === 'r8unorm')).toHaveLength(2)
+    expect(getGpuPoolStats(h.device)!.reused).toBeGreaterThanOrEqual(2)
+
+    destroyDeviceGpuPool(h.device)
+    atlas.dispose()
+  })
+
+  it('skips redundant error scopes in generateAtlasMips after mip generation is proven on a device', async () => {
+    const h = rendererHarness()
+    const atlas = await buildGpuSdfAtlas(h.renderer, raster(32, 32), { mipmaps: true })
+    // 3 from encodeGpuSdf + 3 from initial generateAtlasMips.
+    expect(h.device.pushErrorScope).toHaveBeenCalledTimes(6)
+    expect(h.device.popErrorScope).toHaveBeenCalledTimes(6)
+
+    const { generateAtlasMips } = await import('../src/atlas/gpuAtlas.js')
+    await generateAtlasMips(h.renderer, atlas.texture)
+    expect(h.device.pushErrorScope).toHaveBeenCalledTimes(6)
+    expect(h.device.popErrorScope).toHaveBeenCalledTimes(6)
+    expect(h.generateMipmaps).toHaveBeenCalledTimes(2)
+
+    destroyDeviceGpuPool(h.device)
+    atlas.dispose()
   })
 })

@@ -1559,4 +1559,26 @@ describe('the tone option of DomSdf and Text', () => {
       text.dispose()
     })
   })
+
+  it('reuses a single getComputedStyle(root) across domModel and domBackdrop and accepts capturedRootStyles', () => {
+    platform({ brand: 'macOS' })
+    const root = block(document.body, 'rgb(0, 0, 0)')
+    const styles = vi.spyOn(window, 'getComputedStyle')
+
+    const first = resolveDomTextTone(root, undefined)
+    expect(first).toEqual({ ...MACOS, backdrop: 0 })
+    expect(styles.mock.calls.filter(([el]) => el === root)).toHaveLength(1)
+
+    styles.mockClear()
+    const rootStyle = window.getComputedStyle(root)
+    styles.mockClear()
+    const second = resolveDomTextTone(root, undefined, {
+      glyphs: [],
+      rects: [],
+      rootRect: false,
+      rootStyle,
+    })
+    expect(second).toEqual({ ...MACOS, backdrop: 0 })
+    expect(styles.mock.calls.filter(([el]) => el === root)).toHaveLength(0)
+  })
 })

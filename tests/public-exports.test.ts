@@ -17,18 +17,22 @@ const runtimeExports = [
   'Text',
   'buildSdfAtlas',
   'collectDomSnapshot',
+  'createBatchedGlyphGeometry',
   'createGlyphGeometry',
   'createRectGeometry',
   'createRectMaterial',
   'createSvgEmojiOutlineProvider',
   'createWindfoilShapes',
   'rasterizeGlyphAtlas',
+  'refitBatchedGlyphBounds',
   'reflowSnapshot',
   'svgToWindfoilOutlines',
+  'updateBatchedGlyphPlacement',
   'windfoilOutlineFromSvgPaths',
 ]
 
 const typeExports = [
+  'BatchedGlyphPlacement',
   'BuildSdfAtlasOptions',
   'ColorGlyphMode',
   'DomLayoutSnapshot',

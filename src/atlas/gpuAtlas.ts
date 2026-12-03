@@ -35,6 +35,7 @@ import {
   type AtlasModeKind,
   type CommonTextureLike,
   type DeferredColorBleed,
+  type JfaDeviceCache,
   type UsageGlobals,
 } from './gpuCommon.js'
 import type { ShapeRows } from './rasterize.js'
@@ -245,7 +246,9 @@ export function prepareAtlasPasses(
   renderer: WebGPURenderer,
   pxRange?: number,
   mipmaps = false,
+  signal?: AbortSignal,
 ): void {
+  if (signal?.aborted) return
   if (mipmaps) void warmThreeMipmapPipeline(renderer)
   const device = atlasDevice(renderer)
   if (!device?.createShaderModule) return
@@ -255,7 +258,7 @@ export function prepareAtlasPasses(
   if (loading) {
     void loading.then(
       () => {
-        compilePreparedPasses(device, directStore, mode)
+        if (!signal?.aborted) compilePreparedPasses(device, directStore, mode)
       },
       () => undefined,
     )
@@ -264,24 +267,35 @@ export function prepareAtlasPasses(
   }
 }
 
+const provenMipDevices = new WeakSet<object>()
+
 /**
  * @internal Regenerates the mips of an atlas texture from its level 0 with three's own mip
  * pass, as three does for a render target, after the submissions that wrote it.
  */
 export async function generateAtlasMips(renderer: WebGPURenderer, texture: Texture): Promise<void> {
   await warmThreeMipmapPipeline(renderer)
-  const scopes = openErrorScopes(atlasDevice(renderer)!)
-  let reported: Promise<string | null>
-  try {
+  const device = atlasDevice(renderer)
+  const run = () => {
     renderer.initTexture(texture)
     ;(renderer.backend as unknown as { generateMipmaps(texture: Texture): void }).generateMipmaps(
       texture,
     )
+  }
+  if (device && provenMipDevices.has(device)) {
+    run()
+    return
+  }
+  const scopes = openErrorScopes(device!)
+  let reported: Promise<string | null>
+  try {
+    run()
   } finally {
     reported = scopes.close()
   }
   const rejection = await reported
   if (rejection !== null) throw new Error(`buildGpuSdfAtlas: mip generation failed: ${rejection}`)
+  if (device) provenMipDevices.add(device)
 }
 
 /** @internal The device behind a WebGPU-backend renderer, or `undefined`. */
@@ -289,18 +303,28 @@ export function atlasDevice(renderer: WebGPURenderer): AtlasDevice | undefined {
   return (renderer.backend as unknown as { device?: AtlasDevice }).device
 }
 
-/**
- * @internal Runs the atlas passes over `raster` into level 0 of a new r8unorm texture of
- * `mipLevelCount` levels, all in one command buffer.
- */
-export async function encodeGpuSdf(
+const provenModes = new WeakMap<JfaDeviceCache, Set<AtlasModeKind>>()
+
+function isModeProven(cache: JfaDeviceCache | undefined, mode: AtlasModeKind): boolean {
+  return cache?.built[mode] !== undefined && (provenModes.get(cache)?.has(mode) ?? false)
+}
+
+function markModeProven(cache: JfaDeviceCache | undefined, mode: AtlasModeKind): void {
+  if (!cache?.built[mode]) return
+  let set = provenModes.get(cache)
+  if (!set) provenModes.set(cache, (set = new Set()))
+  set.add(mode)
+}
+
+async function runEncodeGpuSdf(
   device: AtlasDevice | undefined,
   raster: Pick<RasterAtlas, 'canvas' | 'width' | 'height' | 'pxRange'>,
   mipLevelCount: number,
+  transientPatch: boolean,
   finish?: (encoder: AtlasEncoder, texture: AtlasGpuTexture) => void,
   onSubmitted?: (texture: AtlasGpuTexture) => void,
   extraTransient?: { destroy(): void }[],
-): Promise<AtlasGpuTexture> {
+): Promise<AtlasGpuTexture | undefined> {
   const { width, height, pxRange, canvas } = raster
   const { GPUBufferUsage: buffers, GPUTextureUsage: textures } = globalThis as UsageGlobals
   if (!device?.createCommandEncoder || !buffers || !textures)
@@ -338,6 +362,8 @@ export async function encodeGpuSdf(
       )
     }
   }
+  const activeCache = getJfaDeviceCache(device, workgroupDim, directStore)
+  const skipValidationAwait = transientPatch && isModeProven(activeCache, mode)
   const pool = getDeviceGpuPool(device)
   const retainPool = pool.beginBuild()
   const transient: { destroy(): void }[] = []
@@ -345,21 +371,29 @@ export async function encodeGpuSdf(
   let resolvedOk = false
   let buildEnded = false
   try {
-    const scopes = openErrorScopes(device)
-    let reported: Promise<string | null>
+    const scopes = skipValidationAwait ? null : openErrorScopes(device)
+    let reported: Promise<string | null> | undefined
     try {
       const pipelines = prebuilt ?? getSyncJfaPipelines(device, workgroupDim, directStore, mode)
-      output = device.createTexture({
-        size: [width, height],
-        mipLevelCount,
-        format: 'r8unorm',
-        usage:
-          textures.RENDER_ATTACHMENT |
-          textures.TEXTURE_BINDING |
-          textures.COPY_SRC |
-          textures.COPY_DST |
-          (pipelines.directStore ? (textures.STORAGE_BINDING ?? 0) : 0),
-      })
+      const outputUsage =
+        textures.RENDER_ATTACHMENT |
+        textures.TEXTURE_BINDING |
+        textures.COPY_SRC |
+        textures.COPY_DST |
+        (pipelines.directStore ? (textures.STORAGE_BINDING ?? 0) : 0)
+      let targetTex: AtlasGpuTexture
+      if (transientPatch) {
+        targetTex = pool.uploadTexture(width, height, 'r8unorm', outputUsage) as AtlasGpuTexture
+        transient.push(targetTex)
+      } else {
+        output = device.createTexture({
+          size: [width, height],
+          mipLevelCount,
+          format: 'r8unorm',
+          usage: outputUsage,
+        })
+        targetTex = output
+      }
       const encoder = device.createCommandEncoder()
       encodeJfaWork(
         device,
@@ -370,24 +404,27 @@ export async function encodeGpuSdf(
         height,
         pxRange,
         radius,
-        output,
+        targetTex,
         transient,
         buffers,
         textures,
         pool,
       )
-      finish?.(encoder, output)
+      finish?.(encoder, targetTex)
       if (extraTransient?.length) transient.push(...extraTransient)
       device.queue.submit([encoder.finish()])
       pool.resetRing()
+      onSubmitted?.(targetTex)
     } finally {
-      reported = scopes.close()
+      reported = scopes?.close()
     }
-    onSubmitted?.(output)
-    const rejection = await reported
-    if (rejection !== null) {
-      deleteJfaDeviceCache(device)
-      throw new Error(`buildGpuSdfAtlas: the device rejected the atlas passes: ${rejection}`)
+    if (reported) {
+      const rejection = await reported
+      if (rejection !== null) {
+        deleteJfaDeviceCache(device)
+        throw new Error(`buildGpuSdfAtlas: the device rejected the atlas passes: ${rejection}`)
+      }
+      markModeProven(getJfaDeviceCache(device, workgroupDim, directStore), mode)
     }
     resolvedOk = true
     buildEnded = true
@@ -402,6 +439,42 @@ export async function encodeGpuSdf(
     }
     output?.destroy()
   }
+}
+
+/**
+ * @internal Runs the atlas passes over `raster` into level 0 of a new r8unorm texture of
+ * `mipLevelCount` levels, all in one command buffer.
+ */
+export async function encodeGpuSdf(
+  device: AtlasDevice | undefined,
+  raster: Pick<RasterAtlas, 'canvas' | 'width' | 'height' | 'pxRange'>,
+  mipLevelCount: number,
+  finish?: (encoder: AtlasEncoder, texture: AtlasGpuTexture) => void,
+  onSubmitted?: (texture: AtlasGpuTexture) => void,
+  extraTransient?: { destroy(): void }[],
+): Promise<AtlasGpuTexture> {
+  return (await runEncodeGpuSdf(
+    device,
+    raster,
+    mipLevelCount,
+    false,
+    finish,
+    onSubmitted,
+    extraTransient,
+  ))!
+}
+
+/**
+ * @internal Runs the atlas passes over a transient pooled `r8unorm` patch texture, copies its
+ * runs via `finish`, and overlaps `popErrorScope` validation once `mode` is proven on `device`.
+ */
+export async function encodeGpuSdfPatch(
+  device: AtlasDevice | undefined,
+  raster: Pick<RasterAtlas, 'canvas' | 'width' | 'height' | 'pxRange'>,
+  finish: (encoder: AtlasEncoder, texture: AtlasGpuTexture) => void,
+): Promise<boolean> {
+  await runEncodeGpuSdf(device, raster, 1, true, finish)
+  return true
 }
 
 /**

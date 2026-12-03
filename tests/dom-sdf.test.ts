@@ -82,6 +82,7 @@ import { DomSdf } from '../src/dom/DomSdf.js'
 import { GlyphTextMaterial } from '../src/text/GlyphTextMaterial.js'
 import { SdfTextMaterial } from '../src/text/SdfTextMaterial.js'
 import * as geometryBuilders from '../src/text/rectGeometry.js'
+import * as glyphGeometry from '../src/text/glyphGeometry.js'
 import * as decorations from '../src/text/decorations.js'
 
 const renderer = {} as WebGPURenderer
@@ -490,6 +491,127 @@ describe('DomSdf', () => {
     await domSdf.rebuild()
     expect(textMesh(domSdf).geometry).not.toBe(textGeometry)
     expect((textMesh(domSdf).geometry as InstancedBufferGeometry).instanceCount).toBe(1)
+    domSdf.dispose()
+  })
+
+  it('uses updateGlyphGeometry on width-only rebuilds and falls back to updateGlyphContent when color, z, key, or decoration changes', async () => {
+    const base = textSnapshot('AB')
+    const dec = [
+      { line: 'underline' as const, thickness: 2, offset: 2, color: [1, 0, 0, 1] as const },
+    ]
+    const initial: DomLayoutSnapshot = {
+      ...base,
+      glyphs: base.glyphs.map((glyph) => ({ ...glyph, decorations: dec })),
+    }
+    const retained = atlas()
+    for (const request of initial.requests) {
+      retained.glyphs.set(request.key, {
+        key: request.key,
+        character: request.character,
+        fontKey: request.font.key,
+        u0: 0,
+        v0: 0,
+        u1: 1,
+        v1: 1,
+        planeX0: 0,
+        planeY0: 0,
+        planeX1: 16,
+        planeY1: 32,
+        descent: 0,
+        advance: 16,
+      })
+    }
+    domMocks.snapshot.mockReturnValue(initial)
+    domMocks.rasterize.mockResolvedValue(raster())
+    domMocks.buildAtlas.mockResolvedValue(retained)
+    const source = document.body.appendChild(document.createElement('article'))
+    const domSdf = await DomSdf.create(renderer, source, { observe: false })
+    const geo = textMesh(domSdf).geometry as InstancedBufferGeometry
+    const decMesh = domSdf.getObjectByName('ultra-text text decorations') as Mesh
+
+    const geomSpy = vi.spyOn(glyphGeometry, 'updateGlyphGeometry')
+    const contentSpy = vi.spyOn(glyphGeometry, 'updateGlyphContent')
+
+    // 1. Width-only resize: positions, clips, sequences, and decoration rects change; keys/colors/z match.
+    const nextDec = [
+      { line: 'underline' as const, thickness: 3, offset: 2, color: [0, 0, 1, 1] as const },
+    ]
+    domMocks.snapshot.mockReturnValue({
+      ...initial,
+      width: 140,
+      glyphs: initial.glyphs.map((glyph, index) => ({
+        ...glyph,
+        originX: index === 0 ? 0 : 0,
+        lineBottom: index === 0 ? 20 : -12,
+        clip: [0, -12, 140, 52],
+        sequence: 0,
+        decorations: nextDec,
+      })),
+    })
+    await domSdf.rebuild()
+    expect(geomSpy).toHaveBeenCalledOnce()
+    expect(contentSpy).not.toHaveBeenCalled()
+    expect(geo.getAttribute('sdfRect').getX(1)).toBe(0)
+    // Decoration batch still updates its stroke & color via ce.commit().
+    expect(decMesh.geometry.getAttribute('sdfColor').array[0]).toBe(0)
+    expect(decMesh.geometry.getAttribute('sdfColor').array[2]).toBe(255)
+
+    // 2. Glyph color change must NOT take updateGlyphGeometry fast path.
+    geomSpy.mockClear()
+    contentSpy.mockClear()
+    domMocks.snapshot.mockReturnValue({
+      ...initial,
+      width: 140,
+      glyphs: initial.glyphs.map((glyph, index) => ({
+        ...glyph,
+        color: index === 0 ? ([0, 1, 0, 1] as const) : glyph.color,
+        decorations: nextDec,
+      })),
+    })
+    await domSdf.rebuild()
+    expect(geomSpy).not.toHaveBeenCalled()
+    expect(contentSpy).toHaveBeenCalledOnce()
+    expect(geo.getAttribute('sdfColor').array[0]).toBe(0)
+    expect(geo.getAttribute('sdfColor').array[1]).toBe(255)
+
+    // 3. Glyph z change must NOT take updateGlyphGeometry fast path.
+    geomSpy.mockClear()
+    contentSpy.mockClear()
+    domMocks.snapshot.mockReturnValue({
+      ...initial,
+      width: 140,
+      glyphs: initial.glyphs.map((glyph, index) => ({
+        ...glyph,
+        color: index === 0 ? ([0, 1, 0, 1] as const) : glyph.color,
+        z: index === 0 ? 5 : glyph.z,
+        decorations: nextDec,
+      })),
+    })
+    await domSdf.rebuild()
+    expect(geomSpy).not.toHaveBeenCalled()
+    expect(contentSpy).toHaveBeenCalledOnce()
+
+    // 4. Glyph key swap ('AB' -> 'BA') must NOT take updateGlyphGeometry fast path.
+    geomSpy.mockClear()
+    contentSpy.mockClear()
+    domMocks.snapshot.mockReturnValue({
+      ...initial,
+      width: 140,
+      glyphs: [
+        {
+          ...initial.glyphs[1]!,
+          originX: 0,
+          color: [0, 1, 0, 1] as const,
+          z: 5,
+          decorations: nextDec,
+        },
+        { ...initial.glyphs[0]!, originX: 16, decorations: nextDec },
+      ],
+    })
+    await domSdf.rebuild()
+    expect(geomSpy).not.toHaveBeenCalled()
+    expect(contentSpy).toHaveBeenCalledOnce()
+
     domSdf.dispose()
   })
 
@@ -2188,6 +2310,52 @@ describe('DomSdf atlas appends', () => {
       })
       expect(domMocks.prepare).toHaveBeenCalledTimes(1)
       belowPxGpu.dispose()
+
+      // Analytic Windfoil/Slug without explicit SDF fallback/sdfBelowPx/effects skips eager SDF pass prewarm,
+      // and auto on initialized WebGPU skips pre-await SDF prewarm as well.
+      domMocks.prepare.mockClear()
+      domMocks.rasterize.mockResolvedValue(raster())
+      domMocks.buildAtlas.mockResolvedValue(atlas())
+      const windfoilNoPrewarm = await DomSdf.create(gpu, source, {
+        textBackend: 'windfoil',
+        observe: false,
+      })
+      expect(domMocks.prepare).not.toHaveBeenCalled()
+      windfoilNoPrewarm.dispose()
+
+      const slugGpu = {
+        initialized: true,
+        backend: Object.assign(Object.create(WebGPUBackend.prototype) as object, {
+          isWebGPUBackend: true,
+          has: () => false,
+          destroyAttribute: () => undefined,
+        }),
+        info: { destroyAttribute: () => undefined },
+      } as unknown as WebGPURenderer
+
+      const slugNoPrewarm = await DomSdf.create(slugGpu, source, {
+        textBackend: 'slug',
+        slug: { outlineProvider: () => null },
+        observe: false,
+      })
+      expect(domMocks.prepare).not.toHaveBeenCalled()
+      slugNoPrewarm.dispose()
+
+      const autoWebGpu = await DomSdf.create(slugGpu, source, {
+        textBackend: 'auto',
+        slug: { outlineProvider: () => null },
+        observe: false,
+      })
+      expect(domMocks.prepare).not.toHaveBeenCalled()
+      autoWebGpu.dispose()
+
+      // An aborted rebuild never fires prepareAtlasPasses.
+      const controller = new AbortController()
+      controller.abort(new DOMException('aborted', 'AbortError'))
+      await expect(
+        DomSdf.create(gpu, source, { signal: controller.signal, observe: false }),
+      ).rejects.toThrow('aborted')
+      expect(domMocks.prepare).not.toHaveBeenCalled()
     } finally {
       disposeCpuWorkerPool()
     }

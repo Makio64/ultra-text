@@ -6,6 +6,38 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **Batched glyph geometry (`src/text/glyphGeometry.ts`, `src/text/GlyphTextMaterial.ts`):**
+  `createBatchedGlyphGeometry()` merges many texts that share an atlas and a material into one
+  instanced geometry with per-text `BatchedGlyphPlacement` transforms, so the batch draws in one
+  call; `updateBatchedGlyphPlacement()` moves a single text via the `sdfGroupTransforms` storage
+  buffer (`sdfGroupIndex` attribute), and `refitBatchedGlyphBounds()` tightens the bounds. Text
+  materials apply the group transform only where a geometry carries it.
+
+### Changed
+
+- **DOM capture & faster rebuilds (`src/dom/*`, `src/text/*`):**
+  - `displayNone` now walks ancestors so closed `<details>` insides and
+    `content-visibility: hidden` / `hidden="until-found"` text are excluded from capture.
+  - `DomSdf` width-only rebuilds update glyph geometry in place and fall back to content updates
+    when colour, `z`, glyph keys, or decorations change.
+  - `snapshot.ts` caches per-`Text`-node word layouts and glyph slices across mixed-inline rebuilds,
+    shares one `getComputedStyle(root)` between model and backdrop passes, and names heading-face
+    glyphs outside headings too.
+- **GPU atlas & mipmap pooling (`src/atlas/*`):**
+  - Added `encodeGpuSdfPatch()` with pooled transient `r8unorm` patch textures and skipped
+    redundant `popErrorScope` IPC roundtrips once an atlas mode or `generateAtlasMips` is proven on
+    a device.
+  - Fixed `r8unorm` texture pool byte accounting (`bpp = 1`), and added `AbortSignal` support to
+    `prepareAtlasPasses()` while preserving async pipeline prewarming.
+- **Shaders, Slug & Windfoil (`src/text/*`, `src/slug/*`, `src/windfoil/*`):**
+  - `DomSlug` prewarms trace workers before capture, reuses them in `run()`, releases them on
+    abort, and switches to clipped materials when a later rebuild clips glyphs or enables motion.
+  - `SdfTextMaterial` emits the tone shape-row varying (`vUltraShapeGlyph`) only when `shapeTop` is
+    present, omits `VarNode` wrappers on the static standard single-consumer scalar path, and
+    unclipped `SlugMaterial` skips `vUltraTextLocal` / `vUltraTextClip` when `clipped: false`.
+
 ## [1.0.4] - 2026-11-28
 
 ### Changed

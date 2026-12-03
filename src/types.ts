@@ -555,6 +555,20 @@ export interface DomLayoutSnapshot {
   readonly dropShadow?: SdfDropShadowOptions
 }
 
+/**
+ * Where one text of a batched glyph geometry sits, in the batch's own space: a translation, a
+ * rotation and a uniform scale, applied in that order to the text's capture-local coordinates.
+ * `createBatchedGlyphGeometry` writes it per glyph instance, so many texts draw in one call.
+ */
+export interface BatchedGlyphPlacement {
+  /** Translation. Defaults to the origin. */
+  readonly position?: readonly [number, number, number] | undefined
+  /** Rotation as a quaternion `[x, y, z, w]`, normalized on write. Defaults to no rotation. */
+  readonly quaternion?: readonly [number, number, number, number] | undefined
+  /** Uniform scale. Defaults to `1`. */
+  readonly scale?: number | undefined
+}
+
 export interface DomSdfStats {
   /** Captured text glyphs with baked SDF colour ink; excludes shape layers. */
   colorGlyphs: number

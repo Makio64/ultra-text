@@ -20,6 +20,7 @@ import {
 
 import {
   GlyphTextMaterial,
+  isBatchedGlyphGeometry,
   runBeautyClipDiffuseColor,
   srgbAttributeToWorking,
   type GlyphVertexExtension,
@@ -38,7 +39,10 @@ import {
 export interface SlugMaterialOptions
   extends
     Omit<WindfoilMaterialOptions, 'curves'>,
-    Pick<SlugStorage | WindfoilStorage, 'curves' | 'rows'> {}
+    Pick<SlugStorage | WindfoilStorage, 'curves' | 'rows'> {
+  /** @internal Set `false` when every glyph rect lies inside its clip box and no custom fill/vertex can cross it. */
+  readonly clipped?: boolean
+}
 
 class LazyFloatNode extends Node {
   static readonly type = 'UltraTextLazyFloatNode'
@@ -76,10 +80,13 @@ class SlugClipSpaceNode extends Node {
   override setup(builder: NodeBuilder): Node {
     const clip = this.clipBox.current
     const mat = builder.material as { isShadowPassMaterial?: boolean; fog?: boolean }
+    const geometry = (builder as { geometry?: { hasAttribute(name: string): boolean } | null })
+      .geometry
     if (
       clip &&
       !mat.isShadowPassMaterial &&
-      !((builder as { fogNode?: Node | null }).fogNode && mat.fog)
+      !((builder as { fogNode?: Node | null }).fogNode && mat.fog) &&
+      !isBatchedGlyphGeometry(geometry)
     ) {
       return clip.clip0.add(clip.colX.mul(clip.offset.x)).add(clip.colY.mul(clip.offset.y))
     }
@@ -91,7 +98,13 @@ class SlugClipSpaceNode extends Node {
 export class SlugMaterial extends GlyphTextMaterial {
   readonly #sc: UniformNode<'float', number> = uniform(0.5)
   readonly #canFastClip: boolean
+  readonly #unclipped: boolean
   readonly #clipBox: { current?: SlugVertexClip }
+
+  /** @internal Skips `vUltraTextLocal` when every glyph is unclipped and no custom hook reads it. */
+  protected override needsLocalVarying(_builder: NodeBuilder): boolean {
+    return !this.#unclipped
+  }
 
   get shadowCutoff(): UniformNode<'float', number> {
     return this.#sc
@@ -181,6 +194,8 @@ export class SlugMaterial extends GlyphTextMaterial {
       : slugVertexExtension(bounds, glyphPosition, undefined, setClip)
     super(options, extension, layer ? { index: layer.z, center: layer.xy } : undefined)
     this.#canFastClip = !options.vertex && !options.keepGlyph
+    const unclipped = (this.#unclipped =
+      options.clipped === false && !options.fill && !options.vertex)
     this.#clipBox = clipBox
     this.name = 'ultra-text TSL Slug text'
     this.shadowCutoff.value = Math.min(1, Math.max(0, options.shadowCutoff ?? 0.5))
@@ -199,22 +214,23 @@ export class SlugMaterial extends GlyphTextMaterial {
         // Screen-space derivatives must run in uniform control flow outside `If(this.insideClip)`.
         const metrics = getMetrics(builder)
         const dy = grown ? getDy(builder) : null
+        const evalCov = (): Node<'float'> => {
+          if (!grown) {
+            return evaluateFace(bandScale, bandOrigin, glyphPosition, metrics, bandRows)
+          }
+          const amount = max(grown, 0).toConst()
+          const growth = amount.mul(2).add(1).toConst()
+          const invGrowth = float(1).div(growth).toConst()
+          const halfAndInv = vec4(metrics.xy.mul(growth), metrics.zw.mul(invGrowth)).toConst()
+          const center = glyphPosition.sub(dy!.mul(amount)).toConst()
+          return evaluateFace(bandScale, bandOrigin, center, halfAndInv, bandRows)
+            .mul(growth)
+            .saturate()
+        }
+        if (unclipped) return evalCov()
         const cov = float(0).toVar()
         If(this.insideClip, () => {
-          if (!grown) {
-            cov.assign(evaluateFace(bandScale, bandOrigin, glyphPosition, metrics, bandRows))
-          } else {
-            const amount = max(grown, 0).toConst()
-            const growth = amount.mul(2).add(1).toConst()
-            const invGrowth = float(1).div(growth).toConst()
-            const halfAndInv = vec4(metrics.xy.mul(growth), metrics.zw.mul(invGrowth)).toConst()
-            const center = glyphPosition.sub(dy!.mul(amount)).toConst()
-            cov.assign(
-              evaluateFace(bandScale, bandOrigin, center, halfAndInv, bandRows)
-                .mul(growth)
-                .saturate(),
-            )
-          }
+          cov.assign(evalCov())
         })
         return cov
       })().toConst()
@@ -302,9 +318,6 @@ export class SlugMaterial extends GlyphTextMaterial {
       )
     }
     const clipTest = this.insideClip
-    const clip = Fn(() => {
-      clipTest.not().discard()
-    })()
     const stripClip = (node: Node): Node<'bool'> => {
       const op = node as unknown as {
         isOperatorNode?: boolean
@@ -317,7 +330,15 @@ export class SlugMaterial extends GlyphTextMaterial {
       const left = stripClip(op.aNode!)
       return left === op.aNode ? (node as Node<'bool'>) : left.and(op.bNode as Node<'bool'>)
     }
-    this.maskNode = stripClip(this.maskNode!).bypass(clip)
-    this.maskShadowNode = stripClip(this.maskShadowNode!).bypass(clip)
+    if (unclipped) {
+      this.maskNode = stripClip(this.maskNode!)
+      this.maskShadowNode = stripClip(this.maskShadowNode!)
+    } else {
+      const clip = Fn(() => {
+        clipTest.not().discard()
+      })()
+      this.maskNode = stripClip(this.maskNode!).bypass(clip)
+      this.maskShadowNode = stripClip(this.maskShadowNode!).bypass(clip)
+    }
   }
 }

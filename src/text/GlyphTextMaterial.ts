@@ -5,8 +5,10 @@ import {
   MeshBasicNodeMaterial,
   Node,
   SRGBColorSpace,
+  StorageBufferAttribute,
   type NodeBuilder,
   type Side,
+  type StorageBufferNode,
   type UniformNode,
 } from 'three/webgpu'
 import {
@@ -16,6 +18,7 @@ import {
   clamp,
   colorSpaceToWorking,
   cos,
+  cross,
   float,
   instanceIndex,
   int,
@@ -26,7 +29,9 @@ import {
   mod,
   positionGeometry,
   sin,
+  storage,
   time,
+  uint,
   uniform,
   varying,
   varyingProperty,
@@ -116,6 +121,15 @@ const MODE_CODES: Readonly<Record<SdfAnimationMode, number>> = Object.freeze({
   'slide-right': 7,
   all: 8,
 })
+
+/** @internal Whether `geometry` carries batched per-text placement attributes. */
+export function isBatchedGlyphGeometry(
+  geometry: { hasAttribute(name: string): boolean } | null | undefined,
+): boolean {
+  return Boolean(
+    geometry?.hasAttribute('sdfGroupIndex') && geometry.hasAttribute('sdfGroupTransforms'),
+  )
+}
 
 /** @internal Whether this motion state needs the motion graph: any mode but `'none'`. */
 export function isAnimatedMotion(motion: SdfMotionOptions | false | undefined): boolean {
@@ -397,6 +411,59 @@ export class GlyphTextMaterial extends MeshBasicNodeMaterial {
         ).setInterpolation('flat', 'either')
       : null
 
+    // Batched glyph geometry places each instance's text through per-instance `sdfGroupIndex`
+    // and per-text `sdfGroupTransforms`; every other geometry keeps its capture-local position.
+    // Both attributes are part of RenderObject's geometry cache key and this runs per build, so
+    // unbatched geometries emit zero group-transform nodes and distinct batched meshes bind their
+    // own `sdfGroupTransforms` storage buffer via `onObjectUpdate`.
+    let groupIndexAttr: Node<'uint'> | null = null
+    let groupTransformsNode: StorageBufferNode<'vec4'> | null = null
+    let placeholderTransforms: StorageBufferAttribute | null = null
+    const groupPlaced = (
+      position: Node<'vec3'>,
+      builder: NodeBuilder | undefined,
+    ): Node<'vec3'> => {
+      const geometry = (
+        builder as
+          | {
+              geometry?: {
+                hasAttribute(name: string): boolean
+                getAttribute(name: string): unknown
+              } | null
+            }
+          | undefined
+      )?.geometry
+      if (!isBatchedGlyphGeometry(geometry)) return position
+      const isAvailable = (builder as { isAvailable?: (name: string) => boolean } | undefined)
+        ?.isAvailable
+      if (isAvailable && !isAvailable.call(builder, 'storageBuffer')) {
+        throw new Error('ultra-text: batched glyph geometry requires WebGPU storage buffers')
+      }
+      if (!groupTransformsNode) {
+        placeholderTransforms = new StorageBufferAttribute(new Float32Array(8), 4)
+        groupTransformsNode = storage(placeholderTransforms, 'vec4', placeholderTransforms.count)
+          .toReadOnly()
+          .setName('sdfGroupTransforms')
+          .onObjectUpdate(({ object }) => {
+            const geom = (object as { geometry?: { getAttribute(name: string): unknown } } | null)
+              ?.geometry
+            return (
+              (geom?.getAttribute('sdfGroupTransforms') as StorageBufferAttribute | undefined) ??
+              placeholderTransforms!
+            )
+          })
+      }
+      const idx = (groupIndexAttr ??= attribute<'uint'>('sdfGroupIndex', 'uint'))
+      const slot = idx.mul(uint(2)).toConst()
+      const groupPos = groupTransformsNode.element(slot).toConst()
+      const groupRot = groupTransformsNode.element(slot.add(uint(1))).toConst()
+      // Scale, then rotate by the unit quaternion (u, w) as v + w t + u × t with t = 2 (u × v),
+      // then translate: the text's capture-local position into the batch's space.
+      const scaled = position.mul(groupPos.w).toConst()
+      const t = cross(groupRot.xyz, scaled).mul(2).toConst()
+      return scaled.add(groupRot.w.mul(t)).add(cross(groupRot.xyz, t)).add(groupPos.xyz).toConst()
+    }
+
     // The anchor motion scales about, and the size switch's anchor.
     const motionCenter = (): Node<'vec2'> =>
       (runMotion?.xy ?? source?.center ?? glyphRect.xy.add(glyphRect.zw).mul(0.5)).toConst()
@@ -423,7 +490,7 @@ export class GlyphTextMaterial extends MeshBasicNodeMaterial {
         : extendedPosition
       if (!builder || this.needsLocalVarying(builder)) localVarying.assign(drawnPosition)
       const localPosition = vec3(drawnPosition, glyphMeta.y)
-      if (!options.vertex) return localPosition
+      if (!options.vertex) return groupPlaced(localPosition, builder)
       const displaced = options.vertex({
         position: localPosition,
         center: center!,
@@ -433,7 +500,10 @@ export class GlyphTextMaterial extends MeshBasicNodeMaterial {
         rect: glyphRect,
         clip: glyphClip,
       })
-      return keep ? vec3(keep.select(displaced, vec3(center, glyphMeta.y))) : displaced
+      return groupPlaced(
+        keep ? vec3(keep.select(displaced, vec3(center, glyphMeta.y))) : displaced,
+        builder,
+      )
     }
 
     // Static text: the motion graph's disabled branch alone, without its clock, waves and

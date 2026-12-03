@@ -12,7 +12,7 @@ import {
   traceSheetInWorker,
   type TraceWorkerRequest,
 } from '../src/windfoil/trace/traceWorker.js'
-import { createTracedOutlineProvider } from '../src/windfoil/tracedOutlines.js'
+import { createTracedOutlineProvider, prewarmTraceWorkers } from '../src/windfoil/tracedOutlines.js'
 import {
   installFakeFonts,
   installFakeGlyphCanvas,
@@ -647,6 +647,73 @@ describe('outline trace worker pool & sharding', () => {
       mainTraceCalls = scratches.length - beforeScratches
       expect(mainTraceCalls).toBe(0)
       expect(FakeTraceWorker.instances.every((w) => w.terminate.mock.calls.length === 1)).toBe(true)
+    } finally {
+      if (originalDesc)
+        Object.defineProperty(HTMLCanvasElement.prototype, 'getContext', originalDesc)
+    }
+  })
+
+  it('prewarms trace workers on demand, reuses them in run(), and disposes unclaimed workers', async () => {
+    const originalDesc = Object.getOwnPropertyDescriptor(HTMLCanvasElement.prototype, 'getContext')
+    const chars = Array.from({ length: 16 }, (_, i) => String.fromCharCode(65 + i))
+    const batchGlyphs: Record<string, FakeGlyph> = {}
+    for (const ch of chars) batchGlyphs[ch] = { boxes: [[0.1, 0, 0.7, 0.7]], advance: 0.8 }
+    const log = installFakeGlyphCanvas(batchGlyphs)
+    const spiedGetContext = Reflect.get(HTMLCanvasElement.prototype, 'getContext') as (
+      this: HTMLCanvasElement,
+      ...args: unknown[]
+    ) => unknown
+    Object.defineProperty(HTMLCanvasElement.prototype, 'getContext', {
+      configurable: true,
+      writable: true,
+      value: function (this: HTMLCanvasElement, ...args: unknown[]) {
+        return spiedGetContext.apply(this, args)
+      },
+    })
+    expect(log).toBeDefined()
+
+    const spawned: { terminate: ReturnType<typeof vi.fn> }[] = []
+    class FakePrewarmWorker {
+      onmessage: ((event: MessageEvent<unknown>) => void) | null = null
+      onerror: ((event: ErrorEvent) => void) | null = null
+      onmessageerror: ((event: MessageEvent<unknown>) => void) | null = null
+      terminate = vi.fn()
+      postMessage = vi.fn((data: unknown, transfer: Transferable[]) => {
+        const cloned = structuredClone(data, { transfer }) as TraceWorkerRequest
+        queueMicrotask(() => {
+          const out = cloned.tiles.map((tile) => ({
+            quadratics: new Float32Array(0),
+            bbox: [0, 0, tile.width, tile.height] as [number, number, number, number],
+          }))
+          this.onmessage?.(new MessageEvent('message', { data: out }))
+        })
+      })
+      constructor() {
+        spawned.push(this)
+      }
+    }
+
+    try {
+      vi.stubGlobal('navigator', { hardwareConcurrency: 4 })
+      vi.stubGlobal('Worker', FakePrewarmWorker)
+
+      // 1. Prewarm and immediately dispose without tracing -> terminates unclaimed workers.
+      const unused = prewarmTraceWorkers(document, 2)
+      expect(spawned).toHaveLength(2)
+      unused.dispose()
+      expect(spawned.every((w) => w.terminate.mock.calls.length === 1)).toBe(true)
+
+      // 2. Prewarm and then trace -> claims the prewarmed workers without extra spawns.
+      spawned.length = 0
+      const active = prewarmTraceWorkers(document, 2)
+      expect(spawned).toHaveLength(2)
+      const tracer = createTracedOutlineProvider(document, { size: 64 })
+      const scope = signal()
+      await Promise.all(chars.map((ch) => Promise.resolve(tracer.provider(request(ch), scope))))
+      expect(spawned).toHaveLength(2)
+      // Calling dispose() after workers were claimed does not terminate warm pooled workers.
+      active.dispose()
+      expect(spawned.every((w) => w.terminate.mock.calls.length === 0)).toBe(true)
     } finally {
       if (originalDesc)
         Object.defineProperty(HTMLCanvasElement.prototype, 'getContext', originalDesc)

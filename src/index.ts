@@ -1,17 +1,21 @@
 export { buildSdfAtlas, rasterizeGlyphAtlas } from './atlas/index.js'
 export { collectDomSnapshot, DomSdf, DomText, Text } from './dom/index.js'
 export {
+  createBatchedGlyphGeometry,
   createGlyphGeometry,
   createRectGeometry,
   createRectMaterial,
+  refitBatchedGlyphBounds,
   reflowSnapshot,
   SdfTextMaterial,
+  updateBatchedGlyphPlacement,
 } from './text/index.js'
 
 export type { RasterizeOptions } from './atlas/index.js'
 export type { DomSdfRebuildOptions, DomTextRebuildOptions } from './dom/index.js'
 export type { SdfTextMaterialOptions } from './text/index.js'
 export type {
+  BatchedGlyphPlacement,
   BuildSdfAtlasOptions,
   ColorGlyphMode,
   DomLayoutSnapshot,

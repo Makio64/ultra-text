@@ -9,8 +9,16 @@ import {
 } from 'three/webgpu'
 
 import type { DomSdfOptions, GlyphRequest, SdfAtlas } from '../types.js'
+import type * as BrowserShapingModule from '../dom/browserShaping.js'
+import { allFontsLoaded } from '../dom/fontCanvas.js'
 import { atlasBaseMap, atlasRootOf } from '../dom/markup.js'
-import { atlasDevice, encodeGpuSdf, generateAtlasMips, type AtlasGpuTexture } from './gpuAtlas.js'
+import type * as CpuSdfModule from './cpuSdf.js'
+import {
+  atlasDevice,
+  encodeGpuSdfPatch,
+  generateAtlasMips,
+  type AtlasGpuTexture,
+} from './gpuAtlas.js'
 import {
   appendCursors,
   createCanvas,
@@ -43,6 +51,42 @@ function isNativeCanvas(document: Document): boolean {
 }
 
 const PATCH_TEXELS = 1 << 18
+const SCRATCH_ALIGN = 64
+
+function alignScratch(value: number): number {
+  return Math.ceil(value / SCRATCH_ALIGN) * SCRATCH_ALIGN
+}
+
+function resizeScratchCanvas(
+  canvas: HTMLCanvasElement,
+  context: CanvasRenderingContext2D,
+  painter: { reset(): void },
+  targetWidth: number,
+  targetHeight: number,
+  nativeScratch: boolean,
+): boolean {
+  if (!nativeScratch) {
+    const sameSize = canvas.width === targetWidth && canvas.height === targetHeight
+    canvas.width = targetWidth
+    canvas.height = targetHeight
+    painter.reset()
+    return !sameSize
+  }
+  const desiredWidth = alignScratch(targetWidth)
+  const desiredHeight = alignScratch(targetHeight)
+  let resized = false
+  if (canvas.width < desiredWidth) {
+    canvas.width = desiredWidth
+    resized = true
+  }
+  if (canvas.height < desiredHeight) {
+    canvas.height = desiredHeight
+    resized = true
+  }
+  if (resized) painter.reset()
+  else context.clearRect(0, 0, targetWidth, targetHeight)
+  return resized
+}
 
 /** The new glyphs of one atlas row and where they go: never a box that spans two rows. */
 interface Run {
@@ -94,11 +138,18 @@ export async function appendGlyphs(
     requests.some((request) => request.shape !== undefined)
   )
     return null
-  const [, shapingModule, cpuEncoder] = await Promise.all([
-    waitForFonts(document, requests, signal),
-    requests.some((request) => request.shaping) ? import('../dom/browserShaping.js') : undefined,
-    atlas.mode === 'gpu' ? undefined : import('./cpuSdf.js'),
-  ])
+  const fontsReady = allFontsLoaded(document)
+  const needsShaping = requests.some((request) => request.shaping)
+  const needsCpu = atlas.mode !== 'gpu'
+  let shapingModule: typeof BrowserShapingModule | undefined
+  let cpuEncoder: typeof CpuSdfModule | undefined
+  if (!fontsReady || needsShaping || needsCpu) {
+    ;[, shapingModule, cpuEncoder] = await Promise.all([
+      fontsReady ? undefined : waitForFonts(document, requests, signal),
+      needsShaping ? import('../dom/browserShaping.js') : undefined,
+      needsCpu ? import('./cpuSdf.js') : undefined,
+    ])
+  }
   signal.throwIfAborted()
   const shaping = shapingModule?.setShapingContext
   const { width, height, bakeSize, pxRange: padding } = cursor
@@ -149,15 +200,20 @@ export async function appendGlyphs(
       if (!scratch) return null
       const { slotHasColor } = await import('./colorGlyphs.js')
       signal.throwIfAborted()
-      canvas.width = scratch.width
-      canvas.height = scratch.height
-      painter.reset()
+      const resized = resizeScratchCanvas(
+        canvas,
+        context,
+        painter,
+        scratch.width,
+        scratch.height,
+        nativeScratch,
+      )
       const paint = (fill: string, clear: boolean): Uint8ClampedArray => {
         if (clear) context.clearRect(0, 0, scratch.width, scratch.height)
         for (const glyph of candidates) painter.draw(glyph, false, fill)
         return context.getImageData(0, 0, scratch.width, scratch.height).data
       }
-      const dark = paint('#000', false)
+      const dark = paint('#000', !resized)
       const light = paint('#fff', true)
       if (candidates.some((glyph) => slotHasColor(light, dark, scratch.width, glyph))) return null
     }
@@ -191,11 +247,17 @@ export async function appendGlyphs(
     patchHeight += runs.at(-1)!.height
     if (patchWidth * patchHeight > PATCH_TEXELS) return null
 
-    const samePatchSize = canvas.width === patchWidth && canvas.height === patchHeight
-    canvas.width = patchWidth
-    canvas.height = patchHeight
-    painter.reset()
-    if (candidates.length && samePatchSize) context.clearRect(0, 0, patchWidth, patchHeight)
+    const resized = resizeScratchCanvas(
+      canvas,
+      context,
+      painter,
+      patchWidth,
+      patchHeight,
+      nativeScratch,
+    )
+    if (!nativeScratch && candidates.length && !resized) {
+      context.clearRect(0, 0, patchWidth, patchHeight)
+    }
     for (const run of runs) {
       for (const glyph of run.glyphs) {
         const gx = glyph.x
@@ -221,10 +283,9 @@ export async function appendGlyphs(
       // the full build to fall back, as `auto` does, or to throw.
       const live = target.sourceTexture as AtlasGpuTexture | null | undefined
       if (!live) return null
-      const field = await encodeGpuSdf(
+      const ok = await encodeGpuSdfPatch(
         atlasDevice(renderer),
         { canvas, width: patchWidth, height: patchHeight, pxRange: padding },
-        1,
         (encoder, patch) => {
           for (const run of runs) {
             encoder.copyTextureToTexture(
@@ -234,11 +295,12 @@ export async function appendGlyphs(
             )
           }
         },
-      ).catch(() => null)
-      canvas.width = 0
-      canvas.height = 0
-      if (!field) return null
-      field.destroy()
+      ).catch(() => false)
+      if (!nativeScratch) {
+        canvas.width = 0
+        canvas.height = 0
+      }
+      if (!ok) return null
       try {
         if (live.mipLevelCount > 1) await generateAtlasMips(renderer, target)
       } catch {
@@ -254,8 +316,10 @@ export async function appendGlyphs(
           ? image.data
           : undefined
       const pixels = context.getImageData(0, 0, patchWidth, patchHeight).data
-      canvas.width = 0
-      canvas.height = 0
+      if (!nativeScratch) {
+        canvas.width = 0
+        canvas.height = 0
+      }
       const field = cpuEncoder.encodeSdfFromRgba(pixels, patchWidth, patchHeight, padding)
       signal.throwIfAborted()
 
@@ -352,10 +416,7 @@ export async function appendGlyphs(
     atlasBaseMap.set(glyphs, atlasRootOf(atlas.glyphs))
     return { ...atlas, glyphs }
   } finally {
-    if (nativeScratch) {
-      canvas.width = 1
-      canvas.height = 1
-    } else {
+    if (!nativeScratch) {
       canvas.width = 0
       canvas.height = 0
       canvas.remove()

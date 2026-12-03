@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 
-import { InstancedBufferGeometry } from 'three/webgpu'
+import { Float32BufferAttribute, InstancedBufferGeometry } from 'three/webgpu'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 describe('DomSlug lazy tracedOutlines loading', () => {
@@ -57,6 +57,7 @@ describe('DomSlug lazy tracedOutlines loading', () => {
       (_renderer: unknown, _requests: unknown, _options: Record<string, unknown>) =>
         Promise.resolve({
           glyphs: new Map(),
+          skippedKeys: new Set(),
           covers: vi.fn(() => true),
           setGlyphEm: vi.fn(),
           shapeCount: 0,
@@ -131,6 +132,7 @@ describe('DomSlug lazy tracedOutlines loading', () => {
       buildStandaloneSlugBackend: vi.fn(() =>
         Promise.resolve({
           glyphs: new Map(),
+          skippedKeys: new Set(),
           covers: vi.fn(() => true),
           setGlyphEm: vi.fn(),
           shapeCount: 0,
@@ -175,5 +177,184 @@ describe('DomSlug lazy tracedOutlines loading', () => {
     expect(domSlug.stats.geometryBuildMs).toBe(0)
     domSlug.dispose()
     await new Promise((resolve) => setTimeout(resolve, 10))
+  })
+
+  it('prewarms trace workers before collectDomSnapshot when no custom outlineProvider is given and disposes unclaimed handles on abort', async () => {
+    const order: string[] = []
+    const prewarmDispose = vi.fn()
+    const prewarmSpy = vi.fn(() => {
+      order.push('prewarm')
+      return { dispose: prewarmDispose }
+    })
+    vi.doMock('../src/windfoil/tracedOutlines.js', () => ({
+      prewarmTraceWorkers: prewarmSpy,
+      createTracedOutlineProvider: vi.fn(() => ({
+        provider: vi.fn(),
+        retain: vi.fn(),
+        clear: vi.fn(),
+      })),
+    }))
+    const controller = new AbortController()
+    vi.doMock('../src/dom/snapshot.js', () => ({
+      collectDomSnapshot: vi.fn(() => {
+        order.push('collect')
+        controller.abort(new DOMException('aborted capture', 'AbortError'))
+        return Promise.resolve({
+          atlasSignature: '',
+          width: 100,
+          height: 20,
+          lineCount: 0,
+          requests: [],
+          glyphs: [],
+          blocks: [],
+          rects: [],
+        })
+      }),
+    }))
+    vi.doMock('../src/slug/standaloneRuntime.js', () => ({
+      buildStandaloneSlugBackend: vi.fn(),
+    }))
+    vi.stubGlobal(
+      'ResizeObserver',
+      class {
+        observe = vi.fn()
+        disconnect = vi.fn()
+      },
+    )
+
+    const { DomSlug } = await import('../src/dom/DomSlug.js')
+    const root = document.body.appendChild(document.createElement('div'))
+    await expect(
+      DomSlug.create({} as never, root, { signal: controller.signal, observe: false }),
+    ).rejects.toThrow('aborted capture')
+    expect(order).toEqual(['prewarm', 'collect'])
+    expect(prewarmSpy).toHaveBeenCalledWith(document, 2)
+    expect(prewarmDispose).toHaveBeenCalled()
+  })
+
+  it('transitions DomSlug from unclipped to clipped material when a later rebuild clips glyphs or enables motion', async () => {
+    const makeGeometry = (clipped: boolean) => {
+      const geo = new InstancedBufferGeometry()
+      geo.instanceCount = 1
+      geo.setAttribute(
+        'sdfRect',
+        new Float32BufferAttribute(clipped ? [0, 0, 120, 24] : [2, 2, 18, 20], 4),
+      )
+      geo.setAttribute('sdfClip', new Float32BufferAttribute([0, 0, 100, 24], 4))
+      return geo
+    }
+    let clippedNext = false
+    let snapVersion = 0
+    vi.doMock('../src/dom/snapshot.js', () => ({
+      collectDomSnapshot: vi.fn(() => {
+        snapVersion++
+        return {
+          atlasSignature: 'sig',
+          width: 100,
+          height: 24,
+          lineCount: 1,
+          requests: [],
+          glyphs: [
+            {
+              glyphKey: 'A',
+              fontSize: 16,
+              originX: snapVersion,
+              lineBottom: 0,
+              advance: 10,
+              block: 0,
+              breakBefore: 'none',
+              clip: [0, 0, 100, 24],
+              color: [0, 0, 0, 1],
+              sequence: 0,
+              z: 0,
+            },
+          ],
+          blocks: [],
+          rects: [],
+        }
+      }),
+    }))
+    const createMaterialSpy = vi.fn((opts: Record<string, unknown>) => ({
+      tone: null,
+      maxSequence: { value: 0 },
+      setTone: vi.fn(() => true),
+      setMotion: vi.fn(),
+      withMotion: vi.fn(() => ({
+        tone: null,
+        maxSequence: { value: 0 },
+        setTone: vi.fn(() => true),
+        setMotion: vi.fn(),
+        dispose: vi.fn(),
+      })),
+      setOpacity: vi.fn(),
+      setClip: vi.fn(),
+      dispose: vi.fn(),
+      clippedOption: opts['clipped'],
+    }))
+    vi.doMock('../src/slug/standaloneRuntime.js', () => ({
+      buildStandaloneSlugBackend: vi.fn(() =>
+        Promise.resolve({
+          glyphs: new Map(),
+          skippedKeys: new Set(),
+          covers: vi.fn(() => true),
+          setGlyphEm: vi.fn(),
+          shapeCount: 0,
+          colorGlyphCount: 0,
+          fallbackGlyphCount: 0,
+          switchableGlyphCount: 0,
+          contentFits: vi.fn(() => true),
+          createGeometry: vi.fn(() => ({
+            geometry: makeGeometry(clippedNext),
+            maxSequence: 0,
+          })),
+          updateGeometry: vi.fn((geo: InstancedBufferGeometry) => {
+            geo.setAttribute(
+              'sdfRect',
+              new Float32BufferAttribute(clippedNext ? [0, 0, 120, 24] : [2, 2, 18, 20], 4),
+            )
+            return 0
+          }),
+          createMaterial: createMaterialSpy,
+          dispose: vi.fn(),
+        }),
+      ),
+    }))
+    vi.stubGlobal(
+      'ResizeObserver',
+      class {
+        observe = vi.fn()
+        disconnect = vi.fn()
+      },
+    )
+
+    const { DomSlug } = await import('../src/dom/DomSlug.js')
+    const root = document.body.appendChild(document.createElement('div'))
+    const domSlug = await DomSlug.create({} as never, root, {
+      observe: false,
+      outlineProvider: vi.fn(),
+      motion: { mode: 'none' },
+    })
+    expect(createMaterialSpy).toHaveBeenCalledTimes(1)
+    expect(createMaterialSpy.mock.calls[0]?.[0]['clipped']).toBe(false)
+
+    // Unclipped -> clipped rebuild forces fresh SlugContentBundle with clipped: true.
+    clippedNext = true
+    await domSlug.rebuild()
+    expect(createMaterialSpy).toHaveBeenCalledTimes(2)
+    expect(createMaterialSpy.mock.calls[1]?.[0]['clipped']).toBe(true)
+    domSlug.dispose()
+
+    // Unclipped -> animated setMotion() also switches to clipped: true.
+    clippedNext = false
+    const domSlug2 = await DomSlug.create({} as never, root, {
+      observe: false,
+      outlineProvider: vi.fn(),
+      motion: { mode: 'none' },
+    })
+    expect(createMaterialSpy.mock.calls[2]?.[0]['clipped']).toBe(false)
+    domSlug2.setMotion({ mode: 'slide-up' })
+    expect(createMaterialSpy).toHaveBeenCalledTimes(4)
+    expect(createMaterialSpy.mock.calls[3]?.[0]['clipped']).toBe(true)
+    domSlug2.dispose()
   })
 })

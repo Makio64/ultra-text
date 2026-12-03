@@ -214,19 +214,17 @@ export class SdfTextMaterial extends GlyphTextMaterial {
       : null
     // Monochrome shapes keep their baked coverage where text takes a tone. Their rows lie
     // below the text and above the colour band, from the one the atlas names; a texture from
-    // `buildSdfAtlas` repeats it for a caller that passes no `shapeTop`. Only a shader whose
-    // fragment reads the flag carries it, flat from `either` vertex like GlyphTextMaterial's.
-    // A toned shader that can trim its quads carries it whether or not the atlas has shapes:
-    // without them the row is one below the atlas, which no glyph reaches, so the flag is 0 and
-    // the shader is the one a shape atlas uses (the row is a uniform), mixing the exact
-    // coverage in at weight 0. Whole quads would pay for that per fragment with nothing back.
+    // `buildSdfAtlas` repeats it for a caller that passes no `shapeTop`. Only a toned shader
+    // whose atlas carries monochrome shapes emits the flag, flat from `either` vertex like
+    // GlyphTextMaterial's; when `shapeTop` is undefined no `vUltraShapeGlyph` varying or
+    // fragment mix is emitted.
     const shapeTop: unknown = options.shapeTop ?? options.atlas.userData['ultraShapeTop']
     const shaped = typeof shapeTop === 'number'
     const inShapes =
-      options.tone !== false && (shaped || trimmable)
+      options.tone !== false && shaped
         ? varying(
             step(
-              uniform(((shaped ? shapeTop : options.atlasHeight) + 0.5) / options.atlasHeight),
+              uniform((shapeTop + 0.5) / options.atlasHeight),
               min(glyphUvRect.y, glyphUvRect.w),
             ),
             'vUltraShapeGlyph',
@@ -304,9 +302,8 @@ export class SdfTextMaterial extends GlyphTextMaterial {
               !built.cast && material.quality === 'high'
                 ? material.unitRange.mul(0.5).div(span.abs()).toConst()
                 : null
-            trimLimits = saturate(
-              reach ? bounds.add(vec4(reach.negate(), reach)) : bounds,
-            ).toConst()
+            const rawTrimLimits = saturate(reach ? bounds.add(vec4(reach.negate(), reach)) : bounds)
+            trimLimits = clipInVertex ? rawTrimLimits : rawTrimLimits.toConst()
           }
           const rectSpan = clipInVertex ? rect.zw.sub(rect.xy).toConst() : rect.zw.sub(rect.xy)
           let trimmed: Node<'vec2'>
@@ -317,12 +314,14 @@ export class SdfTextMaterial extends GlyphTextMaterial {
               .div(vec4(safeRectSpan, safeRectSpan))
               .toConst()
             const effTrim =
-              trimLimits && inside ? inside.select(trimLimits, vec4(0, 0, 1, 1)).toConst() : null
+              trimLimits && inside
+                ? inside
+                    .select(trimLimits, vec4(0, 0, 1, 1))
+                    .context({ uniformFlow: true })
+                    .toConst()
+                : null
             const lo = saturate(effTrim ? max(effTrim.xy, clipBounds.xy) : clipBounds.xy).toConst()
-            const hi = max(
-              lo,
-              saturate(effTrim ? min(effTrim.zw, clipBounds.zw) : clipBounds.zw),
-            ).toConst()
+            const hi = max(lo, saturate(effTrim ? min(effTrim.zw, clipBounds.zw) : clipBounds.zw))
             trimmed = mix(lo, hi, quad).toConst()
           } else {
             trimmed = inside!
@@ -472,29 +471,41 @@ export class SdfTextMaterial extends GlyphTextMaterial {
       const screenTextureSize = hoistEffects ? screenTextureSizeRaw.toVar() : screenTextureSizeRaw
       const screenPxRange = local(max(dot(this.unitRange, screenTextureSize).mul(0.5), 1))
       const rawStemBoost = this.stemDarkening.mul(saturate(float(2).sub(screenPxRange)))
-      const stemBoost = local(inBand ? rawStemBoost.mul(inBand.oneMinus()) : rawStemBoost)
+      // On the default static non-effects non-layer standard path, stemBoost and castRamp each have
+      // a single consumer, so omitting their VarNode wrappers trims NodeBuilder graph depth.
+      const singleUseScalar =
+        options.motion === false &&
+        !effects &&
+        !hoistEffects &&
+        !inBand &&
+        !this.tone?.dilates &&
+        this.quality !== 'high'
+      const stemBoost = singleUseScalar
+        ? rawStemBoost
+        : local(inBand ? rawStemBoost.mul(inBand.oneMinus()) : rawStemBoost)
       const rampAtEmptyField = (
         edge: Node<'float'>,
         lift: Node<'float'> = stemBoost,
         steep?: Node<'float'>,
         scale: number | Node<'float'> = 1,
-      ) =>
-        local(
-          min(
-            scale === 1
+        skipLocal = false,
+      ) => {
+        const expr = min(
+          scale === 1
+            ? steep
+              ? steep.mul(lift.sub(screenPxRange.mul(edge))).add(0.5)
+              : lift.add(0.5).sub(screenPxRange.mul(edge))
+            : steep
               ? steep
-                ? steep.mul(lift.sub(screenPxRange.mul(edge))).add(0.5)
-                : lift.add(0.5).sub(screenPxRange.mul(edge))
-              : steep
-                ? steep
-                    .mul(lift.sub(screenPxRange.mul(edge)))
-                    .mul(scale)
-                    .add(0.5)
-                : lift.sub(screenPxRange.mul(edge)).mul(scale).add(0.5),
-            0,
-          ),
+                  .mul(lift.sub(screenPxRange.mul(edge)))
+                  .mul(scale)
+                  .add(0.5)
+              : lift.sub(screenPxRange.mul(edge)).mul(scale).add(0.5),
+          0,
         )
-      const castRamp = rampAtEmptyField(contour)
+        return skipLocal ? expr : local(expr)
+      }
+      const castRamp = rampAtEmptyField(contour, stemBoost, undefined, 1, singleUseScalar)
       if (!withBeauty) {
         return {
           local,

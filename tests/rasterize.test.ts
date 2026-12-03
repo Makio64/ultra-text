@@ -1868,4 +1868,64 @@ describe('rasterizeGlyphAtlas', () => {
     expect(created[1]!.height).toBe(0)
     expect(created[1]!.isConnected).toBe(false)
   })
+
+  it('reuses a native scratch canvas backing store across patches without zeroing it', async () => {
+    Object.assign(context, {
+      getImageData: vi.fn((_x: number, _y: number, width: number, height: number) => ({
+        data: new Uint8ClampedArray(width * height * 4).fill(255),
+      })),
+    })
+    const { requests } = mockSlotSizes([
+      ['A', [40, 40]],
+      ['D', [40, 20]],
+      ['E', [40, 20]],
+    ])
+    const base = cpuAtlas(
+      await rasterizeGlyphAtlas(document, requests.slice(0, 1), {
+        padding: 2,
+        appendable: 'headroom',
+      }),
+    )
+    const created: HTMLCanvasElement[] = []
+    const getContextDesc = Object.getOwnPropertyDescriptor(
+      HTMLCanvasElement.prototype,
+      'getContext',
+    )!
+    Object.defineProperty(HTMLCanvasElement.prototype, 'getContext', {
+      configurable: true,
+      writable: true,
+      value: function (this: HTMLCanvasElement) {
+        created.push(this)
+        return context
+      },
+    })
+    const origToStringDesc = Object.getOwnPropertyDescriptor(Function.prototype, 'toString')!
+    const origToString = origToStringDesc.value as (this: unknown) => string
+    vi.spyOn(Function.prototype, 'toString').mockImplementation(function (this: unknown) {
+      if (this === HTMLCanvasElement) return 'function HTMLCanvasElement() { [native code] }'
+      return origToString.call(this)
+    })
+
+    const [renderer] = copyingRenderer()
+    const signal = new AbortController().signal
+    try {
+      const first = await appendGlyphs(renderer, document, base, requests.slice(0, 2), {}, signal)
+      expect(first).not.toBeNull()
+      expect(created).toHaveLength(1)
+      const scratch = created[0]!
+      expect(scratch.width).toBe(64)
+      expect(scratch.height).toBe(64)
+      expect(scratch.isConnected).toBe(true)
+
+      const second = await appendGlyphs(renderer, document, first!, requests, {}, signal)
+      expect(second).not.toBeNull()
+      expect(created).toHaveLength(2)
+      expect(created[1]).toBe(scratch)
+      expect(scratch.width).toBe(64)
+      expect(scratch.height).toBe(64)
+      scratch.remove()
+    } finally {
+      Object.defineProperty(HTMLCanvasElement.prototype, 'getContext', getContextDesc)
+    }
+  })
 })
