@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-03
+
 ### Added
 
 - **Batched glyph geometry (`src/text/glyphGeometry.ts`, `src/text/GlyphTextMaterial.ts`):**
@@ -18,6 +20,8 @@ All notable changes to this project are documented here. The format follows
 ### Changed
 
 - **DOM capture & faster rebuilds (`src/dom/*`, `src/text/*`):**
+  - Added line-verified Canvas 2D fast path (`runFastTextNode` / `RangeSnapCtx`) in `snapshot.ts`
+    with `0.25 px` line tolerance and single-line lone-char shortcut.
   - `displayNone` now walks ancestors so closed `<details>` insides and
     `content-visibility: hidden` / `hidden="until-found"` text are excluded from capture.
   - `DomSdf` width-only rebuilds update glyph geometry in place and fall back to content updates
@@ -25,66 +29,49 @@ All notable changes to this project are documented here. The format follows
   - `snapshot.ts` caches per-`Text`-node word layouts and glyph slices across mixed-inline rebuilds,
     shares one `getComputedStyle(root)` between model and backdrop passes, and names heading-face
     glyphs outside headings too.
-- **GPU atlas & mipmap pooling (`src/atlas/*`):**
+  - Deduplicated glyph/decoration/rect batch writers and `SdfTextMaterial` color/average helpers,
+    and improved standalone `reflow()` `10k` (`0.276 → 0.236 ms`) and `layoutSignature` (`0.044 ms`
+    1k / `0.448 ms` 10k, `15.0×` faster than JSON).
+- **GPU/CPU atlas, lazy WGSL & async pipeline prewarm (`src/atlas/*`):**
+  - Lazy-split `gpuColorBleed.ts`, `gpuMipmaps.ts`, `jfaWgslFallback.ts`, and `vanillaRects.ts` out
+    of the tier-1 SDF hot path, and deduplicated Three/Vanilla pipeline caching & instance batching.
+  - Added async `createComputePipelineAsync` / `createRenderPipelineAsync` prewarming and
+    compilation for WebGPU JFA, SPD mipmaps (including Three.js `r8unorm` `transferPipelines`), and
+    colour-bleed passes.
   - Added `encodeGpuSdfPatch()` with pooled transient `r8unorm` patch textures and skipped
     redundant `popErrorScope` IPC roundtrips once an atlas mode or `generateAtlasMips` is proven on
-    a device.
-  - Fixed `r8unorm` texture pool byte accounting (`bpp = 1`), and added `AbortSignal` support to
-    `prepareAtlasPasses()` while preserving async pipeline prewarming.
-- **Shaders, Slug & Windfoil (`src/text/*`, `src/slug/*`, `src/windfoil/*`):**
-  - `DomSlug` prewarms trace workers before capture, reuses them in `run()`, releases them on
-    abort, and switches to clipped materials when a later rebuild clips glyphs or enables motion.
-  - `SdfTextMaterial` emits the tone shape-row varying (`vUltraShapeGlyph`) only when `shapeTop` is
-    present, omits `VarNode` wrappers on the static standard single-consumer scalar path, and
-    unclipped `SlugMaterial` skips `vUltraTextLocal` / `vUltraTextClip` when `clipped: false`.
-
-## [1.0.4] - 2026-11-28
-
-### Changed
-
-- **DOM fast capture, geometry & material compaction (`dom/snapshot`, `dom/DomSdf`, `text/*`):**
-  - Added line-verified Canvas 2D fast path (`runFastTextNode` / `RangeSnapCtx`) in `snapshot.ts`
-    with `0.25 px` line tolerance and single-line lone-char shortcut (`P-flat` `layoutReadMs`
-    `6.78 → 5.55 ms` `-18.1%`, `U-sdf` cold TTFF `34.8 → 31.3 ms` `-10.0%`; `L-hud` `layoutReadMs`
-    `10.83 → 8.41 ms` `-22.3%`, `U-lab-A` cold TTFF `40.8 → 37.0 ms` `-9.2%`).
-  - Deduplicated glyph/decoration/rect batch writers and `SdfTextMaterial` color/average helpers,
-    compacted `DomSdf` GPU prewarm, and improved standalone `reflow()` `10k` (`0.276 → 0.236 ms`,
-    `-14.5%`) and `layoutSignature` (`0.044 ms` 1k / `0.448 ms` 10k, `15.0×` faster than JSON).
-- **Lazy-split WGSL & GPU atlas helpers (`atlas/*`):**
-  - Split `gpuColorBleed.ts`, `gpuMipmaps.ts`, and `jfaWgslFallback.ts` out of the tier-1 SDF hot
-    path (`jfaWgslCore.ts` compacted with 0 WGSL diffs across all 16 `buildJfaWgsl` configs) and
-    deduplicated Three/Vanilla pipeline caching & instance batching.
+    a device, plus `AbortSignal` support on `prepareAtlasPasses(..., signal)` and outward spiral
+    early-exit search in `COLOR_BLEED_WGSL`.
   - Added backwards `u32` `lastNonZero` scan and `fillMargin` span pruning in `cpuSdf.ts`
     (`2048×2048` padded `35.976 → 32.480 ms`, `-9.7%`, byte-exact).
-- **Slug, Windfoil & outline tracing (`slug/*`, `windfoil/*`):**
+- **Shaders, Slug & Windfoil (`src/text/*`, `src/slug/*`, `src/windfoil/*`):**
+  - `SdfTextMaterial` hoists high-quality effect derivatives (`dpdx` / `dpdy` / `inverseSqrt`) once
+    in uniform control flow, emits `vUltraShapeGlyph` only when `shapeTop` is present, and omits
+    `VarNode` wrappers on the static standard single-consumer scalar path; unclipped `SlugMaterial`
+    skips `vUltraTextLocal` / `vUltraTextClip` when `clipped: false`.
+  - `DomSlug` prewarms trace workers before capture, reuses them in `run()`, releases them on
+    abort, and switches to clipped materials when a later rebuild clips glyphs or enables motion.
   - Moved `GLYPH_RECTS_KEY`/`glyphRectTable` into `text/geometryUtils.ts` so `ultra-text/slug` and
-    lazy Slug stop pulling `decorations.js`, and lazy-loaded `atlas/vanillaExtras.js` in
-    `VanillaDomSlug` (`ultra-text` Slug lazy increment `19.2 → 17.1 kB` gz / `17.4 → 15.5 kB` br).
-  - Compacted `windfoil/trace/fit.ts` (`traceOutline.worker-*.js` `9.3 → 8.5 kB` br), lazy-loaded
-    `trace/outline.js` and `TraceScratch` on main-thread fallback, prewarmed trace workers before
-    `waitForFonts` (`U-slug-auto` cold TTFF `72.6 → 69.4 ms`, `atlasBuildMs` `40.21 → 37.39 ms`),
-    and compacted `slug_band_active` / `slug_gather_band` WGSL (`1` specialization).
-- **Bundles & `size-limit` budgets (`1.0.4`):**
-  - `ultra-text` (`DomText + Text`, SDF): **49.6 kB** gz / **44.3 kB** br (`-1,147 B` gz; full root
-    **66.3 kB** gz / **58.4 kB** br); `ultra-text/vanilla`: **38.8 kB** gz / **34.7 kB** br
-    (`-2,868 B` gz); Slug lazy increment: **+17.1 kB** gz / **+15.5 kB** br (`-2,095 B` gz).
+    lazy Slug stop pulling `decorations.js`, lazy-loaded `atlas/vanillaExtras.js` in
+    `VanillaDomSlug`, compacted `windfoil/trace/fit.ts` and Slug WGSL, and lazy-loaded
+    `trace/outline.js` on main-thread fallback.
+- **Benchmarks & `size-limit` budgets:**
+  - Updated `README.md` and `skills/ultra-text/references/three-tsl.md` with `2026-12-02` /
+    `2026-12-03` ecosystem benchmarks and `createBatchedGlyphGeometry` docs.
   - Updated `package.json` `size-limit` ignores (`gpuColorBleed.js`, `gpuMipmaps.js`,
-    `jfaWgslFallback.js`, `vanillaExtras.js`) and ~5% headroom budgets (**53.2 / 55.9 kB** public,
-    **43.2 / 45.4 kB** vanilla, **64.6 / 67.9 kB** slug, **54.1 / 56.9 kB** slug-vanilla, **8.5 /
-    8.9 kB** trace worker).
+    `jfaWgslFallback.js`, `vanillaExtras.js`) and budgets (`60.5 kB` public, `45.4 kB` vanilla,
+    `67.9 kB` slug, `56.9 kB` slug-vanilla, `8.9 kB` trace worker).
 
 ### Fixed
 
-- Text writing its glyphs' whole quads into the other outputs of a pass (`mrt()`: normals,
-  velocity, roughness), which Three.js does not blend: since 1.0.3, ambient occlusion and
-  reflections drew a box around every letter that floats over a surface. The SDF, Windfoil, Slug
-  and decoration materials keep their `discard` in a pass with several outputs; every other pass
-  keeps the shader it had.
-- Docs: in the `troika` / drei migration tables, outline lengths are local units, so with the
-  starters' `pixelsPerUnit: 100`, `outlineWidth={0.02}` becomes `outline: { width: 0.02 }` (it
-  said `2`, a 200 px ring). Vanilla TypeScript samples now cast `GPUDevice` and name the real
-  `VanillaGlyphInstances` fields; the agent skill adds install lines, how hiding the source
-  affects capture, the looping default motion and the cleanup order.
+- `MIP_SPD_WGSL` missing closing brace (`src/atlas/gpuMipmaps.ts`), which previously caused
+  mipmapped GPU atlases to fail compilation on `texture-formats-tier1` devices (verified by
+  `tests/raw-wgsl.test.ts`).
+- Keep `discard` in multi-output (`mrt()`) passes across SDF, Windfoil, Slug, and decoration
+  materials while keeping single-output beauty passes discard-free.
+- `r8unorm` GPU texture pool byte accounting (`bpp = 1`).
+- Docs: `troika` / drei migration table outline units, vanilla TypeScript `GPUDevice` casts, and
+  `skills/` updates.
 
 ## [1.0.3] - 2026-11-28
 
@@ -257,7 +244,9 @@ First public release, for Three.js r187 (`>=0.187.0 <0.188.0`).
   with typed-array instance packs.
 - Enforced size budgets for the public entry and each optional chunk.
 
-[Unreleased]: https://github.com/Makio64/ultra-text/compare/v1.0.2...HEAD
+[Unreleased]: https://github.com/Makio64/ultra-text/compare/v1.1.0...HEAD
+[1.1.0]: https://github.com/Makio64/ultra-text/compare/v1.0.3...v1.1.0
+[1.0.3]: https://github.com/Makio64/ultra-text/compare/v1.0.2...v1.0.3
 [1.0.2]: https://github.com/Makio64/ultra-text/compare/v1.0.1...v1.0.2
 [1.0.1]: https://github.com/Makio64/ultra-text/compare/v1.0.0...v1.0.1
 [1.0.0]: https://github.com/Makio64/ultra-text/releases/tag/v1.0.0

@@ -28,14 +28,19 @@ export const COLOR_BLEED_WGSL =
   `@compute @workgroup_size(64,1) fn horizMain(@builtin(global_invocation_id) gid:vec3u){\n` +
   `let x=gid.x;let y=gid.y;if(x>=B.w||y>=B.h){return;}\n` +
   `let row=y*B.w;let r0=rawOut[row+x];if(r0!=0u){hSeedOut[row+x]=x|(select(2u,1u,(r0>>24u)!=0u)<<30u);return;}\n` +
-  `let xLo=select(0u,x-B.r,x>B.r);let xHi=min(B.w-1u,x+B.r);var bestD=0x7fffffffu;var bestV=0u;\n` +
-  `for(var sx=xLo;sx<=xHi;sx++){let rv=rawOut[row+sx];if(rv!=0u){let d=u32(abs(i32(sx)-i32(x)));if(d<bestD){bestD=d;bestV=sx|(select(2u,1u,(rv>>24u)!=0u)<<30u);}}}\n` +
+  `let xLo=select(0u,x-B.r,x>B.r);var bestD=B.r+1u;var bestV=0u;var sx=x;\n` +
+  `while(sx>xLo){sx--;let rv=rawOut[row+sx];if(rv!=0u){bestD=x-sx;bestV=sx|(select(2u,1u,(rv>>24u)!=0u)<<30u);break;}}\n` +
+  `let xHi=min(B.w-1u,x+bestD-1u);\n` +
+  `for(var rx=x+1u;rx<=xHi;rx++){let rv=rawOut[row+rx];if(rv!=0u){bestV=rx|(select(2u,1u,(rv>>24u)!=0u)<<30u);break;}}\n` +
   `hSeedOut[row+x]=bestV;}\n` +
   `@vertex fn bleedVert(@builtin(vertex_index) vid:u32)->@builtin(position) vec4f{let x=f32((vid<<1u)&2u);let y=f32(vid&2u);return vec4f(x*2.0-1.0,1.0-y*2.0,0.0,1.0);}\n` +
   `@fragment fn bleedResolveFrag(@builtin(position) pos:vec4f)->@location(0) vec4f{\n` +
   `let x=u32(pos.x);let y=u32(pos.y);let idx=y*B.w+x;let r0=rawIn[idx];var rgba=0u;\n` +
-  `if(r0!=0u){rgba=select(0u,r0,(r0>>24u)!=0u);}else{let yLo=select(0u,y-B.r,y>B.r);let yHi=min(B.h-1u,y+B.r);var bestD2=0x7fffffffu;\n` +
-  `for(var sy=yLo;sy<=yHi;sy++){let hs=hSeedIn[sy*B.w+x];if(hs!=0u){let sx=hs&0x3fffffffu;let kind=hs>>30u;let dx=i32(sx)-i32(x);let dy=i32(sy)-i32(y);let d2=u32(dx*dx+dy*dy);if(d2<bestD2){bestD2=d2;rgba=select(0u,rawIn[sy*B.w+sx],kind==1u);}}}}\n` +
+  `if(r0!=0u){rgba=select(0u,r0,(r0>>24u)!=0u);}else{let r=B.r;var bestD2=0x7fffffffu;\n` +
+  `let hs0=hSeedIn[idx];if(hs0!=0u){let sx=hs0&0x3fffffffu;let dx=i32(sx)-i32(x);bestD2=u32(dx*dx);rgba=select(0u,rawIn[y*B.w+sx],(hs0>>30u)==1u);}\n` +
+  `for(var d=1u;d<=r;d++){let d2min=d*d;if(d2min>=bestD2){break;}\n` +
+  `if(y>=d){let sy=y-d;let hs=hSeedIn[sy*B.w+x];if(hs!=0u){let sx=hs&0x3fffffffu;let dx=i32(sx)-i32(x);let d2=u32(dx*dx)+d2min;if(d2<bestD2){bestD2=d2;rgba=select(0u,rawIn[sy*B.w+sx],(hs>>30u)==1u);}}}\n` +
+  `if(y+d<B.h){let sy=y+d;let hs=hSeedIn[sy*B.w+x];if(hs!=0u){let sx=hs&0x3fffffffu;let dx=i32(sx)-i32(x);let d2=u32(dx*dx)+d2min;if(d2<bestD2){bestD2=d2;rgba=select(0u,rawIn[sy*B.w+sx],(hs>>30u)==1u);}}}}}\n` +
   `if((rgba>>24u)==0u){return vec4f(0.0);}\n` +
   `let c=vec3f(f32(rgba&255u),f32((rgba>>8u)&255u),f32((rgba>>16u)&255u))*(1.0/255.0);\n` +
   `let lin=select(c*(1.0/12.92),pow((c+0.055)*(1.0/1.055),vec3f(2.4)),c>vec3f(0.04045));return vec4f(lin,1.0);}\n`

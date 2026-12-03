@@ -1429,6 +1429,154 @@ describe('atlas GPU resource pool and explicit layouts', () => {
     expect(popped).toBe(pushed.length)
   })
 
+  it('matches outward color-bleed search parity against full-window scan', async () => {
+    const { COLOR_BLEED_WGSL } = await import('../src/atlas/gpuColorBleed.js')
+    expect(COLOR_BLEED_WGSL).toContain('if(d2min>=bestD2){break;}')
+
+    // Verify outward horizontal & vertical search matches full-window scan over non-trivial masks.
+    const w = 40
+    const h = 24
+    const r = 8
+    const raw = new Uint32Array(w * h)
+    for (const [x, y, val] of [
+      [3, 5, 0xff112233],
+      [15, 5, 2],
+      [16, 5, 0xff445566],
+      [35, 19, 0xff778899],
+      [0, 0, 0xff010203],
+      [39, 23, 0xff040506],
+    ] as const) {
+      raw[y * w + x] = val >>> 0
+    }
+    const hRef = new Uint32Array(w * h)
+    const hOpt = new Uint32Array(w * h)
+    for (let y = 0; y < h; y++) {
+      const row = y * w
+      for (let x = 0; x < w; x++) {
+        const r0 = raw[row + x]!
+        if (r0 !== 0) {
+          const v = (x | ((r0 >>> 24 !== 0 ? 1 : 2) << 30)) >>> 0
+          hRef[row + x] = v
+          hOpt[row + x] = v
+          continue
+        }
+        const xLo = x > r ? x - r : 0
+        const xHiRef = Math.min(w - 1, x + r)
+        let bestD = 0x7fffffff
+        let bestV = 0
+        for (let sx = xLo; sx <= xHiRef; sx++) {
+          const rv = raw[row + sx]!
+          if (rv !== 0) {
+            const d = Math.abs(sx - x)
+            if (d < bestD) {
+              bestD = d
+              bestV = (sx | ((rv >>> 24 !== 0 ? 1 : 2) << 30)) >>> 0
+            }
+          }
+        }
+        hRef[row + x] = bestV
+
+        let optD = r + 1
+        let optV = 0
+        for (let sx = x - 1; sx >= xLo; sx--) {
+          const rv = raw[row + sx]!
+          if (rv !== 0) {
+            optD = x - sx
+            optV = (sx | ((rv >>> 24 !== 0 ? 1 : 2) << 30)) >>> 0
+            break
+          }
+        }
+        const xHiOpt = Math.min(w - 1, x + optD - 1)
+        for (let rx = x + 1; rx <= xHiOpt; rx++) {
+          const rv = raw[row + rx]!
+          if (rv !== 0) {
+            optV = (rx | ((rv >>> 24 !== 0 ? 1 : 2) << 30)) >>> 0
+            break
+          }
+        }
+        hOpt[row + x] = optV
+      }
+    }
+    expect(hOpt).toEqual(hRef)
+
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const idx = y * w + x
+        if (raw[idx] !== 0) continue
+        const yLo = y > r ? y - r : 0
+        const yHi = Math.min(h - 1, y + r)
+        let refD2 = 0x7fffffff
+        let refRgba = 0
+        for (let sy = yLo; sy <= yHi; sy++) {
+          const hs = hRef[sy * w + x]!
+          if (hs !== 0) {
+            const sx = hs & 0x3fffffff
+            const dx = sx - x
+            const dy = sy - y
+            const d2 = dx * dx + dy * dy
+            if (d2 < refD2) {
+              refD2 = d2
+              refRgba = hs >>> 30 === 1 ? raw[sy * w + sx]! : 0
+            }
+          }
+        }
+        let optD2 = 0x7fffffff
+        let optRgba = 0
+        const hs0 = hOpt[idx]!
+        if (hs0 !== 0) {
+          const sx = hs0 & 0x3fffffff
+          const dx = sx - x
+          optD2 = dx * dx
+          optRgba = hs0 >>> 30 === 1 ? raw[y * w + sx]! : 0
+        }
+        for (let d = 1; d <= r; d++) {
+          const d2min = d * d
+          if (d2min >= optD2) break
+          if (y >= d) {
+            const sy = y - d
+            const hs = hOpt[sy * w + x]!
+            if (hs !== 0) {
+              const sx = hs & 0x3fffffff
+              const dx = sx - x
+              const d2 = dx * dx + d2min
+              if (d2 < optD2) {
+                optD2 = d2
+                optRgba = hs >>> 30 === 1 ? raw[sy * w + sx]! : 0
+              }
+            }
+          }
+          if (y + d < h) {
+            const sy = y + d
+            const hs = hOpt[sy * w + x]!
+            if (hs !== 0) {
+              const sx = hs & 0x3fffffff
+              const dx = sx - x
+              const d2 = dx * dx + d2min
+              if (d2 < optD2) {
+                optD2 = d2
+                optRgba = hs >>> 30 === 1 ? raw[sy * w + sx]! : 0
+              }
+            }
+          }
+        }
+        expect(optD2).toBe(refD2)
+        if (optRgba !== refRgba) {
+          // Equal-distance tie between (y - d2) and (y + d1): verify optRgba also sits at refD2.
+          let foundAtMinDist = false
+          for (let sy = yLo; sy <= yHi; sy++) {
+            const hs = hRef[sy * w + x]!
+            if (!hs) continue
+            const sx = hs & 0x3fffffff
+            const d2 = (sx - x) ** 2 + (sy - y) ** 2
+            const rgba = hs >>> 30 === 1 ? raw[sy * w + sx]! : 0
+            if (d2 === refD2 && rgba === optRgba) foundAtMinDist = true
+          }
+          expect(foundAtMinDist).toBe(true)
+        }
+      }
+    }
+  })
+
   it('pools r8unorm patch textures in encodeGpuSdfPatch and avoids blocking on popErrorScope once mode is proven', async () => {
     // 1. On an unproven device, encodeGpuSdfPatch still awaits popErrorScope and rejects on error.
     const hUnproven = rendererHarness()
