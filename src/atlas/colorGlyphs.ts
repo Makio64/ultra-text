@@ -5,6 +5,8 @@ interface ColorSlot {
   readonly height: number
 }
 
+const LITTLE_ENDIAN = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1
+
 /** @internal Probe a glyph without constructing a colour band. */
 export function slotHasColor(
   white: Uint8ClampedArray,
@@ -12,6 +14,24 @@ export function slotHasColor(
   width: number,
   slot: ColorSlot,
 ): boolean {
+  if (LITTLE_ENDIAN && (white.byteOffset & 3) === 0 && (black.byteOffset & 3) === 0) {
+    const light = new Int32Array(white.buffer, white.byteOffset, white.byteLength >>> 2)
+    const dark = new Int32Array(black.buffer, black.byteOffset, black.byteLength >>> 2)
+    const highBits = 0x808080
+    let row = slot.y * width + slot.x
+    const end = row + slot.height * width
+    const slotW = slot.width
+    for (; row < end; row += width) {
+      for (let at = row, rowEnd = row + slotW; at < rowEnd; at++) {
+        const w = light[at]!
+        if (w >= 0) continue
+        const b = dark[at]!
+        if ((w & ~b & highBits) === highBits && ((w - b) & highBits) === highBits) continue
+        return true
+      }
+    }
+    return false
+  }
   const rowBytes = width * 4
   const slotBytes = slot.width * 4
   const start = (slot.y * width + slot.x) * 4

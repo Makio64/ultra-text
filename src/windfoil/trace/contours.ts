@@ -4,11 +4,18 @@ import type { CoverageMask, Polyline, TraceScratch } from './types.js'
 
 const PURE = 0.499
 const SINGLE_EDGE = new Int8Array([-1, 3, 4, 7, 9, -1, 8, 11, 14, 2, -1, 6, 13, 1, 12, -1])
-const DIR_IS_BOTTOM = new Uint8Array([0, 0, 1, 0])
-const DIR_EDGE_OFF = new Int8Array([0, 3, 0, 1])
 const LITTLE_ENDIAN = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1
 const BYTE_COVERAGE = new Float32Array(256)
 for (let i = 0; i < 256; i++) BYTE_COVERAGE[i] = Math.fround(i * (1 / 255) - 0.5)
+
+interface CachedMaskViews {
+  buffer: ArrayBufferLike
+  byteOffset: number
+  byteLength: number
+  i32: Int32Array | null
+  u32: Uint32Array | null
+}
+const maskViewCache = new WeakMap<TraceScratch, CachedMaskViews>()
 
 function collinearFlat(points: Float64Array, a: number, b: number, c: number): boolean {
   const dx = points[b]! - points[a]!
@@ -66,35 +73,57 @@ export function marchingSquaresFlat(mask: CoverageMask, scratch: TraceScratch): 
   }
   let prevBits = scratch.prevBits
   let currBits = scratch.currBits
-  prevBits.fill(0, 0, words)
+  for (let k = 0; k < words; k++) prevBits[k] = 0
   let prevOr = 0
   let currNeedsZero = true
 
-  const rgbaWords =
+  let rgbaWords: Int32Array | null = null
+  let byteWords: Uint32Array | null = null
+  if (
     LITTLE_ENDIAN &&
     !isFloat &&
-    stride === 4 &&
-    offset >= 3 &&
     (alpha.byteOffset & 3) === 0 &&
     (rowStride & 3) === 0 &&
-    ((offset - 3) & 3) === 0
-      ? new Int32Array(alpha.buffer, alpha.byteOffset, alpha.byteLength >>> 2)
-      : null
+    ((stride === 4 && offset >= 3 && ((offset - 3) & 3) === 0) ||
+      (stride === 1 && (offset & 3) === 0))
+  ) {
+    let cached = maskViewCache.get(scratch)
+    if (
+      cached?.buffer !== alpha.buffer ||
+      cached.byteOffset !== alpha.byteOffset ||
+      cached.byteLength !== alpha.byteLength
+    ) {
+      cached = {
+        buffer: alpha.buffer,
+        byteOffset: alpha.byteOffset,
+        byteLength: alpha.byteLength,
+        i32: null,
+        u32: null,
+      }
+      maskViewCache.set(scratch, cached)
+    }
+    if (stride === 4) {
+      rgbaWords = cached.i32 ??= new Int32Array(
+        alpha.buffer,
+        alpha.byteOffset,
+        alpha.byteLength >>> 2,
+      )
+    } else {
+      byteWords = cached.u32 ??= new Uint32Array(
+        alpha.buffer,
+        alpha.byteOffset,
+        alpha.byteLength >>> 2,
+      )
+    }
+  }
   const wordRowStride = rowStride >>> 2
   const wordOffset = (offset - 3) >>> 2
-  const byteWords =
-    LITTLE_ENDIAN &&
-    !isFloat &&
-    stride === 1 &&
-    (alpha.byteOffset & 3) === 0 &&
-    (rowStride & 3) === 0 &&
-    (offset & 3) === 0
-      ? new Uint32Array(alpha.buffer, alpha.byteOffset, alpha.byteLength >>> 2)
-      : null
   const byteWordOffset = offset >>> 2
 
   for (let gy = 0; gy <= height; gy++) {
-    if (currNeedsZero) currBits.fill(0, 0, words)
+    if (currNeedsZero) {
+      for (let k = 0; k < words; k++) currBits[k] = 0
+    }
     let currOr = 0
     if (gy < height) {
       if (rgbaWords !== null && gy * wordRowStride + wordOffset + width <= rgbaWords.length) {
@@ -247,8 +276,8 @@ export function marchingSquaresFlat(mask: CoverageMask, scratch: TraceScratch): 
           if (pair >= 0) {
             const pFrom = pair >>> 2
             const pTo = pair & 3
-            const from = baseE + (DIR_IS_BOTTOM[pFrom]! ? botShift : DIR_EDGE_OFF[pFrom]!)
-            next[from] = baseE + (DIR_IS_BOTTOM[pTo]! ? botShift : DIR_EDGE_OFF[pTo]!) + 1
+            const from = baseE + (pFrom === 2 ? botShift : pFrom & 1 ? 4 - pFrom : 0)
+            next[from] = baseE + (pTo === 2 ? botShift : pTo & 1 ? 4 - pTo : 0) + 1
             // Top and left edges already meet a segment in an earlier cell. A contour's first
             // segment in scan order therefore connects the right and bottom edges, in either direction.
             if (pair === 6 || pair === 9) active[activeLen++] = from
@@ -273,8 +302,8 @@ export function marchingSquaresFlat(mask: CoverageMask, scratch: TraceScratch): 
               const p = pass === 0 ? pair : pair ^ 10
               const pFrom = p >>> 2
               const pTo = p & 3
-              const from = baseE + (DIR_IS_BOTTOM[pFrom]! ? botShift : DIR_EDGE_OFF[pFrom]!)
-              next[from] = baseE + (DIR_IS_BOTTOM[pTo]! ? botShift : DIR_EDGE_OFF[pTo]!) + 1
+              const from = baseE + (pFrom === 2 ? botShift : pFrom & 1 ? 4 - pFrom : 0)
+              next[from] = baseE + (pTo === 2 ? botShift : pTo & 1 ? 4 - pTo : 0) + 1
               if (p === 6 || p === 9) active[activeLen++] = from
             }
           }

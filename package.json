@@ -168,7 +168,7 @@
     {
       "name": "vanilla entry (Three-free)",
       "path": "dist/vanilla.js",
-      "limit": "45.4 kB",
+      "limit": "48.4 kB",
       "ignore": [
         "@chenglou/pretext",
         "./dist/dom/browserShaping.js",
@@ -208,7 +208,7 @@
     {
       "name": "slug-vanilla entry (Three-free)",
       "path": "dist/slug-vanilla.js",
-      "limit": "56.9 kB",
+      "limit": "59.9 kB",
       "ignore": [
         "@chenglou/pretext",
         "./dist/dom/browserShaping.js",
@@ -278,7 +278,7 @@
     {
       "name": "optional CPU fallback",
       "path": "dist/atlas/cpuAtlas.js",
-      "limit": "5.1 kB",
+      "limit": "5.6 kB",
       "ignore": [
         "three"
       ]
@@ -286,7 +286,7 @@
     {
       "name": "CPU worker asset",
       "path": "dist/assets/cpuSdf.worker-*.js",
-      "limit": "3.1 kB"
+      "limit": "3.5 kB"
     },
     {
       "name": "optional colour glyphs",
@@ -423,7 +423,7 @@
     {
       "name": "optional atlas append",
       "path": "dist/atlas/appendAtlas.js",
-      "limit": "5.9 kB",
+      "limit": "6.5 kB",
       "ignore": [
         "three",
         "./dist/atlas/rasterize.js",

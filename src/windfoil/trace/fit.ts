@@ -22,17 +22,20 @@ interface Corner {
   readonly y: number
 }
 
-type SpanEnd = readonly [number, number] | null
+const EMPTY_F64: Float64Array = new Float64Array(0)
+const EMPTY_CORNERS: Corner[] = []
 
-interface SpanFit {
-  readonly quads: Float64Array
-  readonly error: Float64Array
-  readonly worst: number
+const resampleState = {
+  samples: EMPTY_F64,
+  uAll: null as Float64Array | null,
+  count: 0,
+  length: 0,
+  spacing: STEP,
 }
 
 const wrap = (i: number, n: number): number => (i < 0 ? i + n : i >= n ? i - n : i)
 const grow = (buf: Float64Array, need: number): Float64Array =>
-  buf.length < need ? new Float64Array(Math.max(buf.length * 2, need)) : buf
+  buf.length < need ? new Float64Array(Math.max(buf.length * 2, need, 128)) : buf
 const growKeep = (buf: Float64Array, len: number, need: number): Float64Array => {
   if (buf.length >= need) return buf
   const out = new Float64Array(Math.max(buf.length * 2, need, 256))
@@ -67,7 +70,7 @@ function emitSeg(
 }
 
 function emitRange(
-  pts: ArrayLike<number>,
+  pts: Float64Array,
   n: number,
   lens: Float64Array,
   s0: number,
@@ -101,17 +104,7 @@ function emitRange(
 }
 
 /** Resamples a closed polyline at uniform arc-length steps (`STEP`) for corner detection and fitting. */
-function resampleClosed(
-  pts: ArrayLike<number>,
-  n: number,
-  scratch: TraceScratch,
-): {
-  samples: Float64Array
-  uAll: Float64Array | null
-  count: number
-  length: number
-  spacing: number
-} {
+function resampleClosed(pts: Float64Array, n: number, scratch: TraceScratch): void {
   const lens = (scratch.matrix = grow(scratch.matrix, n + 1))
   let length = 0
   let excess = 0
@@ -125,13 +118,23 @@ function resampleClosed(
     if (l > 20) excess += l - 14
   }
   if (!(length > 1e-6)) {
-    return { samples: scratch.work, uAll: null, count: 0, length, spacing: STEP }
+    resampleState.samples = scratch.work
+    resampleState.uAll = null
+    resampleState.count = 0
+    resampleState.length = length
+    resampleState.spacing = STEP
+    return
   }
   if (excess <= 24 || length <= 48) {
     const count = Math.max(8, Math.round(length / STEP))
     const out = (scratch.work = grow(scratch.work, count * 5))
     emitRange(pts, n, lens, 0, n - 1, length, count, out, 0, null, 0)
-    return { samples: out, uAll: null, count, length, spacing: length / count }
+    resampleState.samples = out
+    resampleState.uAll = null
+    resampleState.count = count
+    resampleState.length = length
+    resampleState.spacing = length / count
+    return
   }
   // Keep 0.5px uniform spacing across curved runs and 5px caps of >20px straight edges.
   let count = 0
@@ -199,7 +202,11 @@ function resampleClosed(
       cum += run
     }
   }
-  return { samples: buf, uAll, count, length, spacing: STEP }
+  resampleState.samples = buf
+  resampleState.uAll = uAll
+  resampleState.count = count
+  resampleState.length = length
+  resampleState.spacing = STEP
 }
 
 function turnAt(
@@ -269,7 +276,7 @@ function findCorners(
 ): Corner[] {
   const reach = Math.max(2, Math.round(Math.min(CORNER_WINDOW, length / 8) / spacing))
   const half = Math.min(reach - 1, Math.max(1, Math.round(reach / 2)) + 1)
-  if (count < 4 * reach) return []
+  if (count < 4 * reach) return EMPTY_CORNERS
   const turn = scratch.work.subarray(2 * count, 3 * count)
   for (let i = 0; i < count; i++) turn[i] = turnAt(q, count, i, reach, TAN_CORNER_SQ)
   const corners: number[] = []
@@ -288,7 +295,7 @@ function findCorners(
     }
     if (peak && turnAt(q, count, i, half, 0) >= CORNER_SHARPNESS * ti) corners.push(i)
   }
-  if (!corners.length) return []
+  if (!corners.length) return EMPTY_CORNERS
   const skip = Math.max(1, Math.round(CORNER_TRIM / spacing))
   const acuteSkip = Math.max(skip, Math.round(2.5 / spacing))
   const acuteReach = Math.max(reach, Math.round(4 / spacing))
@@ -454,11 +461,13 @@ function fitSpline(
   uLen: number,
   knots: Float64Array,
   m: number,
-  first: SpanEnd,
-  last: SpanEnd,
+  closed: boolean,
+  fxEnd: number,
+  fyEnd: number,
+  lxEnd: number,
+  lyEnd: number,
   sc: TraceScratch,
 ): Float64Array {
-  const closed = first === null
   const n = closed ? m - 2 : m
   const st = m + 2
   const d1 = st
@@ -480,10 +489,6 @@ function fitSpline(
     ratio[k] = after / (before + after || 1)
   }
 
-  const fxEnd = first ? first[0] : 0
-  const fyEnd = first ? first[1] : 0
-  const lxEnd = last ? last[0] : 0
-  const lyEnd = last ? last[1] : 0
   for (let p = 0, i = 0; p < m; p++) {
     const k0 = knots[p]!
     const k1 = knots[p + 1]!
@@ -568,7 +573,11 @@ function fitSpline(
     for (let k = 0; k < m; k++) mat[k]! += 1e-9
   }
 
-  if (closed) rhs.set(mat.subarray(3 * st, 5 * st), 2 * st)
+  if (closed) {
+    const src = 3 * st
+    const len = 2 * st
+    for (let k = 0; k < len; k++) rhs[len + k] = mat[src + k]!
+  }
 
   const uOff = 2 * st
   const vOff = 3 * st
@@ -632,14 +641,14 @@ function fitSpline(
   }
 
   const quads = (sc.quads = grow(sc.quads, m * 6))
-  let sx = closed ? ratio[0]! * rhs[m - 1]! + (1 - ratio[0]!) * rhs[0]! : first[0]
-  let sy = closed ? ratio[0]! * rhs[d1 + m - 1]! + (1 - ratio[0]!) * rhs[d1]! : first[1]
+  let sx = closed ? ratio[0]! * rhs[m - 1]! + (1 - ratio[0]!) * rhs[0]! : fxEnd
+  let sy = closed ? ratio[0]! * rhs[d1 + m - 1]! + (1 - ratio[0]!) * rhs[d1]! : fyEnd
   for (let k = 0; k < m; k++) {
     const o = k * 6
     const next = k + 1 < m ? k + 1 : 0
     const rk1 = ratio[k + 1]!
-    const ex = !closed && k + 1 === m ? last![0] : rk1 * rhs[k]! + (1 - rk1) * rhs[next]!
-    const ey = !closed && k + 1 === m ? last![1] : rk1 * rhs[d1 + k]! + (1 - rk1) * rhs[d1 + next]!
+    const ex = !closed && k + 1 === m ? lxEnd : rk1 * rhs[k]! + (1 - rk1) * rhs[next]!
+    const ey = !closed && k + 1 === m ? lyEnd : rk1 * rhs[d1 + k]! + (1 - rk1) * rhs[d1 + next]!
     quads[o] = sx
     quads[o + 1] = sy
     quads[o + 2] = rhs[k]!
@@ -647,7 +656,7 @@ function fitSpline(
     quads[o + 4] = sx = ex
     quads[o + 5] = sy = ey
   }
-  return quads.subarray(0, m * 6)
+  return quads
 }
 
 function evaluateSpan(
@@ -656,14 +665,16 @@ function evaluateSpan(
   uLen: number,
   knots: Float64Array,
   m: number,
-  first: SpanEnd,
-  last: SpanEnd,
+  closed: boolean,
+  fxEnd: number,
+  fyEnd: number,
+  lxEnd: number,
+  lyEnd: number,
   tol: number,
   canSplit: boolean,
   sc: TraceScratch,
-): SpanFit {
-  const closed = first === null
-  const quads = fitSpline(data, u, uLen, knots, m, first, last, sc)
+): number {
+  const quads = fitSpline(data, u, uLen, knots, m, closed, fxEnd, fyEnd, lxEnd, lyEnd, sc)
   const poly = (sc.rhs = grow(sc.rhs, m * 6))
   for (let k = 0; k < m; k++) toPoly(quads, k * 6, poly, k * 6)
   const err = (sc.error = grow(sc.error, m))
@@ -746,7 +757,7 @@ function evaluateSpan(
     err[k] = d
     if (d > worst) worst = d
   }
-  return { quads, error: err, worst }
+  return worst
 }
 
 function tryMergePair(quads: Float64Array, a: number, b: number, out: Float64Array): number {
@@ -842,13 +853,16 @@ function fitSpan(
   u: Float64Array,
   uLen: number,
   range: number,
-  first: SpanEnd,
-  last: SpanEnd,
+  closed: boolean,
+  fxEnd: number,
+  fyEnd: number,
+  lxEnd: number,
+  lyEnd: number,
   tol: number,
   sc: TraceScratch,
   mergeScale: number,
 ): Float64Array {
-  const minP = first === null ? 4 : 1
+  const minP = closed ? 4 : 1
   let m = Math.max(minP, Math.round(range / INITIAL_PIECE))
   if (range > 32 && uLen >= 8) {
     const step = Math.max(1, uLen >> 3)
@@ -882,10 +896,25 @@ function fitSpan(
   }
   let knots = (sc.knots = grow(sc.knots, m + 1))
   for (let k = 0; k <= m; k++) knots[k] = (k * range) / m
-  let fit: SpanFit
+  let worst: number
   for (let r = 0; ; r++) {
-    fit = evaluateSpan(data, u, uLen, knots, m, first, last, tol, r < 12 && m * 2 <= MAX_PIECES, sc)
-    if (r === 12 || fit.worst <= tol) break
+    worst = evaluateSpan(
+      data,
+      u,
+      uLen,
+      knots,
+      m,
+      closed,
+      fxEnd,
+      fyEnd,
+      lxEnd,
+      lyEnd,
+      tol,
+      r < 12 && m * 2 <= MAX_PIECES,
+      sc,
+    )
+    if (r === 12 || worst <= tol) break
+    const err = sc.error
     const next = (sc.nextKnots = grow(sc.nextKnots, m * 2 + 1))
     let nLen = 0
     next[nLen++] = knots[0]!
@@ -897,7 +926,7 @@ function fitSpan(
       let u1 = u0
       if (k < m - 1) while (u1 < uLen && u[u1]! < k1) u1++
       else u1 = uLen
-      if (fit.error[k]! > tol && k1 - k0 >= 2 * MIN_PIECE && u1 - u0 >= 3) {
+      if (err[k]! > tol && k1 - k0 >= 2 * MIN_PIECE && u1 - u0 >= 3) {
         const mid = 0.5 * (k0 + k1)
         let left = 0
         for (let idx = u0; idx < u1 && u[idx]! < mid; idx++) left++
@@ -923,10 +952,10 @@ function fitSpan(
     m = nextM
   }
 
-  const qd = fit.quads
-  const nP = qd.length / 6
+  const qd = sc.quads
+  const nP = m
   const bd = knots
-  const bSq = Math.max(tol * mergeScale, fit.worst) ** 2
+  const bSq = Math.max(tol * mergeScale, worst) ** 2
   let low = 0
   const work = (sc.matrix = grow(sc.matrix, 12))
   const cand = work.subarray(0, 6)
@@ -993,7 +1022,7 @@ function fitSpan(
   let fP = wr + 1
   bd[fP] = bd[nP]!
 
-  if (first === null && fP > minP && tryMergePair(qd, (fP - 1) * 6, 0, cand) !== 0) {
+  if (closed && fP > minP && tryMergePair(qd, (fP - 1) * 6, 0, cand) !== 0) {
     toPoly(cand, 0, cPoly, 0)
     const s0 = bd[fP - 1]!
     const b1 = bd[1]!
@@ -1020,18 +1049,19 @@ function fitSpan(
  * is a view of `sc`; consume it before the next call with the same scratch.
  */
 export function fitClosedPolyline(
-  points: ArrayLike<number>,
+  points: Float64Array,
   tol: number,
   sc: TraceScratch,
 ): Float64Array | null {
   if (points.length < 6) return null
-  const {
-    samples: q,
-    uAll,
-    count,
-    length,
-    spacing: sp,
-  } = resampleClosed(points, points.length >>> 1, sc)
+  resampleClosed(points, points.length >>> 1, sc)
+  const q = resampleState.samples
+  const uAll = resampleState.uAll
+  const count = resampleState.count
+  const length = resampleState.length
+  const sp = resampleState.spacing
+  resampleState.samples = EMPTY_F64
+  resampleState.uAll = null
   if (!(length > 1e-6)) return null
   const corners = findCorners(q, count, length, sp, sc)
   let quads: Float64Array
@@ -1055,7 +1085,7 @@ export function fitClosedPolyline(
     } else {
       for (let i = 0; i < count; i++) uBuf[i] = i * sp
     }
-    quads = fitSpan(src, uBuf, fLen, length, null, null, tol, sc, st > 1 ? 1.02 : 1)
+    quads = fitSpan(src, uBuf, fLen, length, true, 0, 0, 0, 0, tol, sc, st > 1 ? 1.02 : 1)
   } else {
     const trim = Math.max(1, Math.round(CORNER_TRIM / sp))
     let oq = sc.outQuads
@@ -1126,7 +1156,7 @@ export function fitClosedPolyline(
         idx += st
         if (idx > lastI) idx = lastI
       }
-      const fq = fitSpan(dBuf, uBuf, fLen, range, [fx, fy], [lx, ly], tol, sc, st > 1 ? 1.02 : 1)
+      const fq = fitSpan(dBuf, uBuf, fLen, range, false, fx, fy, lx, ly, tol, sc, st > 1 ? 1.02 : 1)
       oq = sc.outQuads = growKeep(oq, oLen, oLen + fq.length)
       oq.set(fq, oLen)
       oLen += fq.length

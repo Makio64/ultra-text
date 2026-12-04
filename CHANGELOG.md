@@ -8,6 +8,15 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- **CPU SDF, outline tracing & runtime preloads (`src/atlas/*`, `src/dom/*`, `src/slug/*`, `src/windfoil/*`):**
+  - Optimized CPU EDT encoding with 32-bit RGBA alpha scanning, active band narrowing, cached
+    raster RGBA reuse (`takeRasterRgba`) in both `cpuAtlas` and `vanillaCpuAtlas`, and 32-bit LE
+    `slotHasColor` probing.
+  - Replaced Float64 scratch allocations and tight loops in outline tracing (`contours`, `fit`,
+    `outline`, `tracedOutlines`) with reused typed buffers.
+  - Preloaded `domAnalytic`, `slug/runtime`, `windfoil/runtime`, `tracedOutlines`, `vanillaCpuAtlas`,
+    and lazy `requests.js` earlier alongside font/DOM work across `DomSdf`, `DomSlug`, `VanillaDomText`,
+    and `VanillaDomSlug`.
 - Docs: Mini3 is not released yet, so the README, the agent skill and the package metadata no
   longer name it. The Vanilla JS guide lives at <https://ultra-text.makio.io/docs-vanilla>;
   `/docs-mini3`, which the 1.1.0 README links to, redirects there. `ultra-text/vanilla` and

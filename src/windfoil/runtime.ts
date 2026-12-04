@@ -144,15 +144,19 @@ export async function buildWindfoilBackend(
     throw new Error('DomSdf: Windfoil requires at least seven vertex buffers')
   }
   const effects = companionBuilder?.effects ? drawnEffects(companionBuilder.effects) : null
+  const hasShapes = requests.some((request) => request.shape)
   const extended =
     !!effects ||
-    requests.some((request) => request.shape) ||
+    hasShapes ||
     options.fallback === 'sdf-glyphs' ||
     options.compositing === 'shader' ||
     sdfBelow !== undefined
-  let extensions = extended ? await abortable(import('./requests.js'), signal) : null
+  const extensionsPromise = extended ? abortable(import('./requests.js'), signal) : null
+  void extensionsPromise?.catch(() => undefined)
+  let extensions = hasShapes && extensionsPromise ? await extensionsPromise : null
   const resolved = await resolveOutlineRequests(requests, options, signal, extensions)
   throwIfAborted(signal)
+  extensions ??= extensionsPromise ? await extensionsPromise : null
   const missing = resolved.filter((item) => item.outline === null)
   if (missing.length) {
     if (

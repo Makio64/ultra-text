@@ -40,6 +40,7 @@ import type {
   WindfoilGlyphOutline,
 } from '../src/types.js'
 import { createSlugCoverage } from '../src/slug/coverage.js'
+import * as windfoilStorage from '../src/windfoil/storage.js'
 import {
   preprocessSlugGlyphs,
   preprocessSlugGlyphsBatch,
@@ -1373,6 +1374,52 @@ describe('Ultra-Slug preprocessing and runtime', () => {
     } finally {
       await renderer.dispose()
       vi.unstubAllGlobals()
+    }
+  })
+
+  it('overlaps windfoil/requests loading with outline resolution when no shapes are present', async () => {
+    const spy = vi.spyOn(windfoilStorage, 'resolveOutlineRequestsFast')
+    try {
+      const reqA: GlyphRequest = { key: 'test-font\u0000A', character: 'A', font }
+      const noShapeBackend = await buildSlugBackend(
+        rendererHarness(true),
+        [reqA],
+        { outlineProvider: () => outline(rectangle()), fallback: 'sdf-glyphs' },
+        new AbortController().signal,
+        { build: () => Promise.reject(new Error('unused')) },
+      )
+      expect(noShapeBackend).not.toBeNull()
+      expect(spy).toHaveBeenCalledTimes(1)
+      expect(spy.mock.calls[0]![3]).toBeNull()
+      noShapeBackend!.dispose()
+
+      const shapeReq: GlyphRequest = {
+        key: 'shape\u00000',
+        character: '',
+        font,
+        shape: {
+          box: [10, 10],
+          bounds: [0, 0, 10, 10],
+          paths: [{ d: 'M0 0 H10 V10 H0 Z', transform: [1, 0, 0, 1, 0, 0] }],
+        },
+      }
+      const shapeBackend = await buildSlugBackend(
+        rendererHarness(true),
+        [shapeReq],
+        { outlineProvider: () => null, fallback: 'sdf-glyphs' },
+        new AbortController().signal,
+        { build: () => Promise.reject(new Error('unused')) },
+      )
+      expect(shapeBackend).not.toBeNull()
+      expect(spy).toHaveBeenCalledTimes(2)
+      expect(spy.mock.calls[1]![3]).toEqual(
+        expect.objectContaining({
+          resolveShapeRequest: expect.any(Function) as unknown,
+        }),
+      )
+      shapeBackend!.dispose()
+    } finally {
+      spy.mockRestore()
     }
   })
 })

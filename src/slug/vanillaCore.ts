@@ -1823,6 +1823,10 @@ export class VanillaDomSlug {
       const sharedAtlas = opts.sharedAtlas
       const currentAtlas = this.#a as VanillaSlugAtlas | undefined
 
+      const tracedPromise =
+        !opts.outlineProvider && !this.#to && !opts.sharedAtlas
+          ? import('../windfoil/tracedOutlines.js').catch(() => null)
+          : null
       const layoutStart = nowMs()
       const snapshotOptions: Record<string, unknown> = { signal }
       for (const key of SNAPSHOT_OPTION_KEYS) {
@@ -1905,7 +1909,8 @@ export class VanillaDomSlug {
         let provider = opts.outlineProvider
         if (!provider) {
           if (!this.#to) {
-            const { createTracedOutlineProvider } = await import('../windfoil/tracedOutlines.js')
+            const { createTracedOutlineProvider } =
+              (await tracedPromise) ?? (await import('../windfoil/tracedOutlines.js'))
             signal.throwIfAborted()
             this.#to = createTracedOutlineProvider(this.element.ownerDocument, {
               ...(opts.colorGlyphs === undefined ? {} : { colorGlyphs: opts.colorGlyphs }),

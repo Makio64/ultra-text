@@ -243,6 +243,7 @@ export function createTracedOutlineProvider(
   const tolerance = options.tolerance ?? 0.25
   const colorGlyphs = options.colorGlyphs ?? 'emoji'
   const workerEnabled = options.worker ?? true
+  if (!workerEnabled) void loadOutlineMod().catch(() => undefined)
   const cache = new Map<string, WindfoilGlyphOutline | null>()
   let epoch = 0
   let cachedCanvas: HTMLCanvasElement | null = null
@@ -260,12 +261,14 @@ export function createTracedOutlineProvider(
     // its size rewritten, as an adaptive SDF bake does.
     const groups = new Map<string, [GlyphRequest[], GlyphRequest[], FontStyleSnapshot]>()
     const waitList: GlyphRequest[] = []
+    let hasColorCandidate = false
     for (const request of requests.values()) {
       // Shapes resolve elsewhere; a shaped run is one tile of a line, which no outline covers.
       if (request.shape || request.shaping) {
         results.set(request.key, null)
         continue
       }
+      if (!hasColorCandidate && isColorCandidate(request, colorGlyphs)) hasColorCandidate = true
       let group = groups.get(request.font.key)
       if (!group) {
         const font = request.font
@@ -283,6 +286,9 @@ export function createTracedOutlineProvider(
     }
     const mockedCanvas = isMockedCanvas(document)
     const useWorker = workerEnabled && !mockedCanvas && typeof Worker !== 'undefined'
+    if (!useWorker) void loadOutlineMod().catch(() => undefined)
+    const colorModPromise = hasColorCandidate ? import('../atlas/colorGlyphs.js') : null
+    void colorModPromise?.catch(() => undefined)
     const hw = typeof navigator !== 'undefined' ? navigator.hardwareConcurrency || 2 : 2
     const maxShards = useWorker ? Math.max(1, Math.min(4, hw)) : 1
     const earlyWarmCount = warmTraceWorkerCount() + pendingPrewarm.length
@@ -358,13 +364,20 @@ export function createTracedOutlineProvider(
         /** Applies a request's font as the rasterizer does; false when the canvas rejected it. */
         const use = (request: GlyphRequest): boolean => {
           if (current !== request.font) {
+            const cached = accepted.get(request.font)
+            if (cached !== undefined) {
+              if (cached) current = setFontContext(context, request, undefined, current)
+              return cached
+            }
             context.font = SENTINEL_FONT
             const sentinel = context.font
             setFontContext(context, request, undefined, null)
-            current = request.font
-            accepted.set(request.font, context.font !== sentinel)
+            const ok = context.font !== sentinel
+            accepted.set(request.font, ok)
+            if (ok) current = request.font
+            return ok
           }
-          return accepted.get(request.font)!
+          return true
         }
 
         // Measure every glyph first: sizing the canvas resets its context.
@@ -466,9 +479,10 @@ export function createTracedOutlineProvider(
           canvasDirty = true
           return context.getImageData(0, 0, width, height).data
         }
-        const colorModule = measured.some((glyph) => isColorCandidate(glyph.request, colorGlyphs))
-          ? await import('../atlas/colorGlyphs.js')
-          : null
+        const colorModule =
+          colorModPromise && measured.some((glyph) => isColorCandidate(glyph.request, colorGlyphs))
+            ? await colorModPromise
+            : null
         throwIfAborted(signal)
         // This batch's working memory, allocated lazily only when the main thread traces.
         let scratch: TraceScratch | undefined
@@ -619,159 +633,6 @@ export function createTracedOutlineProvider(
             readonly x: number
             readonly y: number
           }
-          const plain: Item[] = []
-          const oversized: Item[] = []
-          const retries: Measured[] = []
-          const sheetMargin = Math.max(2, Math.round(size / 128))
-          for (const glyph of measured) {
-            throwIfAborted(signal)
-            const box = boxOf(glyph.reach, sheetMargin)
-            const [, , width, height] = box
-            if (hasColor(glyph, box)) {
-              keep(requests.get(glyph.request.key)!, null)
-              continue
-            }
-            if (width > MAX_SHEET || height > MAX_SHEET) oversized.push({ glyph, box })
-            else plain.push({ glyph, box })
-          }
-
-          const shardCount = shardCountFor(plain.length)
-
-          const drawSheet = (
-            sheet: readonly Tile[],
-            sheetW: number,
-            sheetH: number,
-          ): Uint8ClampedArray => {
-            const resized = resize(sheetW, sheetH)
-            if (!resized && canvasDirty) context.clearRect(0, 0, sheetW, sheetH)
-            context.fillStyle = '#606060'
-            if (exact) context.textRendering = 'geometricPrecision'
-            for (const item of sheet) {
-              throwIfAborted(signal)
-              use(item.glyph.request)
-              context.fillText(
-                item.glyph.request.character,
-                item.x + item.box[0],
-                item.y + item.box[1],
-              )
-            }
-            canvasDirty = true
-            return context.getImageData(0, 0, sheetW, sheetH).data
-          }
-
-          const traceSheetMain = async (
-            tiles: readonly Tile[],
-            rgba: Uint8ClampedArray,
-            rowStride: number,
-          ): Promise<void> => {
-            const { createTraceScratch, traceCoverage } = await loadOutlineMod()
-            scratch ??= createTraceScratch()
-            sliceStart = performance.now()
-            for (const item of tiles) {
-              throwIfAborted(signal)
-              const [originX, baselineY, width, height] = item.box
-              const tileOffset = (item.y * (rowStride >>> 2) + item.x) * 4
-              const { quadratics, bbox } = traceCoverage(
-                {
-                  alpha: rgba,
-                  width,
-                  height,
-                  stride: 4,
-                  offset: tileOffset + 3,
-                  rowStride,
-                  originX,
-                  baselineY,
-                },
-                tolerance,
-                scratch,
-              )
-              keep(requests.get(item.glyph.request.key)!, {
-                unitsPerEm: size,
-                ascent: item.glyph.ascent,
-                descent: -item.glyph.descent,
-                bbox,
-                quadratics,
-              })
-              if (performance.now() - sliceStart > SLICE_MS) {
-                await nextTask()
-                throwIfAborted(signal)
-                sliceStart = performance.now()
-              }
-            }
-          }
-
-          const inFlight: Promise<void>[] = []
-
-          const flushSheet = async (
-            sheet: Tile[],
-            sheetW: number,
-            sheetH: number,
-          ): Promise<void> => {
-            const rgba = drawSheet(sheet, sheetW, sheetH)
-            const rowStride = sheetW * 4
-            const pixels32 =
-              (rgba.byteOffset & 3) === 0 && (rgba.byteLength & 3) === 0 && (rowStride & 3) === 0
-                ? new Uint32Array(rgba.buffer, rgba.byteOffset, rgba.byteLength >>> 2)
-                : undefined
-            const validTiles: Tile[] = []
-            const workerTiles: TraceWorkerTile[] = []
-            for (const item of sheet) {
-              throwIfAborted(signal)
-              const [originX, baselineY, width, height] = item.box
-              const tileOffset = (item.y * sheetW + item.x) * 4
-              if (touchesEdge(rgba, width, height, rowStride, tileOffset, pixels32)) {
-                retries.push(item.glyph)
-                continue
-              }
-              validTiles.push(item)
-              if (useWorker) {
-                workerTiles.push({ x: item.x, y: item.y, originX, baselineY, width, height })
-              }
-            }
-            if (validTiles.length === 0) return
-
-            if (!useWorker) {
-              await traceSheetMain(validTiles, rgba, rowStride)
-              return
-            }
-
-            const transferRgba =
-              rgba.byteOffset === 0 && rgba.byteLength === rgba.buffer.byteLength
-                ? rgba
-                : rgba.slice()
-            const ownedPrepared = preparedWorkers.shift() ?? null
-            inFlight.push(
-              (async () => {
-                try {
-                  const traced = await traceSheetInWorker(
-                    { rgba: transferRgba, rowStride, tolerance, tiles: workerTiles },
-                    signal,
-                    ownedPrepared,
-                  )
-                  throwIfAborted(signal)
-                  for (let i = 0; i < validTiles.length; i++) {
-                    const item = validTiles[i]!
-                    const result = traced[i]!
-                    keep(requests.get(item.glyph.request.key)!, {
-                      unitsPerEm: size,
-                      ascent: item.glyph.ascent,
-                      descent: -item.glyph.descent,
-                      bbox: result.bbox,
-                      quadratics: result.quadratics,
-                    })
-                  }
-                } catch (error) {
-                  if (signal.aborted) throw error
-                  const fallbackRgba =
-                    transferRgba.byteLength > 0
-                      ? transferRgba
-                      : drawSheet(validTiles, sheetW, sheetH)
-                  await traceSheetMain(validTiles, fallbackRgba, rowStride)
-                }
-              })(),
-            )
-          }
-
           interface PackedSheet {
             readonly tiles: Tile[]
             readonly sheetW: number
@@ -906,6 +767,252 @@ export function createTracedOutlineProvider(
               if (areaOf(cand) < areaOf(best)) return cand
             }
             return best
+          }
+
+          const groupTilesByFont = (tiles: readonly Tile[]): readonly Tile[] => {
+            if (tiles.length <= 2) return tiles
+            const firstFont = tiles[0]!.glyph.request.font
+            let multiFont = false
+            for (let i = 1; i < tiles.length; i++) {
+              if (tiles[i]!.glyph.request.font !== firstFont) {
+                multiFont = true
+                break
+              }
+            }
+            if (!multiFont) return tiles
+            const byFont = new Map<FontStyleSnapshot, Tile[]>()
+            for (const item of tiles) {
+              const f = item.glyph.request.font
+              let bucket = byFont.get(f)
+              if (!bucket) byFont.set(f, (bucket = []))
+              bucket.push(item)
+            }
+            const ordered: Tile[] = []
+            for (const bucket of byFont.values()) {
+              for (const item of bucket) ordered.push(item)
+            }
+            return ordered
+          }
+
+          const drawTiles = (
+            tiles: readonly Tile[],
+            fill: string,
+            rendering: CanvasTextRendering,
+          ): void => {
+            context.fillStyle = fill
+            if (exact) context.textRendering = rendering
+            for (const item of tiles) {
+              throwIfAborted(signal)
+              use(item.glyph.request)
+              context.fillText(
+                item.glyph.request.character,
+                item.x + item.box[0],
+                item.y + item.box[1],
+              )
+            }
+            canvasDirty = true
+          }
+
+          const plain: Item[] = []
+          const oversized: Item[] = []
+          const colorCandidates: Item[] = []
+          const retries: Measured[] = []
+          const sheetMargin = Math.max(2, Math.round(size / 128))
+          for (const glyph of measured) {
+            throwIfAborted(signal)
+            const box = boxOf(glyph.reach, sheetMargin)
+            const [, , width, height] = box
+            const oversize = width > MAX_SHEET || height > MAX_SHEET
+            if (colorModule && isColorCandidate(glyph.request, colorGlyphs)) {
+              if (oversize) {
+                if (hasColor(glyph, box)) {
+                  keep(requests.get(glyph.request.key)!, null)
+                  continue
+                }
+                oversized.push({ glyph, box })
+              } else {
+                colorCandidates.push({ glyph, box })
+              }
+              continue
+            }
+            if (oversize) oversized.push({ glyph, box })
+            else plain.push({ glyph, box })
+          }
+          if (colorCandidates.length === 1) {
+            const item = colorCandidates[0]!
+            if (hasColor(item.glyph, item.box)) {
+              keep(requests.get(item.glyph.request.key)!, null)
+            } else {
+              plain.push(item)
+            }
+          } else if (colorCandidates.length >= 2) {
+            colorCandidates.sort((a, b) => b.box[3] - a.box[3] || b.box[2] - a.box[2])
+            const probeSheets = packSkyline(colorCandidates)
+            let maxProbeW = 0
+            let maxProbeH = 0
+            for (const sheet of probeSheets) {
+              if (sheet.sheetW > maxProbeW) maxProbeW = sheet.sheetW
+              if (sheet.sheetH > maxProbeH) maxProbeH = sheet.sheetH
+            }
+            const probeResized = resize(maxProbeW, maxProbeH)
+            for (let sheetIndex = 0; sheetIndex < probeSheets.length; sheetIndex++) {
+              const sheet = probeSheets[sheetIndex]!
+              throwIfAborted(signal)
+              const { tiles, sheetW, sheetH } = sheet
+              const ordered = groupTilesByFont(tiles)
+              if (sheetIndex > 0 || !probeResized) context.clearRect(0, 0, sheetW, sheetH)
+              drawTiles(ordered, '#fff', 'auto')
+              const light = context.getImageData(0, 0, sheetW, sheetH).data
+              throwIfAborted(signal)
+              context.clearRect(0, 0, sheetW, sheetH)
+              drawTiles(ordered, '#000', 'auto')
+              const dark = context.getImageData(0, 0, sheetW, sheetH).data
+              for (const item of tiles) {
+                if (
+                  colorModule!.slotHasColor(light, dark, sheetW, {
+                    x: item.x,
+                    y: item.y,
+                    width: item.box[2],
+                    height: item.box[3],
+                  })
+                ) {
+                  keep(requests.get(item.glyph.request.key)!, null)
+                } else {
+                  plain.push({ glyph: item.glyph, box: item.box })
+                }
+              }
+              if (performance.now() - sliceStart > SLICE_MS) {
+                await nextTask()
+                throwIfAborted(signal)
+                sliceStart = performance.now()
+              }
+            }
+          }
+
+          const shardCount = shardCountFor(plain.length)
+
+          const drawSheet = (
+            sheet: readonly Tile[],
+            sheetW: number,
+            sheetH: number,
+          ): Uint8ClampedArray => {
+            const resized = resize(sheetW, sheetH)
+            if (!resized && canvasDirty) context.clearRect(0, 0, sheetW, sheetH)
+            drawTiles(groupTilesByFont(sheet), '#606060', 'geometricPrecision')
+            return context.getImageData(0, 0, sheetW, sheetH).data
+          }
+
+          const traceSheetMain = async (
+            tiles: readonly Tile[],
+            rgba: Uint8ClampedArray,
+            rowStride: number,
+          ): Promise<void> => {
+            const { createTraceScratch, traceCoverage } = await loadOutlineMod()
+            scratch ??= createTraceScratch()
+            sliceStart = performance.now()
+            for (const item of tiles) {
+              throwIfAborted(signal)
+              const [originX, baselineY, width, height] = item.box
+              const tileOffset = (item.y * (rowStride >>> 2) + item.x) * 4
+              const { quadratics, bbox } = traceCoverage(
+                {
+                  alpha: rgba,
+                  width,
+                  height,
+                  stride: 4,
+                  offset: tileOffset + 3,
+                  rowStride,
+                  originX,
+                  baselineY,
+                },
+                tolerance,
+                scratch,
+              )
+              keep(requests.get(item.glyph.request.key)!, {
+                unitsPerEm: size,
+                ascent: item.glyph.ascent,
+                descent: -item.glyph.descent,
+                bbox,
+                quadratics,
+              })
+              if (performance.now() - sliceStart > SLICE_MS) {
+                await nextTask()
+                throwIfAborted(signal)
+                sliceStart = performance.now()
+              }
+            }
+          }
+
+          const inFlight: Promise<void>[] = []
+
+          const flushSheet = async (
+            sheet: Tile[],
+            sheetW: number,
+            sheetH: number,
+          ): Promise<void> => {
+            const rgba = drawSheet(sheet, sheetW, sheetH)
+            const rowStride = sheetW * 4
+            const pixels32 =
+              (rgba.byteOffset & 3) === 0 && (rgba.byteLength & 3) === 0 && (rowStride & 3) === 0
+                ? new Uint32Array(rgba.buffer, rgba.byteOffset, rgba.byteLength >>> 2)
+                : undefined
+            const validTiles: Tile[] = []
+            const workerTiles: TraceWorkerTile[] = []
+            for (const item of sheet) {
+              throwIfAborted(signal)
+              const [originX, baselineY, width, height] = item.box
+              const tileOffset = (item.y * sheetW + item.x) * 4
+              if (touchesEdge(rgba, width, height, rowStride, tileOffset, pixels32)) {
+                retries.push(item.glyph)
+                continue
+              }
+              validTiles.push(item)
+              if (useWorker) {
+                workerTiles.push({ x: item.x, y: item.y, originX, baselineY, width, height })
+              }
+            }
+            if (validTiles.length === 0) return
+
+            if (!useWorker) {
+              await traceSheetMain(validTiles, rgba, rowStride)
+              return
+            }
+
+            const transferRgba =
+              rgba.byteOffset === 0 && rgba.byteLength === rgba.buffer.byteLength
+                ? rgba
+                : rgba.slice()
+            const ownedPrepared = preparedWorkers.shift() ?? null
+            inFlight.push(
+              (async () => {
+                try {
+                  const traced = await traceSheetInWorker(
+                    { rgba: transferRgba, rowStride, tolerance, tiles: workerTiles },
+                    signal,
+                    ownedPrepared,
+                  )
+                  throwIfAborted(signal)
+                  for (let i = 0; i < validTiles.length; i++) {
+                    const item = validTiles[i]!
+                    const result = traced[i]!
+                    keep(requests.get(item.glyph.request.key)!, {
+                      unitsPerEm: size,
+                      ascent: item.glyph.ascent,
+                      descent: -item.glyph.descent,
+                      bbox: result.bbox,
+                      quadratics: result.quadratics,
+                    })
+                  }
+                } catch (error) {
+                  if (signal.aborted) throw error
+                  const fallbackRgba =
+                    transferRgba.byteLength > 0
+                      ? transferRgba
+                      : drawSheet(validTiles, sheetW, sheetH)
+                  await traceSheetMain(validTiles, fallbackRgba, rowStride)
+                }
+              })(),
+            )
           }
 
           try {

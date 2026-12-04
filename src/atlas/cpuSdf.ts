@@ -85,6 +85,23 @@ function edt1d(
   }
 
   const firstCost = grid[first]!
+  if (first === endSeed) {
+    const minOut = first - maxRadius > outStart ? first - maxRadius : outStart
+    const maxOut = first + maxRadius < outEnd ? first + maxRadius : outEnd
+    for (let q = minOut; q < first; q++) {
+      const delta = first - q
+      const d = delta * delta + firstCost
+      if (d < grid[q]!) grid[q] = d
+    }
+    for (let q = first + 1; q <= maxOut; q++) {
+      const delta = q - first
+      const d = delta * delta + firstCost
+      if (d < grid[q]!) grid[q] = d
+    }
+    edtMinOut = minOut
+    edtMaxOut = maxOut
+    return
+  }
   if (first === outStart) {
     let different = first + 1
     if (firstCost <= 1) {
@@ -109,18 +126,21 @@ function edt1d(
   parabolaCosts[0] = firstCost
   parabolaOffsets[0] = firstCost + first * first
 
+  let prevCost = firstCost
   for (let q = first + 1; q <= endSeed; q++) {
     let cost = grid[q]!
     if (cost >= clampSqDist) {
+      prevCost = cost
       while (q < endSeed && grid[q + 1]! >= clampSqDist) q++
       continue
     }
-    if (cost <= 1 && grid[q - 1]! <= 1) {
+    if (cost <= 1 && prevCost <= 1) {
       while (q < endSeed && grid[q + 1]! <= 1) q++
       cost = grid[q]!
-    } else if (cost === grid[q - 1]!) {
+    } else if (cost === prevCost) {
       while (q < endSeed && grid[q + 1] === cost) q++
     }
+    prevCost = cost
     const costPlusQSquared = cost + q * q
     while (
       envelopeEnd > 0 &&
@@ -153,12 +173,9 @@ function edt1d(
       const s1 = maxOut < b1 ? maxOut : b1
       const segStart = b0 > r0 ? b0 : r0
       const segEnd = s1 < r1 ? s1 : r1
-      for (let q = segStart; q <= segEnd; q++) {
-        const cur = grid[q]!
-        if (cur <= 1) continue
-        const delta = q - nearest
+      for (let q = segStart, delta = segStart - nearest; q <= segEnd; q++, delta++) {
         const d = delta * delta + cost
-        if (d < cur) grid[q] = d
+        if (d < grid[q]!) grid[q] = d
       }
       b0 = b1 + 1
       if (b0 > maxOut) break
@@ -405,38 +422,208 @@ function horizontalRgbaRowDistancesU32(
       maxRadius,
     )
   }
-  for (let x = firstNonZero; x <= lastNonZero; x++) {
-    const coverage = u32[pixelRow + x]! >>> 24
-    if (coverage === 0 || coverage === 255) {
-      const a = x
-      while (x + 1 <= lastNonZero && u32[pixelRow + x + 1]! >>> 24 === coverage) x++
-      const isZero = coverage === 0
+  const dOff = distRow - pixelRow
+  const pLast = pixelRow + lastNonZero
+  const pWidth = pixelRow + width
+  for (let p = pixelRow + firstNonZero; p <= pLast; p++) {
+    const word = u32[p]!
+    if (word < 0x01000000 || word >= 0xff000000) {
+      const isZero = word < 0x01000000
+      const a = p
+      if (isZero) {
+        while (
+          p + 4 <= pLast &&
+          (u32[p + 1]! | u32[p + 2]! | u32[p + 3]! | u32[p + 4]!) >>> 24 === 0
+        ) {
+          p += 4
+        }
+        while (p + 1 <= pLast && u32[p + 1]! < 0x01000000) p++
+      } else {
+        while (
+          p + 4 <= pLast &&
+          (u32[p + 1]! & u32[p + 2]! & u32[p + 3]! & u32[p + 4]!) >>> 24 === 255
+        ) {
+          p += 4
+        }
+        while (p + 1 <= pLast && u32[p + 1]! >= 0xff000000) p++
+      }
       const sign = isZero ? 1 : -1
-      const lCov = a > 0 ? u32[pixelRow + a - 1]! >>> 24 : -1
-      const rCov = x < lastNonZero ? u32[pixelRow + x + 1]! >>> 24 : x + 1 < width ? 0 : -1
+      const lCov = a > pixelRow ? u32[a - 1]! >>> 24 : -1
+      const rCov = p < pLast ? u32[p + 1]! >>> 24 : p + 1 < pWidth ? 0 : -1
       const lSc = lCov < 0 ? FAR_DISTANCE_SQUARED : sign * SEED_COST[lCov]!
       const rSc = rCov < 0 ? FAR_DISTANCE_SQUARED : sign * SEED_COST[rCov]!
       const lCost = lSc > 0 ? lSc : 0
       const rCost = rSc > 0 ? rSc : 0
-      const mid = rCov < 0 ? x : lCov < 0 ? a - 1 : (a + x - (rCost < lCost ? 1 : 0)) >> 1
+      const mid = rCov < 0 ? p : lCov < 0 ? a - 1 : (a + p - (rCost < lCost ? 1 : 0)) >> 1
       const lEnd = lCov < 0 ? a - 1 : mid < a + maxRadius - 1 ? mid : a + maxRadius - 1
-      const rStart = rCov < 0 ? x + 1 : mid + 1 > x - maxRadius + 1 ? mid + 1 : x - maxRadius + 1
-      for (let p = a, d = 1; p <= lEnd; p++, d++) distances[distRow + p] = sign * (d * d + lCost)
+      const rStart = rCov < 0 ? p + 1 : mid + 1 > p - maxRadius + 1 ? mid + 1 : p - maxRadius + 1
+      for (let dp = dOff + a, end = dOff + lEnd, d = 1; dp <= end; dp++, d++) {
+        distances[dp] = sign * (d * d + lCost)
+      }
       if (lEnd + 1 < rStart) {
         const far = sign * FAR_DISTANCE_SQUARED
-        if (rStart - lEnd <= 17) {
-          for (let p = lEnd + 1; p < rStart; p++) distances[distRow + p] = far
+        if (rStart - lEnd <= 65) {
+          for (let dp = dOff + lEnd + 1, end = dOff + rStart; dp < end; dp++) distances[dp] = far
         } else {
-          distances.fill(far, distRow + lEnd + 1, distRow + rStart)
+          distances.fill(far, dOff + lEnd + 1, dOff + rStart)
         }
       }
-      for (let p = rStart, d = x + 1 - rStart; p <= x; p++, d--) {
-        distances[distRow + p] = sign * (d * d + rCost)
+      for (let dp = dOff + rStart, end = dOff + p, d = p + 1 - rStart; dp <= end; dp++, d--) {
+        distances[dp] = sign * (d * d + rCost)
       }
     } else {
-      distances[distRow + x] = SEED_COST[coverage]!
+      distances[dOff + p] = SEED_COST[word >>> 24]!
     }
   }
+}
+
+let scanBandCount = 0
+let scanBandMinX = 0
+let scanBandMaxX = -1
+let scanLastActiveY = -1
+
+function scanBandRgbaU32(
+  u32: Uint32Array,
+  width: number,
+  scanY: number,
+  effectiveEndY: number,
+  skipEmptyRows: boolean,
+  maxRadius: number,
+): number {
+  let bandCount = 0
+  let bandMinX = width
+  let bandMaxX = -1
+  let lastActiveY = -1
+  const gapLimit = 2 * maxRadius
+  for (; scanY < effectiveEndY; scanY++) {
+    const pixelRow = scanY * width
+    const pEnd = pixelRow + width
+    let p = pixelRow
+    while (
+      p + 8 <= pEnd &&
+      (u32[p]! |
+        u32[p + 1]! |
+        u32[p + 2]! |
+        u32[p + 3]! |
+        u32[p + 4]! |
+        u32[p + 5]! |
+        u32[p + 6]! |
+        u32[p + 7]!) >>>
+        24 ===
+        0
+    ) {
+      p += 8
+    }
+    while (p + 4 <= pEnd && (u32[p]! | u32[p + 1]! | u32[p + 2]! | u32[p + 3]!) >>> 24 === 0) {
+      p += 4
+    }
+    while (p < pEnd && u32[p]! < 0x01000000) p++
+    const firstNonZero = p - pixelRow
+    if (firstNonZero === width) {
+      if (!skipEmptyRows) {
+        scratchFirstInk[bandCount] = width
+        scratchLastInk[bandCount] = -1
+        scratchActiveRows[bandCount++] = scanY
+        lastActiveY = scanY
+      } else if (bandCount > 0 && scanY - lastActiveY >= gapLimit) {
+        scanY++
+        break
+      }
+      continue
+    }
+    let q = pEnd - 1
+    while (q - 4 >= p && (u32[q]! | u32[q - 1]! | u32[q - 2]! | u32[q - 3]!) >>> 24 === 0) {
+      q -= 4
+    }
+    while (q > p && u32[q]! < 0x01000000) q--
+    const lastNonZero = q - pixelRow
+    scratchFirstInk[bandCount] = firstNonZero
+    scratchLastInk[bandCount] = lastNonZero
+    scratchActiveRows[bandCount++] = scanY
+    lastActiveY = scanY
+    if (firstNonZero < bandMinX) bandMinX = firstNonZero
+    if (lastNonZero > bandMaxX) bandMaxX = lastNonZero
+  }
+  scanBandCount = bandCount
+  scanBandMinX = bandMinX
+  scanBandMaxX = bandMaxX
+  scanLastActiveY = lastActiveY
+  return scanY
+}
+
+function scanBandGeneric(
+  pixels: AlphaPixels,
+  u32: Uint32Array | null,
+  isRgba: boolean,
+  width: number,
+  scanY: number,
+  effectiveEndY: number,
+  skipEmptyRows: boolean,
+  maxRadius: number,
+): number {
+  let bandCount = 0
+  let bandMinX = width
+  let bandMaxX = -1
+  let lastActiveY = -1
+  const gapLimit = 2 * maxRadius
+  for (; scanY < effectiveEndY; scanY++) {
+    const pixelRow = scanY * width
+    let firstNonZero = 0
+    let lastNonZero = width - 1
+    if (!isRgba) {
+      if (u32 !== null && (pixelRow & 3) === 0) {
+        const wStart = pixelRow >>> 2
+        const wEnd = wStart + (width >>> 2)
+        let w = wStart
+        while (w < wEnd && u32[w] === 0) w++
+        firstNonZero = (w - wStart) << 2
+      }
+      while (firstNonZero < width && pixels[pixelRow + firstNonZero] === 0) firstNonZero++
+      if (firstNonZero < width) {
+        if (u32 !== null && ((pixelRow + width) & 3) === 0) {
+          const wMin = (pixelRow + firstNonZero) >>> 2
+          let w = ((pixelRow + width) >>> 2) - 1
+          while (w > wMin && u32[w] === 0) w--
+          lastNonZero = ((w - (pixelRow >>> 2) + 1) << 2) - 1
+          if (lastNonZero >= width) lastNonZero = width - 1
+        }
+        while (lastNonZero > firstNonZero && pixels[pixelRow + lastNonZero] === 0) lastNonZero--
+      }
+    } else {
+      const rgbaRowBase = pixelRow << 2
+      while (firstNonZero < width && pixels[rgbaRowBase + (firstNonZero << 2) + 3] === 0) {
+        firstNonZero++
+      }
+      if (firstNonZero < width) {
+        while (lastNonZero > firstNonZero && pixels[rgbaRowBase + (lastNonZero << 2) + 3] === 0) {
+          lastNonZero--
+        }
+      }
+    }
+    if (firstNonZero === width) {
+      if (!skipEmptyRows) {
+        scratchFirstInk[bandCount] = width
+        scratchLastInk[bandCount] = -1
+        scratchActiveRows[bandCount++] = scanY
+        lastActiveY = scanY
+      } else if (bandCount > 0 && scanY - lastActiveY >= gapLimit) {
+        scanY++
+        break
+      }
+      continue
+    }
+    scratchFirstInk[bandCount] = firstNonZero
+    scratchLastInk[bandCount] = lastNonZero
+    scratchActiveRows[bandCount++] = scanY
+    lastActiveY = scanY
+    if (firstNonZero < bandMinX) bandMinX = firstNonZero
+    if (lastNonZero > bandMaxX) bandMaxX = lastNonZero
+  }
+  scanBandCount = bandCount
+  scanBandMinX = bandMinX
+  scanBandMaxX = bandMaxX
+  scanLastActiveY = lastActiveY
+  return scanY
 }
 
 function encodeSdf(
@@ -515,90 +702,16 @@ function encodeSdf(
   let anyNonZero = false
   let scanY = effectiveStartY
   while (scanY < effectiveEndY) {
-    let bandCount = 0
-    let bandMinX = width
-    let bandMaxX = -1
-    let lastActiveY = -1
-    for (; scanY < effectiveEndY; scanY++) {
-      const pixelRow = scanY * width
-      let firstNonZero = 0
-      let lastNonZero = width - 1
-      if (!isRgba) {
-        if (u32 !== null && (pixelRow & 3) === 0) {
-          const wStart = pixelRow >>> 2
-          const wEnd = wStart + (width >>> 2)
-          let w = wStart
-          while (w < wEnd && u32[w] === 0) w++
-          firstNonZero = (w - wStart) << 2
-        }
-        while (firstNonZero < width && pixels[pixelRow + firstNonZero] === 0) firstNonZero++
-        if (firstNonZero < width) {
-          if (u32 !== null && ((pixelRow + width) & 3) === 0) {
-            const wMin = (pixelRow + firstNonZero) >>> 2
-            let w = ((pixelRow + width) >>> 2) - 1
-            while (w > wMin && u32[w] === 0) w--
-            lastNonZero = ((w - (pixelRow >>> 2) + 1) << 2) - 1
-            if (lastNonZero >= width) lastNonZero = width - 1
-          }
-          while (lastNonZero > firstNonZero && pixels[pixelRow + lastNonZero] === 0) lastNonZero--
-        }
-      } else {
-        const rgbaRowBase = pixelRow << 2
-        if (u32 !== null) {
-          const pEnd = pixelRow + width
-          let p = pixelRow
-          while (
-            p + 4 <= pEnd &&
-            (u32[p]! | u32[p + 1]! | u32[p + 2]! | u32[p + 3]!) >>> 24 === 0
-          ) {
-            p += 4
-          }
-          while (p < pEnd && u32[p]! >>> 24 === 0) p++
-          firstNonZero = p - pixelRow
-          if (firstNonZero < width) {
-            let q = pEnd - 1
-            while (q - 4 >= p && (u32[q]! | u32[q - 1]! | u32[q - 2]! | u32[q - 3]!) >>> 24 === 0) {
-              q -= 4
-            }
-            while (q > p && u32[q]! >>> 24 === 0) q--
-            lastNonZero = q - pixelRow
-          }
-        } else {
-          while (firstNonZero < width && pixels[rgbaRowBase + (firstNonZero << 2) + 3] === 0) {
-            firstNonZero++
-          }
-          if (firstNonZero < width) {
-            while (
-              lastNonZero > firstNonZero &&
-              pixels[rgbaRowBase + (lastNonZero << 2) + 3] === 0
-            ) {
-              lastNonZero--
-            }
-          }
-        }
-      }
-      if (firstNonZero === width) {
-        if (!skipEmptyRows) {
-          scratchFirstInk[bandCount] = width
-          scratchLastInk[bandCount] = -1
-          activeRows[bandCount++] = scanY
-          lastActiveY = scanY
-        } else if (bandCount > 0 && scanY - lastActiveY >= 2 * maxRadius) {
-          scanY++
-          break
-        }
-        continue
-      }
-      anyNonZero = true
-      scratchFirstInk[bandCount] = firstNonZero
-      scratchLastInk[bandCount] = lastNonZero
-      activeRows[bandCount++] = scanY
-      lastActiveY = scanY
-      if (firstNonZero < bandMinX) bandMinX = firstNonZero
-      if (lastNonZero > bandMaxX) bandMaxX = lastNonZero
-    }
+    scanY = rgbaWords
+      ? scanBandRgbaU32(rgbaWords, width, scanY, effectiveEndY, skipEmptyRows, maxRadius)
+      : scanBandGeneric(pixels, u32, isRgba, width, scanY, effectiveEndY, skipEmptyRows, maxRadius)
+    const bandCount = scanBandCount
+    const bandMinX = scanBandMinX
+    const bandMaxX = scanBandMaxX
+    const lastActiveY = scanLastActiveY
 
     if (bandCount === 0) break
+    if (bandMaxX >= 0) anyNonZero = true
     if (!anyNonZero) {
       const byte = 128 - Math.sqrt(FAR_DISTANCE_SQUARED) * scale255
       const fillByte = byte <= 0 ? 0 : byte | 0
@@ -780,17 +893,9 @@ function encodeSdf(
         }
       }
       if (firstNeg >= 0) {
-        if (lastNeg - firstNeg < 16) {
-          for (let c = firstNeg; c <= lastNeg; c++) outside[c] = 0
-        } else {
-          outside.fill(0, firstNeg, lastNeg + 1)
-        }
+        for (let c = firstNeg; c <= lastNeg; c++) outside[c] = 0
       }
-      if (yEnd - yStart < 16) {
-        for (let c = yStart; c <= yEnd; c++) inside[c] = sentinel
-      } else {
-        inside.fill(sentinel, yStart, yEnd + 1)
-      }
+      for (let c = yStart; c <= yEnd; c++) inside[c] = sentinel
     }
   }
 

@@ -78,6 +78,7 @@ vi.mock('../src/atlas/gpuAtlas.js', () => ({
 }))
 
 import { disposeCpuWorkerPool } from '../src/atlas/cpuWorker.js'
+import * as domAnalytic from '../src/dom/domAnalytic.js'
 import { DomSdf } from '../src/dom/DomSdf.js'
 import { GlyphTextMaterial } from '../src/text/GlyphTextMaterial.js'
 import { SdfTextMaterial } from '../src/text/SdfTextMaterial.js'
@@ -2404,5 +2405,32 @@ describe('DomSdf atlas appends', () => {
     const disposedEarly = await DomSdf.create(renderer, source, { observe: false })
     disposedEarly.dispose()
     await new Promise((resolve) => setTimeout(resolve, 10))
+  })
+
+  it('preloads analytic, backend, and traced outline modules before awaiting rebuild microtask for explicit slug/windfoil', async () => {
+    const spy = vi.spyOn(domAnalytic, 'buildDomAnalyticBackend')
+    domMocks.snapshot.mockReturnValue(snapshot())
+    domMocks.buildWindfoil.mockResolvedValue(windfoilBackend())
+    const slugGpu = {
+      initialized: true,
+      backend: Object.assign(Object.create(WebGPUBackend.prototype) as object, {
+        isWebGPUBackend: true,
+        has: () => false,
+        destroyAttribute: () => undefined,
+      }),
+      info: { destroyAttribute: () => undefined },
+    } as unknown as WebGPURenderer
+    const source = document.body.appendChild(document.createElement('article'))
+    const domSdf = await DomSdf.create(slugGpu, source, {
+      textBackend: 'windfoil',
+      windfoil: { fallback: 'error' },
+      observe: false,
+    })
+    expect(spy).toHaveBeenCalledTimes(1)
+    const callbacks = spy.mock.calls[0]![11]
+    expect(callbacks.preloadBackend).not.toBeNull()
+    expect(callbacks.preloadTraced).not.toBeNull()
+    domSdf.dispose()
+    spy.mockRestore()
   })
 })

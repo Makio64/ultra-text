@@ -9,12 +9,14 @@ import {
 
 import type { BuildSdfAtlasOptions, RasterAtlas, SdfAtlas } from '../types.js'
 import type { PreparedCpuWorker } from './cpuWorker.js'
-import type { ShapeRows } from './rasterize.js'
+import { takeRasterRgba, type ShapeRows } from './rasterize.js'
 
 /** @internal Overlap the main-thread encoder import with an intentional CPU capture. */
 export const loadCpuEncoder = () => import('./cpuSdf.js')
 
 function readPixels(raster: RasterAtlas): Uint8ClampedArray {
+  const cached = takeRasterRgba(raster.canvas)
+  if (cached?.byteLength === raster.width * raster.height * 4) return cached
   const context = raster.canvas.getContext('2d', { willReadFrequently: true })
   if (!context) throw new Error('buildCpuSdfAtlas: Canvas 2D is unavailable')
   return context.getImageData(0, 0, raster.width, raster.height).data

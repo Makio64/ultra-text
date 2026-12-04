@@ -731,6 +731,27 @@ export class DomSdf extends Group {
         }
       }
 
+      let preloadAnalytic: Promise<typeof DomAnalyticModule> | null = null
+      let preloadBackend: Promise<typeof SlugRuntime | typeof WindfoilRuntime | null> | null = null
+      let preloadTraced: Promise<typeof TracedOutlinesModule | null> | null = null
+      if (
+        (requestedBackend === 'slug' || requestedBackend === 'windfoil') &&
+        opts.textShaping !== 'browser'
+      ) {
+        if (!this.#am) {
+          preloadAnalytic = import('./domAnalytic.js').then((m) => (this.#am = m))
+          void preloadAnalytic.catch(() => undefined)
+        }
+        preloadBackend = (
+          requestedBackend === 'slug'
+            ? import('../slug/runtime.js')
+            : import('../windfoil/runtime.js')
+        ).catch(() => null)
+        if (!initialAnalytic?.outlineProvider && !this.#to) {
+          preloadTraced = import('../windfoil/tracedOutlines.js').catch(() => null)
+        }
+      }
+
       await Promise.resolve()
       guard()
 
@@ -771,15 +792,14 @@ export class DomSdf extends Group {
         }
       }
       if (prewarm) prewarmGpu()
-      let preloadAnalytic: Promise<typeof DomAnalyticModule> | null = null
-      let preloadBackend: Promise<typeof SlugRuntime | typeof WindfoilRuntime | null> | null = null
-      let preloadTraced: Promise<typeof TracedOutlinesModule | null> | null = null
       if (isAnalyticOption && opts.textShaping !== 'browser') {
-        if (!this.#am) preloadAnalytic = import('./domAnalytic.js').then((m) => (this.#am = m))
-        preloadBackend = (
+        if (!this.#am && !preloadAnalytic) {
+          preloadAnalytic = import('./domAnalytic.js').then((m) => (this.#am = m))
+        }
+        preloadBackend ??= (
           backendKind === 'slug' ? import('../slug/runtime.js') : import('../windfoil/runtime.js')
         ).catch(() => null)
-        if (!analytic.outlineProvider && !this.#to) {
+        if (!analytic.outlineProvider && !this.#to && !preloadTraced) {
           preloadTraced = import('../windfoil/tracedOutlines.js').catch(() => null)
         }
       }

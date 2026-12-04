@@ -75,6 +75,15 @@ export interface AppendCursor {
  */
 export const appendCursors = new WeakMap<ReadonlyMap<string, GlyphSlot>, AppendCursor>()
 
+const rasterRgbaCache = new WeakMap<HTMLCanvasElement, Uint8ClampedArray>()
+
+/** @internal Consumes and returns any full-canvas RGBA buffer cached during rasterization. */
+export function takeRasterRgba(canvas: HTMLCanvasElement): Uint8ClampedArray | undefined {
+  const cached = rasterRgbaCache.get(canvas)
+  if (cached !== undefined) rasterRgbaCache.delete(canvas)
+  return cached
+}
+
 interface PackedGlyphs {
   width: number
   height: number
@@ -750,8 +759,12 @@ export async function rasterizeGlyphAtlas(
     const colorGlyphs = bandedCount ? await import('./colorGlyphs.js') : undefined
     throwIfAborted(options.signal)
     const scratch = tested.length ? packShelves(tested, packingLimit, packingLimit) : null
+    let dark: Uint8ClampedArray | undefined
+    let light: Uint8ClampedArray | undefined
+    let usedScratchCanvas = false
     if (scratch) {
       const scratchCanvas = willReadFrequently ? null : createCanvas(document)
+      usedScratchCanvas = scratchCanvas !== null
       try {
         const targetCanvas = scratchCanvas ?? canvas
         targetCanvas.width = scratch.width
@@ -769,8 +782,8 @@ export async function rasterizeGlyphAtlas(
           for (const glyph of tested) targetPainter.draw(glyph, false, fill)
           return targetContext.getImageData(0, 0, scratch.width, scratch.height).data
         }
-        const dark = paint('#000')
-        const light = paint('#fff')
+        dark = paint('#000')
+        light = paint('#fff')
         for (const glyph of tested) {
           if (!colorGlyphs!.slotHasColor(light, dark, scratch.width, glyph)) glyph.flags = 2
         }
@@ -797,6 +810,23 @@ export async function rasterizeGlyphAtlas(
       if (glyph.flags! & 1) band.push(glyph)
       else if (glyph.request.shape) shapeRows.push(glyph)
       else textRows.push(glyph)
+    }
+    const canReuseScratch =
+      textRows.length === 0 &&
+      shapeRows.length === 0 &&
+      scratch !== null &&
+      !usedScratchCanvas &&
+      tested.length === band.length &&
+      options.appendable !== 'headroom'
+    let scratchX: Int32Array | undefined
+    let scratchY: Int32Array | undefined
+    if (canReuseScratch) {
+      scratchX = new Int32Array(band.length)
+      scratchY = new Int32Array(band.length)
+      for (let i = 0; i < band.length; i++) {
+        scratchX[i] = band[i]!.x
+        scratchY[i] = band[i]!.y
+      }
     }
     const groups = [textRows, shapeRows, band].filter((group) => group.length)
     const impossible = totalArea > packingLimit * packingLimit || exceedsLimit
@@ -934,53 +964,76 @@ export async function rasterizeGlyphAtlas(
       }
     }
 
-    canvas.width = best.width
-    canvas.height = best.height
-    painter.reset()
-    if (scratch && willReadFrequently) context.clearRect(0, 0, canvas.width, canvas.height)
-    const bandTop = band.length ? topOf(band) : 0
-    const bandHeight = canvas.height - bandTop
-    let black: Uint8ClampedArray | undefined
-    if (band.length) {
-      for (const glyph of band) drawGlyph(glyph, '#000')
-      black = context.getImageData(0, bandTop, canvas.width, bandHeight).data
-      context.clearRect(0, bandTop, canvas.width, bandHeight)
-    }
-    const glyphSlots = new Map<string, GlyphSlot>()
-    const byFont = new Map<string, MeasuredGlyph[]>()
-    const shapeGlyphs: MeasuredGlyph[] = []
-    for (const glyph of measured) {
-      if (glyph.request.shape) {
-        shapeGlyphs.push(glyph)
-        continue
+    let reuseScratch = false
+    if (canReuseScratch && best.width === scratch.width && best.height === scratch.height) {
+      reuseScratch = true
+      for (let i = 0; i < band.length; i++) {
+        if (band[i]!.x !== scratchX![i] || band[i]!.y !== scratchY![i]) {
+          reuseScratch = false
+          break
+        }
       }
-      let group = byFont.get(glyph.request.font.key)
-      if (!group) byFont.set(glyph.request.font.key, (group = []))
-      group.push(glyph)
     }
-    const drawAndRecord = (glyph: MeasuredGlyph): void => {
-      drawGlyph(glyph)
-      glyphSlots.set(
-        glyph.request.key,
-        slotOf(
-          glyph,
-          padding,
-          bakeSize,
-          canvas.width,
-          canvas.height,
-          (glyph.flags! & 1) !== 0,
-          (glyph.flags! & 2) !== 0,
-        ),
-      )
+
+    const bandTop = band.length ? topOf(band) : 0
+    const bandHeight = best.height - bandTop
+    const glyphSlots = new Map<string, GlyphSlot>()
+    let black: Uint8ClampedArray | undefined
+    let white: Uint8ClampedArray | undefined
+    if (reuseScratch) {
+      black = dark
+      white = light
+      for (const glyph of band) {
+        glyphSlots.set(
+          glyph.request.key,
+          slotOf(glyph, padding, bakeSize, best.width, best.height, true, false),
+        )
+      }
+    } else {
+      canvas.width = best.width
+      canvas.height = best.height
+      painter.reset()
+      if (scratch && willReadFrequently) context.clearRect(0, 0, canvas.width, canvas.height)
+      if (band.length) {
+        for (const glyph of band) drawGlyph(glyph, '#000')
+        black = context.getImageData(0, bandTop, canvas.width, bandHeight).data
+        context.clearRect(0, bandTop, canvas.width, bandHeight)
+      }
+      const byFont = new Map<string, MeasuredGlyph[]>()
+      const shapeGlyphs: MeasuredGlyph[] = []
+      for (const glyph of measured) {
+        if (glyph.request.shape) {
+          shapeGlyphs.push(glyph)
+          continue
+        }
+        let group = byFont.get(glyph.request.font.key)
+        if (!group) byFont.set(glyph.request.font.key, (group = []))
+        group.push(glyph)
+      }
+      const drawAndRecord = (glyph: MeasuredGlyph): void => {
+        drawGlyph(glyph)
+        glyphSlots.set(
+          glyph.request.key,
+          slotOf(
+            glyph,
+            padding,
+            bakeSize,
+            canvas.width,
+            canvas.height,
+            (glyph.flags! & 1) !== 0,
+            (glyph.flags! & 2) !== 0,
+          ),
+        )
+      }
+      for (const group of byFont.values()) {
+        for (const glyph of group) drawAndRecord(glyph)
+      }
+      for (const glyph of shapeGlyphs) drawAndRecord(glyph)
+      if (black) white = context.getImageData(0, bandTop, canvas.width, bandHeight).data
     }
-    for (const group of byFont.values()) {
-      for (const glyph of group) drawAndRecord(glyph)
-    }
-    for (const glyph of shapeGlyphs) drawAndRecord(glyph)
 
     let colorBand: RasterColorBand | undefined
-    if (black) {
-      const white = context.getImageData(0, bandTop, canvas.width, bandHeight).data
+    if (black && white) {
       const bandSlots = band.map((glyph) => ({ ...glyph, y: glyph.y - bandTop }))
       const deferBleed =
         options.deferColorBleed === true && padding > 0 && canvas.width * bandHeight >= 16384
@@ -996,8 +1049,10 @@ export async function rasterizeGlyphAtlas(
         const slot = glyphSlots.get(glyph.request.key)!
         glyphSlots.set(glyph.request.key, { ...slot, color: encoded.colored[index]! })
       }
+      let deferredBleed = false
       if (encoded.colored.some(Boolean)) {
         if (deferBleed) {
+          deferredBleed = true
           const w = canvas.width
           const h = bandHeight
           const range = padding
@@ -1014,6 +1069,9 @@ export async function rasterizeGlyphAtlas(
           })
         }
         colorBand = { top: bandTop, height: bandHeight, data: encoded.data }
+      }
+      if (bandTop === 0 && bandHeight === canvas.height && !deferredBleed) {
+        rasterRgbaCache.set(canvas, white)
       }
     }
     const shapeTop = shapeRows.length ? topOf(shapeRows) : undefined

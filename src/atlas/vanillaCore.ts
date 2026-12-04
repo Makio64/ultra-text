@@ -1028,10 +1028,16 @@ export class VanillaDomText {
       if (!sharedAtlas && !currentAtlas) {
         if (gpuUpload) {
           prepareAtlasPasses(device, opts.padding, opts.quality === 'high')
-        } else if (opts.cpuWorker !== false && typeof Worker !== 'undefined') {
-          preparedWorkerPromise = import('./cpuWorker.js')
-            .then((mod) => mod.prepareCpuWorker())
+        } else {
+          const useWorker = opts.cpuWorker !== false && typeof Worker !== 'undefined'
+          void import('./vanillaCpuAtlas.js')
+            .then((mod) => (useWorker ? undefined : mod.loadVanillaCpuEncoder()))
             .catch(() => null)
+          if (useWorker) {
+            preparedWorkerPromise = import('./cpuWorker.js')
+              .then((mod) => mod.prepareCpuWorker())
+              .catch(() => null)
+          }
         }
       }
 

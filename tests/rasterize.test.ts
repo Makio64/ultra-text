@@ -8,6 +8,7 @@ import {
 import { afterEach, beforeEach, describe, expect, expectTypeOf, it, vi, type Mock } from 'vitest'
 
 import { appendGlyphs } from '../src/atlas/appendAtlas.js'
+import { buildCpuSdfAtlas } from '../src/atlas/cpuAtlas.js'
 import { appendCursors, rasterizeGlyphAtlas, type ShapeRows } from '../src/atlas/rasterize.js'
 import type { GlyphRequest, GlyphSlot, RasterAtlas, SdfAtlas } from '../src/types.js'
 
@@ -1302,6 +1303,127 @@ describe('rasterizeGlyphAtlas', () => {
     expect(fontOrder.map((entry) => entry.split(':')[0])).toEqual(['A', 'a', 'B', 'b'])
     expect(allFontWrites).toHaveLength(6)
     expect(atlas.glyphs.size).toBe(4)
+  })
+
+  it('reuses scratch pass for color-only atlases with identical colorBand, glyphs, and SdfAtlas pixels', async () => {
+    const emojiA: GlyphRequest = { ...request, key: 'emoji\u0000😀', character: '😀' }
+    const emojiB: GlyphRequest = { ...request, key: 'emoji\u0000🚀', character: '🚀' }
+    measureText.mockImplementation(() => ({
+      width: 10,
+      actualBoundingBoxLeft: 0,
+      actualBoundingBoxRight: 10,
+      actualBoundingBoxAscent: 30,
+      actualBoundingBoxDescent: 4,
+      fontBoundingBoxAscent: 30,
+      fontBoundingBoxDescent: 4,
+    }))
+
+    const createBacking = () => {
+      let canvasEl: HTMLCanvasElement | undefined
+      let buf = new Uint8ClampedArray(0)
+      const ensureSize = (w: number, h: number) => {
+        if (buf.length !== w * h * 4) buf = new Uint8ClampedArray(w * h * 4)
+      }
+      const ctx = {
+        font: '',
+        fontKerning: 'auto',
+        fontStretch: 'normal',
+        fontVariantCaps: 'normal',
+        textAlign: 'start',
+        textBaseline: 'alphabetic',
+        fillStyle: '#fff',
+        textRendering: 'auto',
+        measureText,
+        clearRect: vi.fn((x: number, y: number, w: number, h: number) => {
+          ensureSize(canvasEl!.width, canvasEl!.height)
+          for (let py = y; py < y + h; py++) {
+            for (let px = x; px < x + w; px++) {
+              const i = (py * canvasEl!.width + px) * 4
+              buf[i] = buf[i + 1] = buf[i + 2] = buf[i + 3] = 0
+            }
+          }
+        }),
+        fillText: vi.fn((char: string, ox: number, by: number) => {
+          ensureSize(canvasEl!.width, canvasEl!.height)
+          const px = Math.max(0, Math.min(canvasEl!.width - 1, Math.round(ox)))
+          const py = Math.max(0, Math.min(canvasEl!.height - 1, Math.round(by - 10)))
+          const rgb: [number, number, number] = char === '😀' ? [240, 180, 40] : [60, 140, 250]
+          const i = (py * canvasEl!.width + px) * 4
+          buf[i] = rgb[0]
+          buf[i + 1] = rgb[1]
+          buf[i + 2] = rgb[2]
+          buf[i + 3] = 255
+        }),
+        getImageData: vi.fn((x: number, y: number, w: number, h: number) => {
+          ensureSize(canvasEl!.width, canvasEl!.height)
+          const out = new Uint8ClampedArray(w * h * 4)
+          for (let py = 0; py < h; py++) {
+            const srcStart = ((y + py) * canvasEl!.width + x) * 4
+            out.set(buf.subarray(srcStart, srcStart + w * 4), py * w * 4)
+          }
+          return { data: out }
+        }),
+      } as unknown as CanvasRenderingContext2D
+      return {
+        bind(target: HTMLCanvasElement) {
+          canvasEl = target
+          return ctx
+        },
+        ctx,
+        getBuffer: () => buf.slice(),
+      }
+    }
+
+    const run = async (appendable?: 'headroom') => {
+      const backing = createBacking()
+      const ctxSpy = vi
+        .spyOn(HTMLCanvasElement.prototype, 'getContext')
+        .mockImplementation(function (this: HTMLCanvasElement) {
+          return backing.bind(this)
+        } as never)
+      try {
+        const raster = await rasterizeGlyphAtlas(document, [emojiA, emojiB], {
+          padding: 4,
+          ...(appendable ? { appendable } : {}),
+        })
+        const readCountAfterRaster = (backing.ctx.getImageData as ReturnType<typeof vi.fn>).mock
+          .calls.length
+        const sdf = await buildCpuSdfAtlas(raster, { cpuWorker: false })
+        const readCountAfterSdf = (backing.ctx.getImageData as ReturnType<typeof vi.fn>).mock.calls
+          .length
+        const sdfPixels = new Uint8Array((sdf.texture as DataTexture).image.data as Uint8Array)
+        sdf.dispose()
+        return {
+          raster,
+          sdfPixels,
+          canvasPixels: backing.getBuffer(),
+          readCountAfterRaster,
+          readCountAfterSdf,
+          fillCount: (backing.ctx.fillText as ReturnType<typeof vi.fn>).mock.calls.length,
+        }
+      } finally {
+        ctxSpy.mockRestore()
+      }
+    }
+
+    // `appendable: 'headroom'` skips scratch reuse without changing color-only layout.
+    const baseline = await run('headroom')
+    const reused = await run()
+
+    expect(baseline.readCountAfterRaster).toBe(4)
+    expect(baseline.readCountAfterSdf).toBe(4)
+    expect(baseline.fillCount).toBe(8)
+
+    expect(reused.readCountAfterRaster).toBe(2)
+    expect(reused.readCountAfterSdf).toBe(2)
+    expect(reused.fillCount).toBe(4)
+
+    expect(reused.raster.width).toBe(baseline.raster.width)
+    expect(reused.raster.height).toBe(baseline.raster.height)
+    expect(reused.raster.colorBand).toEqual(baseline.raster.colorBand)
+    expect([...reused.raster.glyphs.entries()]).toEqual([...baseline.raster.glyphs.entries()])
+    expect(reused.canvasPixels).toEqual(baseline.canvasPixels)
+    expect(reused.sdfPixels).toEqual(baseline.sdfPixels)
   })
 
   it('records an append cursor on request, with headroom above the shapes and colour band', async () => {

@@ -59,9 +59,9 @@ npm install ultra-text
   `fallback: 'sdf'` is set.
 - `@chenglou/pretext` (`^1.0.0`) is the only runtime dependency, loaded dynamically (~38 kB
   min+brotli) only when `layoutEngine: 'pretext'` is requested.
-- Enforced `size-limit` IIFE budget: **57.6 kB** min+brotli (limit 60.5 kB, excluding Three.js and
-  lazy chunks), plus **4.8 kB** CPU fallback (limit 5.1 kB), **2.9 kB** CPU worker asset (limit
-  3.1 kB), **0.7 kB** CSS text effects (limit 1 kB), and **8.3 kB** outline trace worker (limit
+- Enforced `size-limit` IIFE budget: **57.8 kB** min+brotli (limit 60.5 kB, excluding Three.js and
+  lazy chunks), plus **5.3 kB** CPU fallback (limit 5.6 kB), **3.3 kB** CPU worker asset (limit
+  3.5 kB), **0.7 kB** CSS text effects (limit 1 kB), and **8.5 kB** outline trace worker (limit
   8.9 kB).
 
 > [!NOTE]
@@ -505,7 +505,7 @@ const text = await DomText.create(renderer, source, {
 - **Outlines & drop shadows**: rendered from SDF on every backend (analytic backends add an SDF companion underlay batch in 2 draws: e.g. 45,840 B in 1 draw vs 551,824 B in 2 draws on 77 glyphs in Chrome 156 / M3 Max). Pass `blur` for soft-edged outlines/shadows (clamped inside `pxRange` with zero extra texture reads), or pass `outline: 'css'` / `dropShadow: 'css'` to auto-capture CSS `-webkit-text-stroke` and `text-shadow` lazily (`cssEffects` loads only when `'css'` is requested). Outlines cap below half `padding`; empty `outline` defaults to black `1` unit; empty `dropShadow` to black `0.5` opacity at `(2, -2)`.
 - **Decorations**: solid CSS `underline`, `overline`, and `line-through` capture into an instanced batch that tracks `reflow()` and motion (wavy/dotted/double/skip-ink omitted). See the [text effects lab](https://ultra-text.makio.io/text-effects).
 
-### Experimental Windfoil and Slug backends
+### Analytic Slug and Windfoil backends
 
 Supply OpenType Y-up closed quadratic outlines (`outlineProvider`), or omit it to trace browser glyphs at 256 px/em (~0.006 em accuracy, sharded across up to 4 background module workers by default via `worker: true`; 64-glyph 256 px worker tracing runs in `9.475 ms` vs `13.14 ms` single-threaded `-27.9%`, keeping cold 1,000-glyph `U-slug-auto` main-thread time at `48.0 ms` / `69.4 ms` TTFF on Apple M3 Max):
 

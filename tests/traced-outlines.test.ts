@@ -719,4 +719,87 @@ describe('outline trace worker pool & sharding', () => {
         Object.defineProperty(HTMLCanvasElement.prototype, 'getContext', originalDesc)
     }
   })
+
+  it('batches multi-glyph colour-candidate probes into two sheet reads and groups sheet draws by font face', async () => {
+    const originalDesc = Object.getOwnPropertyDescriptor(HTMLCanvasElement.prototype, 'getContext')
+    const faceA: FontStyleSnapshot = { ...font, key: 'faceA', canvasFont: '600 96px FaceA' }
+    const faceB: FontStyleSnapshot = { ...font, key: 'faceB', canvasFont: '600 96px FaceB' }
+    const multiGlyphs: Record<string, FakeGlyph> = {
+      ...glyphs,
+      '🚀': { boxes: [[0.05, -0.1, 0.95, 0.8]], advance: 1, color: [220, 60, 40] },
+      '®': { boxes: [[0.1, 0, 0.8, 0.7]], advance: 0.9 },
+      A: { boxes: [[0.1, 0, 0.6, 0.9]], advance: 0.7 },
+      B: { boxes: [[0.1, 0, 0.6, 0.7]], advance: 0.7 },
+      C: { boxes: [[0.1, 0, 0.6, 0.5]], advance: 0.7 },
+      D: { boxes: [[0.1, 0, 0.6, 0.3]], advance: 0.7 },
+    }
+    const log = installFakeGlyphCanvas(multiGlyphs)
+    let getImageDataCalls = 0
+    const spiedGetContext = Reflect.get(HTMLCanvasElement.prototype, 'getContext') as (
+      this: HTMLCanvasElement,
+      ...args: unknown[]
+    ) => CanvasRenderingContext2D | null
+    const wrapped = new WeakSet<object>()
+    Object.defineProperty(HTMLCanvasElement.prototype, 'getContext', {
+      configurable: true,
+      writable: true,
+      value: function (this: HTMLCanvasElement, ...args: unknown[]) {
+        const ctx = spiedGetContext.apply(this, args)
+        if (ctx && !wrapped.has(ctx)) {
+          wrapped.add(ctx)
+          const origGetImageData = ctx.getImageData.bind(ctx)
+          ctx.getImageData = (x: number, y: number, w: number, h: number) => {
+            getImageDataCalls++
+            return origGetImageData(x, y, w, h)
+          }
+        }
+        return ctx
+      },
+    })
+
+    try {
+      // 1. Batched color-candidate probing: 4 candidates + 1 plain -> 2 probe reads + 1 trace read.
+      const colorTracer = createTracedOutlineProvider(document, { size: 64, worker: false })
+      const scope1 = signal()
+      const probed = await Promise.all([
+        colorTracer.provider(request('😀'), scope1),
+        colorTracer.provider(request('🚀'), scope1),
+        colorTracer.provider(request('©'), scope1),
+        colorTracer.provider(request('®'), scope1),
+        colorTracer.provider(request('H'), scope1),
+      ])
+      expect(probed[0]).toBeNull()
+      expect(probed[1]).toBeNull()
+      expect(probed[2]?.quadratics.length).toBeGreaterThan(0)
+      expect(probed[3]?.quadratics.length).toBeGreaterThan(0)
+      expect(probed[4]?.quadratics.length).toBeGreaterThan(0)
+      expect(getImageDataCalls).toBe(3)
+
+      // 2. Font-grouped sheet draws + cached use() sentinel skip.
+      log.draws.length = 0
+      log.fonts.length = 0
+      const fontTracer = createTracedOutlineProvider(document, { size: 64, worker: false })
+      const scope2 = signal()
+      const outlines = await Promise.all([
+        fontTracer.provider(request('A', faceA), scope2),
+        fontTracer.provider(request('B', faceB), scope2),
+        fontTracer.provider(request('C', faceA), scope2),
+        fontTracer.provider(request('D', faceB), scope2),
+      ])
+      expect(outlines.every((o) => o !== null)).toBe(true)
+      const drawFonts = log.draws.map((d) => d.font)
+      expect(drawFonts).toHaveLength(4)
+      let fontSwitches = 0
+      for (let i = 1; i < drawFonts.length; i++) {
+        if (drawFonts[i] !== drawFonts[i - 1]) fontSwitches++
+      }
+      // Height-interleaved [A, B, C, D] groups into contiguous faces -> only 1 font switch.
+      expect(fontSwitches).toBe(1)
+      // Sentinel '1px serif' runs once per uncached snapshot during measurement (2 per face), never in drawSheet.
+      expect(log.fonts.filter((f) => f === '1px serif')).toHaveLength(4)
+    } finally {
+      if (originalDesc)
+        Object.defineProperty(HTMLCanvasElement.prototype, 'getContext', originalDesc)
+    }
+  })
 })
