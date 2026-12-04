@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-04
+
 ### Changed
 
 - **CPU SDF, outline tracing & runtime preloads (`src/atlas/*`, `src/dom/*`, `src/slug/*`, `src/windfoil/*`):**
@@ -267,7 +269,8 @@ First public release, for Three.js r187 (`>=0.187.0 <0.188.0`).
   with typed-array instance packs.
 - Enforced size budgets for the public entry and each optional chunk.
 
-[Unreleased]: https://github.com/Makio64/ultra-text/compare/v1.1.0...HEAD
+[Unreleased]: https://github.com/Makio64/ultra-text/compare/v1.2.0...HEAD
+[1.2.0]: https://github.com/Makio64/ultra-text/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/Makio64/ultra-text/compare/v1.0.3...v1.1.0
 [1.0.3]: https://github.com/Makio64/ultra-text/compare/v1.0.2...v1.0.3
 [1.0.2]: https://github.com/Makio64/ultra-text/compare/v1.0.1...v1.0.2
