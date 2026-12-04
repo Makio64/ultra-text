@@ -1,6 +1,6 @@
 <!-- SPDX-License-Identifier: MIT -->
 
-# Vanilla WebGPU & Mini3 Reference (`ultra-text/vanilla` and `ultra-text/slug-vanilla`)
+# Vanilla WebGPU Reference (`ultra-text/vanilla` and `ultra-text/slug-vanilla`)
 
 Both vanilla entry points run DOM capture, Pretext/Range layout, `reflow()`, observers, and GPU preprocessing with **zero Three.js dependency** and **zero `@webgpu/types` dependency** (structural `GPUDevice` / `GPUTexture` / `GPUBuffer` interfaces).
 
@@ -40,11 +40,9 @@ domText.reflow(560)
 domText.dispose()
 ```
 
-The library hands over typed arrays and the atlas; drawing them is the engine's job. For a complete, working
-renderer (WGSL for glyphs, rectangles and decorations, the vertex layout of every array above, the atlas
-sampler and blending), copy the MIT Mini3 starter `https://ultra-text.makio.io/integrations/mini3/UltraText.ts`
-and port its shaders and buffers to your engine. Field meanings and units are in the `Vanilla*Instances`
-declarations of `node_modules/ultra-text/dist/types.d.ts`.
+The library hands over typed arrays and the atlas; drawing them is the engine's job. Field meanings and
+units are in the `Vanilla*Instances` declarations of `node_modules/ultra-text/dist/types.d.ts`. For a
+ready-made raw WebGPU pipeline, use `ultra-text/slug-vanilla` below.
 
 - **String helper**: `Text` (`VanillaText`) supports `await Text.create('Hello', { device: gpuDevice, css, cssClass, onChange })` as well as `setText()`, `setCss()`, and `setClass()`.
 - **Lazy mipmaps**: `MIP_WGSL` (`r8unorm` / `rgba8unorm-srgb`) mip render pipelines compile lazily (`getDeviceMipPipeline`), decoupling CPU-atlas GPU mipmaps from JFA compute compilation.

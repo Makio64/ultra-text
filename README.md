@@ -7,8 +7,7 @@
 **Real HTML & CSS, rendered as live 3D WebGPU text in 1 draw call.**
 
 Keep browser typography, webfonts, CSS layout, colour emoji, and accessibility—with zero font-file
-fetching or offline baking. Built for Three.js `WebGPURenderer` + TSL (R3F, TresJS), Mini3, and raw
-WebGPU.
+fetching or offline baking. Built for Three.js `WebGPURenderer` + TSL (R3F, TresJS) and raw WebGPU.
 
 [Live HTML/3D Demo](https://ultra-text.makio.io/demo) ·
 [3D Gallery](https://ultra-text.makio.io/) ·
@@ -43,7 +42,7 @@ npx skills add Makio64/ultra-text
 npm install ultra-text three@0.187
 npm install --save-dev @types/three@0.187
 
-# Three-free engines (Mini3, custom WebGPU):
+# Three-free engines (custom WebGPU):
 npm install ultra-text
 ```
 
@@ -155,15 +154,16 @@ Default observers auto-rebuild on text, inline style, or class changes. Call `di
 up GPU resources, observers, and the owned DOM node. Types `TextOptions`, `TextCss`, and
 `TextClass` are exported at the root.
 
-## TresJS, React Three Fiber, Mini3, and Vanilla JS
+## TresJS, React Three Fiber, and Vanilla JS
 
 Copy a starter once, then use declarative `<UltraText css={...}>Hello WebGPU</UltraText>` or live
-HTML capture `<UltraText source={source} />` (React/Vue), or `UltraText.createText(...)` /
-`UltraText.create(...)` (Mini3):
+HTML capture `<UltraText source={source} />` (React/Vue), or
+[import `ultra-text/vanilla` directly](#engine-agnostic-vanilla-js-ultra-textvanilla) without
+Three.js:
 
-- [TresJS guide](https://ultra-text.makio.io/docs-tres) — TresJS 5.12.0 · Vue 3.5.46
+- [TresJS guide](https://ultra-text.makio.io/docs-tres) — TresJS 5.12.0 · Vue 3.5.47
 - [React Three Fiber guide](https://ultra-text.makio.io/docs-r3f) — R3F 9.8.2 · React 19.3.1 (plus R3F 10 alpha)
-- [Mini3 & Vanilla JS guide](https://ultra-text.makio.io/docs-mini3) — Mini3 0.1.0-alpha.0 · `ultra-text/vanilla`
+- [Vanilla JS guide](https://ultra-text.makio.io/docs-vanilla) — `ultra-text/vanilla` · `ultra-text/slug-vanilla`
 - [Agent skills](https://ultra-text.makio.io/skills) — `npx skills add Makio64/ultra-text` (`skills/ultra-text/` in git and npm)
 
 Starters are MIT copyable source, not framework subpaths. Keep one Three.js copy in the peer range,
@@ -186,14 +186,6 @@ or zero Three.js with `ultra-text/vanilla`; see
   <UltraText text="Hello WebGPU" :css="{ fontSize: 48, color: '#ffffff' }" />
   <UltraText :source="sourceElement" />
 </UltraTextCanvas>
-```
-
-```ts
-// Mini3 (after copying mini3/UltraText.ts)
-const text = await UltraText.createText(renderer, 'Hello WebGPU', {
-  css: { fontSize: 48, color: '#ffffff' },
-})
-scene.add(text)
 ```
 
 ### Migrating from `troika-three-text` / `@react-three/drei <Text>`
@@ -777,7 +769,7 @@ Payloads (`node benchmarks/vs-ecosystem/payload.js`, Vite 8, `es2022`, `NODE_ENV
 
 ## Demo and documentation
 
-- [Documentation](https://ultra-text.makio.io/docs), with the TresJS, React Three Fiber, and Mini3 guides linked [above](#tresjs-react-three-fiber-mini3-and-vanilla-js).
+- [Documentation](https://ultra-text.makio.io/docs), with the TresJS, React Three Fiber, and Vanilla JS guides linked [above](#tresjs-react-three-fiber-and-vanilla-js).
 - [HTML/3D demo](https://ultra-text.makio.io/demo): live HTML beside its retained WebGPU copy, with colour emoji and SVG exhibits.
 - [Gallery](https://ultra-text.makio.io/): a WebGPU exhibition built with the library.
 

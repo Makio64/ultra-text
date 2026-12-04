@@ -6,6 +6,20 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- Docs: Mini3 is not released yet, so the README, the agent skill and the package metadata no
+  longer name it. The Vanilla JS guide lives at <https://ultra-text.makio.io/docs-vanilla>;
+  `/docs-mini3`, which the 1.1.0 README links to, redirects there. `ultra-text/vanilla` and
+  `ultra-text/slug-vanilla` are unchanged.
+- Docs: the TresJS guide is checked against Vue 3.5.47 (TresJS 5.12.0, Three.js 0.187.0).
+
+### Security
+
+- Development dependencies only: `vitest` 5.1.2 (`@vitest/mocker`), `cross-spawn` 7.1.2 and
+  `minimatch` 11.0.10 replace versions with open advisories. `typescript-eslint` stays at 8.69 with
+  a `minimatch` override in `pnpm-workspace.yaml`. Nothing in the published package changes.
+
 ## [1.1.0] - 2026-12-03
 
 ### Added

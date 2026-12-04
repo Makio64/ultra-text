@@ -284,7 +284,7 @@ let warnedVanillaGpuFallback = false
 
 /**
  * Engine-agnostic SDF atlas builder. Accepts a `GPUDevice`, an object holding `{ device }`
- * (such as a Mini3 `Renderer`), or `null`/`undefined` for CPU generation.
+ * (such as an engine's renderer), or `null`/`undefined` for CPU generation.
  * In `'auto'` mode (default), tries the WebGPU JFA path when a device is provided and falls
  * back to the exact CPU EDT encoder if the device is absent or rejects the passes.
  */

@@ -2,7 +2,7 @@
 name: ultra-text
 description: >-
   Guides coding agents integrating ultra-text for runtime DOM-to-WebGPU 3D text in Three.js
-  WebGPURenderer, TSL shaders, React Three Fiber (R3F), TresJS (Vue), Mini3, and vanilla WebGPU
+  WebGPURenderer, TSL shaders, React Three Fiber (R3F), TresJS (Vue), and vanilla WebGPU
   engines. Use when installing, configuring, styling, reflowing, animating, or debugging
   ultra-text, ultra-text/slug, ultra-text/vanilla, or ultra-text/slug-vanilla.
 ---
@@ -20,7 +20,7 @@ description: >-
 npm install ultra-text three@0.187
 npm install --save-dev @types/three@0.187
 
-# Mini3 and raw WebGPU apps: no Three.js
+# Raw WebGPU apps: no Three.js
 npm install ultra-text
 ```
 
@@ -28,14 +28,14 @@ The package is ESM only and ships its types: when something is not covered here,
 
 ## Choose the right entry point
 
-Never import internal module paths or use `THREE.WebGLRenderer`: the library needs `WebGPURenderer`, whose own WebGL2 fallback is supported and draws SDF text. Do not invent framework subpaths like `ultra-text/r3f`, `ultra-text/tres`, or `ultra-text/mini3`.
+Never import internal module paths or use `THREE.WebGLRenderer`: the library needs `WebGPURenderer`, whose own WebGL2 fallback is supported and draws SDF text. Do not invent framework subpaths like `ultra-text/r3f` or `ultra-text/tres`.
 
-| Entry point               | Stack                       | Renderer / device                 | Coverage backend                                                            |
-| ------------------------- | --------------------------- | --------------------------------- | --------------------------------------------------------------------------- |
-| `ultra-text`              | Three.js / R3F / TresJS     | `WebGPURenderer` (`three/webgpu`) | SDF (GPU AA-EDT / multi-worker CPU EDT), plus optional `windfoil` or `slug` |
-| `ultra-text/slug`         | Three.js Slug-only apps     | `WebGPURenderer` (`three/webgpu`) | Pure analytic Slug (zero SDF code, `DomSlug` / `SlugText`)                  |
-| `ultra-text/vanilla`      | Mini3 & custom engines      | `GPUDevice` (Three.js-free)       | SDF atlas + packed typed-array instance buffers                             |
-| `ultra-text/slug-vanilla` | Mini3 & custom Slug engines | `GPUDevice` (Three.js-free)       | Pure analytic Slug + `SLUG_WGSL` / `createVanillaSlugPipeline`              |
+| Entry point               | Stack                   | Renderer / device                 | Coverage backend                                                            |
+| ------------------------- | ----------------------- | --------------------------------- | --------------------------------------------------------------------------- |
+| `ultra-text`              | Three.js / R3F / TresJS | `WebGPURenderer` (`three/webgpu`) | SDF (GPU AA-EDT / multi-worker CPU EDT), plus optional `windfoil` or `slug` |
+| `ultra-text/slug`         | Three.js Slug-only apps | `WebGPURenderer` (`three/webgpu`) | Pure analytic Slug (zero SDF code, `DomSlug` / `SlugText`)                  |
+| `ultra-text/vanilla`      | Custom engines          | `GPUDevice` (Three.js-free)       | SDF atlas + packed typed-array instance buffers                             |
+| `ultra-text/slug-vanilla` | Custom Slug engines     | `GPUDevice` (Three.js-free)       | Pure analytic Slug + `SLUG_WGSL` / `createVanillaSlugPipeline`              |
 
 - Install Three.js within `ultra-text`'s peer range (`three` `>=0.187.0 <0.188.0`) and keep a single Three.js instance across the app.
 - For Three-free engines, `three` is an optional peer dependency and does not need to be installed.
@@ -150,8 +150,8 @@ Note: every entry supports both `await Text.create(...)` and `new Text(...)` (`a
 Load only the reference matching the user's stack:
 
 - Three.js options, SDF vs Slug vs Windfoil, TSL `fill`/`vertex` hooks, `motion`, `outline`, `dropShadow`, SVG/emoji, and shared-atlas stages: [Three.js & TSL reference](./references/three-tsl.md)
-- React Three Fiber (v9 & v10 alpha), TresJS (Vue), and Mini3 copy-once starter components and lifecycle rules: [Framework integration reference](./references/frameworks.md)
-- Zero-Three.js typed-array packers, GPU/CPU SDF builders, and raw WebGPU `SLUG_WGSL` pipelines: [Vanilla WebGPU & Mini3 reference](./references/vanilla-webgpu.md)
+- React Three Fiber (v9 & v10 alpha) and TresJS (Vue) copy-once starter components and lifecycle rules: [Framework integration reference](./references/frameworks.md)
+- Zero-Three.js typed-array packers, GPU/CPU SDF builders, and raw WebGPU `SLUG_WGSL` pipelines: [Vanilla WebGPU reference](./references/vanilla-webgpu.md)
 
 ## Verification checklist & licensing
 

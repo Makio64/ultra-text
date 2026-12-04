@@ -1,17 +1,16 @@
 <!-- SPDX-License-Identifier: MIT -->
 
-# Framework Integration Reference (R3F, TresJS, Mini3)
+# Framework Integration Reference (R3F, TresJS)
 
-Starter components are **copy-once consumer source files** licensed under **MIT**—not npm subpaths (`ultra-text/r3f`, `ultra-text/tres`, or `ultra-text/mini3` do not exist). Always import runtime code from `ultra-text`, `ultra-text/slug`, `ultra-text/vanilla`, or `ultra-text/slug-vanilla`.
+Starter components are **copy-once consumer source files** licensed under **MIT**—not npm subpaths (`ultra-text/r3f` and `ultra-text/tres` do not exist). Always import runtime code from `ultra-text`, `ultra-text/slug`, `ultra-text/vanilla`, or `ultra-text/slug-vanilla`.
 
 ## Starter files (download or copy from the docs site)
 
-| Framework                     | Starter file(s)                                                                       | Library entry        | Notes                                                                              |
-| ----------------------------- | ------------------------------------------------------------------------------------- | -------------------- | ---------------------------------------------------------------------------------- |
-| React Three Fiber v9 (stable) | `https://ultra-text.makio.io/integrations/r3f/UltraText.tsx`                          | `ultra-text`         | Uses `gl={async ({ canvas }) => ...}` and `useThree((s) => s.gl)`.                 |
-| React Three Fiber v10 (alpha) | `https://ultra-text.makio.io/integrations/r3f/v10/UltraText.tsx`                      | `ultra-text`         | Uses `renderer={async ({ canvas }) => ...}` and `useThree((s) => s.renderer)`.     |
-| TresJS / Vue 3                | `https://ultra-text.makio.io/integrations/tres/UltraText.vue` & `UltraTextCanvas.vue` | `ultra-text`         | Add `vue({ ...templateCompilerOptions })` from `@tresjs/core` in `vite.config.ts`. |
-| Mini3                         | `https://ultra-text.makio.io/integrations/mini3/UltraText.ts`                         | `ultra-text/vanilla` | Zero Three.js dependency; adopts the WebGPU `GPUTexture` into a Mini3 `Texture`.   |
+| Framework                     | Starter file(s)                                                                       | Library entry | Notes                                                                              |
+| ----------------------------- | ------------------------------------------------------------------------------------- | ------------- | ---------------------------------------------------------------------------------- |
+| React Three Fiber v9 (stable) | `https://ultra-text.makio.io/integrations/r3f/UltraText.tsx`                          | `ultra-text`  | Uses `gl={async ({ canvas }) => ...}` and `useThree((s) => s.gl)`.                 |
+| React Three Fiber v10 (alpha) | `https://ultra-text.makio.io/integrations/r3f/v10/UltraText.tsx`                      | `ultra-text`  | Uses `renderer={async ({ canvas }) => ...}` and `useThree((s) => s.renderer)`.     |
+| TresJS / Vue 3                | `https://ultra-text.makio.io/integrations/tres/UltraText.vue` & `UltraTextCanvas.vue` | `ultra-text`  | Add `vue({ ...templateCompilerOptions })` from `@tresjs/core` in `vite.config.ts`. |
 
 Canonical integration guide for coding agents: `https://ultra-text.makio.io/integrations/AGENTS.md`
 
@@ -34,13 +33,6 @@ All copy-once starters support **both** declarative string text (`Text`) and liv
     <UltraText text="Hello WebGPU" :css="{ fontSize: 48, color: '#ffffff' }" />
     <UltraText :source="sourceEl" />
   </UltraTextCanvas>
-  ```
-- **Mini3 (`UltraText.ts`)**:
-  ```ts
-  const label = await UltraText.createText(renderer, 'Hello WebGPU', {
-    css: { fontSize: 48, color: '#ffffff' },
-  })
-  const card = await UltraText.create(renderer, sourceEl)
   ```
 
 ## Migrating from `troika-three-text` / `@react-three/drei <Text>`
@@ -84,5 +76,4 @@ too (`width: 0.02` = 2 CSS px), never CSS px; `padding` is in atlas texels and c
 - **Three.js**: `>=0.187.0 <0.188.0` (matches `package.json` peer dependency; use one Three.js copy).
 - **R3F v9**: `@react-three/fiber` 9.8.2 + React 19.3.1 (verified 24 November 2026 with Three.js `0.187.0`).
 - **R3F v10 alpha**: `@react-three/fiber` 10.0.0-alpha.6 + React 19.3.1 (prerelease APIs subject to change).
-- **TresJS**: `@tresjs/core` 5.12.0 + Vue 3.5.46 (verified 24 November 2026 with Three.js `0.187.0`).
-- **Mini3**: `0.1.0-alpha.0` with `ultra-text/vanilla`.
+- **TresJS**: `@tresjs/core` 5.12.0 + Vue 3.5.47 (verified 4 December 2026 with Three.js `0.187.0`).
