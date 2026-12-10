@@ -1,0 +1,132 @@
+import { fileURLToPath, URL } from 'node:url'
+
+import { defineConfig, type Plugin } from 'vite'
+
+const sourceEntry = fileURLToPath(new URL('./src/index.ts', import.meta.url))
+const vanillaEntry = fileURLToPath(new URL('./src/vanilla.ts', import.meta.url))
+const slugEntry = fileURLToPath(new URL('./src/slug.ts', import.meta.url))
+const slugVanillaEntry = fileURLToPath(new URL('./src/slug-vanilla.ts', import.meta.url))
+
+/**
+ * Built modules whose functions run before the first text frame, found with precise coverage
+ * of a cold `DomSdf.create()` and a cold `DomSlug.create()` through their first render. A file
+ * that starts with V8's explicit compile hint has every function compiled while it loads, on a
+ * background thread (Chrome 136+), not on the main thread at each function's first call. Other
+ * engines read the line as a comment. Keep the list to that path: compiling a module nothing
+ * calls early costs load time and memory for nothing.
+ */
+export const FIRST_FRAME_MODULES: readonly string[] = [
+  'atlas/buildAtlas.js',
+  'atlas/coldAtlas.js',
+  'atlas/gpuAtlas.js',
+  'atlas/gpuCommon.js',
+  'atlas/jfaWgslCore.js',
+  'atlas/rasterize.js',
+  'atlas/vanillaGpuHelpers.js',
+  'dom/DomSdf.js',
+  'dom/DomSlug.js',
+  'dom/clusters.js',
+  'dom/fontCanvas.js',
+  'dom/markup.js',
+  'dom/snapshot.js',
+  'dom/textTransform.js',
+  'dom/tone.js',
+  'dom/vertical.js',
+  'slug/SlugMaterial.js',
+  'slug/coverage.js',
+  'slug/preprocessCore.js',
+  'slug/standaloneRuntime.js',
+  'slug/truetype.js',
+  'text/GlyphTextMaterial.js',
+  'text/SdfTextMaterial.js',
+  'text/geometryUtils.js',
+  'text/glyphGeometry.js',
+  'text/tone.js',
+  'windfoil/abortable.js',
+  'windfoil/geometry.js',
+  'windfoil/outlineValidation.js',
+  'windfoil/resolveOutline.js',
+  'windfoil/skirt.js',
+  'windfoil/storage.js',
+  'windfoil/trace/traceWorker.js',
+  'windfoil/tracedOutlines.js',
+]
+export const COMPILE_HINT = '//# allFunctionsCalledOnLoad'
+const firstFrameModules: ReadonlySet<string> = new Set(FIRST_FRAME_MODULES)
+
+/** The banner of one built chunk: the compile hint for a first-frame module, nothing otherwise. */
+export function firstFrameBanner(fileName: string): string {
+  return firstFrameModules.has(fileName) ? COMPILE_HINT : ''
+}
+
+/** First-frame modules that a build did not emit starting with the hint. */
+export function unhintedFirstFrameModules(
+  bundle: Readonly<Record<string, { readonly type: string; readonly code?: string } | undefined>>,
+): string[] {
+  return FIRST_FRAME_MODULES.filter((fileName) => {
+    const chunk = bundle[fileName]
+    return chunk?.type !== 'chunk' || chunk.code?.startsWith(`${COMPILE_HINT}\n`) !== true
+  })
+}
+
+function firstFrameCompileHints(): Plugin {
+  return {
+    name: 'first-frame-compile-hints',
+    apply: 'build',
+    outputOptions(options) {
+      return { ...options, banner: (chunk) => firstFrameBanner(chunk.fileName) }
+    },
+    generateBundle: {
+      order: 'post',
+      handler(_options, bundle) {
+        // A renamed or merged module would silently lose its hint: fail the build instead.
+        const missing = unhintedFirstFrameModules(bundle)
+        if (missing.length) {
+          this.error(
+            `first-frame-compile-hints: not emitted with the hint: ${missing.join(', ')}. ` +
+              'Update FIRST_FRAME_MODULES in vite.config.ts.',
+          )
+        }
+      },
+    },
+  }
+}
+
+export default defineConfig({
+  // Worker assets must resolve beside the installed package, not at the host's /assets root.
+  base: './',
+  resolve: {
+    alias: {
+      '@': fileURLToPath(new URL('./src', import.meta.url)),
+    },
+  },
+  worker: { format: 'es' },
+  plugins: [firstFrameCompileHints()],
+  build: {
+    target: 'esnext',
+    outDir: fileURLToPath(new URL('./dist', import.meta.url)),
+    emptyOutDir: true,
+    sourcemap: true,
+    minify: false,
+    lib: {
+      entry: {
+        index: sourceEntry,
+        vanilla: vanillaEntry,
+        slug: slugEntry,
+        'slug-vanilla': slugVanillaEntry,
+      },
+      formats: ['es'],
+    },
+    rollupOptions: {
+      external: (id) =>
+        id === 'three' || id.startsWith('three/') || id.startsWith('@chenglou/pretext/'),
+      output: {
+        preserveModules: true,
+        preserveModulesRoot: fileURLToPath(new URL('./src', import.meta.url)),
+        entryFileNames: '[name].js',
+        chunkFileNames: 'chunks/[name]-[hash].js',
+        assetFileNames: 'assets/[name]-[hash][extname]',
+      },
+    },
+  },
+})

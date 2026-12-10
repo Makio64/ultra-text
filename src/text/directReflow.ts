@@ -1,0 +1,464 @@
+import type { InstancedBufferGeometry } from 'three/webgpu'
+import { hasDecorations, isDomSnapshot } from '../dom/markup.js'
+import type { DomLayoutSnapshot, SdfAtlas } from '../types.js'
+import { finishDirectReflow, getDirectReflowTarget } from './glyphGeometry.js'
+import type { CachedRun } from './reflow.js'
+
+export * from './reflow.js'
+
+export interface LeftWrap {
+  readonly minWidth: number
+  readonly nextWidth: number
+  readonly flowShift: number
+  readonly lines: number
+  readonly maxSequence: number
+}
+
+/** @internal */
+export interface DirectReflowResult {
+  readonly width: number
+  readonly height: number
+  readonly lines: number
+  readonly maxSequence: number
+}
+
+const alignCodeOf = (a: DomLayoutSnapshot['blocks'][number]['textAlign']): number =>
+  a === 'center' ? 1 : a === 'right' ? 2 : a === 'justify' ? 3 : 0
+
+let dirWordBaseX: Float64Array | undefined
+let dirWordLine: Int32Array | undefined
+let dirWordSpaces: Int32Array | undefined
+let dirLineBaseline: Float64Array | undefined
+let dirLineShift: Float64Array | undefined
+let dirLineJustify: Uint8Array | undefined
+
+function finishDirectLineAlign(
+  side: number,
+  available: number,
+  penX: number,
+  lineSpaces: number,
+  curLine: number,
+  lineShift: Float64Array,
+  lineJustify: Uint8Array,
+): void {
+  if (side === 0) return
+  const slack = available - penX
+  if (slack <= 0) return
+  if (side === 3) {
+    if (lineSpaces > 0) {
+      lineJustify[curLine] = 1
+      lineShift[curLine] = slack / lineSpaces
+    }
+  } else {
+    lineShift[curLine] = side === 1 ? slack * 0.5 : slack
+  }
+}
+
+const dirDirty = new Int32Array(2)
+
+function writeDirectWordSpan(
+  rects: Float32Array,
+  offsets: Float64Array,
+  origX: Float64Array,
+  ws: number,
+  we: number,
+  baseX: number,
+  baseline: number,
+  dirty: Int32Array,
+): void {
+  let rStart = dirty[0]!
+  let rEnd = dirty[1]!
+  for (let i = ws; i < we; i++) {
+    const off = i * 4
+    const ox = baseX + origX[i]!
+    const r0 = Math.fround(ox + offsets[off]!)
+    const r1 = Math.fround(baseline + offsets[off + 1]!)
+    const r2 = Math.fround(ox + offsets[off + 2]!)
+    const r3 = Math.fround(baseline + offsets[off + 3]!)
+    if (
+      rects[off] !== r0 ||
+      rects[off + 1] !== r1 ||
+      rects[off + 2] !== r2 ||
+      rects[off + 3] !== r3
+    ) {
+      rects[off] = r0
+      rects[off + 1] = r1
+      rects[off + 2] = r2
+      rects[off + 3] = r3
+      if (rEnd < 0) rStart = off
+      rEnd = off + 4
+    }
+  }
+  dirty[0] = rStart
+  dirty[1] = rEnd
+}
+
+function reflowDirectLeftRun(
+  rects: Float32Array,
+  offsets: Float64Array,
+  origX: Float64Array,
+  words: readonly number[],
+  origLines: number,
+  blockLeft: number,
+  firstBaseline: number,
+  linePitch: number,
+  available: number,
+): LeftWrap | null {
+  // Left-aligned glyphs stay put across the widths that preserve every greedy break.
+  let minWidth = 0
+  let nextWidth = Infinity
+  const wLen = words.length
+  const total = origX.length
+  let prevEnd = 0
+  let line = 0
+  let penX = 0
+  let lineSequence = 0
+  let maxSequence = 0
+  for (let wi = 0; wi < wLen; wi += 7) {
+    const start = words[wi]!
+    const end = words[wi + 1]!
+    const flags = words[wi + 2]!
+    if (start !== prevEnd || end <= start || (flags & 12) !== 0) return null
+    prevEnd = end
+    const ink = words[wi + 3]!
+    const gapBefore = words[wi + 4]!
+    const joinedWidth = penX + gapBefore + ink
+    if (lineSequence > 0 && ((flags & 1) !== 0 || joinedWidth > available)) {
+      if ((flags & 1) === 0) nextWidth = Math.min(nextWidth, joinedWidth)
+      if (lineSequence - 1 > maxSequence) maxSequence = lineSequence - 1
+      line++
+      penX = 0
+      lineSequence = 0
+    } else if (lineSequence > 0) {
+      minWidth = Math.max(minWidth, joinedWidth)
+    }
+    penX = (lineSequence > 0 ? penX + gapBefore : 0) + ink
+    lineSequence += end - start
+  }
+  if (prevEnd !== total) return null
+  if (lineSequence - 1 > maxSequence) maxSequence = lineSequence - 1
+  const flowShift = (line + 1 - origLines) * linePitch
+  const base0 = firstBaseline + flowShift
+  let rStart = 0
+  let rEnd = -1
+  if (total > 0) {
+    let wi = 0
+    let wEnd = words[1]!
+    line = 0
+    penX = words[3]!
+    lineSequence = wEnd
+    let baseX = blockLeft - words[5]!
+    let baseline = base0
+    for (let i = 0; i < total; i++) {
+      if (i === wEnd) {
+        wi += 7
+        wEnd = words[wi + 1]!
+        const flags = words[wi + 2]!
+        const ink = words[wi + 3]!
+        const gapBefore = words[wi + 4]!
+        if ((flags & 1) !== 0 || penX + gapBefore + ink > available) {
+          line++
+          penX = 0
+          lineSequence = 0
+          baseline = firstBaseline - line * linePitch + flowShift
+        }
+        const x = lineSequence > 0 ? penX + gapBefore : 0
+        baseX = blockLeft + x - words[wi + 5]!
+        penX = x + ink
+        lineSequence += wEnd - i
+      }
+      const off = i * 4
+      const ox = baseX + origX[i]!
+      const r0 = Math.fround(ox + offsets[off]!)
+      const r1 = Math.fround(baseline + offsets[off + 1]!)
+      const r2 = Math.fround(ox + offsets[off + 2]!)
+      const r3 = Math.fround(baseline + offsets[off + 3]!)
+      if (
+        rects[off] !== r0 ||
+        rects[off + 1] !== r1 ||
+        rects[off + 2] !== r2 ||
+        rects[off + 3] !== r3
+      ) {
+        rects[off] = r0
+        rects[off + 1] = r1
+        rects[off + 2] = r2
+        rects[off + 3] = r3
+        if (rEnd < 0) rStart = off
+        rEnd = off + 4
+      }
+    }
+  }
+  dirDirty[0] = rStart
+  dirDirty[1] = rEnd
+  return { minWidth, nextWidth, flowShift, lines: line + 1, maxSequence }
+}
+
+function reflowDirectGeneral(
+  snapshot: DomLayoutSnapshot,
+  runs: readonly CachedRun[],
+  rects: Float32Array,
+  offsets: Float64Array,
+  origX: Float64Array,
+  widthDelta: number,
+): { readonly flowShift: number; readonly lines: number; readonly maxSequence: number } | null {
+  let wordCap = runs.length + 1
+  for (const run of runs) {
+    if (run.words) wordCap += (run.words.length / 7) | 0
+  }
+  if (!dirWordLine || dirWordLine.length < wordCap) {
+    const cap = Math.max(256, wordCap * 2)
+    dirWordBaseX = new Float64Array(cap)
+    dirWordLine = new Int32Array(cap)
+    dirWordSpaces = new Int32Array(cap)
+    dirLineBaseline = new Float64Array(cap)
+    dirLineShift = new Float64Array(cap)
+    dirLineJustify = new Uint8Array(cap)
+  }
+  const wordBaseX = dirWordBaseX!
+  const wordLine = dirWordLine
+  const wordSpaces = dirWordSpaces!
+  const lineBaseline = dirLineBaseline!
+  const lineShift = dirLineShift!
+  const lineJustify = dirLineJustify!
+
+  const captured = snapshot.glyphs
+  let flowShift = 0
+  let lineCount = 0
+  let maxSequence = 0
+  let globalLine = 0
+  let outW = 0
+  let cursor = 0
+
+  for (const run of runs) {
+    const block = snapshot.blocks[captured[cursor]!.block]
+    if (!run.words || !block || block.linePitch <= 0) {
+      for (let i = cursor; i < run.end; i++) {
+        const seq = captured[i]!.sequence
+        if (seq > maxSequence) maxSequence = seq
+      }
+      lineCount += run.lines
+      cursor = run.end
+      continue
+    }
+    if (block.direction === 'rtl') return null
+    const align = alignCodeOf(block.textAlign)
+    const lastAlign = alignCodeOf(
+      block.textAlignLast ?? (block.textAlign === 'justify' ? undefined : block.textAlign),
+    )
+    const available = Math.max(1, block.width + widthDelta)
+    const blockLeft = block.left
+    const firstBaseline = block.firstBaseline - flowShift
+    const linePitch = block.linePitch
+    const words = run.words
+    const wLen = words.length
+
+    let line = 0
+    let penX = 0
+    let lineSequence = 0
+    let lineStart = wLen > 0 ? words[0]! : 0
+    let lineSpaces = 0
+    let curLine = globalLine++
+    lineBaseline[curLine] = firstBaseline
+    lineShift[curLine] = 0
+    lineJustify[curLine] = 0
+
+    for (let wi = 0; wi < wLen; wi += 7) {
+      const start = words[wi]!
+      const end = words[wi + 1]!
+      const flags = words[wi + 2]!
+      if ((flags & 12) !== 0) return null
+      const ink = words[wi + 3]!
+      const gapBefore = words[wi + 4]!
+      const isHard = (flags & 1) !== 0
+      if (lineSequence > 0 && (isHard || penX + gapBefore + ink > available)) {
+        finishDirectLineAlign(
+          isHard ? lastAlign : align,
+          available,
+          penX,
+          lineSpaces,
+          curLine,
+          lineShift,
+          lineJustify,
+        )
+        if (lineSequence - 1 > maxSequence) maxSequence = lineSequence - 1
+        line++
+        penX = 0
+        lineSequence = 0
+        lineStart = start
+        lineSpaces = 0
+        curLine = globalLine++
+        lineBaseline[curLine] = firstBaseline - line * linePitch
+        lineShift[curLine] = 0
+        lineJustify[curLine] = 0
+      }
+      const x = lineSequence > 0 ? penX + gapBefore : 0
+      if (start > lineStart && (flags & 2) !== 0) lineSpaces++
+      wordLine[outW] = curLine
+      wordBaseX[outW] = blockLeft + x - words[wi + 5]!
+      wordSpaces[outW++] = lineSpaces
+      lineSequence += end - start
+      penX = x + ink
+    }
+    if (lineSequence - 1 > maxSequence) maxSequence = lineSequence - 1
+    finishDirectLineAlign(lastAlign, available, penX, lineSpaces, curLine, lineShift, lineJustify)
+    flowShift += (line + 1 - run.lines) * linePitch
+    lineCount += line + 1
+    cursor = run.end
+  }
+
+  dirDirty[0] = 0
+  dirDirty[1] = -1
+  outW = 0
+  cursor = 0
+  for (const run of runs) {
+    const block = snapshot.blocks[captured[cursor]!.block]
+    if (!run.words || !block || block.linePitch <= 0) {
+      let rStart: number = dirDirty[0]
+      let rEnd: number = dirDirty[1]
+      for (let i = cursor; i < run.end; i++) {
+        const g = captured[i]!
+        const off = i * 4
+        const ox = g.originX
+        const lb = g.lineBottom + flowShift
+        const r0 = Math.fround(ox + offsets[off]!)
+        const r1 = Math.fround(lb + offsets[off + 1]!)
+        const r2 = Math.fround(ox + offsets[off + 2]!)
+        const r3 = Math.fround(lb + offsets[off + 3]!)
+        if (
+          rects[off] !== r0 ||
+          rects[off + 1] !== r1 ||
+          rects[off + 2] !== r2 ||
+          rects[off + 3] !== r3
+        ) {
+          rects[off] = r0
+          rects[off + 1] = r1
+          rects[off + 2] = r2
+          rects[off + 3] = r3
+          if (rEnd < 0) rStart = off
+          rEnd = off + 4
+        }
+      }
+      dirDirty[0] = rStart
+      dirDirty[1] = rEnd
+      cursor = run.end
+      continue
+    }
+    const words = run.words
+    for (let wi = 0; wi < words.length; wi += 7, outW++) {
+      const li = wordLine[outW]!
+      const shiftVal = lineShift[li]!
+      const adj = shiftVal === 0 ? 0 : lineJustify[li]! ? wordSpaces[outW]! * shiftVal : shiftVal
+      writeDirectWordSpan(
+        rects,
+        offsets,
+        origX,
+        words[wi]!,
+        words[wi + 1]!,
+        wordBaseX[outW]! + adj,
+        lineBaseline[li]! + flowShift,
+        dirDirty,
+      )
+    }
+    cursor = run.end
+  }
+  return { flowShift, lines: lineCount, maxSequence }
+}
+
+/**
+ * @internal Fused word-wrap reflow directly from `ReflowState.runs[].words` into `sdfRect`,
+ * updating bounds and dirty ranges without mutating `PlacedGlyph` objects.
+ */
+export function reflowGlyphGeometryDirect(
+  geometry: InstancedBufferGeometry,
+  snapshot: DomLayoutSnapshot,
+  atlas: SdfAtlas,
+  width: number,
+  motionPadding: number,
+  runs: readonly CachedRun[],
+): DirectReflowResult | null {
+  if (!Number.isFinite(width) || width <= 0) {
+    throw new RangeError('reflowSnapshot: width must be a positive finite number')
+  }
+  if (hasDecorations(snapshot)) return null
+  for (const run of runs) {
+    if (run.motion) return null
+  }
+  const target = getDirectReflowTarget(geometry, snapshot, atlas)
+  if (!target) return null
+  const { rectAttribute, cache } = target
+  const { of: offsets, ox: origX, z0: minZ, z1: maxZ } = cache
+  const constZ = cache.cz!
+  let newWrap: LeftWrap | null = null
+  const rects = rectAttribute.array
+  const widthDelta = width - snapshot.width
+  let res: {
+    readonly flowShift: number
+    readonly lines: number
+    readonly maxSequence: number
+  } | null = null
+  if (runs.length === 1) {
+    const run = runs[0]!
+    const block = snapshot.blocks[snapshot.glyphs[0]!.block]
+    if (
+      run.words &&
+      block &&
+      block.linePitch > 0 &&
+      block.direction !== 'rtl' &&
+      alignCodeOf(block.textAlign) === 0 &&
+      alignCodeOf(block.textAlignLast) === 0
+    ) {
+      const available = Math.max(1, block.width + widthDelta)
+      const last = cache.lw
+      if (
+        last?.snapshot === snapshot &&
+        last.rect === rectAttribute &&
+        last.array === rects &&
+        last.version === rectAttribute.version &&
+        available >= last.result.minWidth &&
+        available < last.result.nextWidth
+      ) {
+        res = last.result
+        dirDirty[0] = 0
+        dirDirty[1] = -1
+      } else {
+        newWrap = reflowDirectLeftRun(
+          rects,
+          offsets,
+          origX,
+          run.words,
+          run.lines,
+          block.left,
+          block.firstBaseline,
+          block.linePitch,
+          available,
+        )
+        res = newWrap
+      }
+    }
+  }
+  res ??= reflowDirectGeneral(snapshot, runs, rects, offsets, origX, widthDelta)
+  if (!res) return null
+  const height = snapshot.height + res.flowShift
+  finishDirectReflow(
+    geometry,
+    rectAttribute,
+    dirDirty[0]!,
+    dirDirty[1]!,
+    constZ,
+    width,
+    height,
+    motionPadding,
+    minZ,
+    maxZ,
+  )
+  if (newWrap && isDomSnapshot(snapshot)) {
+    cache.lw = {
+      snapshot,
+      rect: rectAttribute,
+      array: rects,
+      version: rectAttribute.version,
+      result: newWrap,
+    }
+  }
+  return { width, height, lines: res.lines, maxSequence: res.maxSequence }
+}

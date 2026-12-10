@@ -1,0 +1,328 @@
+import { describe, expect, it, vi } from 'vitest'
+import { LinearFilter, LinearMipmapLinearFilter, RGBAFormat, SRGBColorSpace } from 'three/webgpu'
+import { encodeColorBand, prewarmColorGlyphsWasm, slotHasColor } from '../src/atlas/colorGlyphs.js'
+import { createColorLayer } from '../src/atlas/colorTexture.js'
+import { encodeColorBand as referenceColorBand } from './helpers/color-band-reference.js'
+
+const pixels = (...values: number[][]) => new Uint8ClampedArray(values.flat())
+const color = [40, 120, 220, 255]
+const white = [255, 255, 255, 255]
+const black = [0, 0, 0, 255]
+const empty = [0, 0, 0, 0]
+const slot = (x: number, width = 1) => ({ x, y: 0, width, height: 1 })
+
+it('probes only the requested slot using the same ink thresholds as the full colour band', () => {
+  const W = pixels(
+    color,
+    empty,
+    color,
+    white,
+    [255, 255, 255, 127],
+    white,
+    empty,
+    white,
+    [255, 255, 255, 128],
+  )
+  const B = pixels(
+    color,
+    empty,
+    color,
+    black,
+    color,
+    black,
+    empty,
+    [127, 127, 127, 255],
+    [127, 128, 127, 255],
+  )
+  const slots = [
+    { x: 0, y: 0, width: 1, height: 3 },
+    { x: 1, y: 0, width: 1, height: 3 },
+    { x: 1, y: 1, width: 2, height: 1 },
+    { x: 1, y: 1, width: 2, height: 2 },
+  ]
+  const flags = slots.map((slot) => slotHasColor(W, B, 3, slot))
+  expect(flags).toEqual([true, false, false, true])
+  expect(flags).toEqual(referenceColorBand(W, B, 3, 3, 0, slots).colored)
+})
+
+describe('encodeColorBand', () => {
+  it('matches the full-queue reference across seeded noisy bands and ranges', () => {
+    let seed = 42
+    const random = (): number => (seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0) >>> 24
+    for (let trial = 0; trial < 120; trial++) {
+      const width = 1 + (random() % 37),
+        height = 1 + (random() % 29)
+      const white = Uint8ClampedArray.from({ length: width * height * 4 }, random)
+      const black = Uint8ClampedArray.from(white, (value, index) =>
+        index % 4 === 3 ? value : random() % 3 ? value : 0,
+      )
+      const slots = [
+        { x: 0, y: 0, width, height },
+        { x: random() % width, y: random() % height, width: 1, height: 1 },
+      ]
+      const expected = referenceColorBand(white, black, width, height, trial % 41, slots)
+      expect(encodeColorBand(white, black, width, height, trial % 41, slots)).toEqual(expected)
+      expect(slots.map((slot) => slotHasColor(white, black, width, slot))).toEqual(expected.colored)
+    }
+  })
+  it('distinguishes foreground ink from chromatic, white, black and grayscale colour ink', () => {
+    const input = pixels(white, color, white, black, [120, 120, 120, 255])
+    const result = encodeColorBand(
+      input,
+      pixels(black, color, white, black, [120, 120, 120, 255]),
+      5,
+      1,
+      0,
+      [slot(0), slot(1), slot(2), slot(3), slot(4)],
+    )
+    expect(result.colored).toEqual([false, true, true, true, true])
+    expect([...result.data]).toEqual([0, 0, 0, 0, ...color, ...white, ...black, 120, 120, 120, 255])
+  })
+  it('tolerates small read noise and rejects coverage below the SDF contour', () => {
+    const result = encodeColorBand(
+      pixels([252, 251, 253, 255], [42, 118, 218, 255], [40, 120, 220, 127]),
+      pixels([2, 1, 3, 255], color, color),
+      3,
+      1,
+      0,
+      [slot(0), slot(1), slot(2)],
+    )
+    expect(result.colored).toEqual([false, true, false])
+  })
+  it('labels every empty texel by its nearest ink, without crossing row borders', () => {
+    const W = pixels(color, empty, white, empty, empty, empty, empty, empty)
+    const B = pixels(color, empty, black, empty, empty, empty, empty, empty)
+    const result = encodeColorBand(W, B, 4, 2, 2, [slot(0), slot(2)])
+    expect(result.colored).toEqual([true, false])
+    // Colour carries its alpha on; foreground ink and what lies nearest to it stay clear.
+    expect([...result.data.filter((_, index) => index % 4 === 3)]).toEqual([
+      255, 255, 0, 0, 255, 255, 0, 0,
+    ])
+    // The end of one row and the start of the next are no neighbours: the texel under the
+    // colour's row end is one step from the foreground ink and four from the colour.
+    const row = pixels(empty, empty, empty, color, empty, white, empty, empty)
+    const dark = pixels(empty, empty, empty, color, empty, black, empty, empty)
+    expect([
+      ...encodeColorBand(row, dark, 4, 2, 2, []).data.filter((_, index) => index % 4 === 3),
+    ]).toEqual([0, 0, 255, 255, 0, 0, 0, 255])
+  })
+  it('reaches as far as the band, whatever the distance range, and halfway to other ink', () => {
+    const W = new Uint8ClampedArray(40 * 4)
+    W.set(color)
+    W.set(white, 39 * 4)
+    const B = W.slice()
+    B.set(black, 39 * 4)
+    const alpha = [...encodeColorBand(W, B, 40, 1, 2, []).data].filter((_, i) => i % 4 === 3)
+    expect(alpha).toEqual([...Array<number>(20).fill(255), ...Array<number>(20).fill(0)])
+    // Text that shares a slot with colour keeps its side free of that colour.
+    const colours = [...encodeColorBand(W, B, 40, 1, 2, []).data.slice(0, 21 * 4)]
+    expect(colours).toEqual([...Array.from({ length: 20 }, () => color).flat(), ...empty])
+  })
+  it('only classifies with a range of zero, or without colour ink', () => {
+    const source = pixels(color, empty, empty)
+    const classified = encodeColorBand(source, source, 3, 1, 0, [slot(0, 3)])
+    expect(classified.colored).toEqual([true])
+    expect([...classified.data]).toEqual([...color, ...empty, ...empty])
+    const ink = encodeColorBand(pixels(white, empty), pixels(black, empty), 2, 1, 12, [slot(0, 2)])
+    expect(ink.colored).toEqual([false])
+    expect([...ink.data]).toEqual([...empty, ...empty])
+  })
+  it('prefers the left seed when two colours are equally far away in one row', () => {
+    const red = [250, 20, 10, 255],
+      blue = [10, 20, 250, 255]
+    const source = pixels(red, red, empty, blue, blue)
+    const result = encodeColorBand(source, source, 5, 1, 8, [slot(0, 5)])
+    expect([...result.data]).toEqual([...red, ...red, ...red, ...blue, ...blue])
+  })
+  it('prefers the upper seed at a two-dimensional tie, including when that seed is foreground', () => {
+    const width = 7
+    const height = 9
+    const slot = { x: 0, y: 0, width, height }
+    const red = [220, 30, 40, 255]
+    const blue = [30, 70, 240, 255]
+    for (const foreground of [false, true]) {
+      const W = new Uint8ClampedArray(width * height * 4 + 1).subarray(1)
+      const B = new Uint8ClampedArray(width * height * 4 + 2).subarray(2)
+      const top = (2 * width + 4) * 4
+      const bottom = (4 * width + 2) * 4
+      W.set(foreground ? white : red, top)
+      B.set(foreground ? black : red, top)
+      W.set(blue, bottom)
+      B.set(blue, bottom)
+      const actual = encodeColorBand(W, B, width, height, 12, [slot])
+      expect(actual).toEqual(referenceColorBand(W, B, width, height, 12, [slot]))
+      const tie = (3 * width + 3) * 4
+      expect([...actual.data.subarray(tie, tie + 4)]).toEqual(foreground ? empty : red)
+    }
+  })
+
+  it('keeps the nearest colour beyond the range of a 16-bit distance', () => {
+    const width = 65539
+    const W = new Uint8ClampedArray(width * 4)
+    W.set(color)
+    const result = encodeColorBand(W, W, width, 1, 8, [slot(0), slot(width - 1)])
+    expect(result.colored).toEqual([true, false])
+    expect([...result.data.subarray(-4)]).toEqual(color)
+  })
+  it('does not wrap dilation distance for ranges exceeding one byte', () => {
+    const source = new Uint8ClampedArray(300 * 4)
+    source.set(color)
+    const result = encodeColorBand(source, source, 300, 1, 600, [slot(0, 300)])
+    expect(result.colored).toEqual([true])
+    for (let x = 0; x < 300; x++) expect([...result.data.slice(x * 4, x * 4 + 4)]).toEqual(color)
+  })
+  it('dilates observed ink independently of the slots used to report colour flags', () => {
+    const source = pixels(color, empty, empty)
+    expect([...encodeColorBand(source, source, 3, 1, 2, []).data]).toEqual([
+      ...color,
+      ...color,
+      ...color,
+    ])
+  })
+  it('keeps mixed runs premultiplied by binary colour weight', () => {
+    const result = encodeColorBand(
+      pixels(white, color, white),
+      pixels(black, color, black),
+      3,
+      1,
+      12,
+      [slot(0, 3)],
+    )
+    expect(result.colored).toEqual([true])
+    expect([...result.data]).toEqual([...empty, ...color, ...empty])
+  })
+
+  it('matches the reference across aligned, unaligned, and mixed-alignment subarrays with sub-threshold alpha RGB noise', () => {
+    const width = 5
+    const height = 3
+    const slotFull = { x: 0, y: 0, width, height }
+    const baseW = new Uint8ClampedArray(width * height * 4)
+    const baseB = new Uint8ClampedArray(width * height * 4)
+    // Non-zero RGB on alpha < 128 must be treated as empty, and alpha === 128 as ink.
+    baseW.set([255, 200, 150, 127], 0)
+    baseB.set([10, 20, 30, 127], 0)
+    baseW.set(white, 4)
+    baseB.set(black, 4)
+    baseW.set([100, 150, 200, 128], (width + 2) * 4)
+    baseB.set([100, 150, 200, 128], (width + 2) * 4)
+    baseW.set(color, (2 * width + 4) * 4)
+    baseB.set(color, (2 * width + 4) * 4)
+
+    const expected = referenceColorBand(baseW, baseB, width, height, 6, [slotFull])
+    expect(encodeColorBand(baseW, baseB, width, height, 6, [slotFull])).toEqual(expected)
+
+    const unalignedW = new Uint8ClampedArray(baseW.length + 1).subarray(1)
+    unalignedW.set(baseW)
+    const unalignedB = new Uint8ClampedArray(baseB.length + 2).subarray(2)
+    unalignedB.set(baseB)
+
+    expect(encodeColorBand(baseW, unalignedB, width, height, 6, [slotFull])).toEqual(expected)
+    expect(encodeColorBand(unalignedW, baseB, width, height, 6, [slotFull])).toEqual(expected)
+  })
+
+  it('falls back cleanly to JS when WebAssembly is unavailable or compilation fails', async () => {
+    const W = pixels(color, empty, white, empty, empty, empty, empty, empty)
+    const B = pixels(color, empty, black, empty, empty, empty, empty, empty)
+    const expected = referenceColorBand(W, B, 4, 2, 12, [slot(0), slot(2)])
+
+    vi.stubGlobal('WebAssembly', undefined)
+    try {
+      expect(encodeColorBand(W, B, 4, 2, 12, [slot(0), slot(2)])).toEqual(expected)
+    } finally {
+      vi.unstubAllGlobals()
+    }
+
+    vi.resetModules()
+    const OrigWasm = globalThis.WebAssembly
+    vi.stubGlobal('WebAssembly', {
+      ...OrigWasm,
+      Module: vi.fn(() => {
+        throw new Error('CSP blocked')
+      }),
+      Memory: OrigWasm.Memory,
+      Instance: OrigWasm.Instance,
+    })
+    try {
+      const mod = await import('../src/atlas/colorGlyphs.js')
+      expect(mod.encodeColorBand(W, B, 4, 2, 12, [slot(0), slot(2)])).toEqual(expected)
+      expect(mod.encodeColorBand(W, B, 4, 2, 12, [slot(0), slot(2)])).toEqual(expected)
+    } finally {
+      vi.unstubAllGlobals()
+      vi.resetModules()
+    }
+  })
+
+  it('prewarms the colour-glyph WASM module and returns false when WebAssembly is unavailable or blocked', async () => {
+    expect(prewarmColorGlyphsWasm()).toBe(true)
+    expect(prewarmColorGlyphsWasm()).toBe(true)
+
+    vi.stubGlobal('WebAssembly', undefined)
+    try {
+      expect(prewarmColorGlyphsWasm()).toBe(false)
+    } finally {
+      vi.unstubAllGlobals()
+    }
+
+    vi.resetModules()
+    const OrigWasm = globalThis.WebAssembly
+    vi.stubGlobal('WebAssembly', {
+      ...OrigWasm,
+      Module: vi.fn(() => {
+        throw new Error('CSP blocked')
+      }),
+      Memory: OrigWasm.Memory,
+      Instance: OrigWasm.Instance,
+    })
+    try {
+      const mod = await import('../src/atlas/colorGlyphs.js')
+      expect(mod.prewarmColorGlyphsWasm()).toBe(false)
+    } finally {
+      vi.unstubAllGlobals()
+      vi.resetModules()
+    }
+  })
+
+  it('handles zero-sized bands, empty slot lists, and monochrome bands across WASM and JS paths', () => {
+    const emptyBand = new Uint8ClampedArray(0)
+    expect(encodeColorBand(emptyBand, emptyBand, 0, 0, 12, [slot(0)])).toEqual({
+      data: new Uint8Array(0),
+      colored: [false],
+    })
+    expect(encodeColorBand(emptyBand, emptyBand, 0, 0, 12, [])).toEqual({
+      data: new Uint8Array(0),
+      colored: [],
+    })
+
+    const monoW = pixels(white, empty, white, empty)
+    const monoB = pixels(black, empty, black, empty)
+    const monoSlots = [slot(0, 2), slot(2, 2)]
+    const wasmMono = encodeColorBand(monoW, monoB, 4, 1, 12, monoSlots)
+    expect(wasmMono.colored).toEqual([false, false])
+    expect(wasmMono.data).toEqual(new Uint8Array(16))
+    expect(encodeColorBand(monoW, monoB, 4, 1, 12, []).colored).toEqual([])
+
+    vi.stubGlobal('WebAssembly', undefined)
+    try {
+      expect(encodeColorBand(monoW, monoB, 4, 1, 12, monoSlots)).toEqual(wasmMono)
+      expect(encodeColorBand(monoW, monoB, 4, 1, 12, []).colored).toEqual([])
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+})
+
+describe('createColorLayer', () => {
+  it('uses a top-origin sRGB RGBA texture with matching filtering and clamped anisotropy', () => {
+    const band = { top: 4, height: 2, data: new Uint8Array(4 * 2 * 4) }
+    const layer = createColorLayer(band, 4, { mipmaps: true, anisotropy: 8 }, 4)
+    expect(layer.top).toBe(4)
+    expect((layer.texture.image as { data: Uint8Array }).data).toBe(band.data)
+    expect(layer.texture.colorSpace).toBe(SRGBColorSpace)
+    expect(layer.texture.format).toBe(RGBAFormat)
+    expect(layer.texture.flipY).toBe(false)
+    expect(layer.texture.generateMipmaps).toBe(true)
+    expect(layer.texture.minFilter).toBe(LinearMipmapLinearFilter)
+    expect(layer.texture.anisotropy).toBe(4)
+    expect(createColorLayer(band, 4, {}, 4).texture.minFilter).toBe(LinearFilter)
+  })
+})

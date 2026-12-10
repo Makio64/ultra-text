@@ -1,0 +1,371 @@
+import {
+  LinearFilter,
+  LinearMipmapLinearFilter,
+  NoColorSpace,
+  RedFormat,
+  UnsignedByteType,
+  type DataTexture,
+} from 'three/webgpu'
+import { describe, expect, it, vi } from 'vitest'
+
+import { buildCpuSdfAtlas } from '../src/atlas/cpuAtlas.js'
+import { alphaOfRgba, encodeSdfFromAlpha } from '../src/atlas/cpuSdf.js'
+import { disposeCpuWorkerPool } from '../src/atlas/cpuWorker.js'
+import { rasterizeGlyphAtlas } from '../src/atlas/rasterize.js'
+import { buildVanillaCpuSdfAtlas } from '../src/atlas/vanillaCpuAtlas.js'
+import type { GlyphRequest, RasterAtlas } from '../src/types.js'
+
+function rasterWithAlpha(alpha: readonly number[], contextAvailable = true): RasterAtlas {
+  const canvas = document.createElement('canvas')
+  canvas.width = alpha.length
+  canvas.height = 1
+  const rgba = new Uint8ClampedArray(alpha.length * 4)
+  for (const [index, value] of alpha.entries()) rgba[index * 4 + 3] = value
+  vi.spyOn(canvas, 'getContext').mockReturnValue(
+    contextAvailable
+      ? ({
+          getImageData: () => ({ data: rgba }),
+        } as unknown as GPUCanvasContext)
+      : null,
+  )
+  return {
+    canvas,
+    width: alpha.length,
+    height: 1,
+    bakeSize: 32,
+    pxRange: 4,
+    glyphs: new Map(),
+  }
+}
+
+describe('buildCpuSdfAtlas', () => {
+  it('creates a compact linear-filtered R8 texture and owns its disposal', async () => {
+    const atlas = await buildCpuSdfAtlas(rasterWithAlpha([0, 0, 255, 255, 0]))
+    const texture = atlas.texture as DataTexture
+    const dispose = vi.spyOn(texture, 'dispose')
+
+    expect(atlas.mode).toBe('cpu')
+    expect(atlas.width).toBe(5)
+    expect(texture.format).toBe(RedFormat)
+    expect(texture.type).toBe(UnsignedByteType)
+    expect(texture.colorSpace).toBe(NoColorSpace)
+    expect(texture.minFilter).toBe(LinearFilter)
+    expect(texture.magFilter).toBe(LinearFilter)
+    expect(texture.generateMipmaps).toBe(false)
+    expect(texture.flipY).toBe(false)
+    expect([...(texture.image.data as Uint8Array)]).toHaveLength(5)
+
+    atlas.dispose()
+    atlas.dispose()
+    expect(dispose).toHaveBeenCalledOnce()
+  })
+
+  it('carries the rows of monochrome shapes from the raster to the atlas', async () => {
+    // What `rasterizeGlyphAtlas` returns beside the public raster fields, when it packed shapes.
+    const raster = { ...rasterWithAlpha([0, 255, 255, 0]), shapeTop: 0 }
+    for (const cpuWorker of [false, true]) {
+      const atlas = await buildCpuSdfAtlas(raster, { cpuWorker })
+      expect(atlas.shapeTop).toBe(0)
+      atlas.dispose()
+    }
+    const plain = await buildCpuSdfAtlas(rasterWithAlpha([0, 255, 255, 0]))
+    expect('shapeTop' in plain).toBe(false)
+    plain.dispose()
+  })
+
+  it('fails clearly when Canvas 2D is unavailable', async () => {
+    const raster = rasterWithAlpha([0], false)
+    await expect(buildCpuSdfAtlas(raster)).rejects.toThrow('Canvas 2D is unavailable')
+  })
+
+  it('keeps mipmaps and anisotropy behind explicit texture options', async () => {
+    const atlas = await buildCpuSdfAtlas(rasterWithAlpha([0, 255, 0]), {
+      mipmaps: true,
+      anisotropy: 4,
+    })
+    const texture = atlas.texture as DataTexture
+
+    expect(texture.generateMipmaps).toBe(true)
+    expect(texture.minFilter).toBe(LinearMipmapLinearFilter)
+    expect(texture.magFilter).toBe(LinearFilter)
+    expect(texture.anisotropy).toBe(4)
+    atlas.dispose()
+  })
+
+  it('preserves caller-owned raster canvas dimensions and reuses one pooled worker across sequential bakes', async () => {
+    let constructions = 0
+    class InlineFakeWorker {
+      onmessage: ((event: MessageEvent<unknown>) => void) | null = null
+      onerror: ((event: ErrorEvent) => void) | null = null
+      onmessageerror: (() => void) | null = null
+      terminate = vi.fn()
+      postMessage = vi.fn(
+        (payload: { rgba: Uint8ClampedArray; width: number; height: number; pxRange: number }) => {
+          const sdf = encodeSdfFromAlpha(
+            alphaOfRgba(payload.rgba, payload.width * payload.height),
+            payload.width,
+            payload.height,
+            payload.pxRange,
+          )
+          queueMicrotask(() => {
+            this.onmessage?.(new MessageEvent('message', { data: sdf }))
+          })
+        },
+      )
+      constructor() {
+        constructions++
+      }
+    }
+    vi.stubGlobal('Worker', InlineFakeWorker)
+
+    try {
+      const firstRaster = rasterWithAlpha([0, 255, 0])
+      const secondRaster = rasterWithAlpha([255, 0, 255])
+
+      const firstAtlas = await buildCpuSdfAtlas(firstRaster, { cpuWorker: true })
+      const secondAtlas = await buildCpuSdfAtlas(secondRaster, { cpuWorker: true })
+
+      expect(constructions).toBe(1)
+      expect(firstRaster.canvas.width).toBe(3)
+      expect(firstRaster.canvas.height).toBe(1)
+      expect(secondRaster.canvas.width).toBe(3)
+      expect(secondRaster.canvas.height).toBe(1)
+
+      firstAtlas.dispose()
+      secondAtlas.dispose()
+    } finally {
+      disposeCpuWorkerPool()
+      vi.unstubAllGlobals()
+    }
+  })
+
+  const mockEmojiRasterHarness = () => {
+    const emoji: GlyphRequest = {
+      key: 'face\u0000😀',
+      character: '😀',
+      font: {
+        key: 'face',
+        canvasFont: '600 32px sans-serif',
+        family: 'sans-serif',
+        weight: '600',
+        style: 'normal',
+        stretch: '100%',
+        variant: 'normal',
+        kerning: 'auto',
+        featureSettings: 'normal',
+        variationSettings: 'normal',
+        opticalSizing: 'auto',
+        size: 16,
+      },
+    }
+    const read = vi.fn((_x: number, _y: number, width: number, height: number) => {
+      const data = new Uint8ClampedArray(width * height * 4)
+      data.set([40, 120, 220, 255], (2 * width + 2) * 4)
+      return { data }
+    })
+    const context = {
+      font: '',
+      fontKerning: 'auto',
+      fontStretch: 'normal',
+      fontVariantCaps: 'normal',
+      textAlign: 'start',
+      textBaseline: 'alphabetic',
+      fillStyle: '',
+      clearRect: vi.fn(),
+      fillText: vi.fn(),
+      measureText: vi.fn(() => ({
+        width: 10,
+        actualBoundingBoxLeft: 0,
+        actualBoundingBoxRight: 10,
+        actualBoundingBoxAscent: 12,
+        actualBoundingBoxDescent: 2,
+        fontBoundingBoxAscent: 12,
+        fontBoundingBoxDescent: 2,
+      })),
+      getImageData: read,
+    } as unknown as CanvasRenderingContext2D
+    const spy = vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(context)
+    return { emoji, read, spy }
+  }
+
+  it('consumes cached raster RGBA without an extra getImageData and falls back to getImageData if a worker detaches the buffer', async () => {
+    const { emoji, read, spy } = mockEmojiRasterHarness()
+
+    class DetachingFailingWorker {
+      onmessage: ((event: MessageEvent<unknown>) => void) | null = null
+      onerror: ((event: ErrorEvent) => void) | null = null
+      onmessageerror: (() => void) | null = null
+      terminate = vi.fn()
+      postMessage = vi.fn((payload: { rgba: Uint8ClampedArray }) => {
+        // Simulate transferring the ArrayBuffer to the worker before failing.
+        structuredClone(payload.rgba, { transfer: [payload.rgba.buffer] })
+        queueMicrotask(() => {
+          this.onerror?.(new ErrorEvent('error', { message: 'worker crashed' }))
+        })
+      })
+    }
+    vi.stubGlobal('Worker', DetachingFailingWorker)
+
+    try {
+      const raster = await rasterizeGlyphAtlas(document, [emoji], { padding: 4 })
+      expect(read).toHaveBeenCalledTimes(2)
+
+      const atlas = await buildCpuSdfAtlas(raster, { cpuWorker: true })
+      // Initial readPixels consumed cached RGBA (0 extra reads), then fallback recaptured once.
+      expect(read).toHaveBeenCalledTimes(3)
+      const data = (atlas.texture as DataTexture).image.data as Uint8Array
+      expect(data).toHaveLength(raster.width * raster.height)
+      expect(data[2 * raster.width + 2]).toBeGreaterThan(128)
+      atlas.dispose()
+    } finally {
+      spy.mockRestore()
+      disposeCpuWorkerPool()
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('reuses cached raster RGBA in buildVanillaCpuSdfAtlas without re-reading Canvas 2D', async () => {
+    const { emoji, read, spy } = mockEmojiRasterHarness()
+
+    try {
+      const raster = await rasterizeGlyphAtlas(document, [emoji], { padding: 4 })
+      // Two color-probe reads (black & white passes) during rasterization.
+      expect(read).toHaveBeenCalledTimes(2)
+
+      const atlas = await buildVanillaCpuSdfAtlas(raster, { cpuWorker: false })
+      // Consumed cached RGBA from takeRasterRgba with zero extra getImageData calls.
+      expect(read).toHaveBeenCalledTimes(2)
+      expect(atlas.data).toHaveLength(raster.width * raster.height)
+      expect(atlas.data![2 * raster.width + 2]).toBeGreaterThan(128)
+      atlas.dispose()
+    } finally {
+      spy.mockRestore()
+    }
+  })
+
+  it('consumes split takeRasterSlices in buildCpuSdfAtlas without re-reading Canvas 2D', async () => {
+    const { takeRasterSlices } = await import('../src/atlas/rasterize.js')
+    const glyphA: GlyphRequest = {
+      key: 'face\u0000A',
+      character: 'A',
+      font: {
+        key: 'face',
+        canvasFont: '600 32px sans-serif',
+        family: 'sans-serif',
+        weight: '600',
+        style: 'normal',
+        stretch: '100%',
+        variant: 'normal',
+        kerning: 'auto',
+        featureSettings: 'normal',
+        variationSettings: 'normal',
+        opticalSizing: 'auto',
+        size: 16,
+      },
+    }
+    const emoji: GlyphRequest = { ...glyphA, key: 'face\u0000😀', character: '😀' }
+    const { encodeSdfFromRgba } = await import('../src/atlas/cpuSdf.js')
+    const width = 4
+    const height = 6
+    const top = new Uint8ClampedArray(width * 2 * 4)
+    top[3] = 255
+    const bottom = new Uint8ClampedArray(width * 4 * 4)
+    bottom[2 * width * 4 + 3] = 255
+    const canvas = document.createElement('canvas')
+    canvas.width = width
+    canvas.height = height
+    const getCtxSpy = vi.spyOn(canvas, 'getContext').mockImplementation(() => {
+      throw new Error('unexpected getContext readback')
+    })
+
+    // Seed split cache via mocked rasterizeGlyphAtlas? Verify direct buildCpuSdfAtlas consumption:
+    const full = new Uint8ClampedArray(width * height * 4)
+    full.set(top, 0)
+    full.set(bottom, top.byteLength)
+    const expected = encodeSdfFromRgba(full, width, height, 4)
+
+    // Populate rasterSlices via real rasterizeGlyphAtlas on mocked GPU+CPU canvas
+    const navGpuDesc = Object.getOwnPropertyDescriptor(navigator, 'gpu')
+    const getContextDesc = Object.getOwnPropertyDescriptor(
+      HTMLCanvasElement.prototype,
+      'getContext',
+    )!
+    const imageDataDesc = Object.getOwnPropertyDescriptor(globalThis, 'ImageData')
+    const mainReads: [number, number, number, number][] = []
+    let fill = ''
+    let calls = 0
+    Object.defineProperty(navigator, 'gpu', { configurable: true, value: {} })
+    Object.defineProperty(globalThis, 'ImageData', {
+      configurable: true,
+      writable: true,
+      value: class FakeImageData {
+        constructor(
+          public data: Uint8ClampedArray,
+          public width: number,
+          public height: number,
+        ) {}
+      },
+    })
+    Object.defineProperty(HTMLCanvasElement.prototype, 'getContext', {
+      configurable: true,
+      writable: true,
+      value: function (this: HTMLCanvasElement) {
+        const idx = calls++
+        return {
+          font: '',
+          fontKerning: 'auto',
+          fontStretch: 'normal',
+          fontVariantCaps: 'normal',
+          textAlign: 'left',
+          textBaseline: 'alphabetic',
+          get fillStyle() {
+            return fill
+          },
+          set fillStyle(v: string) {
+            fill = v
+          },
+          measureText: vi.fn(() => ({
+            width: 10,
+            actualBoundingBoxLeft: 0,
+            actualBoundingBoxRight: 10,
+            actualBoundingBoxAscent: 12,
+            actualBoundingBoxDescent: 2,
+            fontBoundingBoxAscent: 12,
+            fontBoundingBoxDescent: 2,
+          })),
+          clearRect: vi.fn(),
+          drawImage: vi.fn(),
+          putImageData: vi.fn(),
+          fillText: vi.fn(),
+          getImageData: vi.fn((x: number, y: number, w: number, h: number) => {
+            mainReads.push([x, y, w, h])
+            const data = new Uint8ClampedArray(w * h * 4)
+            if (idx === 0 && h < 40) data.set([40, 120, 220, 255], 8)
+            else data[3] = 240
+            return { data }
+          }),
+        }
+      },
+    })
+    try {
+      const raster = await rasterizeGlyphAtlas(document, [glyphA, emoji], {
+        padding: 4,
+        gpuUpload: false,
+      })
+      const readsBefore = mainReads.length
+      const atlas = await buildCpuSdfAtlas(raster, { cpuWorker: false })
+      expect(mainReads.length).toBe(readsBefore)
+      expect(takeRasterSlices(raster.canvas)).toBeUndefined()
+      expect((atlas.texture as DataTexture).image.data).toHaveLength(raster.width * raster.height)
+      expect(expected).toHaveLength(width * height)
+      atlas.dispose()
+      getCtxSpy.mockRestore()
+    } finally {
+      Object.defineProperty(HTMLCanvasElement.prototype, 'getContext', getContextDesc)
+      if (navGpuDesc) Object.defineProperty(navigator, 'gpu', navGpuDesc)
+      else delete (navigator as unknown as { gpu?: unknown }).gpu
+      if (imageDataDesc) Object.defineProperty(globalThis, 'ImageData', imageDataDesc)
+      else delete (globalThis as unknown as { ImageData?: unknown }).ImageData
+    }
+  })
+})

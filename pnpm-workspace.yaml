@@ -1,0 +1,8 @@
+allowBuilds:
+  esbuild: true
+
+# minimatch 10 has no patched release for GHSA advisories fixed in 11.0.8, and typescript-eslint
+# only asks for 11 from 8.73, which also turns on a rule this code does not pass yet. Its one call,
+# `minimatch(path, pattern, { dot: true })`, is the same in both. Drop this with that upgrade.
+overrides:
+  '@typescript-eslint/typescript-estree>minimatch': ^11.0.8
