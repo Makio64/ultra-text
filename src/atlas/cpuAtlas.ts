@@ -102,14 +102,15 @@ export async function buildCpuSdfAtlas(
     }
   } else {
     preparedWorker?.dispose()
+    const pendingEncoder = loadedEncoder ? null : loadCpuEncoder()
     const slices = takeRasterSlices(raster.canvas)
     if (slices && slices.top.byteLength + slices.bottom.byteLength === width * height * 4) {
-      const encodeSlices = loadedSliceEncoder ?? (await loadCpuEncoder()).encodeSdfFromRgbaSlices
+      const encodeSlices = loadedSliceEncoder ?? (await pendingEncoder!).encodeSdfFromRgbaSlices
       signal?.throwIfAborted()
       sdf = encodeSlices(slices.top, slices.bottom, width, height, pxRange)
     } else {
       const rgba = readPixels(raster)
-      const encode = loadedEncoder ?? (await loadCpuEncoder()).encodeSdfFromRgba
+      const encode = loadedEncoder ?? (await pendingEncoder!).encodeSdfFromRgba
       signal?.throwIfAborted()
       sdf = encode(rgba, width, height, pxRange)
     }

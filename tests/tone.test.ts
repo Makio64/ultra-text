@@ -1,6 +1,8 @@
 import { Color } from 'three/webgpu'
 import { float, vec3 } from 'three/tsl'
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+
+import { parseCssColor, resolveDomTextTone } from '../src/dom/tone.js'
 
 import {
   resolveTextTone,
@@ -530,5 +532,70 @@ describe('TextTone', () => {
       expect(getters).toBe(0)
       expect(owner.curve.updateType).toBe('none')
     })
+  })
+})
+
+describe('DOM backdrop and CSS color optimizations', () => {
+  afterEach(() => {
+    vi.restoreAllMocks()
+  })
+
+  it('parses canonical rgb/rgba strings with CSS4 fallback and rejects invalid strings', () => {
+    expect(parseCssColor(document, 'rgb(12, 34, 56)')).toEqual([12 / 255, 34 / 255, 56 / 255, 1])
+    expect(parseCssColor(document, 'rgba(12, 34, 56, 0.5)')).toEqual(
+      parseCssColor(document, 'rgb(12 34 56 / 0.5)'),
+    )
+    expect(parseCssColor(document, 'rgb(bad)')).toBeNull()
+  })
+
+  it('resolves framed tone when opaque rects cover all sampled glyphs', () => {
+    const outer = document.body.appendChild(document.createElement('div'))
+    const root = outer.appendChild(document.createElement('div'))
+    outer.style.backgroundColor = 'rgb(20, 20, 20)'
+    try {
+      const tone = resolveDomTextTone(
+        root,
+        { model: 'outline', backdrop: 'auto' },
+        {
+          rootRect: true,
+          rects: [
+            { rect: [0, 0, 100, 100], color: [0, 0, 0, 1], radius: 0, z: 0, receiveShadow: false },
+          ],
+          glyphs: [
+            {
+              glyphKey: 'a',
+              originX: 10,
+              advance: 10,
+              lineBottom: 10,
+              fontSize: 16,
+              block: 0,
+              breakBefore: 'none',
+              clip: [0, 0, 100, 100],
+              sequence: 0,
+              z: 1,
+              color: [1, 1, 1, 1],
+            },
+          ],
+        },
+      )
+      expect(tone).not.toBeNull()
+      expect(tone?.framed).toBe(true)
+    } finally {
+      outer.remove()
+    }
+  })
+
+  it('skips transparent wrapper ancestors cleanly in domBackdrop', () => {
+    const bg = document.body.appendChild(document.createElement('div'))
+    const wrap = bg.appendChild(document.createElement('div'))
+    const root = wrap.appendChild(document.createElement('div'))
+    bg.style.backgroundColor = 'rgb(255, 255, 255)'
+    wrap.style.backgroundColor = 'rgba(0, 0, 0, 0)'
+    try {
+      const tone = resolveDomTextTone(root, { model: 'outline', backdrop: 'auto' })
+      expect(tone?.backdrop).toBeCloseTo(1, 3)
+    } finally {
+      bg.remove()
+    }
   })
 })

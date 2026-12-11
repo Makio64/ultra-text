@@ -673,4 +673,108 @@ describe('Windfoil instanced geometry', () => {
     fresh2.geometry.dispose()
     geometry.dispose()
   })
+
+  it('reuses ReflowSlugGeomCache across fresh requests/blocks when trustedSameGlyphs is true and flushes only dirty sdfRect range', () => {
+    let lookups = 0
+    const trackedGlyphs = new Map(glyphs)
+    const origGet = trackedGlyphs.get.bind(trackedGlyphs)
+    trackedGlyphs.get = (key: string) => {
+      lookups++
+      return origGet(key)
+    }
+    const base: DomLayoutSnapshot = {
+      ...snapshot,
+      glyphs: [firstGlyph, snapshot.glyphs[2]!],
+    }
+    const { geometry } = createWindfoilGlyphGeometry(base, trackedGlyphs, 0)
+    const rectAttr = geometry.getAttribute('sdfRect') as InstancedBufferAttribute
+    const backend = {
+      layered: false,
+      glyphs: trackedGlyphs,
+      updateGeometry: () => {
+        throw new Error('unexpected fallback')
+      },
+    }
+
+    const r1: DomLayoutSnapshot = {
+      ...base,
+      width: 180,
+      requests: [...base.requests],
+      blocks: base.blocks.map((b) => ({ ...b })),
+      glyphs: [base.glyphs[0]!, { ...base.glyphs[1]!, originX: 110 }],
+    }
+    expect(reflowWindfoilGlyphGeometry(geometry, r1, backend, 0, false, true)).toBe(6)
+    expect(rectAttr.version).toBe(1)
+    expect(rectAttr.updateRanges).toEqual([{ start: 4, count: 4 }])
+
+    // Second reflow with brand-new requests/blocks arrays still hits ReflowSlugGeomCache with 0 glyphs.get() calls.
+    lookups = 0
+    rectAttr.clearUpdateRanges()
+    const r2: DomLayoutSnapshot = {
+      ...r1,
+      width: 150,
+      requests: [...base.requests],
+      blocks: base.blocks.map((b) => ({ ...b })),
+      glyphs: [r1.glyphs[0]!, { ...r1.glyphs[1]!, originX: 95 }],
+    }
+    expect(reflowWindfoilGlyphGeometry(geometry, r2, backend, 0, false, true)).toBe(6)
+    expect(lookups).toBe(0)
+    expect(rectAttr.version).toBe(2)
+    expect(rectAttr.updateRanges).toEqual([{ start: 4, count: 4 }])
+    geometry.dispose()
+  })
+
+  it('skips glyphs.get() on unchanged prevOneToOne glyphs and uniform-em snapshots during updateAnalyticGeometry', () => {
+    let lookups = 0
+    const trackedGlyphs = new Map(glyphs)
+    const origGet = trackedGlyphs.get.bind(trackedGlyphs)
+    trackedGlyphs.get = (key: string) => {
+      lookups++
+      return origGet(key)
+    }
+    const baseGlyphs = Array.from({ length: 20 }, (_, i) => ({
+      ...(i % 2 === 0 ? firstGlyph : snapshot.glyphs[2]!),
+      originX: 10 + i * 12,
+      lineBottom: 20,
+      fontSize: 18,
+      z: 0,
+      sequence: i,
+    }))
+    const base: DomLayoutSnapshot = {
+      ...snapshot,
+      glyphs: baseGlyphs,
+      requests: [
+        { key: firstGlyph.glyphKey, character: 'A', font: snapshot.blocks[0] as never },
+        { key: snapshot.glyphs[2]!.glyphKey, character: 'B', font: snapshot.blocks[0] as never },
+      ],
+    }
+    snapshotFlags.set(base, SNAPSHOT_FLAG_IMMUTABLE_DOM | SNAPSHOT_FLAG_NO_DECORATIONS)
+    markUnclippedSnapshot(base)
+
+    const { geometry } = createAnalyticGeometry(base, trackedGlyphs, 0, false, undefined, true, {
+      omitUnclipped: true,
+      omitZeroMeta: true,
+    })
+
+    // Mutate only glyph #10 in a 20-glyph 1:1 DOM snapshot; unchanged 19 glyphs skip glyphs.get().
+    lookups = 0
+    const edited: DomLayoutSnapshot = {
+      ...base,
+      glyphs: baseGlyphs.map((g, i) => (i === 10 ? { ...g, originX: g.originX + 3 } : g)),
+    }
+    snapshotFlags.set(edited, SNAPSHOT_FLAG_IMMUTABLE_DOM | SNAPSHOT_FLAG_NO_DECORATIONS)
+    markUnclippedSnapshot(edited)
+    expect(
+      updateAnalyticGeometry(geometry, edited, trackedGlyphs, 0, undefined, true, true, {
+        omitUnclipped: true,
+        omitZeroMeta: true,
+      }),
+    ).toBe(19)
+    // 1 lookup in uniformMeta (first drawable) + 1 lookup for the single changed glyph = 2 total!
+    expect(lookups).toBeLessThanOrEqual(2)
+    expect((geometry.getAttribute('sdfRect') as InstancedBufferAttribute).updateRanges).toEqual([
+      { start: 40, count: 4 },
+    ])
+    geometry.dispose()
+  })
 })

@@ -162,20 +162,6 @@ function edt1d(
     boundaries[envelopeEnd] = twiceIntersection
   }
 
-  if (envelopeEnd === 0) {
-    const nearest = parabolaIndices[0]
-    const cost = parabolaCosts[0]
-    const segStart = nearest - maxRadius > outStart ? nearest - maxRadius : outStart
-    const segEnd = nearest + maxRadius < outEnd ? nearest + maxRadius : outEnd
-    for (let q = segStart, delta = segStart - nearest; q <= segEnd; q++, delta++) {
-      const d = delta * delta + cost
-      if (d < grid[q]!) grid[q] = d
-    }
-    edtMinOut = segStart
-    edtMaxOut = segEnd
-    return
-  }
-
   const minOut = first - maxRadius > outStart ? first - maxRadius : outStart
   const lastSeed = parabolaIndices[envelopeEnd]!
   const maxOut = lastSeed + maxRadius < outEnd ? lastSeed + maxRadius : outEnd
@@ -227,37 +213,14 @@ function encodeNarrowSdf(
     narrowBytes[255] = 255
     narrowRange = pxRange
   }
-  let index = 0
-  if (stride === 4 && LITTLE_ENDIAN && (pixels.byteOffset & 3) === 0) {
-    const u32 = new Uint32Array(pixels.buffer, pixels.byteOffset, pixels.byteLength >>> 2)
-    let p = startPixel
-    for (; index + 4 <= encoded.length; index += 4, p += 4) {
-      const w0 = u32[p]!
-      const w1 = u32[p + 1]!
-      const w2 = u32[p + 2]!
-      const w3 = u32[p + 3]!
-      if ((w0 | w1 | w2 | w3) >>> 24 === 0) continue
-      encoded[index] = narrowBytes[w0 >>> 24]!
-      encoded[index + 1] = narrowBytes[w1 >>> 24]!
-      encoded[index + 2] = narrowBytes[w2 >>> 24]!
-      encoded[index + 3] = narrowBytes[w3 >>> 24]!
-    }
-    for (; index < encoded.length; index++, p++) encoded[index] = narrowBytes[u32[p]! >>> 24]!
-    return encoded
-  }
-  let at = startPixel * stride + stride - 1
-  for (; index + 4 <= encoded.length; index += 4, at += 4 * stride) {
+  for (
+    let index = 0, at = startPixel * stride + stride - 1;
+    index < encoded.length;
+    index++, at += stride
+  ) {
     const a = pixels[at]!
-    const b = pixels[at + stride]!
-    const c = pixels[at + 2 * stride]!
-    const d = pixels[at + 3 * stride]!
-    if ((a | b | c | d) === 0) continue
-    encoded[index] = narrowBytes[a]!
-    encoded[index + 1] = narrowBytes[b]!
-    encoded[index + 2] = narrowBytes[c]!
-    encoded[index + 3] = narrowBytes[d]!
+    if (a) encoded[index] = narrowBytes[a]!
   }
-  for (; index < encoded.length; index++, at += stride) encoded[index] = narrowBytes[pixels[at]!]!
   return encoded
 }
 

@@ -7,12 +7,17 @@ import type {
 } from '../types.js'
 import { abortable, throwIfAborted } from './abortable.js'
 
+const EMOJI_PATTERN = /\p{Extended_Pictographic}|\p{Regional_Indicator}|\u20e3/u
+
 function emojiKey(cluster: string): string {
   // Twemoji filenames intentionally encode Unicode code points, including joiners.
-  // eslint-disable-next-line @typescript-eslint/no-misused-spread
-  return [...(cluster.includes('\u200d') ? cluster : cluster.replaceAll('\ufe0f', ''))]
-    .map((character) => character.codePointAt(0)!.toString(16))
-    .join('-')
+  const normalized = cluster.includes('\u200d') ? cluster : cluster.replaceAll('\ufe0f', '')
+  let key = ''
+  for (const character of normalized) {
+    const hex = character.codePointAt(0)!.toString(16)
+    key = key ? `${key}-${hex}` : hex
+  }
+  return key
 }
 
 /** Share work while keeping cancellation local to each interested caller. */
@@ -66,10 +71,7 @@ export function createSvgEmojiOutlineProvider(
   let convert: ReturnType<typeof createEmojiConverter> | undefined
   return async (request: GlyphRequest, signal: AbortSignal) => {
     throwIfAborted(signal)
-    if (
-      request.character.includes('\ufe0e') ||
-      !/\p{Extended_Pictographic}|\p{Regional_Indicator}|\u20e3/u.test(request.character)
-    )
+    if (request.character.includes('\ufe0e') || !EMOJI_PATTERN.test(request.character))
       return options.text(request, signal)
     const cluster = emojiKey(request.character)
     const key = `${request.font.key}\0${cluster}`
@@ -78,8 +80,10 @@ export function createSvgEmojiOutlineProvider(
         options.resolve(request.character, resolveSignal),
       )
       if (svg === null) return null
-      const module = await abortable(import('./emojiMetrics.js'), sharedSignal)
-      convert ??= module.createEmojiConverter()
+      if (!convert) {
+        const module = await abortable(import('./emojiMetrics.js'), sharedSignal)
+        convert ??= module.createEmojiConverter()
+      }
       return convert(svg, request, options, sharedSignal)
     })
   }

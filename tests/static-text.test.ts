@@ -105,27 +105,33 @@ function expectMotionGraph(code: { vertex: string; fragment: string }, present: 
 
 describe('static text materials (motion: false)', () => {
   it('decides the kind from the mode alone', () => {
-    expect(isAnimatedMotion(undefined)).toBe(true)
-    expect(isAnimatedMotion({})).toBe(true)
-    expect(isAnimatedMotion({ enabled: false })).toBe(true)
+    expect(isAnimatedMotion(undefined)).toBe(false)
+    expect(isAnimatedMotion({})).toBe(false)
+    expect(isAnimatedMotion({ enabled: true })).toBe(false)
+    expect(isAnimatedMotion({ enabled: false })).toBe(false)
     expect(isAnimatedMotion({ enabled: false, mode: 'scale' })).toBe(true)
+    expect(isAnimatedMotion({ mode: 'slide-up' })).toBe(true)
     expect(isAnimatedMotion({ mode: 'none' })).toBe(false)
     expect(isAnimatedMotion(false)).toBe(false)
   })
 
-  it('builds SDF text without the motion graph and reads as disabled', () => {
-    const animated = new SdfTextMaterial(sdfOptions())
+  it('builds SDF text without the motion graph by default and reads as disabled', () => {
+    const animated = new SdfTextMaterial(sdfOptions({ motion: { mode: 'slide-up' } }))
+    const stillDefault = new SdfTextMaterial(sdfOptions())
     const still = new SdfTextMaterial(sdfOptions({ motion: false }))
     expect(animated.animated).toBe(true)
+    expect(stillDefault.animated).toBe(false)
     expect(still.animated).toBe(false)
     expect(still.motionEnabled.value).toBe(0)
     expect(still.motionMode.value).toBe(0)
     expectMotionGraph(wgsl(animated), true)
+    expectMotionGraph(wgsl(stillDefault), false)
     const code = wgsl(still)
     expectMotionGraph(code, false)
     // The same atlas sample and coverage remain.
     expect(code.fragment).toContain('textureSample')
     animated.dispose()
+    stillDefault.dispose()
     still.dispose()
   })
 
@@ -178,8 +184,8 @@ describe('static text materials (motion: false)', () => {
     )
     vi.spyOn(webgl, 'hasFeature').mockReturnValue(false)
     try {
-      for (const motion of [{}, { motion: false }] as const) {
-        const animated = !('motion' in motion)
+      for (const motion of [{ motion: { mode: 'slide-up' } }, { motion: false }, {}] as const) {
+        const animated = 'motion' in motion && motion.motion !== false
         for (const material of [
           new SdfTextMaterial(sdfOptions(motion)),
           new TextDecorationMaterial(motion),
@@ -204,7 +210,7 @@ describe('static text materials (motion: false)', () => {
       expect(material.castShadowPositionNode).toBe(material.positionNode)
       expectMotionGraph(wgsl(material), false)
     }
-    const twin = windfoil.withMotion({})
+    const twin = windfoil.withMotion({ mode: 'slide-up' })
     expect(twin).toBeInstanceOf(WindfoilMaterial)
     expectMotionGraph(wgsl(twin), true)
     for (const material of [decorations, windfoil, twin]) material.dispose()

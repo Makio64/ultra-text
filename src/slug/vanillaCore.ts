@@ -7,12 +7,17 @@ import {
 } from '../atlas/vanillaBounds.js'
 import type * as VanillaExtras from '../atlas/vanillaExtras.js'
 import { packRectInstances, updateRectInstances } from '../atlas/vanillaRects.js'
-import { layoutSignatureOf } from '../dom/layoutSignature.js'
-import { hasDecorations, isDomSnapshot, needsRunMotion } from '../dom/markup.js'
+import {
+  hasDecorations,
+  isDomSnapshot,
+  needsRunMotion,
+  withImmutableCapture,
+} from '../dom/markup.js'
 import { collectDomSnapshot } from '../dom/snapshot.js'
+import { snapshotsEqual } from '../dom/snapshotsEqual.js'
 import { classNames, copyTextOptions, createTextSource, cssDeclarations } from '../dom/textHost.js'
 import { capturedRootStyles, resolveDomTextTone, type ResolvedTextTone } from '../dom/tone.js'
-import { preprocessSlugGlyphsBatch } from './preprocessCore.js'
+import { preprocessSlugGlyphsBatch, SLUG_TARGET_PIECES_PER_BAND } from './preprocessCore.js'
 import type * as TextReflow from '../text/reflow.js'
 import type { ReflowState } from '../text/reflow.js'
 import type {
@@ -40,6 +45,7 @@ import type {
   WindfoilPreprocessStats,
 } from '../windfoil/outlineValidation.js'
 import { storeOutline, type ResolvedOutline } from '../windfoil/resolveOutline.js'
+import type * as LayerNormalizationModule from '../windfoil/layerNormalization.js'
 import type * as TracedOutlinesModule from '../windfoil/tracedOutlines.js'
 import type { PrewarmedTraceWorkers, TracedOutlines } from '../windfoil/tracedOutlines.js'
 
@@ -299,7 +305,12 @@ async function resolveVanillaSlugOutlines(
   requests: readonly GlyphRequest[],
   provider: WindfoilOutlineProvider,
   signal: AbortSignal,
+  targetPiecesPerBand = SLUG_TARGET_PIECES_PER_BAND,
 ): Promise<ResolvedOutline[]> {
+  const registerSlugPrecompute = (provider as unknown as Record<symbol, unknown>)[
+    Symbol.for('ultraTextSlugPrecompute')
+  ] as ((s: AbortSignal, target: number | null) => void) | undefined
+  registerSlugPrecompute?.(signal, targetPiecesPerBand)
   const resolved = new Array<ResolvedOutline>(requests.length)
   let svgToOutlines:
     | ((paths: readonly GlyphShapePath[], options?: SvgToWindfoilOptions) => WindfoilSvgResult)
@@ -340,6 +351,8 @@ async function resolveVanillaSlugOutlines(
   } catch (error) {
     if (pending.length) void Promise.allSettled(pending)
     throw error
+  } finally {
+    registerSlugPrecompute?.(signal, null)
   }
   return resolved
 }
@@ -384,6 +397,7 @@ async function buildVanillaSlugAtlasInternal(
   const device = resolveSlugGpuDevice(deviceOrRenderer)
 
   let provider = options.outlineProvider
+  let ownedTracer: TracedOutlines | null = null
   if (provider !== undefined && typeof provider !== 'function') {
     throw new TypeError('buildVanillaSlugAtlas: outlineProvider must be a function')
   }
@@ -398,32 +412,47 @@ async function buildVanillaSlugAtlasInternal(
     }
     const { createTracedOutlineProvider } = await import('../windfoil/tracedOutlines.js')
     signal.throwIfAborted()
-    const tracer = createTracedOutlineProvider(doc, {
+    ownedTracer = createTracedOutlineProvider(doc, {
       ...(options.colorGlyphs === undefined ? {} : { colorGlyphs: options.colorGlyphs }),
       ...(options.traceSize === undefined ? {} : { size: options.traceSize }),
       ...(options.traceTolerance === undefined ? {} : { tolerance: options.traceTolerance }),
     })
-    provider = tracer.provider
+    provider = ownedTracer.provider
   }
 
-  const resolved = await resolveVanillaSlugOutlines(requests, provider, signal)
+  const targetPiecesPerBand = options.targetPiecesPerBand ?? SLUG_TARGET_PIECES_PER_BAND
+  let prepared: ReturnType<typeof preprocessSlugGlyphsBatch>
+  let skippedKeys: Set<string>
+  let layerModule: typeof LayerNormalizationModule | null
   const missingMode = options.missingGlyphs ?? (options.outlineProvider ? 'error' : 'skip')
-  const { missing, nonNull: initialNonNull } = splitResolvedOutlines(resolved, missingMode)
-  const skippedKeys = new Set(missing.map((item) => item.request.key))
+  try {
+    const resolved = await resolveVanillaSlugOutlines(
+      requests,
+      provider,
+      signal,
+      targetPiecesPerBand,
+    )
+    const { missing, nonNull: initialNonNull } = splitResolvedOutlines(resolved, missingMode)
+    skippedKeys = new Set(missing.map((item) => item.request.key))
 
-  const needsLayers = initialNonNull.some(
-    (item) => item.outline.layers !== undefined || item.outline.clipBox !== undefined,
-  )
-  let layerModule = needsLayers ? await import('../windfoil/layerNormalization.js') : null
-  signal.throwIfAborted()
+    const needsLayers = initialNonNull.some(
+      (item) => item.outline.layers !== undefined || item.outline.clipBox !== undefined,
+    )
+    layerModule = needsLayers ? await import('../windfoil/layerNormalization.js') : null
+    signal.throwIfAborted()
 
-  const prepared = preprocessSlugGlyphsBatch(initialNonNull, {
-    signal,
-    ...(layerModule ? { normalizeLayers: layerModule.normalizeLayers } : {}),
-    ...(options.targetPiecesPerBand === undefined
-      ? {}
-      : { targetPiecesPerBand: options.targetPiecesPerBand }),
-  })
+    prepared = preprocessSlugGlyphsBatch(initialNonNull, {
+      signal,
+      ...(layerModule ? { normalizeLayers: layerModule.normalizeLayers } : {}),
+      ...(options.targetPiecesPerBand === undefined
+        ? {}
+        : { targetPiecesPerBand: options.targetPiecesPerBand }),
+    })
+  } catch (error) {
+    ownedTracer?.clear()
+    ownedTracer = null
+    throw error
+  }
 
   const glyphs = prepared.glyphs as Map<string, WindfoilGlyphHeader>
   const withHeadroom = headroom && device !== null
@@ -468,6 +497,8 @@ async function buildVanillaSlugAtlasInternal(
     } catch (error) {
       curvesBuffer?.destroy()
       rowsBuffer?.destroy()
+      ownedTracer?.clear()
+      ownedTracer = null
       throw error
     }
   }
@@ -499,6 +530,8 @@ async function buildVanillaSlugAtlasInternal(
       disposed = true
       curvesBuffer?.destroy()
       rowsBuffer?.destroy()
+      ownedTracer?.clear()
+      ownedTracer = null
     },
   }
 
@@ -514,7 +547,12 @@ async function buildVanillaSlugAtlasInternal(
         missingReqs.push(req)
       }
       if (missingReqs.length === 0) return true
-      const deltaResolved = await resolveVanillaSlugOutlines(missingReqs, provider, appendSignal)
+      const deltaResolved = await resolveVanillaSlugOutlines(
+        missingReqs,
+        provider,
+        appendSignal,
+        targetPiecesPerBand,
+      )
       const { missing: deltaMissing, nonNull } = splitResolvedOutlines(deltaResolved, missingMode)
       if (nonNull.length === 0) {
         for (const item of deltaMissing) skippedKeys.add(item.request.key)
@@ -647,9 +685,137 @@ type VanillaReflowSlugCache = readonly [
   metaItemSize: 2 | 3,
   deltas: Float32Array,
   glyphIdx: Int32Array | null,
+  glyphsList: readonly GlyphLayout[],
 ]
 
+export interface SlugPackOptions {
+  readonly capacity?: number | undefined
+}
+
+interface VanillaSlugBacking {
+  readonly capacity: number
+  readonly drawableCapacity: number
+  readonly hasHeadroom: boolean
+  readonly rects: Float32Array
+  readonly clips: Float32Array
+  readonly colors: Uint8Array
+  readonly metadata: Float32Array
+  readonly glyphBounds: Float32Array
+  readonly bands: Float32Array
+  readonly layers: Float32Array | null
+  readonly glyphRects: Float32Array
+}
+
+export type SlugDirtyRanges = readonly [
+  rects: readonly [number, number],
+  clips: readonly [number, number],
+  colors: readonly [number, number],
+  glyphBounds: readonly [number, number],
+  bands: readonly [number, number],
+  metadata: readonly [number, number],
+]
+
+interface VanillaSlugDirty {
+  readonly version: number
+  readonly ranges: SlugDirtyRanges
+}
+
 const vanillaReflowCache = new WeakMap<VanillaSlugGlyphInstances, VanillaReflowSlugCache>()
+const slugBackings = new WeakMap<VanillaSlugGlyphInstances, VanillaSlugBacking>()
+const slugDirtyMap = new WeakMap<VanillaSlugGlyphInstances, VanillaSlugDirty>()
+const exposedSlugSnapshots = new WeakSet<DomLayoutSnapshot>()
+
+/** @internal Returns latest `[start, end)` scalar dirty ranges recorded by `updateSlugGlyphInstances`. */
+export function getSlugGlyphDirtyRanges(
+  instances: VanillaSlugGlyphInstances,
+): SlugDirtyRanges | null {
+  return slugDirtyMap.get(instances)?.ranges ?? null
+}
+
+const sDirtyBounds = new Int32Array(12)
+const SLUG_UNCHANGED: readonly [number, number] = [0, -1]
+
+function resetSlugDirty(): void {
+  for (let i = 0; i < 12; i += 2) {
+    sDirtyBounds[i] = 0
+    sDirtyBounds[i + 1] = -1
+  }
+}
+
+function markSlugDirty(slot: number, start: number, end: number): void {
+  const b = slot * 2
+  if (sDirtyBounds[b + 1]! < 0) sDirtyBounds[b] = start
+  sDirtyBounds[b + 1] = end
+}
+
+function snapshotSlugDirty(): SlugDirtyRanges {
+  const r = (slot: number): readonly [number, number] =>
+    sDirtyBounds[slot * 2 + 1]! < 0
+      ? SLUG_UNCHANGED
+      : [sDirtyBounds[slot * 2]!, sDirtyBounds[slot * 2 + 1]!]
+  return [r(0), r(1), r(2), r(3), r(4), r(5)]
+}
+
+function recordSlugDirty(instances: VanillaSlugGlyphInstances, ranges: SlugDirtyRanges): void {
+  const prev = slugDirtyMap.get(instances)
+  slugDirtyMap.set(instances, { version: (prev?.version ?? 0) + 1, ranges })
+}
+
+function writeSF4(
+  arr: Float32Array,
+  off: number,
+  a: number,
+  b: number,
+  c: number,
+  d: number,
+  cmp: boolean,
+  track: boolean,
+  slot: number,
+): void {
+  if (cmp) {
+    const fa = Math.fround(a),
+      fb = Math.fround(b),
+      fc = Math.fround(c),
+      fd = Math.fround(d)
+    if (arr[off] === fa && arr[off + 1] === fb && arr[off + 2] === fc && arr[off + 3] === fd) {
+      return
+    }
+    arr[off] = fa
+    arr[off + 1] = fb
+    arr[off + 2] = fc
+    arr[off + 3] = fd
+    markSlugDirty(slot, off, off + 4)
+    return
+  }
+  arr[off] = a
+  arr[off + 1] = b
+  arr[off + 2] = c
+  arr[off + 3] = d
+  if (track) markSlugDirty(slot, off, off + 4)
+}
+
+function sameSlugReflowSpecs(a: readonly GlyphLayout[], b: readonly GlyphLayout[]): boolean {
+  for (let i = 0; i < b.length; i++) {
+    const g = b[i]!
+    const p = a[i]!
+    if (g === p) continue
+    const c1 = g.color
+    const c2 = p.color
+    if (
+      g.glyphKey !== p.glyphKey ||
+      g.fontSize !== p.fontSize ||
+      g.baselineOffset !== p.baselineOffset ||
+      g.z !== p.z ||
+      g.switchEm !== p.switchEm ||
+      g.motionOrigin !== undefined ||
+      p.motionOrigin !== undefined ||
+      (c1 !== c2 && (c1[0] !== c2[0] || c1[1] !== c2[1] || c1[2] !== c2[2] || c1[3] !== c2[3]))
+    ) {
+      return false
+    }
+  }
+  return true
+}
 
 function writeSlugLayer(
   glyph: GlyphLayout,
@@ -657,66 +823,101 @@ function writeSlugLayer(
   layer: WindfoilGlyphHeader | WindfoilLayerHeader,
   index: number,
   ordinal: number,
-  target: VanillaSlugGlyphInstances,
+  target: VanillaSlugBacking | VanillaSlugGlyphInstances,
+  metaItemSize: 2 | 3,
   glyphRect?: readonly [number, number, number, number],
+  trackDirty = false,
+  prevCount = 0,
 ): void {
+  const cmp = trackDirty && index < prevCount
   const offset = index * 4
   const lBox = layer.bbox
   const b0 = lBox[0],
     b1 = lBox[1],
     b2 = lBox[2],
     b3 = lBox[3]
-  const rects = target.rects
   if (glyphRect && layer === header) {
-    rects[offset] = glyphRect[0]
-    rects[offset + 1] = glyphRect[1]
-    rects[offset + 2] = glyphRect[2]
-    rects[offset + 3] = glyphRect[3]
+    writeSF4(
+      target.rects,
+      offset,
+      glyphRect[0],
+      glyphRect[1],
+      glyphRect[2],
+      glyphRect[3],
+      cmp,
+      trackDirty,
+      0,
+    )
   } else {
     const scale = glyph.fontSize / header.unitsPerEm
     const baseline = glyph.lineBottom + (glyph.baselineOffset ?? -header.descent * scale)
     const ox = glyph.originX
-    rects[offset] = ox + b0 * scale
-    rects[offset + 1] = baseline + b1 * scale
-    rects[offset + 2] = ox + b2 * scale
-    rects[offset + 3] = baseline + b3 * scale
+    writeSF4(
+      target.rects,
+      offset,
+      ox + b0 * scale,
+      baseline + b1 * scale,
+      ox + b2 * scale,
+      baseline + b3 * scale,
+      cmp,
+      trackDirty,
+      0,
+    )
   }
 
-  const clips = target.clips
   const clip = glyph.clip
-  clips[offset] = clip[0]
-  clips[offset + 1] = clip[1]
-  clips[offset + 2] = clip[2]
-  clips[offset + 3] = clip[3]
+  writeSF4(target.clips, offset, clip[0], clip[1], clip[2], clip[3], cmp, trackDirty, 1)
 
   const paint = 'paintKind' in layer ? layer : null
   const rgb = paint?.paintKind === 1 ? paint.rgba : glyph.color
   const colors = target.colors
-  colors[offset] = byte(rgb[0])
-  colors[offset + 1] = byte(rgb[1])
-  colors[offset + 2] = byte(rgb[2])
-  colors[offset + 3] = byte(glyph.color[3] * (paint ? paint.rgba[3] : 1))
-
-  const metaOffset = index * target.metaItemSize
-  target.metadata[metaOffset] = glyph.sequence
-  if (target.metaItemSize > 1) {
-    target.metadata[metaOffset + 1] = glyph.z
+  const c0 = byte(rgb[0]),
+    c1 = byte(rgb[1]),
+    c2 = byte(rgb[2]),
+    c3 = byte(glyph.color[3] * (paint ? paint.rgba[3] : 1))
+  if (
+    !cmp ||
+    colors[offset] !== c0 ||
+    colors[offset + 1] !== c1 ||
+    colors[offset + 2] !== c2 ||
+    colors[offset + 3] !== c3
+  ) {
+    colors[offset] = c0
+    colors[offset + 1] = c1
+    colors[offset + 2] = c2
+    colors[offset + 3] = c3
+    if (trackDirty) markSlugDirty(2, offset, offset + 4)
   }
-  if (target.metaItemSize === 3) {
-    target.metadata[metaOffset + 2] = glyph.switchEm ?? 0
+
+  const metadata = target.metadata
+  const mOff = index * metaItemSize
+  const seqVal = glyph.sequence
+  const zVal = glyph.z
+  const emVal = metaItemSize === 3 ? (glyph.switchEm ?? 0) : 0
+  if (
+    !cmp ||
+    metadata[mOff] !== Math.fround(seqVal) ||
+    metadata[mOff + 1] !== Math.fround(zVal) ||
+    (metaItemSize === 3 && metadata[mOff + 2] !== Math.fround(emVal))
+  ) {
+    metadata[mOff] = seqVal
+    metadata[mOff + 1] = zVal
+    if (metaItemSize === 3) metadata[mOff + 2] = emVal
+    if (trackDirty) markSlugDirty(5, mOff, mOff + metaItemSize)
   }
 
-  const bounds = target.glyphBounds
-  bounds[offset] = b0
-  bounds[offset + 1] = b1
-  bounds[offset + 2] = b2
-  bounds[offset + 3] = b3
-
-  const bands = target.bands
-  bands[offset] = layer.rowBase
-  bands[offset + 1] = layer.bandCount
-  bands[offset + 2] = layer.bandH
-  bands[offset + 3] = layer.invH
+  writeSF4(target.glyphBounds, offset, b0, b1, b2, b3, cmp, trackDirty, 3)
+  writeSF4(
+    target.bands,
+    offset,
+    layer.rowBase,
+    layer.bandCount,
+    layer.bandH,
+    layer.invH,
+    cmp,
+    trackDirty,
+    4,
+  )
 
   const layers = target.layers
   if (layers) {
@@ -771,8 +972,12 @@ function measureSlugLayout(
 function populateSlugInstances(
   snapshot: DomLayoutSnapshot,
   glyphs: ReadonlyMap<string, WindfoilGlyphHeader>,
-  target: VanillaSlugGlyphInstances,
+  target: VanillaSlugBacking | VanillaSlugGlyphInstances,
+  metaItemSize: 2 | 3,
+  trackDirty = false,
+  prevCount = 0,
 ): { maxSequence: number; minZ: number; maxZ: number } {
+  if (trackDirty) resetSlugDirty()
   let instance = 0
   let drawable = 0
   let maxSequence = 0
@@ -793,10 +998,32 @@ function populateSlugInstances(
     target.glyphRects[rectOffset + 3] = rect[3]
     if (target.layers && header.layers) {
       for (const layer of header.layers) {
-        writeSlugLayer(glyph, header, layer, instance++, ordinal, target, rect)
+        writeSlugLayer(
+          glyph,
+          header,
+          layer,
+          instance++,
+          ordinal,
+          target,
+          metaItemSize,
+          rect,
+          trackDirty,
+          prevCount,
+        )
       }
     } else {
-      writeSlugLayer(glyph, header, header.layers?.[0] ?? header, instance++, ordinal, target, rect)
+      writeSlugLayer(
+        glyph,
+        header,
+        header.layers?.[0] ?? header,
+        instance++,
+        ordinal,
+        target,
+        metaItemSize,
+        rect,
+        trackDirty,
+        prevCount,
+      )
     }
     drawable++
     if (glyph.sequence > maxSequence) maxSequence = glyph.sequence
@@ -810,27 +1037,59 @@ export function packSlugGlyphInstances(
   snapshot: DomLayoutSnapshot,
   atlas: Pick<VanillaSlugAtlas, 'glyphs' | 'layered'>,
   motionPadding = 0,
+  options?: SlugPackOptions,
 ): VanillaSlugGlyphInstances {
   const { count, drawable, metaItemSize, layered } = measureSlugLayout(snapshot, atlas)
+  const requestedCap = options?.capacity ?? 0
+  const total = Math.max(count, requestedCap)
+  const drawCap = Math.max(drawable, requestedCap)
+  const hasHeadroom = requestedCap > count
+  const rects = new Float32Array(total * 4)
+  const clips = new Float32Array(total * 4)
+  const colors = new Uint8Array(total * 4)
+  const metadata = new Float32Array(total * metaItemSize)
+  const glyphBounds = new Float32Array(total * 4)
+  const bands = new Float32Array(total * 4)
+  const layers = layered ? new Float32Array(total * 4) : null
+  const glyphRects = new Float32Array(drawCap * 4)
+  const backing: VanillaSlugBacking = {
+    capacity: total,
+    drawableCapacity: drawCap,
+    hasHeadroom,
+    rects,
+    clips,
+    colors,
+    metadata,
+    glyphBounds,
+    bands,
+    layers,
+    glyphRects,
+  }
+  const { maxSequence, minZ, maxZ } = populateSlugInstances(
+    snapshot,
+    atlas.glyphs,
+    backing,
+    metaItemSize,
+  )
+  const cut = <T extends Float32Array | Uint8Array>(a: T, stride: number, n: number): T =>
+    n * stride === a.length ? a : (a.subarray(0, n * stride) as T)
   const out: VanillaSlugGlyphInstances = {
     count,
     drawableCount: drawable,
     layered,
-    maxSequence: 0,
-    rects: new Float32Array(count * 4),
-    clips: new Float32Array(count * 4),
-    colors: new Uint8Array(count * 4),
-    metadata: new Float32Array(count * metaItemSize),
+    maxSequence,
+    rects: cut(rects, 4, count),
+    clips: cut(clips, 4, count),
+    colors: cut(colors, 4, count),
+    metadata: cut(metadata, metaItemSize, count),
     metaItemSize,
-    glyphBounds: new Float32Array(count * 4),
-    bands: new Float32Array(count * 4),
-    layers: layered ? new Float32Array(count * 4) : null,
-    glyphRects: new Float32Array(drawable * 4),
-    bounds: computeInstanceBounds(snapshot.width, snapshot.height, motionPadding, 0, 0),
+    glyphBounds: cut(glyphBounds, 4, count),
+    bands: cut(bands, 4, count),
+    layers: layers ? cut(layers, 4, count) : null,
+    glyphRects: cut(glyphRects, 4, drawable),
+    bounds: computeInstanceBounds(snapshot.width, snapshot.height, motionPadding, minZ, maxZ),
   }
-  const { maxSequence, minZ, maxZ } = populateSlugInstances(snapshot, atlas.glyphs, out)
-  out.maxSequence = maxSequence
-  out.bounds = computeInstanceBounds(snapshot.width, snapshot.height, motionPadding, minZ, maxZ)
+  slugBackings.set(out, backing)
   return out
 }
 
@@ -845,14 +1104,15 @@ export function updateSlugGlyphInstances(
   const cache = !instances.layered ? vanillaReflowCache.get(instances) : undefined
   if (
     cache?.[0] === atlas.glyphs &&
-    cache[1] === snapshot.requests &&
-    cache[2] === snapshot.blocks &&
     cache[3] === gLen &&
     cache[4] === instances.count &&
     cache[5] === instances.drawableCount &&
     cache[6] === instances.metaItemSize &&
-    (instances.metaItemSize === 3 || (!snapshot.sizeSwitched && !needsRunMotion(snapshot)))
+    (instances.metaItemSize === 3 || (!snapshot.sizeSwitched && !needsRunMotion(snapshot))) &&
+    ((cache[1] === snapshot.requests && cache[2] === snapshot.blocks) ||
+      sameSlugReflowSpecs(cache[9], gList))
   ) {
+    resetSlugDirty()
     const count = instances.count
     const metaItemSize = instances.metaItemSize
     const deltas = cache[7]
@@ -874,31 +1134,48 @@ export function updateSlugGlyphInstances(
       const ox = g.originX
       const lb = g.lineBottom
       const o = i * 4
-      const x0 = ox + deltas[o]!
-      const y0 = lb + deltas[o + 1]!
-      const x1 = ox + deltas[o + 2]!
-      const y1 = lb + deltas[o + 3]!
-      rects[o] = glyphRects[o] = x0
-      rects[o + 1] = glyphRects[o + 1] = y0
-      rects[o + 2] = glyphRects[o + 2] = x1
-      rects[o + 3] = glyphRects[o + 3] = y1
+      const x0 = Math.fround(ox + deltas[o]!)
+      const y0 = Math.fround(lb + deltas[o + 1]!)
+      const x1 = Math.fround(ox + deltas[o + 2]!)
+      const y1 = Math.fround(lb + deltas[o + 3]!)
+      if (rects[o] !== x0 || rects[o + 1] !== y0 || rects[o + 2] !== x1 || rects[o + 3] !== y1) {
+        rects[o] = glyphRects[o] = x0
+        rects[o + 1] = glyphRects[o + 1] = y0
+        rects[o + 2] = glyphRects[o + 2] = x1
+        rects[o + 3] = glyphRects[o + 3] = y1
+        markSlugDirty(0, o, o + 4)
+      }
       const clip = g.clip
       if (clip !== prevClip) {
         prevClip = clip
-        fc0 = clip[0]
-        fc1 = clip[1]
-        fc2 = clip[2]
-        fc3 = clip[3]
+        fc0 = Math.fround(clip[0])
+        fc1 = Math.fround(clip[1])
+        fc2 = Math.fround(clip[2])
+        fc3 = Math.fround(clip[3])
       }
-      clips[o] = fc0
-      clips[o + 1] = fc1
-      clips[o + 2] = fc2
-      clips[o + 3] = fc3
-      meta[i * metaItemSize] = g.sequence
+      if (
+        clips[o] !== fc0 ||
+        clips[o + 1] !== fc1 ||
+        clips[o + 2] !== fc2 ||
+        clips[o + 3] !== fc3
+      ) {
+        clips[o] = fc0
+        clips[o + 1] = fc1
+        clips[o + 2] = fc2
+        clips[o + 3] = fc3
+        markSlugDirty(1, o, o + 4)
+      }
+      const mOff = i * metaItemSize
+      const seqVal = Math.fround(g.sequence)
+      if (meta[mOff] !== seqVal) {
+        meta[mOff] = seqVal
+        markSlugDirty(5, mOff, mOff + 1)
+      }
       if (g.sequence > maxSequence) maxSequence = g.sequence
       if (g.z < minZ) minZ = g.z
       if (g.z > maxZ) maxZ = g.z
     }
+    recordSlugDirty(instances, snapshotSlugDirty())
     instances.maxSequence = maxSequence
     instances.bounds = computeInstanceBounds(
       snapshot.width,
@@ -910,66 +1187,90 @@ export function updateSlugGlyphInstances(
     return maxSequence
   }
   const { count, drawable, metaItemSize, layered } = measureSlugLayout(snapshot, atlas)
+  const backing = slugBackings.get(instances)
+  const capacity = backing ? backing.capacity : instances.count
+  const drawCapacity = backing ? backing.drawableCapacity : instances.drawableCount
+  const minCount = backing?.hasHeadroom
+    ? capacity <= 64
+      ? 0
+      : capacity >> 1
+    : capacity - (capacity >> 2)
   if (
-    count !== instances.count ||
-    drawable !== instances.drawableCount ||
+    count < minCount ||
+    count > capacity ||
+    drawable > drawCapacity ||
     metaItemSize !== instances.metaItemSize ||
     layered !== instances.layered
   ) {
     return null
   }
-  if (!layered) {
-    const { maxSequence, minZ, maxZ } = populateSlugInstances(snapshot, atlas.glyphs, instances)
-    if (!isDomSnapshot(snapshot)) {
-      const deltas = new Float32Array(count * 4)
-      let glyphIdx: Int32Array | null = null
-      let idx = 0
-      let prevKey: string | undefined
-      let prevHeader: WindfoilGlyphHeader | undefined
-      for (let i = 0; i < gLen; i++) {
-        const g = gList[i]!
-        const key = g.glyphKey
-        const header =
-          key === prevKey ? prevHeader : ((prevKey = key), (prevHeader = atlas.glyphs.get(key)))
-        if (!header?.monotonePieceCount) continue
-        if (!glyphIdx && i !== idx) {
-          glyphIdx = new Int32Array(count)
-          for (let k = 0; k < idx; k++) glyphIdx[k] = k
-        }
-        if (glyphIdx) glyphIdx[idx] = i
-        const bbox = header.layers?.[0]?.bbox ?? header.bbox
-        const scale = g.fontSize / header.unitsPerEm
-        const baseOff = g.baselineOffset ?? -header.descent * scale
-        const o = idx * 4
-        deltas[o] = bbox[0] * scale
-        deltas[o + 1] = baseOff + bbox[1] * scale
-        deltas[o + 2] = bbox[2] * scale
-        deltas[o + 3] = baseOff + bbox[3] * scale
-        idx++
-      }
-      vanillaReflowCache.set(instances, [
-        atlas.glyphs,
-        snapshot.requests,
-        snapshot.blocks,
-        gLen,
-        count,
-        drawable,
-        metaItemSize,
-        deltas,
-        glyphIdx,
-      ])
-    }
-    instances.maxSequence = maxSequence
-    instances.bounds = computeInstanceBounds(
-      snapshot.width,
-      snapshot.height,
-      motionPadding,
-      minZ,
-      maxZ,
-    )
-    return maxSequence
+  vanillaReflowCache.delete(instances)
+  const prevCount = instances.count
+  const prevDraw = instances.drawableCount
+  const target: VanillaSlugBacking | VanillaSlugGlyphInstances = backing ?? instances
+  const { maxSequence, minZ, maxZ } = populateSlugInstances(
+    snapshot,
+    atlas.glyphs,
+    target,
+    metaItemSize,
+    true,
+    prevCount,
+  )
+  if (backing && (count !== prevCount || drawable !== prevDraw)) {
+    const cut = <T extends Float32Array | Uint8Array>(a: T, stride: number, n: number): T =>
+      n * stride === a.length ? a : (a.subarray(0, n * stride) as T)
+    instances.count = count
+    instances.drawableCount = drawable
+    instances.rects = cut(backing.rects, 4, count)
+    instances.clips = cut(backing.clips, 4, count)
+    instances.colors = cut(backing.colors, 4, count)
+    instances.metadata = cut(backing.metadata, metaItemSize, count)
+    instances.glyphBounds = cut(backing.glyphBounds, 4, count)
+    instances.bands = cut(backing.bands, 4, count)
+    instances.layers = backing.layers ? cut(backing.layers, 4, count) : null
+    instances.glyphRects = cut(backing.glyphRects, 4, drawable)
   }
-  const { maxSequence, minZ, maxZ } = populateSlugInstances(snapshot, atlas.glyphs, instances)
+  recordSlugDirty(instances, snapshotSlugDirty())
+  if (!layered) {
+    const deltas = new Float32Array(count * 4)
+    let glyphIdx: Int32Array | null = null
+    let idx = 0
+    let prevKey: string | undefined
+    let prevHeader: WindfoilGlyphHeader | undefined
+    for (let i = 0; i < gLen; i++) {
+      const g = gList[i]!
+      const key = g.glyphKey
+      const header =
+        key === prevKey ? prevHeader : ((prevKey = key), (prevHeader = atlas.glyphs.get(key)))
+      if (!header?.monotonePieceCount) continue
+      if (!glyphIdx && i !== idx) {
+        glyphIdx = new Int32Array(count)
+        for (let k = 0; k < idx; k++) glyphIdx[k] = k
+      }
+      if (glyphIdx) glyphIdx[idx] = i
+      const bbox = header.layers?.[0]?.bbox ?? header.bbox
+      const scale = g.fontSize / header.unitsPerEm
+      const baseOff = g.baselineOffset ?? -header.descent * scale
+      const o = idx * 4
+      deltas[o] = bbox[0] * scale
+      deltas[o + 1] = baseOff + bbox[1] * scale
+      deltas[o + 2] = bbox[2] * scale
+      deltas[o + 3] = baseOff + bbox[3] * scale
+      idx++
+    }
+    vanillaReflowCache.set(instances, [
+      atlas.glyphs,
+      snapshot.requests,
+      snapshot.blocks,
+      gLen,
+      count,
+      drawable,
+      metaItemSize,
+      deltas,
+      glyphIdx,
+      gList,
+    ])
+  }
   instances.maxSequence = maxSequence
   instances.bounds = computeInstanceBounds(
     snapshot.width,
@@ -1213,10 +1514,18 @@ export function uploadSlugGlyphBuffers(
 ): VanillaSlugGpuInstances {
   const usage = bufUsageOf()
   const vtxUsage = usage.VERTEX | usage.COPY_DST
-  const make = (label: string, view: ArrayBufferView): VanillaGpuBuffer => {
+  const labels = [
+    'ultra-slug-rects',
+    'ultra-slug-clips',
+    'ultra-slug-colors',
+    'ultra-slug-bounds',
+    'ultra-slug-bands',
+    'ultra-slug-meta',
+  ] as const
+  const make = (label: string, view: ArrayBufferView, capBytes: number): VanillaGpuBuffer => {
     const buffer = device.createBuffer({
       label,
-      size: align4Bytes(view.byteLength),
+      size: capBytes,
       usage: vtxUsage,
     })
     if (view.byteLength > 0) device.queue.writeBuffer(buffer, 0, view)
@@ -1232,39 +1541,49 @@ export function uploadSlugGlyphBuffers(
     for (let i = 0; i < src.count; i++) metaStaging[i * 2] = src.metadata[i] ?? 0
     return metaStaging.subarray(0, needed)
   }
-  const bufs = (
-    [
-      ['ultra-slug-rects', instances.rects],
-      ['ultra-slug-clips', instances.clips],
-      ['ultra-slug-colors', instances.colors],
-      ['ultra-slug-bounds', instances.glyphBounds],
-      ['ultra-slug-bands', instances.bands],
-      ['ultra-slug-meta', expandMeta(instances)],
-    ] as const
-  ).map(([label, view]) => make(label, view))
-  const [rects, clips, colors, glyphBounds, bands, metadata] = bufs as [
-    VanillaGpuBuffer,
-    VanillaGpuBuffer,
-    VanillaGpuBuffer,
-    VanillaGpuBuffer,
-    VanillaGpuBuffer,
-    VanillaGpuBuffer,
+  const initViews: readonly ArrayBufferView[] = [
+    instances.rects,
+    instances.clips,
+    instances.colors,
+    instances.glyphBounds,
+    instances.bands,
+    expandMeta(instances),
   ]
+  const caps = initViews.map((v) => align4Bytes(v.byteLength))
+  const bufs = initViews.map((v, i) => make(labels[i]!, v, caps[i]!))
   let count = instances.count
+  let lastSource: VanillaSlugGlyphInstances = instances
+  let lastDirtyVer = slugDirtyMap.get(instances)?.version ?? 0
   let disposed = false
   return {
     get count(): number {
       return count
     },
-    rects,
-    clips,
-    colors,
-    glyphBounds,
-    bands,
-    metadata,
+    get rects(): VanillaGpuBuffer {
+      return bufs[0]!
+    },
+    get clips(): VanillaGpuBuffer {
+      return bufs[1]!
+    },
+    get colors(): VanillaGpuBuffer {
+      return bufs[2]!
+    },
+    get glyphBounds(): VanillaGpuBuffer {
+      return bufs[3]!
+    },
+    get bands(): VanillaGpuBuffer {
+      return bufs[4]!
+    },
+    get metadata(): VanillaGpuBuffer {
+      return bufs[5]!
+    },
     update(next: VanillaSlugGlyphInstances): void {
       if (disposed) return
       count = next.count
+      const dirty = slugDirtyMap.get(next)
+      const useDirty = next === lastSource && dirty?.version === lastDirtyVer + 1
+      lastSource = next
+      lastDirtyVer = dirty?.version ?? 0
       const views = [
         next.rects,
         next.clips,
@@ -1272,9 +1591,42 @@ export function uploadSlugGlyphBuffers(
         next.glyphBounds,
         next.bands,
         expandMeta(next),
-      ]
+      ] as const
       for (let i = 0; i < 6; i++) {
-        if (views[i]!.byteLength > 0) device.queue.writeBuffer(bufs[i]!, 0, views[i]!)
+        const view = views[i]!
+        if (view.byteLength > caps[i]!) {
+          const nextCap = align4Bytes(
+            Math.max(view.byteLength, Math.ceil(view.byteLength * 1.25), 256),
+          )
+          bufs[i]!.destroy()
+          caps[i] = nextCap
+          bufs[i] = make(labels[i]!, view, nextCap)
+          continue
+        }
+        if (view.byteLength === 0) continue
+        if (useDirty) {
+          let [start, end] = dirty.ranges[i]!
+          if (i === 5 && next.metaItemSize < 2 && end > start) {
+            start *= 2
+            end *= 2
+          }
+          if (end <= start) continue
+          const clampedEnd = Math.min(end, view.length)
+          if (clampedEnd <= start) continue
+          if (view.BYTES_PER_ELEMENT === 1) {
+            const alignedStart = start & ~3
+            const alignedEnd = Math.min(view.length, align4Bytes(clampedEnd))
+            const sub = view.subarray(alignedStart, alignedEnd)
+            if (sub.byteLength > 0) device.queue.writeBuffer(bufs[i]!, alignedStart, sub)
+          } else {
+            const sub = view.subarray(start, clampedEnd)
+            if (sub.byteLength > 0) {
+              device.queue.writeBuffer(bufs[i]!, start * view.BYTES_PER_ELEMENT, sub)
+            }
+          }
+          continue
+        }
+        device.queue.writeBuffer(bufs[i]!, 0, view)
       }
     },
     dispose(): void {
@@ -1635,7 +1987,7 @@ export class VanillaDomSlug {
   #w = 0
   #h = 0
   #as = ''
-  #ls = ''
+  #gh = false
   #o = true
   #st!: DomSdfStats
   #to: TracedOutlines | null = null
@@ -1669,7 +2021,7 @@ export class VanillaDomSlug {
     this.#so = snapOpts
     this.motion = {
       enabled: options.motion?.enabled ?? true,
-      mode: options.motion?.mode ?? 'slide-up',
+      mode: options.motion?.mode ?? 'none',
       strength: Math.max(0, options.motion?.strength ?? 18),
       speed: Math.max(0, options.motion?.speed ?? 1.35),
       stagger: Math.max(0, options.motion?.stagger ?? 0.045),
@@ -1715,7 +2067,9 @@ export class VanillaDomSlug {
   get snapshot(): DomLayoutSnapshot | null {
     // An observed snapshot must remain stable across later resizes.
     if (this.#rs) this.#rf = null
-    return this.#rs ?? this.#s
+    const out = this.#rs ?? this.#s
+    if (out) exposedSlugSnapshots.add(out)
+    return out
   }
 
   get width(): number {
@@ -1792,7 +2146,6 @@ export class VanillaDomSlug {
     this.#rs = nextSnapshot
     this.#w = nextSnapshot.width
     this.#h = nextSnapshot.height
-    this.#ls = ''
     const draws = this.drawCount()
     this.#st = Object.freeze({
       ...this.#st,
@@ -1880,13 +2233,13 @@ export class VanillaDomSlug {
       let snapshot: DomLayoutSnapshot
       if (opts.reflowable === true && !this.#rm) {
         const [snap, reflowMod] = await Promise.all([
-          collectDomSnapshot(this.element, snapshotOpts),
+          withImmutableCapture(() => collectDomSnapshot(this.element, snapshotOpts)),
           import('../text/reflow.js'),
         ])
         snapshot = snap
         this.#rm = reflowMod
       } else {
-        snapshot = await collectDomSnapshot(this.element, snapshotOpts)
+        snapshot = await withImmutableCapture(() => collectDomSnapshot(this.element, snapshotOpts))
       }
       const layoutReadMs = nowMs() - layoutStart
       signal.throwIfAborted()
@@ -1904,32 +2257,30 @@ export class VanillaDomSlug {
           snapshot.requests.every((r) => currentAtlas.covers(r.key))),
       )
 
-      let nextLayoutSignature: string | null = null
-      if (canUseSharedAtlas || canReusePrivateAtlas) {
-        if (this.#ls === '' && this.#s) {
-          this.#ls = layoutSignatureOf(this.#rs ?? this.#s)
-        }
-        if (this.#ls !== '') {
-          nextLayoutSignature = layoutSignatureOf(snapshot)
-          if (nextLayoutSignature === this.#ls) {
-            // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
-            if (version !== this.#rv || this.#d) throw makeAbortError()
-            this.tone = nextTone
-            this.#s = snapshot
-            this.#rs = null
-            this.#rf = null
-            this.#w = snapshot.width
-            this.#h = snapshot.height
-            this.#st = Object.freeze({
-              ...this.#st,
-              atlasBuildMs: 0,
-              layoutReadMs,
-              geometryBuildMs: 0,
-            })
-            this.notify('rebuild')
-            return this
-          }
-        }
+      const previousSnapshot = this.#rs ?? this.#s
+      if (
+        (canUseSharedAtlas || canReusePrivateAtlas) &&
+        previousSnapshot !== null &&
+        previousSnapshot !== snapshot &&
+        !exposedSlugSnapshots.has(previousSnapshot) &&
+        snapshotsEqual(previousSnapshot, snapshot)
+      ) {
+        // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
+        if (version !== this.#rv || this.#d) throw makeAbortError()
+        this.tone = nextTone
+        this.#s = snapshot
+        this.#rs = null
+        this.#rf = null
+        this.#w = snapshot.width
+        this.#h = snapshot.height
+        this.#st = Object.freeze({
+          ...this.#st,
+          atlasBuildMs: 0,
+          layoutReadMs,
+          geometryBuildMs: 0,
+        })
+        this.notify('rebuild')
+        return this
       }
 
       const decorated = hasDecorations(snapshot)
@@ -2006,7 +2357,20 @@ export class VanillaDomSlug {
         !currentGlyphs ||
         updateSlugGlyphInstances(currentGlyphs, snapshot, resolvedAtlas, motionPadding) === null
       ) {
-        this.glyphs = packSlugGlyphInstances(snapshot, resolvedAtlas, motionPadding)
+        if (
+          currentGlyphs &&
+          snapshot.glyphs.length >
+            (slugBackings.get(currentGlyphs)?.capacity ?? currentGlyphs.count)
+        ) {
+          this.#gh = true
+        }
+        const n = snapshot.glyphs.length
+        this.glyphs = packSlugGlyphInstances(
+          snapshot,
+          resolvedAtlas,
+          motionPadding,
+          this.#gh && n > 0 ? { capacity: Math.max(n + 32, Math.ceil(n * 1.25)) } : undefined,
+        )
       }
 
       if (!this.plainRects || !updateRectInstances(this.plainRects, snapshot, false)) {
@@ -2039,6 +2403,7 @@ export class VanillaDomSlug {
 
       const previousAtlas = this.#a as VanillaSlugAtlas | undefined
       const previousOwnsAtlas = this.#o
+      const previousRequests = this.#s?.requests
       this.#a = resolvedAtlas
       this.#o = nextOwnsAtlas
       this.tone = nextTone
@@ -2050,9 +2415,10 @@ export class VanillaDomSlug {
       if (!canUseSharedAtlas && !canReusePrivateAtlas) {
         this.#as = snapshot.atlasSignature
       }
-      this.#ls = nextLayoutSignature ?? layoutSignatureOf(snapshot)
       this.#av = version
-      if (this.#to) this.#to.retain(snapshot.requests.map((request) => request.key))
+      if (this.#to && snapshot.requests !== previousRequests) {
+        this.#to.retain(snapshot.requests.map((request) => request.key))
+      }
 
       let textGlyphs = 0
       let shapes = 0

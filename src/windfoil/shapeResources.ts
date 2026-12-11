@@ -150,10 +150,66 @@ function equalNumbers(a: ArrayLike<number> | undefined, b: ArrayLike<number> | u
   return true
 }
 
+function equalTuple(a: unknown, raw: unknown): boolean {
+  if (a === raw) return true
+  return Array.isArray(a) ? Array.isArray(raw) && equalNumbers(a, raw) : equalValues(a, raw)
+}
+
 function equalPaint(a: WindfoilPaint, raw: WindfoilPaint): boolean {
+  if (a === raw) return true
+  if (a.type !== raw.type) return false
   if (a.type === 'foreground' && raw.type === 'foreground') return Object.is(a.alpha, raw.alpha)
   if (a.type === 'solid' && raw.type === 'solid') return equalNumbers(a.color, raw.color)
-  return equalValues(a, copyPaint(raw))
+  if (a.type !== 'linear' && a.type !== 'radial' && a.type !== 'sweep') return false
+  const b = raw as typeof a
+  if (a.extend !== b.extend) return false
+  if (a.transform !== b.transform) {
+    if (a.transform === undefined || !Array.isArray(b.transform)) {
+      if (!equalValues(a.transform, b.transform)) return false
+    } else if (!equalNumbers(a.transform, b.transform)) {
+      return false
+    }
+  }
+  if (!Array.isArray(a.stops) || !Array.isArray(b.stops)) {
+    if (!equalValues(a.stops, b.stops)) return false
+  } else {
+    if (a.stops.length !== b.stops.length) return false
+    for (let i = 0; i < a.stops.length; i++) {
+      const sa = a.stops[i] as
+        { readonly offset?: unknown; readonly color?: unknown } | null | undefined
+      const sb = b.stops[i] as
+        { readonly offset?: unknown; readonly color?: unknown } | null | undefined
+      if (
+        typeof sa !== 'object' ||
+        sa === null ||
+        typeof sb !== 'object' ||
+        sb === null ||
+        !Object.is(sa.offset, sb.offset) ||
+        !equalTuple(sa.color, sb.color)
+      ) {
+        return false
+      }
+    }
+  }
+  if (a.type === 'linear' && raw.type === 'linear') {
+    return equalTuple(a.p0, raw.p0) && equalTuple(a.p1, raw.p1) && equalTuple(a.p2, raw.p2)
+  }
+  if (a.type === 'radial' && raw.type === 'radial') {
+    return (
+      Object.is(a.r0, raw.r0) &&
+      Object.is(a.r1, raw.r1) &&
+      equalTuple(a.c0, raw.c0) &&
+      equalTuple(a.c1, raw.c1)
+    )
+  }
+  if (a.type === 'sweep' && raw.type === 'sweep') {
+    return (
+      Object.is(a.startAngle, raw.startAngle) &&
+      Object.is(a.endAngle, raw.endAngle) &&
+      equalTuple(a.center, raw.center)
+    )
+  }
+  return false
 }
 
 function equalOutlines(snapshot: OutlineEntries, entries: OutlineEntries): boolean {
@@ -203,13 +259,18 @@ async function buildResources(
       { signal, orientLayers: () => shader, targetPiecesPerBand: target },
     ),
     preprocessMs = performance.now() - start
-  const colorModule =
-    shader ||
-    [...prepared.glyphs.values()].some((header) =>
-      header.layers?.some((layer) => layer.paintKind === 2),
-    )
-      ? await abortable(earlyColorPromise ?? import('./color.js'), signal)
-      : null
+  let needsColor = shader
+  if (!needsColor) {
+    for (const header of prepared.glyphs.values()) {
+      if (header.layers?.some((layer) => layer.paintKind === 2)) {
+        needsColor = true
+        break
+      }
+    }
+  }
+  const colorModule = needsColor
+    ? await abortable(earlyColorPromise ?? import('./color.js'), signal)
+    : null
   throwIfAborted(signal)
   const storage = createWindfoilStorage(renderer, prepared)
   let colorResources: WindfoilColorResources | undefined

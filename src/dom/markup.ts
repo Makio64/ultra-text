@@ -1,4 +1,4 @@
-import type { DomLayoutSnapshot } from '../types.js'
+import type { DomLayoutSnapshot, TextAnchor } from '../types.js'
 
 /**
  * The markup contract's default selectors. The `data-text-*` names lead; the original
@@ -67,6 +67,43 @@ export const atlasRootOf = (map: ReadonlyMap<string, unknown>): ReadonlyMap<stri
 let immutableCaptureDepth = 0
 
 export const isImmutableCapture = (): boolean => immutableCaptureDepth > 0
+
+const ANCHOR_PRESETS: Record<
+  Exclude<TextAnchor, readonly [number, number]>,
+  readonly [number, number]
+> = {
+  'bottom-left': [0, 0],
+  'bottom-center': [0.5, 0],
+  'bottom-right': [1, 0],
+  'center-left': [0, 0.5],
+  center: [0.5, 0.5],
+  'center-right': [1, 0.5],
+  'top-left': [0, 1],
+  'top-center': [0.5, 1],
+  'top-right': [1, 1],
+}
+
+/** @internal Resolve a `TextAnchor` preset or `[x, y]` fraction tuple to `[ax, ay]`. */
+export function resolveAnchorFactor(anchor: TextAnchor | undefined): readonly [number, number] {
+  if (anchor === undefined) return ANCHOR_PRESETS['bottom-left']
+  if (typeof anchor === 'string') {
+    if (!Object.hasOwn(ANCHOR_PRESETS, anchor)) {
+      throw new RangeError(`ultra-text: invalid anchor preset "${anchor}"`)
+    }
+    return ANCHOR_PRESETS[anchor]
+  }
+  if (
+    !Array.isArray(anchor) ||
+    (anchor as readonly unknown[]).length !== 2 ||
+    typeof anchor[0] !== 'number' ||
+    typeof anchor[1] !== 'number' ||
+    !Number.isFinite(anchor[0]) ||
+    !Number.isFinite(anchor[1])
+  ) {
+    throw new RangeError('ultra-text: anchor tuple must contain two finite numbers [x, y]')
+  }
+  return [anchor[0], anchor[1]]
+}
 
 export function withImmutableCapture<T>(fn: () => T): T {
   immutableCaptureDepth++

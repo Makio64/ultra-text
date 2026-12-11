@@ -245,10 +245,11 @@ function warmThreeMipmapPipeline(renderer: WebGPURenderer): Promise<void> | unde
   if (existing) return existing
   const device = atlasDevice(renderer)
   const textureUtils = (
-    renderer.backend as unknown as {
-      textureUtils?: { _getPassUtils?: () => PassUtilsLike | null | undefined }
-    }
-  ).textureUtils
+    renderer.backend as unknown as
+      | { textureUtils?: { _getPassUtils?: () => PassUtilsLike | null | undefined } }
+      | null
+      | undefined
+  )?.textureUtils
   if (
     !device ||
     typeof device.createRenderPipelineAsync !== 'function' ||
@@ -257,10 +258,15 @@ function warmThreeMipmapPipeline(renderer: WebGPURenderer): Promise<void> | unde
     threeMipWarmPromises.set(renderer, true)
     return undefined
   }
-  const passUtils = textureUtils._getPassUtils()
+  let passUtils: PassUtilsLike | null | undefined
+  try {
+    passUtils = textureUtils._getPassUtils()
+  } catch {
+    passUtils = undefined
+  }
   const shaderModule = passUtils?.mipmapShaderModule ?? passUtils?.transferShaderModule
   const cache = passUtils?.transferPipelines
-  if (!shaderModule || !cache || typeof cache !== 'object') {
+  if (!passUtils || !shaderModule || !cache || typeof cache !== 'object') {
     threeMipWarmPromises.set(renderer, true)
     return undefined
   }
@@ -354,11 +360,16 @@ export function prepareAtlasDevicePasses(
   }
   const side = expectedTexels > 0 ? Math.ceil(Math.sqrt(expectedTexels)) : 0
   const mode = selectAtlasMode(directStore, pxRange, device.limits, side, side)
-  const strip = expectedTexels > 0 && shouldUseTiledStrips(device, mode, side, side)
-  const loading = loadJfaWgsl(device, directStore, mode)
+  const existing = getJfaDeviceCache(device, workgroupDim, directStore)
+  const skipTiledAfterSep =
+    mode === 'tiled12' && Boolean(existing?.built.sep12 ?? existing?.pending.sep12)
+  const strip =
+    !skipTiledAfterSep && expectedTexels > 0 && shouldUseTiledStrips(device, mode, side, side)
+  const loading = skipTiledAfterSep ? null : loadJfaWgsl(device, directStore, mode)
   const run = () => {
     if (signal?.aborted) return
-    const passes = prepareJfaDevicePasses(device, workgroupDim, directStore, mode, strip)
+    const passes =
+      !skipTiledAfterSep && prepareJfaDevicePasses(device, workgroupDim, directStore, mode, strip)
     if (warmBlitPipeline(device) || passes) device.queue.submit([])
   }
   if (loading) void loading.then(run, () => undefined)
@@ -386,6 +397,21 @@ export function prepareAtlasPasses(
 
 const provenMipDevices = new WeakSet<object>()
 
+function generateBackendMipmaps(renderer: WebGPURenderer, texture: Texture): void {
+  const backend = renderer.backend as unknown as
+    | {
+        generateMipmaps?: (texture: Texture) => void
+        textureUtils?: { generateMipmaps?: (texture: Texture) => void }
+      }
+    | null
+    | undefined
+  if (typeof backend?.generateMipmaps === 'function') {
+    backend.generateMipmaps(texture)
+  } else if (typeof backend?.textureUtils?.generateMipmaps === 'function') {
+    backend.textureUtils.generateMipmaps(texture)
+  }
+}
+
 /**
  * @internal Regenerates the mips of an atlas texture from its level 0 with three's own mip
  * pass, as three does for a render target, after the submissions that wrote it.
@@ -398,9 +424,7 @@ export function generateAtlasMips(
   const device = atlasDevice(renderer)
   const run = () => {
     renderer.initTexture(texture)
-    ;(renderer.backend as unknown as { generateMipmaps(texture: Texture): void }).generateMipmaps(
-      texture,
-    )
+    generateBackendMipmaps(renderer, texture)
   }
   if (!warm && device && provenMipDevices.has(device)) {
     run()
@@ -427,7 +451,7 @@ export function generateAtlasMips(
 
 /** @internal The device behind a WebGPU-backend renderer, or `undefined`. */
 export function atlasDevice(renderer: WebGPURenderer): AtlasDevice | undefined {
-  return (renderer.backend as unknown as { device?: AtlasDevice }).device
+  return (renderer.backend as unknown as { device?: AtlasDevice } | null | undefined)?.device
 }
 
 function checkAtlasLimits(
@@ -767,6 +791,16 @@ export async function encodeGpuAtlasPatch(
           )
         }
         if (useSpd && mipMod && device && pool) {
+          let x0 = atlasWidth
+          let y0 = atlasHeight
+          let x1 = 0
+          let y1 = 0
+          for (const run of runs) {
+            if (run.x < x0) x0 = run.x
+            if (run.y < y0) y0 = run.y
+            if (run.x + run.width > x1) x1 = run.x + run.width
+            if (run.y + run.height > y1) y1 = run.y + run.height
+          }
           mipMod.encodeSpdMipmapChain(
             device as unknown as VanillaGpuDevice,
             encoder,
@@ -776,6 +810,7 @@ export async function encodeGpuAtlasPatch(
             live.mipLevelCount,
             mipMod.getDeviceSpdMipPipeline(device as unknown as VanillaGpuDevice),
             pool,
+            x1 > x0 && y1 > y0 ? { x0, y0, x1, y1 } : undefined,
           )
         }
         if (colorPatch && device) {
@@ -870,7 +905,12 @@ export async function buildGpuSdfAtlas(
   onProvisional?: (atlas: SdfAtlas) => void,
 ): Promise<SdfAtlas> {
   if (!(renderer as { initialized?: boolean }).initialized) await renderer.init()
-  if (!(renderer.backend instanceof WebGPUBackend)) {
+  const backend = renderer.backend as unknown
+  if (
+    typeof (WebGPUBackend as unknown) === 'function'
+      ? !(backend instanceof WebGPUBackend)
+      : (backend as { isWebGPUBackend?: boolean } | null | undefined)?.isWebGPUBackend !== true
+  ) {
     throw new Error('buildGpuSdfAtlas: requires the WebGPU backend; use mode "cpu"')
   }
   const { width, height } = raster
@@ -1035,9 +1075,7 @@ export async function buildGpuSdfAtlas(
           if (prep.useSpd) return
           wrapped = wrapAtlas(candidate)
           renderer.initTexture(wrapped.atlas.texture)
-          ;(
-            renderer.backend as unknown as { generateMipmaps(texture: Texture): void }
-          ).generateMipmaps(wrapped.atlas.texture)
+          generateBackendMipmaps(renderer, wrapped.atlas.texture)
         }
   const stageProvisional = onProvisional
     ? (candidate: AtlasGpuTexture) => {
@@ -1073,7 +1111,7 @@ export async function buildGpuSdfAtlas(
     colorGpuTex?.destroy()
     throw error
   }
-  if (mipmaps && !prep.useSpd) provenMipDevices.add(device!)
+  if (mipmaps && !prep.useSpd && device) provenMipDevices.add(device)
   if (colorGpuTex && raster.colorBand) {
     takeDeferredColorBleed(raster.colorBand.data)
     putReadyGpuColorTexture(raster.colorBand.data, colorGpuTex)

@@ -734,4 +734,79 @@ describe('buildWindfoilBackend', () => {
 
     backend!.dispose()
   })
+
+  it('skips renderer.init() when renderer.initialized is already true', async () => {
+    const harness = rendererHarness()
+    Object.assign(harness.renderer, { initialized: true })
+    const backend = await buildWindfoilBackend(
+      harness.renderer,
+      [request()],
+      { outlineProvider: () => rectangleOutline },
+      new AbortController().signal,
+    )
+    expect(backend).not.toBeNull()
+    expect(harness.init).not.toHaveBeenCalled()
+    backend!.dispose()
+  })
+
+  it('reuses early-missing companion builds via ultraTextEarlyMissing and cleans up on fallback', async () => {
+    const reqA = request('test-font\u0000A', 'A')
+    const reqMissing = request('test-font\u0000M', 'M')
+    const companionBuild = vi.fn(() =>
+      Promise.resolve({
+        glyphs: new Map([[reqMissing.key, { glyphKey: reqMissing.key }]]),
+        dispose: vi.fn(),
+      } as unknown as SdfAtlas),
+    )
+    const hookSym = Symbol.for('ultraTextEarlyMissing')
+    let registeredListener: ((missing: readonly GlyphRequest[]) => void) | null = null
+    const provider = vi.fn((req: GlyphRequest) => (req === reqA ? rectangleOutline : null))
+    Object.defineProperty(provider, hookSym, {
+      value: (
+        _signal: AbortSignal,
+        listener: ((missing: readonly GlyphRequest[]) => void) | null,
+      ) => {
+        if (listener) {
+          registeredListener = listener
+          listener([reqMissing])
+        } else {
+          registeredListener = null
+        }
+      },
+    })
+
+    const backend = await buildWindfoilBackend(
+      rendererHarness().renderer,
+      [reqA, reqMissing],
+      { outlineProvider: provider, fallback: 'sdf-glyphs' },
+      new AbortController().signal,
+      { build: companionBuild },
+    )
+    expect(backend).not.toBeNull()
+    expect(registeredListener).toBeNull()
+    expect(companionBuild).toHaveBeenCalledTimes(1)
+    expect(companionBuild).toHaveBeenCalledWith([reqMissing], expect.any(AbortSignal))
+    backend!.dispose()
+
+    // Fallback when vertex limit rejects layered mode still disposes any started early companion.
+    const disposeEarly = vi.fn()
+    const harnessLowLimit = rendererHarness()
+    Object.assign(harnessLowLimit.renderer.backend, {
+      device: { limits: { maxVertexBuffers: 7, maxStorageBuffersInFragmentStage: 8 } },
+    })
+    const companionBuild2 = vi.fn(() =>
+      Promise.resolve({ glyphs: new Map(), dispose: disposeEarly } as unknown as SdfAtlas),
+    )
+    const fallbackResult = await buildWindfoilBackend(
+      harnessLowLimit.renderer,
+      [reqA, reqMissing],
+      { outlineProvider: provider, fallback: 'sdf-glyphs' },
+      new AbortController().signal,
+      { build: companionBuild2 },
+    )
+    expect(fallbackResult).toBeNull()
+    await vi.waitFor(() => {
+      expect(disposeEarly).toHaveBeenCalledTimes(1)
+    })
+  })
 })

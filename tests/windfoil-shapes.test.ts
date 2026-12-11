@@ -215,7 +215,13 @@ describe('Windfoil shapes handle', () => {
       expect(attribute).toBe(before.attribute)
       expect(attribute.array).toEqual(fresh.mesh.geometry.getAttribute(name).array)
       expect((attribute as BufferAttribute).version).toBe(
-        before.version + Number(name !== 'position' && name !== 'normal'),
+        before.version +
+          Number(
+            name !== 'position' &&
+              name !== 'normal' &&
+              name !== 'windfoilBounds' &&
+              name !== 'windfoilBand',
+          ),
       )
     }
     expect(geometry.boundingBox).toEqual(fresh.mesh.geometry.boundingBox)
@@ -238,6 +244,30 @@ describe('Windfoil shapes handle', () => {
     expect(handle.mesh.material).toMatchObject({ maxSequence: { value: 0 } })
     handle.dispose()
     fresh.dispose()
+  })
+  it('uploads only the dirty element range on partial shape instance updates', async () => {
+    const { renderer } = rendererHarness(),
+      items = [
+        { ...instance, x: 0 },
+        { ...instance, x: 20 },
+        { ...instance, x: 40 },
+      ],
+      handle = await buildWindfoilShapes(renderer, { box: outline }, items),
+      geometry = handle.mesh.geometry,
+      rectAttr = geometry.getAttribute('sdfRect') as BufferAttribute,
+      metaAttr = geometry.getAttribute('sdfMeta') as BufferAttribute,
+      colorAttr = geometry.getAttribute('sdfColor') as BufferAttribute
+    handle.setInstances(items)
+    expect(rectAttr.version).toBe(0)
+    expect(metaAttr.version).toBe(0)
+    expect(colorAttr.version).toBe(0)
+
+    handle.setInstances([items[0]!, { ...items[1]!, x: 25 }, items[2]!])
+    expect(rectAttr.version).toBe(1)
+    expect(rectAttr.updateRanges).toEqual([{ start: 4, count: 4 }])
+    expect(metaAttr.version).toBe(0)
+    expect(colorAttr.version).toBe(0)
+    handle.dispose()
   })
   it('expands color layers with shared motion ordinals and opacity', async () => {
     const { renderer } = rendererHarness(),
@@ -331,7 +361,7 @@ describe('Windfoil shapes handle', () => {
   it('builds animated shapes for an animated mode, and swaps nothing once disposed', async () => {
     const { renderer } = rendererHarness(),
       handle = await buildWindfoilShapes(renderer, { box: outline }, [instance], {
-        motion: { enabled: false },
+        motion: { enabled: false, mode: 'slide-up' },
       })
     expect((handle.mesh.material as unknown as { animated: boolean }).animated).toBe(true)
     handle.dispose()
@@ -416,5 +446,12 @@ describe('Windfoil shapes handle', () => {
     expect(h.destroyAttribute).toHaveBeenCalledTimes(2)
     changed.dispose()
     expect(h.destroyAttribute).toHaveBeenCalledTimes(4)
+  })
+  it('skips renderer.init() when renderer.initialized is already true', async () => {
+    const h = rendererHarness()
+    Object.assign(h.renderer, { initialized: true })
+    const handle = await buildWindfoilShapes(h.renderer, { box: outline }, [instance])
+    expect(h.init).not.toHaveBeenCalled()
+    handle.dispose()
   })
 })

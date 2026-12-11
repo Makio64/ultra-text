@@ -52,7 +52,6 @@ function isNativeCanvas(document: Document): boolean {
   const cached = nativeCanvasCache.get(document)
   if (cached?.ctor === ctor && cached.fn === fn) return cached.value
   const value =
-    !(fn && typeof fn === 'object' && 'mock' in fn) &&
     typeof fn === 'function' &&
     !('mock' in fn) &&
     Function.prototype.toString.call(ctor).includes('[native')
@@ -61,7 +60,74 @@ function isNativeCanvas(document: Document): boolean {
 }
 
 const PATCH_TEXELS = 1 << 18
+const DIRECT_GPU_PATCH_TEXELS = 24_576
 const SCRATCH_ALIGN = 64
+
+// Compiled from `gustavson_v7.wat` via `wasm-as` + `wasm-opt -Oz --converge` (WebAssembly 1.0 MVP).
+// Imports `e.m` (WebAssembly.Memory), exports `e(w, h, r, maxD, invRange)` writing SDF bytes at 0..w*h.
+const GUSTAVSON_WASM_B64 =
+  'AGFzbQEAAAABFQNgAn9/AX9gA39/fwBgBX9/f399AAIIAQFlAW0CAAEDBAMAAQIHBQEBZQACCrUIAxQAIAEgACAAIAFKG0EAIABBAE4bCx0AA0AgACABSQRAIAAgAjYCACAAQQRqIQAMAQsLC/8HAhh/CH0gAEEBayERIAFBAWshEiAAQQJ0IQ8gACABbCIXQQJ0IRMgF0EDdCIQIABBBHRqIRggEyAQIAMgA2wiGRABA0AgASALSgRAIAsgD2whG0EAIQ5BACEDA0AgACADSgRAAkAgGyADQQJ0ai0AAyIIRQ0AQYABIQxBACENQQAhCkEAIRRBACEVQQAhFkEAIQVBfyEGA0AgBkEBTARAIAYgC2ogEhAAIA9sIRxBfyEHA0AgB0EBTARAIAYgB3IEQCAcIAMgB2ogERAAQQJ0ai0AAyIJIAxxIQwgCSANciENIAogCUEBanIhCiAHIAlsIRogBgRAIBQgGmohFAUgFSAaaiEVCyAGIAlsIQkgBwRAIAkgFmohFgUgBSAJaiEFCwsgB0EBaiEHDAELCyAGQQFqIQYMAQsLIAwgDUGAAXFFIAhBgAFPIgYbDQAgCEH/AUkgFLIgFbJD8wS1P5SSIiAgIJQgFrIgBbJD8wS1P5SSIiEgIZSSkSIdQwAAzEJgcQR9ICCLIh8gIYsiI5cgHZUhHiAIs0MAAH9DlSIiQwAAAD9dIQUgIkMAAIA/ICKTIAUbIiQgHyAjliAdlSIfQwAAAD+UIB6VXQR9IB4gH5JDAAAAP5QgHiAekiAfICSUlEMAAAAAl5GTIh4gHowgBRsFQwAAAD8gIpMgHpQLQwAAAEOUIB2VBSAGRSAKQf4BcXINAUMAAIDCIB2VQwAAAAAgCEH/AUYgHUMAAAAAXnEbCyEdICAgHZSQqCEJICEgHZSQqCEGIA5FBEAgECAYIBkQAUEBIQ4LIAYgBmwhDCAQIAMgAmsgERAAIgdBBHRqIQUgECACIANqIBEQAEEEdGohDSADIAdrQQd0IQcDQCAFIA1NBEAgByAJaiIIIAhsIAxqIgogBSgCAEgEQCAFIAo2AgAgBSAINgIEIAUgBjYCCAsgBUEQaiEFIAdBgAFrIQcMAQsLCyADQQFqIQMMAQsLIA4EQCALIAJrIBIQACEIIAIgC2ogEhAAIAhrIA9sIQkgECEFIBMgCCAPbGohAwNAIAUgGEkEQCAFKAIAIBlIBEAgBSgCBCIGIAZsIQ4gBSgCCCEMIAsgCGtBB3QhByAJIAMiBmohDQNAIAYgDU0EQCAOIAcgDGoiCiAKbGoiCiAGKAIASARAIAYgCjYCAAsgB0GAAWshByAGIA9qIQYMAQsLCyAFQRBqIQUgA0EEaiEDDAELCwsgC0EBaiELDAELC0EAIQEDQCABIBdJBEAgASABQQJ0IgAgE2ooAgCykSAEIASMIAAtAANBgAFPG5RDAAAAP5JDAAAAAJdDAACAP5ZDAAB/Q5RDAAAAP5KoOgAAIAFBAWohAQwBCwsL'
+
+type GustavsonWasmFn = (w: number, h: number, r: number, maxD: number, invRange: number) => void
+let gpWasmFailed = false
+let gpWasmMem: WebAssembly.Memory | null = null
+let gpWasmFn: GustavsonWasmFn | null = null
+
+function getGustavsonWasm(neededPages: number): GustavsonWasmFn | null {
+  if (
+    gpWasmFailed ||
+    neededPages > 1024 ||
+    typeof WebAssembly === 'undefined' ||
+    typeof atob !== 'function'
+  )
+    return null
+  try {
+    if (!gpWasmMem || !gpWasmFn) {
+      const bin = atob(GUSTAVSON_WASM_B64)
+      const bytes = new Uint8Array(bin.length)
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i)
+      gpWasmMem = new WebAssembly.Memory({ initial: Math.max(4, neededPages), maximum: 1024 })
+      gpWasmFn = new WebAssembly.Instance(new WebAssembly.Module(bytes), {
+        e: { m: gpWasmMem },
+      }).exports['e'] as GustavsonWasmFn
+    } else {
+      const cur = gpWasmMem.buffer.byteLength >>> 16
+      if (neededPages > cur) gpWasmMem.grow(neededPages - cur)
+    }
+    return gpWasmFn
+  } catch {
+    gpWasmFailed = true
+    gpWasmMem = gpWasmFn = null
+    return null
+  }
+}
+
+/**
+ * @internal Exact-match WASM encoder for small monochrome patches into a live GPU SDF atlas,
+ * matching `jfaWgslCore.ts`'s Scharr/Sobel + Gustavson sub-pixel seeding and separable radius-<=7
+ * 2D Euclidean distance math so `queue.writeTexture` replaces `copyExternalImageToTexture` +
+ * GPU compute without visual or ink-weight drift. Returns `null` if WebAssembly is unavailable.
+ */
+export function encodeGustavsonSdfPatch(
+  rgba: Uint8ClampedArray,
+  w: number,
+  h: number,
+  pxRange: number,
+): Uint8Array | null {
+  const n = w * h
+  const fn = getGustavsonWasm(Math.max(1, Math.ceil((n * 8 + w * 16) / 65_536)))
+  if (!fn || !gpWasmMem) return null
+  const mem = new Uint8Array(gpWasmMem.buffer)
+  mem.set(rgba, 0)
+  fn(
+    w,
+    h,
+    Math.max(1, Math.min(7, Math.ceil(pxRange * 0.5) + 1)),
+    Math.ceil(64 * pxRange) + 2,
+    0.0078125 / pxRange,
+  )
+  return mem.slice(0, n)
+}
 
 function alignScratch(value: number): number {
   return Math.ceil(value / SCRATCH_ALIGN) * SCRATCH_ALIGN
@@ -87,19 +153,14 @@ function resizeScratchCanvas(
   const desiredHeight = alignScratch(targetHeight)
   let resized = false
   const curPixels = canvas.width * canvas.height
-  if (curPixels > PATCH_TEXELS && curPixels > desiredWidth * desiredHeight * 4) {
+  const shrink = curPixels > PATCH_TEXELS && curPixels > desiredWidth * desiredHeight * 4
+  if (shrink || canvas.width < desiredWidth) {
     canvas.width = desiredWidth
+    resized = true
+  }
+  if (shrink || canvas.height < desiredHeight) {
     canvas.height = desiredHeight
     resized = true
-  } else {
-    if (canvas.width < desiredWidth) {
-      canvas.width = desiredWidth
-      resized = true
-    }
-    if (canvas.height < desiredHeight) {
-      canvas.height = desiredHeight
-      resized = true
-    }
   }
   if (resized) painter.reset()
   else if (!freshCanvas) context.clearRect(0, 0, targetWidth, targetHeight)
@@ -205,7 +266,32 @@ interface ThreeBackendLike {
   }
 }
 
-function applyDataTextureRuns(
+function writeTextureRuns(
+  queue: NonNullable<NonNullable<ThreeBackendLike['device']>['queue']>,
+  texture: unknown,
+  field: Uint8Array,
+  patchWidth: number,
+  runs: readonly Run[],
+  bpp: 1 | 4,
+  srcTopOffset: number,
+  dstYOffset: number,
+): void {
+  for (const run of runs) {
+    queue.writeTexture!(
+      { texture, mipLevel: 0, origin: [run.x, run.y - dstYOffset, 0] },
+      field,
+      {
+        offset: (run.top - srcTopOffset) * patchWidth * bpp,
+        bytesPerRow: patchWidth * bpp,
+        rowsPerImage: run.height,
+      },
+      [run.width, run.height, 1],
+    )
+  }
+}
+
+/** @internal */
+export function applyDataTextureRuns(
   renderer: WebGPURenderer,
   target: Texture & { mipmapsAutoUpdate?: boolean },
   field: Uint8Array,
@@ -249,18 +335,7 @@ function applyDataTextureRuns(
   const queue = backend?.device?.queue
   if (targetGpu && typeof queue?.writeTexture === 'function') {
     try {
-      for (const run of runs) {
-        queue.writeTexture(
-          { texture: targetGpu, mipLevel: 0, origin: [run.x, run.y - dstYOffset, 0] },
-          field,
-          {
-            offset: (run.top - srcTopOffset) * patchWidth * bpp,
-            bytesPerRow: patchWidth * bpp,
-            rowsPerImage: run.height,
-          },
-          [run.width, run.height, 1],
-        )
-      }
+      writeTextureRuns(queue, targetGpu, field, patchWidth, runs, bpp, srcTopOffset, dstYOffset)
       if (target.generateMipmaps) backend.generateMipmaps?.(target)
       return true
     } catch {
@@ -268,6 +343,10 @@ function applyDataTextureRuns(
       target.needsUpdate = true
       return true
     }
+  }
+  if ((backend || typeof renderer.copyTextureToTexture !== 'function') && !targetGpu && bytes) {
+    target.needsUpdate = true
+    return true
   }
   const patch = new DataTexture(
     field,
@@ -367,25 +446,35 @@ export async function appendGlyphs(
   const shaping = shapingModule?.setShapingContext
   const { width, height, bakeSize, pxRange: padding } = cursor
   const nativeScratch = isNativeCanvas(document)
-  const scratchMap = atlas.mode === 'gpu' ? scratchGpuCanvases : scratchCpuCanvases
+  const sharedMeasure =
+    nativeScratch && !needsShaping ? createSharedMeasureContext(document, true) : null
   const canvasState = { fresh: false }
-  let canvas: HTMLCanvasElement | undefined = nativeScratch ? scratchMap.get(document) : undefined
-  const ensureDrawCanvas = (): HTMLCanvasElement => {
+  let canvas: HTMLCanvasElement | undefined =
+    !sharedMeasure && nativeScratch
+      ? (needsCpu ? scratchCpuCanvases : scratchGpuCanvases).get(document)
+      : undefined
+  const ensureDrawCanvas = (useCpuCanvas = needsCpu, w = 0, h = 0): HTMLCanvasElement => {
     if (!canvas) {
-      canvas = createCanvas(document)
-      canvasState.fresh = true
-      if (nativeScratch) scratchMap.set(document, canvas)
+      const map = useCpuCanvas ? scratchCpuCanvases : scratchGpuCanvases
+      canvas = nativeScratch ? map.get(document) : undefined
+      if (!canvas) {
+        canvas = createCanvas(document)
+        if (w > 0 && nativeScratch) {
+          canvas.width = alignScratch(w)
+          canvas.height = alignScratch(h)
+        }
+        canvasState.fresh = true
+        if (nativeScratch) map.set(document, canvas)
+      }
     }
     return canvas
   }
-  const sharedMeasure =
-    !canvas && nativeScratch && !needsShaping ? createSharedMeasureContext(document, true) : null
   let tempProbeCanvas: HTMLCanvasElement | undefined
   try {
     // A GPU patch reads at most a tiny candidate scratch pack and uploads the patch texture.
     let context = sharedMeasure
       ? null
-      : ensureDrawCanvas().getContext('2d', { willReadFrequently: needsCpu })
+      : ensureDrawCanvas(needsCpu).getContext('2d', { willReadFrequently: needsCpu })
     if (!sharedMeasure && !context) return null
     const measureContext = sharedMeasure ?? context!
     let lastFont: GlyphRequest['font'] | null = null
@@ -420,9 +509,11 @@ export async function appendGlyphs(
       )
     }
     let painter: ReturnType<typeof glyphPainter> | undefined
-    const getPainter = () => {
+    const getPainter = (useCpuCanvas = needsCpu, w = 0, h = 0) => {
       if (!context) {
-        context = ensureDrawCanvas().getContext('2d', { willReadFrequently: needsCpu })
+        context = ensureDrawCanvas(useCpuCanvas, w, h).getContext('2d', {
+          willReadFrequently: useCpuCanvas,
+        })
         if (!context) return null
       }
       return (painter ??= glyphPainter(context, shaping, signal))
@@ -593,7 +684,25 @@ export async function appendGlyphs(
     }
 
     const target: Texture & { mipmapsAutoUpdate?: boolean; sourceTexture?: unknown } = atlas.texture
-    const drawPainter = getPainter()
+    const colorRuns = colorRunStart < runs.length ? runs.slice(colorRunStart) : EMPTY_RUNS
+    const liveTarget = !needsCpu
+      ? (target.sourceTexture as AtlasGpuTexture | null | undefined)
+      : undefined
+    const directQueue = !needsCpu
+      ? (renderer as unknown as { backend?: ThreeBackendLike }).backend?.device?.queue
+      : undefined
+    // Small monochrome patches into a mip-free GPU atlas run exact Gustavson WASM EDT and DMA
+    // straight into `liveTarget` via `queue.writeTexture`, skipping Skia snapshot + GPU compute.
+    const useDirectGpuWrite =
+      !context &&
+      nativeScratch &&
+      !colorRuns.length &&
+      padding <= 12 &&
+      patchWidth * patchHeight <= DIRECT_GPU_PATCH_TEXELS &&
+      liveTarget?.mipLevelCount === 1 &&
+      typeof directQueue?.writeTexture === 'function' &&
+      getGustavsonWasm(4) !== null
+    const drawPainter = getPainter(needsCpu || useDirectGpuWrite, patchWidth, patchHeight)
     if (!drawPainter) return null
     const drawCanvas = canvas!
     const drawContext = context!
@@ -636,7 +745,6 @@ export async function appendGlyphs(
       }
     }
 
-    const colorRuns = colorRunStart < runs.length ? runs.slice(colorRunStart) : EMPTY_RUNS
     const colorTex = atlas.colorLayer?.texture as
       (Texture & { mipmapsAutoUpdate?: boolean; sourceTexture?: AtlasGpuTexture }) | undefined
     const liveColor = colorTex?.sourceTexture
@@ -657,7 +765,22 @@ export async function appendGlyphs(
         atlas.colorLayer!.height,
         cursor.band!.top,
       )
-    if (!cpuEncoderPromise) {
+    const directField = useDirectGpuWrite
+      ? encodeGustavsonSdfPatch(
+          drawContext.getImageData(0, 0, patchWidth, patchHeight).data,
+          patchWidth,
+          patchHeight,
+          padding,
+        )
+      : null
+    if (directField) {
+      signal.throwIfAborted()
+      try {
+        writeTextureRuns(directQueue!, liveTarget, directField, patchWidth, runs, 1, 0, 0)
+      } catch {
+        return null
+      }
+    } else if (!cpuEncoderPromise) {
       // A patch takes the encoder its atlas was baked with. The jump flood and the exact
       // transform disagree by up to 25/255 of the range even at the edge, so a CPU patch
       // in a GPU atlas would draw its glyphs a shade off a full build's. The patch's field

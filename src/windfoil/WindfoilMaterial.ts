@@ -1,11 +1,13 @@
 import {
   createWindfoilCoverage,
   lazyFloat,
+  perBuilder,
+  windfoilPixelMetrics,
   windfoilVertexExtension,
-  windfoilPixelBox,
   type WindfoilVertexClip,
 } from './coverage.js'
-import { Node, type NodeBuilder, type StorageBufferNode, type UniformNode } from 'three/webgpu'
+import { UNIFORM_EM } from './geometry.js'
+import type { Node, NodeBuilder, StorageBufferNode, UniformNode } from 'three/webgpu'
 import {
   Fn,
   If,
@@ -26,14 +28,17 @@ import {
 } from 'three/tsl'
 
 import {
-  blendsWithoutDiscard,
+  flatVaryingProperty,
   GlyphTextMaterial,
-  isBatchedGlyphGeometry,
+  runBeautyClipDiffuseColor,
   srgbAttributeToWorking,
+  writeReadVarying,
   type GlyphTextMaterialOptions,
   type GlyphVertexExtension,
 } from '../text/GlyphTextMaterial.js'
 import { resolveTextTone } from '../text/tone.js'
+
+export { runBeautyClipDiffuseColor }
 
 /** Storage buffers retained by one Windfoil outline atlas. */
 export interface WindfoilStorage {
@@ -50,69 +55,17 @@ export interface WindfoilStorage {
 export interface WindfoilMaterialOptions extends WindfoilStorage, GlyphTextMaterialOptions {
   shadowCutoff?: number
   layered?: boolean
+  /**
+   * Whether `windfoilLayer.w` encodes paint kinds (colour layers / paint functions). Defaults to
+   * `Boolean(layered)`. Set `false` when `windfoilLayer.xyz` only carries shared motion anchors
+   * and ordinals (e.g. unlayered size-switched text) so `vUltraWindfoilPaint` and fragment
+   * paint-kind branching are omitted.
+   */
+  readonly paintLayers?: boolean
+  /** @internal Set `false` when every glyph rect lies inside its clip box and no custom fill/vertex can cross it. */
+  readonly clipped?: boolean
   paintFunctions?: {
     evaluatePaint(index: Node<'uint'>, point: Node<'vec2'>, foreground: Node<'vec4'>): Node<'vec4'>
-  }
-}
-
-/** @internal Keeps alpha-blended beauty draws discard-free on TBDR GPUs while preserving mask discard on depth-writing, wireframe, opaque, shadow, and multiple-output passes. */
-export function runBeautyClipDiffuseColor(
-  material: {
-    maskNode: Node | null
-    maskShadowNode: Node | null
-    colorNode: Node | null
-  },
-  builder: NodeBuilder,
-  insideClip: Node<'bool'>,
-  runSuper: () => void,
-): void {
-  const dropMask = blendsWithoutDiscard(material, builder)
-  const savedMask = dropMask ? material.maskNode : null
-  const savedColor = dropMask ? material.colorNode : null
-  if (dropMask) {
-    material.maskNode = null
-    if (savedColor) {
-      const color = savedColor as Node<'vec4'>
-      material.colorNode = vec4(
-        color.rgb,
-        insideClip.select(color.a, 0).context({ uniformFlow: true }),
-      )
-    }
-  }
-  try {
-    runSuper()
-  } finally {
-    if (dropMask) {
-      material.maskNode = savedMask
-      material.colorNode = savedColor
-    }
-  }
-}
-
-class WindfoilClipSpaceNode extends Node {
-  static readonly type = 'UltraWindfoilClipSpaceNode'
-
-  constructor(
-    readonly clipBox: { current?: WindfoilVertexClip },
-    readonly fallback: Node,
-  ) {
-    super('vec4')
-  }
-
-  override setup(builder: NodeBuilder): Node {
-    const clip = this.clipBox.current
-    const mat = builder.material as { isShadowPassMaterial?: boolean; fog?: boolean }
-    const geometry = (builder as { geometry?: { hasAttribute(name: string): boolean } | null })
-      .geometry
-    if (
-      clip &&
-      !mat.isShadowPassMaterial &&
-      !((builder as { fogNode?: Node | null }).fogNode && mat.fog) &&
-      !isBatchedGlyphGeometry(geometry)
-    ) {
-      return clip.clip0.add(clip.colX.mul(clip.offset.x)).add(clip.colY.mul(clip.offset.y))
-    }
-    return this.fallback
   }
 }
 
@@ -120,7 +73,13 @@ class WindfoilClipSpaceNode extends Node {
 export class WindfoilMaterial extends GlyphTextMaterial {
   readonly #sc: UniformNode<'float', number> = uniform(0.5)
   readonly #canFastClip: boolean
-  readonly #clipBox: { current?: WindfoilVertexClip }
+  readonly #unclipped: boolean
+  readonly #clipBox: { current?: WindfoilVertexClip | undefined }
+
+  /** @internal Skips `vUltraTextLocal` when every glyph is unclipped and no custom hook reads it. */
+  protected override needsLocalVarying(builder: NodeBuilder): boolean {
+    return !this.#unclipped && super.needsLocalVarying(builder)
+  }
 
   get shadowCutoff(): UniformNode<'float', number> {
     return this.#sc
@@ -131,21 +90,34 @@ export class WindfoilMaterial extends GlyphTextMaterial {
     target.shadowCutoff.value = this.#sc.value
   }
 
-  /** @internal */
+  /**
+   * Keeps alpha-blended beauty draws discard-free on TBDR GPUs (`insideClip` gates coverage to 0),
+   * while opaque cutout (`transparent: false`), depth-writing, wireframe, shadow, and
+   * multiple-output draws still keep `maskNode` early discard.
+   */
   override setupDiffuseColor(builder: NodeBuilder): void {
-    runBeautyClipDiffuseColor(this, builder, this.insideClip, () => {
+    runBeautyClipDiffuseColor(this, builder, null, () => {
       super.setupDiffuseColor(builder)
     })
   }
 
-  /**
-   * Reuses `clip0 + colX * offset.x + colY * offset.y` from the skirt pass so
-   * Three skips the extra `modelViewMatrix * positionLocal` and projection matrix
-   * multiply when no custom `vertex`, `keepGlyph`, fog, or shadow pass overrides it.
-   */
-  override setupVertex(builder: NodeBuilder): Node {
-    const mvp = super.setupVertex(builder)
-    return this.#canFastClip ? new WindfoilClipSpaceNode(this.#clipBox, mvp) : mvp
+  /** @internal */
+  protected override hasFastClip(): boolean {
+    return this.#canFastClip
+  }
+
+  /** @internal */
+  protected override supportsBatchedKeepGlyph(): boolean {
+    return false
+  }
+
+  /** @internal */
+  protected override extensionClipSpace(_builder: NodeBuilder): Node<'vec4'> | null {
+    const clip = this.#canFastClip ? this.#clipBox.current : undefined
+    this.#clipBox.current = undefined
+    return clip
+      ? clip.clip0.add(clip.colX.mul(clip.offset.x)).add(clip.colY.mul(clip.offset.y))
+      : null
   }
 
   constructor(options: WindfoilMaterialOptions) {
@@ -163,93 +135,156 @@ export class WindfoilMaterial extends GlyphTextMaterial {
       'vUltraWindfoilBand',
     ).setInterpolation('flat', 'either')
     const glyphPosition = varyingProperty('vec2', 'vUltraWindfoilPosition')
+    const hasKeep = Boolean(options.keepGlyph)
     const layer = options.layered ? attribute<'vec4'>('windfoilLayer', 'vec4') : null
-    const paintVarying = layer
-      ? varying(layer.w, 'vUltraWindfoilPaint').setInterpolation('flat', 'either')
+    const hasPaintLayers = Boolean(layer && (options.paintLayers ?? true))
+    const paintVarying = hasPaintLayers
+      ? hasKeep
+        ? flatVaryingProperty('float', 'vUltraWindfoilPaint')
+        : varying(layer!.w, 'vUltraWindfoilPaint').setInterpolation('flat', 'either')
       : null
     // A tone model that dilates the outline: each glyph's dilation in pixels, below zero from
     // the size where the model stops. Its em is the font size the instance carries in
-    // `sdfMeta.z`, whose sign belongs to the size switch. An instance without one, and every
-    // colour layer, reads as text of no size: the outline stays where it is.
+    // `sdfMeta.z` (or uniform `UNIFORM_EM` when `sdfMeta` is omitted), whose sign belongs to the
+    // size switch. An instance without one, and every colour layer, reads as text of no size: the
+    // outline stays where it is.
     const dilation = resolveTextTone(options.tone)?.dilationPx
       ? varyingProperty('float', 'vUltraWindfoilDilation')
       : null
-    const clipBox: { current?: WindfoilVertexClip } = {}
+    const clipBox: { current?: WindfoilVertexClip | undefined } = {}
     const setClip = (clip: WindfoilVertexClip): void => {
       clipBox.current = clip
     }
-    const extension: GlyphVertexExtension = dilation
+    let meta: Node<'vec3'> | null = null
+    let emUniform: UniformNode<'float', number> | null = null
+    const baseExtension: GlyphVertexExtension = dilation
       ? (...vertex) => {
-          const meta = attribute<'vec3'>('sdfMeta', 'vec3')
-          // Attribute nodes are shared by name, and the shared graph may have declared this
-          // one two wide: its own identity keeps the third component.
-          meta.getHash = () => String(meta.id)
-          const em = abs(meta.z)
+          const em = lazyFloat((builder) => {
+            const geom = (builder as { geometry?: { hasAttribute(name: string): boolean } | null })
+              .geometry
+            const base =
+              !geom || geom.hasAttribute('sdfMeta')
+                ? abs(
+                    (meta ??= (() => {
+                      const attr = attribute<'vec3'>('sdfMeta', 'vec3')
+                      // Attribute nodes are shared by name, and the shared graph may have declared this
+                      // one two wide: its own identity keeps the third component.
+                      attr.getHash = () => String(attr.id)
+                      return attr
+                    })()).z,
+                  )
+                : (emUniform ??= uniform(0).onObjectUpdate(function (
+                    this: UniformNode<'float', number>,
+                    frame,
+                  ) {
+                    const g = (frame as { object?: { geometry?: Record<symbol, unknown> } | null })
+                      .object?.geometry
+                    this.value = Math.abs((g?.[UNIFORM_EM] as number | undefined) ?? 0)
+                  }))
+            return hasPaintLayers ? base.mul(step(layer!.w, 0.25)) : base
+          })
           // The tone's uniforms exist by the time a shader function first runs.
           return windfoilVertexExtension(
             bounds,
             glyphPosition,
             {
               law: this.tone!.dilation,
-              em: layer ? em.mul(step(layer.w, 0.25)) : em,
+              em,
               amount: dilation,
             },
             setClip,
           )(...vertex)
         }
       : windfoilVertexExtension(bounds, glyphPosition, undefined, setClip)
+    const extension: GlyphVertexExtension =
+      hasKeep && paintVarying
+        ? (...vertex) => {
+            const out = baseExtension(...vertex)
+            writeReadVarying(paintVarying, layer!.w)
+            return out
+          }
+        : baseExtension
     super(options, extension, layer ? { index: layer.z, center: layer.xy } : undefined)
-    this.#canFastClip = !options.vertex && !options.keepGlyph
+    this.#canFastClip = !options.vertex
+    const unclipped = (this.#unclipped =
+      options.clipped === false && !options.fill && !options.vertex)
     this.#clipBox = clipBox
     this.name = 'ultra-text TSL Windfoil text'
     this.shadowCutoff.value = Math.min(1, Math.max(0, options.shadowCutoff ?? 0.5))
 
-    const { integrateFace, profileFace } = createWindfoilCoverage(options)
-    const coverageOf = (grown: Node<'float'> | null): Node<'float'> =>
-      Fn<Node<'float'>>(() => {
-        // The integration box matches the pixel footprint's spread along each
-        // outline axis: a box of width w has variance w²/12, as does the footprint
-        // when w is the length of that axis's screen gradient. fwidth() would use
-        // the footprint's bounding box, blurring rotated or sheared text by up to
-        // √2 per axis. Axis-aligned text gets the same box either way.
-        const dy = grown ? dFdy(glyphPosition) : undefined
-        const pixel = windfoilPixelBox(glyphPosition, dy)
-        let size = pixel
-        let center: Node<'vec2'> = glyphPosition
-        let area = pixel.x.mul(pixel.y)
-        if (grown) {
-          // A box 2d pixels larger, divided by one growth: a straight edge at x pixels from
-          // the centre then covers clamp(0.5 + x + d), the exact coverage of the outline moved
-          // out by d. Sampled d pixels lower on screen, edges facing down keep their place
-          // and edges facing up rise by 2d. Empty pixels stay 0 and pixels inside the ink 1,
-          // but where a corner faces down the box overhangs the ink on two sides: that pixel
-          // row gets no dilation from the side, and at worst (1 + d) / (1 + 2d) of its ink.
-          const amount = max(grown, 0).toConst()
-          const growth = amount.mul(2).add(1).toConst()
-          size = pixel.mul(growth).toConst()
-          center = glyphPosition.sub(dy!.mul(amount)).toConst()
-          area = area.mul(growth)
-        }
-        const integral = float(0).toVar('windfoilIntegral')
-        // Glyphs of a few pixels use their ink profile, whatever the dilation.
-        If(pixel.mul(3.7).greaterThanEqual(fragmentBounds.zw.sub(fragmentBounds.xy)).all(), () => {
+    const { evaluateFace, integrateFace, profileFace } = createWindfoilCoverage(options)
+    // Share derivative variables within one NodeBuilder build, never across passes/builders.
+    const multiCoverage = Boolean(paintVarying && options.paintFunctions)
+    const getDy = perBuilder<Node<'vec2'>>(() =>
+      multiCoverage ? dFdy(glyphPosition).toVar() : dFdy(glyphPosition).toConst(),
+    )
+    const getMetrics = perBuilder<Node<'vec4'>>((builder) => {
+      const m = windfoilPixelMetrics(glyphPosition, dilation ? getDy(builder) : undefined)
+      return multiCoverage ? m.toVar() : m.toConst()
+    })
+    const evalFaceCov = (builder: NodeBuilder, grown: Node<'float'> | null): Node<'float'> => {
+      // Screen-space derivatives must run in uniform control flow outside `If(this.insideClip)`.
+      // The integration box matches the pixel footprint's spread along each outline axis.
+      const metrics = getMetrics(builder)
+      if (!grown) {
+        return evaluateFace(
+          band,
+          fragmentBounds,
+          glyphPosition,
+          metrics.xy,
+          metrics.z.mul(metrics.w),
+        )
+      }
+      // A box 2d pixels larger, divided by one growth: a straight edge at x pixels from
+      // the centre then covers clamp(0.5 + x + d), the exact coverage of the outline moved
+      // out by d. Sampled d pixels lower on screen, edges facing down keep their place
+      // and edges facing up rise by 2d.
+      const dy = getDy(builder)
+      const amount = max(grown, 0).toConst()
+      const growth = amount.mul(2).add(1).toConst()
+      const size = metrics.xy.mul(growth).toConst()
+      const center = glyphPosition.sub(dy.mul(amount)).toConst()
+      const invArea = metrics.z.mul(metrics.w).div(growth).toConst()
+      const integral = float(0).toVar('windfoilIntegral')
+      // Glyphs of a few pixels use their ink profile, whatever the dilation; the test keeps the pixel's own size.
+      If(
+        metrics.xy.mul(3.7).greaterThanEqual(fragmentBounds.zw.sub(fragmentBounds.xy)).all(),
+        () => {
           integral.assign(profileFace(band, fragmentBounds, center, size))
-        }).Else(() => {
-          integral.assign(integrateFace(band, fragmentBounds.y, center, size))
+        },
+      ).Else(() => {
+        integral.assign(integrateFace(band, fragmentBounds.y, center, size))
+      })
+      return clamp(abs(integral.mul(invArea)), 0, 1)
+    }
+    const coverageOf = (grown: Node<'float'> | null): Node<'float'> =>
+      Fn<Node<'float'>>((builder) => {
+        const geom = (builder as { geometry?: { hasAttribute(name: string): boolean } | null })
+          .geometry
+        if (unclipped || (geom && !geom.hasAttribute('sdfClip'))) {
+          return evalFaceCov(builder, grown)
+        }
+        // Evaluate metrics in uniform control flow before entering `If(this.insideClip)`.
+        getMetrics(builder)
+        if (grown) getDy(builder)
+        const cov = float(0).toVar()
+        If(this.insideClip, () => {
+          cov.assign(evalFaceCov(builder, grown))
         })
-        return clamp(abs(integral.div(area)), 0, 1)
-      })()
+        return cov
+      })().toConst()
     // The exact coverage: every shadow mask, and the beauty pass of the models that keep the
     // outline as it is.
-    const coverage =
-      dilation && !paintVarying ? lazyFloat(() => coverageOf(null)) : coverageOf(null)
+    let plainCoverage: Node<'float'> | undefined
+    const getPlainCoverage = (): Node<'float'> => (plainCoverage ??= coverageOf(null))
+    const shadowCoverage = lazyFloat((builder) => evalFaceCov(builder, null).toConst())
     // Beauty coverage of foreground text ink, toned from the instance colour or from a fill's
     // own colour. Colour layers, paint and every shadow mask keep the exact coverage, and
     // with `tone: false` this is that same node: the graph has no trace of the conversion.
     const tone = this.tone
     // A toned graph reads the exact coverage more than once. One local keeps the integral in
     // one place; a conditional would evaluate it again in each of its branches.
-    const exact = tone ? (dilation ? coverageOf(dilation) : coverage).toConst() : coverage
+    const exact = tone ? (dilation ? coverageOf(dilation) : getPlainCoverage()) : getPlainCoverage()
     // The model's table stops where its dilation does.
     const gate = dilation ? step(0, dilation) : undefined
     const inked = (ink?: Node<'vec3'>): Node<'float'> => this.toned(exact, ink, gate)
@@ -261,7 +296,7 @@ export class WindfoilMaterial extends GlyphTextMaterial {
       // `toning` false rebuilds the exact paint, whose alpha the shadow mask keeps.
       const painted = (toning: boolean): Node<'vec4'> =>
         Fn<Node<'vec4'>>(() => {
-          const own = toning ? exact : coverage
+          const own = toning ? exact : getPlainCoverage()
           const result = (
             vec4(this.colorVarying.rgb, own).toVar() as unknown as {
               setAssignable(value: boolean): Node<'vec4'>
@@ -296,7 +331,7 @@ export class WindfoilMaterial extends GlyphTextMaterial {
       // A shadow pass reads the exact paint alone, so it evaluates one paint.
       const exactPaint = painted(false)
       this.applyCoverage(
-        coverage,
+        exact,
         exactPaint.a,
         this.shadowCutoff,
         tone ? painted(true) : exactPaint,
@@ -308,34 +343,52 @@ export class WindfoilMaterial extends GlyphTextMaterial {
         .select(float(1), clamp(this.fillNode.a, 0, 1))
         .context({ uniformFlow: true })
         .toConst()
-      const alpha = coverage.mul(opacity).toConst()
+      const beautyAlpha = (tone ? foreground(this.fillNode.rgb) : getPlainCoverage())
+        .mul(opacity)
+        .toConst()
       this.applyCoverage(
-        coverage,
-        alpha,
+        beautyAlpha,
+        shadowCoverage.mul(opacity).toConst(),
         this.shadowCutoff,
         vec4(
           solid.select(this.colorVarying.rgb, this.fillNode.rgb).context({ uniformFlow: true }),
-          tone ? foreground(this.fillNode.rgb).mul(opacity).toConst() : alpha,
+          beautyAlpha,
         ),
         !!tone,
       )
     } else {
       this.applyCoverage(
         foreground(this.fillNode?.rgb),
-        coverage,
+        shadowCoverage,
         this.shadowCutoff,
         undefined,
         !!tone,
       )
     }
-    // Clip before the analytic coverage loops. A logical AND on the final mask
-    // alone materializes coverage first, even for fragments outside the block.
-    // Keep the test separate from derivative-dependent coverage: discard retains
-    // helper invocations for derivatives at the surviving clip edge.
-    const clip = Fn(() => {
-      this.insideClip.not().discard()
-    })()
-    this.maskNode = this.maskNode!.bypass(clip)
-    if (this.maskShadowNode) this.maskShadowNode = this.maskShadowNode.bypass(clip)
+    // Clip before the analytic coverage loops on passes that use maskNode discard (depthWrite,
+    // wireframe, MRT, shadow). Beauty draws gate coverage inside `If(this.insideClip, ...)` and
+    // stay discard-free. Strip the redundant outer `insideClip` from `maskNode` / `maskShadowNode`.
+    const clipTest = this.insideClip
+    const stripClip = (node: Node): Node<'bool'> => {
+      const op = node as unknown as {
+        isOperatorNode?: boolean
+        op?: string
+        aNode?: Node
+        bNode?: Node
+      }
+      if (!op.isOperatorNode || op.op !== '&&') return node as Node<'bool'>
+      if (op.aNode === clipTest) return op.bNode as Node<'bool'>
+      const left = stripClip(op.aNode!)
+      return left === op.aNode ? (node as Node<'bool'>) : left.and(op.bNode as Node<'bool'>)
+    }
+    const clip = unclipped
+      ? null
+      : Fn(() => {
+          clipTest.not().discard()
+        })()
+    const patchMask = (n: Node | null): Node<'bool'> | null =>
+      n && ((clip ? stripClip(n).bypass(clip) : stripClip(n)) as unknown as Node<'bool'>)
+    this.maskNode = patchMask(this.maskNode)!
+    this.maskShadowNode = patchMask(this.maskShadowNode)
   }
 }

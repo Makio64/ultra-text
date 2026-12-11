@@ -1,4 +1,10 @@
-import { Group, Mesh, type InstancedBufferGeometry, type WebGPURenderer } from 'three/webgpu'
+import {
+  Group,
+  Mesh,
+  type InstancedBufferGeometry,
+  type Object3D,
+  type WebGPURenderer,
+} from 'three/webgpu'
 
 import {
   APPEND_FAST,
@@ -12,9 +18,11 @@ import type { ReflowState } from '../text/reflow.js'
 import type { ResolvedTextTone } from '../text/tone.js'
 import type {
   DomLayoutSnapshot,
+  DomSdfOptions,
   DomSlugOptions,
   DomSlugRebuildOptions,
   DomSlugStats,
+  DomTextChangeReason,
   SdfMotionOptions,
 } from '../types.js'
 import { throwIfAborted } from '../windfoil/abortable.js'
@@ -22,7 +30,7 @@ import type * as TracedOutlinesModule from '../windfoil/tracedOutlines.js'
 import type { PrewarmedTraceWorkers, TracedOutlines } from '../windfoil/tracedOutlines.js'
 import type * as DomExtrasModule from './domExtras.js'
 import type { ContentExtrasController, StagedExtras } from './domExtras.js'
-import { DEFAULT_RECT_SELECTOR, withImmutableCapture } from './markup.js'
+import { DEFAULT_RECT_SELECTOR, resolveAnchorFactor, withImmutableCapture } from './markup.js'
 import { collectDomSnapshot } from './snapshot.js'
 import { snapshotsEqual } from './snapshotsEqual.js'
 import type * as SvgCaptureModule from './svgCapture.js'
@@ -148,6 +156,7 @@ function createSlugContent(
   let prevBackend = backend
   let prevAtlasSize = backend.glyphs.size
   let canGeomOnly = true
+  let growable = false
   let materialClipped = !canOmitClip || hasClip(glyphGeometry)
 
   const makeMat = (
@@ -248,11 +257,8 @@ function createSlugContent(
       const twins: GlyphTextMaterial[] = []
       let rebuiltGeometry: InstancedBufferGeometry | null = null
       try {
-        if (
-          (!hasClip(text.geometry) || !text.geometry.hasAttribute('sdfMeta')) &&
-          snapshotRef &&
-          retained
-        ) {
+        const tg = text.geometry
+        if ((!hasClip(tg) || !tg.hasAttribute('sdfMeta')) && snapshotRef && retained) {
           rebuiltGeometry = retained.createGeometry(
             snapshotRef,
             live.strength ?? 18,
@@ -268,12 +274,11 @@ function createSlugContent(
               live,
               true,
             )
-            Object.assign(nextMat, {
-              side: mesh.material.side,
-              shadowSide: mesh.material.shadowSide,
-              wireframe: mesh.material.wireframe,
-              visible: mesh.material.visible,
-            })
+            const m = mesh.material
+            nextMat.side = m.side
+            nextMat.shadowSide = m.shadowSide
+            nextMat.wireframe = m.wireframe
+            nextMat.visible = m.visible
             twins.push(nextMat)
           } else {
             twins.push(mesh.material.withMotion(live))
@@ -330,13 +335,13 @@ function createSlugContent(
       ) {
         return false
       }
+      const g = text.geometry
       const nextStrength = liveMotion.strength ?? 18
       const [canOmitClip, canOmitMeta] = slugOmitFlags(animated, options)
       const drawable = drawableFor(nextBackend)
-      const decorationsFit = ce ? ce.decorationsFit(nextSnapshot, drawable) : true
+      const decorationsFit = !ce || ce.decorationsFit(nextSnapshot, drawable)
       const glyphsFit =
-        decorationsFit &&
-        nextBackend.contentFits(text.geometry, nextSnapshot, canOmitClip, canOmitMeta)
+        decorationsFit && nextBackend.contentFits(g, nextSnapshot, canOmitClip, canOmitMeta)
 
       let built: { geometry: InstancedBufferGeometry; maxSequence: number } | null = null
       let stagedExtras: StagedExtras | null = null
@@ -346,7 +351,15 @@ function createSlugContent(
       }
       try {
         if (!glyphsFit) {
-          built = nextBackend.createGeometry(nextSnapshot, nextStrength, canOmitClip, canOmitMeta)
+          const n = nextSnapshot.glyphs.length
+          growable ||= n > (g.attributes['sdfRect'] as { count: number }).count
+          built = nextBackend.createGeometry(
+            nextSnapshot,
+            nextStrength,
+            canOmitClip,
+            canOmitMeta,
+            growable ? Math.max(n + 32, (n * 5 + 3) >> 2) : undefined,
+          )
           if (!materialClipped && hasClip(built.geometry)) {
             releaseStaged()
             return false
@@ -355,7 +368,7 @@ function createSlugContent(
         if (ce) {
           stagedExtras = ce.prepare(
             nextSnapshot,
-            built?.geometry ?? text.geometry,
+            built?.geometry ?? g,
             animated,
             liveMotion,
             built?.maxSequence ?? textMaterial.maxSequence.value,
@@ -377,23 +390,19 @@ function createSlugContent(
           prevBackend === nextBackend &&
           nextBackend.glyphs.size === prevAtlasSize &&
           canUpdateGeometryOnly(prevSnapshot, nextSnapshot)
-            ? (nextBackend.reflowGeometry?.(text.geometry, nextSnapshot, nextStrength) ?? null)
+            ? (nextBackend.reflowGeometry?.(g, nextSnapshot, nextStrength, true) ?? null)
             : null
         updatedMax ??= nextBackend.updateGeometry(
-          text.geometry,
+          g,
           nextSnapshot,
           nextStrength,
           true,
           canOmitClip,
           canOmitMeta,
         )
-        if (updatedMax === null || (!materialClipped && hasClip(text.geometry))) {
+        if (updatedMax === null || (!materialClipped && hasClip(g))) {
           releaseStaged()
-          if (
-            updatedMax === null &&
-            hasClip(text.geometry) &&
-            text.geometry.hasAttribute('sdfMeta')
-          ) {
+          if (updatedMax === null && hasClip(g) && g.hasAttribute('sdfMeta')) {
             throw new Error('DomSlug: buffer mismatch')
           }
           return false
@@ -458,6 +467,9 @@ export class DomSlug extends Group {
   #ps: DomLayoutSnapshot | null = null
   #cm = false
   #ga = false
+  #ax = 0
+  #ay = 0
+  #in = false
   #st: Readonly<DomSlugStats> = EMPTY_SLUG_STATS
   #m: SdfMotionOptions
   #to: TracedOutlines | null = null
@@ -474,6 +486,12 @@ export class DomSlug extends Group {
       if (typeof copy[key] === 'object') {
         ;(copy as Record<string, unknown>)[key] = Object.freeze({ ...copy[key] })
       }
+    }
+    const [ax, ay] = resolveAnchorFactor(options.anchor)
+    this.#ax = ax
+    this.#ay = ay
+    if (Array.isArray(copy.anchor)) {
+      ;(copy as Record<string, unknown>)['anchor'] = Object.freeze([ax, ay] as const)
     }
     this.options = Object.freeze(copy)
     this.#m = { ...options.motion }
@@ -529,7 +547,8 @@ export class DomSlug extends Group {
   reflow(width: number): this {
     if (this.#d) throw new Error('DomSlug: disposed')
     const rm = this.#rm
-    if (!this.snapshot || !rm) throw new Error('DomSlug: reflowable required')
+    const snap = this.snapshot
+    if (!snap || !rm) throw new Error('DomSlug: reflowable required')
     if (!this.#r || !this.#c) return this
     const retained = this.#r
     const content = this.#c
@@ -537,9 +556,9 @@ export class DomSlug extends Group {
 
     const started = now()
     const reflowed = rm.reflowSnapshotWithState(
-      this.snapshot,
+      snap,
       width,
-      (this.#rf ??= rm.createReflowState(this.snapshot)),
+      (this.#rf ??= rm.createReflowState(snap)),
     )
     const strength = this.#m.strength ?? 18
     let maxSequence = retained.reflowGeometry?.(content.tg, reflowed, strength) ?? null
@@ -560,35 +579,38 @@ export class DomSlug extends Group {
         content.m.tone?.resolved ?? null,
         this.#em,
       )
-      this.remove(content.g)
-      this.add(rebuilt.g)
-      this.#c = rebuilt
+      this.#sc(rebuilt)
       content.d()
     }
     this.#cm = false
     this.#ps = null
     this.#w = reflowed.width
     this.#h = reflowed.height
+    this.#pa(this.#c.g, reflowed.width, reflowed.height)
     this.#ss({
       lines: reflowed.lineCount,
       layoutReadMs: 0,
       atlasBuildMs: 0,
       geometryBuildMs: now() - started,
     })
+    this.#oc('reflow')
     return this
   }
 
   async rebuild(rebuildOptions: DomSlugRebuildOptions = {}): Promise<void> {
     if (this.#d) throw new Error('DomSlug: disposed')
-    const externalSignal = this.options.signal
-    throwIfAborted(externalSignal)
     const opts = this.options
+    const externalSignal = opts.signal
+    throwIfAborted(externalSignal)
     if (opts.textShaping === 'browser') throw new Error('DomSlug: textShaping requires SDF')
+    const doc = this.source.ownerDocument
 
     const cleanupPrewarm = (): void => {
       this.#pw?.dispose()
       this.#pw = null
     }
+    this.#ct(true)
+    this.#dl = 0
     this.#a?.abort(abortError('Superseded'))
     cleanupPrewarm()
     const controller = new AbortController()
@@ -612,8 +634,9 @@ export class DomSlug extends Group {
       if (generation !== this.#g) throw abortError('Superseded')
     }
 
+    const reflowable = opts.reflowable === true
     try {
-      if (opts.reflowable === true && !this.#rm) {
+      if (reflowable && !this.#rm) {
         reflowPromise = import('../text/reflow.js').then((mod) => {
           this.#rm = mod
         })
@@ -626,7 +649,7 @@ export class DomSlug extends Group {
                 if (!finished && !controller.signal.aborted && !this.#d && generation === this.#g) {
                   this.#pw?.dispose()
                   this.#pw = mod.prewarmTraceWorkers(
-                    this.source.ownerDocument,
+                    doc,
                     Math.min(4, Math.max(1, Math.ceil(this.source.textContent.length / 16))),
                   )
                 }
@@ -639,7 +662,9 @@ export class DomSlug extends Group {
         opts.svg && !this.#sm ? import('./svgCapture.js').then((m) => (this.#sm = m)) : null
 
       const layoutStarted = now()
-      const rawSnapshot = withImmutableCapture(() => collectDomSnapshot(this.source, opts))
+      const rawSnapshot = withImmutableCapture(() =>
+        collectDomSnapshot(this.source, opts as unknown as DomSdfOptions),
+      )
       const snapshot = rawSnapshot instanceof Promise ? await rawSnapshot : rawSnapshot
       const rootStyle =
         opts.tone === false ? undefined : capturedRootStyles.get(snapshot.glyphs)?.[1]
@@ -693,13 +718,11 @@ export class DomSlug extends Group {
       const previousSnapshot = this.#ps ?? this.snapshot
       if (
         canCheckSame &&
-        previousSnapshot !== null &&
+        previousSnapshot &&
         snapshotsEqual(previousSnapshot, snapshot) &&
         this.#c!.st(tone)
       ) {
         this.#ss({ layoutReadMs, atlasBuildMs: 0, geometryBuildMs: 0 })
-        if (svgPromise) await svgPromise
-        if (opts.svg) this.#om()
         return
       }
 
@@ -709,7 +732,7 @@ export class DomSlug extends Group {
         nextRetained = retained
       } else {
         const buildStarted = now()
-        const fastAppend = (
+        const appendFn = (
           retained as {
             [APPEND_FAST]?: (
               requests: typeof snapshot.requests,
@@ -719,9 +742,7 @@ export class DomSlug extends Group {
         )?.[APPEND_FAST]
         const appendResult =
           !forceOutlines && retained
-            ? fastAppend
-              ? fastAppend(snapshot.requests, controller.signal)
-              : retained.append?.(snapshot.requests, controller.signal)
+            ? (appendFn ?? retained.append)?.(snapshot.requests, controller.signal)
             : false
         if (appendResult instanceof Promise ? await appendResult : appendResult) {
           appended = true
@@ -738,7 +759,7 @@ export class DomSlug extends Group {
               const { createTracedOutlineProvider } =
                 (await preloadTraced) ?? (await import('../windfoil/tracedOutlines.js'))
               checkLive()
-              this.#to ??= createTracedOutlineProvider(this.source.ownerDocument, {
+              this.#to ??= createTracedOutlineProvider(doc, {
                 colorGlyphs: opts.colorGlyphs,
                 size: opts.traceSize,
                 tolerance: opts.traceTolerance,
@@ -785,36 +806,33 @@ export class DomSlug extends Group {
 
       const oldContent = this.#c
       const oldRetained = this.#r
-      let activeContent: SlugContentBundle
-      if (nextContent) {
-        if (oldContent) this.remove(oldContent.g)
-        this.add(nextContent.g)
-        this.#c = nextContent
-        activeContent = nextContent
-      } else {
-        activeContent = oldContent!
-      }
+      const activeContent = nextContent ?? oldContent!
+      if (nextContent) this.#sc(nextContent)
       this.#r = nextRetained
-      this.snapshot = opts.reflowable === true ? snapshot : null
-      this.#ps = opts.reflowable === true ? null : snapshot
+      this.snapshot = reflowable ? snapshot : null
+      this.#ps = reflowable ? null : snapshot
       this.#rf = null
       this.#w = snapshot.width
       this.#h = snapshot.height
+      this.#pa(activeContent.g, snapshot.width, snapshot.height)
       this.#as = snapshot.atlasSignature
       this.#cm = true
       if (opts.svg) this.#om()
-      this.#to?.retain(snapshot.requests.map((request) => request.key))
+      if (this.#to && snapshot.requests !== previousSnapshot?.requests) {
+        this.#to.retain(snapshot.requests.map((request) => request.key))
+      }
 
-      let glyphCount = 0
+      let glyphCount = snapshot.glyphs.length
       let shapeCount = 0
       let skippedCount = 0
-      for (const glyph of snapshot.glyphs) {
-        if (glyph.shapeGroup !== undefined) {
-          shapeCount++
-          continue
+      if (opts.svg || nextRetained.skippedKeys.size > 0) {
+        glyphCount = 0
+        for (const glyph of snapshot.glyphs) {
+          if (glyph.shapeGroup === undefined) {
+            glyphCount++
+            if (nextRetained.skippedKeys.has(glyph.glyphKey)) skippedCount++
+          } else shapeCount++
         }
-        glyphCount++
-        if (nextRetained.skippedKeys.has(glyph.glyphKey)) skippedCount++
       }
 
       this.#ss({
@@ -833,6 +851,9 @@ export class DomSlug extends Group {
       ownsNextRetained = false
       if (oldContent && oldContent !== activeContent) oldContent.d()
       if (oldRetained && oldRetained !== nextRetained) oldRetained.dispose()
+      const reason: DomTextChangeReason = this.#in ? 'rebuild' : 'init'
+      this.#in = true
+      this.#oc(reason)
     } catch (error) {
       nextContent?.d()
       if (ownsNextRetained) nextRetained?.dispose()
@@ -846,12 +867,38 @@ export class DomSlug extends Group {
     }
   }
 
-  #ct(view: Window, raf = false): void {
-    if (this.#t !== 0) {
+  #sc(next: SlugContentBundle): void {
+    if (this.#c) this.remove(this.#c.g)
+    this.add(next.g)
+    this.#c = next
+  }
+
+  #pa(obj: Object3D, width: number, height: number): void {
+    const x = this.#ax === 0 || width === 0 ? 0 : -width * this.#ax
+    const y = this.#ay === 0 || height === 0 ? 0 : -height * this.#ay
+    if (obj.position.x !== x || obj.position.y !== y || obj.position.z !== 0) {
+      obj.position.set(x, y, 0)
+      obj.updateMatrix()
+    }
+  }
+
+  #oc(reason: DomTextChangeReason): void {
+    const onChange = this.options.onChange
+    if (!onChange || this.#d) return
+    try {
+      onChange(this, reason)
+    } catch (error) {
+      this.options.onError?.(error)
+    }
+  }
+
+  #ct(raf = false, view = this.source.ownerDocument.defaultView): void {
+    if (!view) return
+    if (this.#t) {
       view.clearTimeout(this.#t)
       this.#t = 0
     }
-    if (raf && this.#f !== 0) {
+    if (raf && this.#f) {
       view.cancelAnimationFrame(this.#f)
       this.#f = 0
     }
@@ -862,9 +909,9 @@ export class DomSlug extends Group {
     this.#fa ||= forceOutlines
     const view = this.source.ownerDocument.defaultView
     if (!view) return
-    if (lazy && this.#f === 0) {
+    if (lazy && !this.#f) {
       const nowMs = now()
-      this.#ct(view)
+      this.#ct(false, view)
       if (!this.#dl) this.#dl = nowMs + ATTRIBUTE_MAX_WAIT_MS
       const delay = Math.min(ATTRIBUTE_DEBOUNCE_MS, Math.max(0, this.#dl - nowMs))
       this.#t = view.setTimeout(() => {
@@ -874,9 +921,9 @@ export class DomSlug extends Group {
       }, delay)
       return
     }
-    this.#ct(view)
+    this.#ct(false, view)
     this.#dl = 0
-    if (this.#f !== 0) return
+    if (this.#f) return
     this.#f = view.requestAnimationFrame(() => {
       this.#f = 0
       this.#rr()
@@ -893,11 +940,22 @@ export class DomSlug extends Group {
   }
 
   #co(): void {
-    if (this.options.observe === false || this.#d) return
-    const view = this.source.ownerDocument.defaultView
-    if (!view) return
+    const doc = this.source.ownerDocument
+    if (this.options.observe === false || this.#d || !doc.defaultView) return
 
-    this.#ro = new ResizeObserver(() => {
+    let rw: number | undefined
+    let rh: number | undefined
+    this.#ro = new ResizeObserver((entries) => {
+      const e = entries.at(-1) as
+        { borderBoxSize?: readonly ResizeObserverSize[]; contentRect?: DOMRectReadOnly } | undefined
+      if (e) {
+        const b = e.borderBoxSize?.[0]
+        const w = b?.inlineSize ?? e.contentRect?.width
+        const h = b?.blockSize ?? e.contentRect?.height
+        if (Math.abs(w! - rw!) < 0.01 && Math.abs(h! - rh!) < 0.01) return
+        rw = w
+        rh = h
+      }
       this.#sr()
     })
     this.#ro.observe(this.source)
@@ -909,7 +967,7 @@ export class DomSlug extends Group {
     })
     this.#om()
 
-    const fonts = this.source.ownerDocument.fonts as FontFaceSet | undefined
+    const fonts = doc.fonts as FontFaceSet | undefined
     if (fonts) {
       const onFontsLoaded = (): void => {
         this.#to?.clear()
@@ -936,8 +994,7 @@ export class DomSlug extends Group {
     this.#d = true
     this.#g++
     this.#a?.abort(abortError('Disposed'))
-    const view = this.source.ownerDocument.defaultView
-    if (view) this.#ct(view, true)
+    this.#ct(true)
     this.#ro?.disconnect()
     this.#mo?.disconnect()
     this.#uf?.()
@@ -947,10 +1004,10 @@ export class DomSlug extends Group {
     }
     this.#r?.dispose()
     this.#pw?.dispose()
-    this.#pw = null
     this.#to?.clear()
-    this.#rf = null
-    this.#a =
+    this.#rf =
+      this.#pw =
+      this.#a =
       this.#ro =
       this.#mo =
       this.#uf =
@@ -959,10 +1016,10 @@ export class DomSlug extends Group {
       this.#to =
       this.snapshot =
       this.#ps =
+      this.#tl =
         null
     this.#f = this.#t = this.#w = this.#h = 0
-    this.#cm = false
-    this.#tl = null
+    this.#cm = this.#in = false
     this.#as = ''
     this.#st = EMPTY_SLUG_STATS
     this.source.classList.remove('sdf-selectable')

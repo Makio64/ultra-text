@@ -97,86 +97,169 @@ function numberOf(
     ) || 0
   )
 }
-/** Synthesize native Path2D data without importing the optional vector converter. */
-export function shapePathData(element: Element, style: CSSStyleDeclaration): string | null {
+function parseShape(
+  element: Element,
+  style: CSSStyleDeclaration,
+  boxOut: number[] | null,
+): string | null {
+  if (boxOut) boxOut[4] = 0
   const n = (name: string, fallback = 0) => numberOf(element, style, name, fallback)
   const name = element.localName
   if (name === 'path') {
     const css = style.getPropertyValue('d')
     return /^path\(["']/.test(css) ? css.slice(6, -2) : (element.getAttribute('d') ?? '')
   }
-  if (name === 'line') return `M${n('x1')} ${n('y1')}L${n('x2')} ${n('y2')}`
+  if (name === 'line') {
+    const x1 = n('x1')
+    const y1 = n('y1')
+    const x2 = n('x2')
+    const y2 = n('y2')
+    if (boxOut) {
+      boxOut[0] = Math.min(x1, x2)
+      boxOut[1] = Math.min(y1, y2)
+      boxOut[2] = Math.abs(x2 - x1)
+      boxOut[3] = Math.abs(y2 - y1)
+      boxOut[4] = 1
+    }
+    return `M${x1} ${y1}L${x2} ${y2}`
+  }
   if (name === 'polygon' || name === 'polyline') {
     const points = element.getAttribute('points')?.trim() ?? ''
     return points ? `M${points}${name === 'polygon' ? 'Z' : ''}` : ''
   }
   if (name === 'circle' || name === 'ellipse') {
-    const x = n('cx'),
-      y = n('cy'),
-      rx = name === 'circle' ? n('r') : n('rx'),
-      ry = name === 'circle' ? rx : n('ry')
-    return rx > 0 && ry > 0
-      ? `M${x - rx} ${y}a${rx} ${ry} 0 1 0 ${2 * rx} 0a${rx} ${ry} 0 1 0 ${-2 * rx} 0Z`
-      : ''
+    const x = n('cx')
+    const y = n('cy')
+    const rx = name === 'circle' ? n('r') : n('rx')
+    const ry = name === 'circle' ? rx : n('ry')
+    if (rx <= 0 || ry <= 0) return ''
+    if (boxOut) {
+      boxOut[0] = x - rx
+      boxOut[1] = y - ry
+      boxOut[2] = 2 * rx
+      boxOut[3] = 2 * ry
+      boxOut[4] = 1
+    }
+    return `M${x - rx} ${y}a${rx} ${ry} 0 1 0 ${2 * rx} 0a${rx} ${ry} 0 1 0 ${-2 * rx} 0Z`
   }
   if (name === 'rect') {
-    const x = n('x'),
-      y = n('y'),
-      w = n('width'),
-      h = n('height')
+    const x = n('x')
+    const y = n('y')
+    const w = n('width')
+    const h = n('height')
     if (w <= 0 || h <= 0) return ''
-    const rx = Math.max(0, Math.min(w / 2, n('rx', n('ry')))),
-      ry = Math.max(0, Math.min(h / 2, n('ry', rx)))
+    if (boxOut) {
+      boxOut[0] = x
+      boxOut[1] = y
+      boxOut[2] = w
+      boxOut[3] = h
+      boxOut[4] = 1
+    }
+    const rx = Math.max(0, Math.min(w / 2, n('rx', n('ry'))))
+    const ry = Math.max(0, Math.min(h / 2, n('ry', rx)))
     return rx && ry
       ? `M${x + rx} ${y}H${x + w - rx}A${rx} ${ry} 0 0 1 ${x + w} ${y + ry}V${y + h - ry}A${rx} ${ry} 0 0 1 ${x + w - rx} ${y + h}H${x + rx}A${rx} ${ry} 0 0 1 ${x} ${y + h - ry}V${y + ry}A${rx} ${ry} 0 0 1 ${x + rx} ${y}Z`
       : `M${x} ${y}h${w}v${h}h${-w}Z`
   }
   return null
 }
+
+/** Synthesize native Path2D data without importing the optional vector converter. */
+export function shapePathData(element: Element, style: CSSStyleDeclaration): string | null {
+  return parseShape(element, style, null)
+}
+
+const INHERITED_STYLE_PROPS = [
+  'fill',
+  'stroke',
+  'color',
+  'fill-rule',
+  'fill-opacity',
+  'stroke-opacity',
+  'stroke-width',
+  'stroke-linecap',
+  'stroke-linejoin',
+  'stroke-miterlimit',
+  'stroke-dasharray',
+  'stroke-dashoffset',
+  'visibility',
+  'paint-order',
+] as const
+const COMPUTED_STYLE_PROPS = [
+  'display',
+  'overflow',
+  'filter',
+  'mask',
+  'clip-path',
+  'mix-blend-mode',
+  'vector-effect',
+  'opacity',
+] as const
+
+class InstanceStyleFacade {
+  private readonly v: Record<string, string>
+  constructor(v: Record<string, string>) {
+    this.v = v
+  }
+  getPropertyValue(name: string): string {
+    return this.v[name] ?? ''
+  }
+  get display(): string {
+    return this.v['display']!
+  }
+  get overflow(): string {
+    return this.v['overflow']!
+  }
+  get visibility(): string {
+    return this.v['visibility']!
+  }
+  get color(): string {
+    return this.v['color']!
+  }
+  get fillRule(): string {
+    return this.v['fill-rule']!
+  }
+  get strokeWidth(): string {
+    return this.v['stroke-width']!
+  }
+  get strokeDasharray(): string {
+    return this.v['stroke-dasharray']!
+  }
+  get strokeLinecap(): string {
+    return this.v['stroke-linecap']!
+  }
+  get strokeLinejoin(): string {
+    return this.v['stroke-linejoin']!
+  }
+  get strokeMiterlimit(): string {
+    return this.v['stroke-miterlimit']!
+  }
+  get strokeDashoffset(): string {
+    return this.v['stroke-dashoffset']!
+  }
+}
+
 function instanceStyle(
   element: Element,
   inherited: CSSStyleDeclaration,
   computed: CSSStyleDeclaration,
 ): CSSStyleDeclaration {
-  const style = element.ownerDocument.createElement('span').style
-  for (const property of [
-    'fill',
-    'stroke',
-    'color',
-    'fill-rule',
-    'fill-opacity',
-    'stroke-opacity',
-    'stroke-width',
-    'stroke-linecap',
-    'stroke-linejoin',
-    'stroke-miterlimit',
-    'stroke-dasharray',
-    'stroke-dashoffset',
-    'visibility',
-    'paint-order',
-  ]) {
+  const values: Record<string, string> = {}
+  const authoredStyle = element.hasAttribute('style')
+    ? (element as Partial<SVGElement>).style
+    : undefined
+  for (const property of INHERITED_STYLE_PROPS) {
     const authored =
-      ((element as Partial<SVGElement>).style?.getPropertyValue(property) ?? '') ||
-      element.getAttribute(property)
-    style.setProperty(
-      property,
+      (authoredStyle?.getPropertyValue(property) ?? '') || element.getAttribute(property)
+    values[property] =
       authored && authored !== 'inherit'
         ? authored
-        : inherited.getPropertyValue(property) || computed.getPropertyValue(property),
-    )
+        : inherited.getPropertyValue(property) || computed.getPropertyValue(property)
   }
-  for (const property of [
-    'display',
-    'overflow',
-    'filter',
-    'mask',
-    'clip-path',
-    'mix-blend-mode',
-    'vector-effect',
-    'opacity',
-  ])
-    style.setProperty(property, computed.getPropertyValue(property))
-  return style
+  for (const property of COMPUTED_STYLE_PROPS) {
+    values[property] = computed.getPropertyValue(property)
+  }
+  return new InstanceStyleFacade(values) as unknown as CSSStyleDeclaration
 }
 function intersect(a: Box | undefined, b: Box): Box {
   return a
@@ -250,6 +333,28 @@ const IGNORED_SVG_TAGS = new Set([
 ])
 const UNSUPPORTED_SVG_TAGS = new Set(['image', 'text', 'foreignObject', 'filter'])
 const UNSUPPORTED_STYLE_PROPS = ['filter', 'mask', 'mix-blend-mode'] as const
+const PAINT_FILL_FIRST = ['fill', 'stroke'] as const
+const PAINT_STROKE_FIRST = ['stroke', 'fill'] as const
+
+const hashBuf = new ArrayBuffer(8)
+const hashF64 = new Float64Array(hashBuf)
+const hashU32 = new Uint32Array(hashBuf)
+const scratchCanvases = new WeakMap<
+  Document,
+  readonly [HTMLCanvasElement, CanvasRenderingContext2D]
+>()
+let lastRectTop = 0
+
+function isNativeGetContext(doc: Document): boolean {
+  const proto = doc.defaultView?.HTMLCanvasElement.prototype
+  if (!proto) return false
+  const fn = Object.getOwnPropertyDescriptor(proto, 'getContext')?.value as unknown
+  return (
+    typeof fn === 'function' &&
+    !('mock' in fn) &&
+    Function.prototype.toString.call(fn).includes('[native')
+  )
+}
 
 function keyOf(
   paths: readonly GlyphShapePath[],
@@ -258,21 +363,97 @@ function keyOf(
   bounds: Box,
   image?: HTMLImageElement,
 ): string {
-  const serialized = JSON.stringify([
-    paths.map((p) => ({ ...p, transform: p.transform.map((n) => Math.round(n * 1024) / 1024) })),
-    box,
-    bounds,
-    bitmap,
-    image?.currentSrc ?? image?.src,
-  ])
-  let a = 0x811c9dc5,
-    b = 0x811c9dc5 ^ 0x5bd1e995
-  for (let i = 0; i < serialized.length; i++) {
-    const c = serialized.charCodeAt(i)
-    a = Math.imul(a ^ c, 16777619)
-    b = Math.imul(b ^ c, 1597334677)
+  let a = 0x811c9dc5
+  let b = 0x811c9dc5 ^ 0x5bd1e995
+  let count = 0
+  const feedInt = (v: number): void => {
+    a = Math.imul(a ^ v, 16777619)
+    b = Math.imul(b ^ v, 1597334677)
+    count++
   }
-  return `svg\u0000${a}:${b}:${serialized.length}`
+  const feedNum = (n: number): void => {
+    hashF64[0] = n === 0 ? 0 : n
+    const lo = hashU32[0]!
+    const hi = hashU32[1]!
+    a = Math.imul(a ^ (lo & 0xffff), 16777619)
+    b = Math.imul(b ^ (lo & 0xffff), 1597334677)
+    a = Math.imul(a ^ (lo >>> 16), 16777619)
+    b = Math.imul(b ^ (lo >>> 16), 1597334677)
+    a = Math.imul(a ^ (hi & 0xffff), 16777619)
+    b = Math.imul(b ^ (hi & 0xffff), 1597334677)
+    a = Math.imul(a ^ (hi >>> 16), 16777619)
+    b = Math.imul(b ^ (hi >>> 16), 1597334677)
+    count += 4
+  }
+  const feedStr = (s: string): void => {
+    feedInt(s.length)
+    for (let i = 0; i < s.length; i++) {
+      const c = s.charCodeAt(i)
+      a = Math.imul(a ^ c, 16777619)
+      b = Math.imul(b ^ c, 1597334677)
+    }
+    count += s.length
+  }
+  feedInt(paths.length)
+  for (const p of paths) {
+    feedStr(p.d)
+    const t = p.transform
+    for (let j = 0; j < 6; j++) feedNum(Math.round(t[j]! * 1024))
+    feedInt(p.fillRule === 'evenodd' ? 2 : p.fillRule === 'nonzero' ? 1 : 0)
+    const st = p.stroke
+    if (st) {
+      feedInt(1)
+      feedNum(st.width)
+      feedStr(st.lineCap)
+      feedStr(st.lineJoin)
+      feedNum(st.miterLimit)
+      if (st.dash) {
+        feedInt(1)
+        feedInt(st.dash.length)
+        for (const d of st.dash) feedNum(d)
+      } else feedInt(0)
+      if (st.dashOffset !== undefined) {
+        feedInt(1)
+        feedNum(st.dashOffset)
+      } else feedInt(0)
+      feedInt(st.nonScaling ? 1 : 0)
+    } else feedInt(0)
+    if (p.color) {
+      feedInt(1)
+      feedNum(p.color[0])
+      feedNum(p.color[1])
+      feedNum(p.color[2])
+      feedNum(p.color[3])
+    } else feedInt(0)
+    if (p.clip) {
+      feedInt(1)
+      feedNum(p.clip[0])
+      feedNum(p.clip[1])
+      feedNum(p.clip[2])
+      feedNum(p.clip[3])
+    } else feedInt(0)
+    if (p.opacityGroups) {
+      feedInt(1)
+      feedInt(p.opacityGroups.length)
+      for (const og of p.opacityGroups) {
+        feedNum(og[0])
+        feedNum(og[1])
+      }
+    } else feedInt(0)
+  }
+  feedNum(box[0])
+  feedNum(box[1])
+  feedNum(bounds[0])
+  feedNum(bounds[1])
+  feedNum(bounds[2])
+  feedNum(bounds[3])
+  feedInt(bitmap ? 1 : 0)
+  const src = image?.currentSrc ?? image?.src
+  if (src !== undefined) {
+    feedInt(1)
+    feedStr(src)
+  } else feedInt(0)
+  return `svg\u0000${a}:${b}:${count}`
 }
 function strokeOf(
   element: SVGGeometryElement,
@@ -340,9 +521,11 @@ export function captureSvg(
   const norm = 1000 / Math.max(width, height),
     box: readonly [number, number] = [width * norm, height * norm]
   const boxTransform: WindfoilAffine = [norm, 0, 0, norm, -left * norm, -top * norm]
+  const rootTransform = ctm ? multiply(boxTransform, matrix(ctm)) : IDENTITY
   const fullBounds: Box = [0, 0, ...box]
   const bitmap = context.options.render === 'bitmap' || svg.localName === 'img'
   const layers: Layer[] = []
+  const shapeBox = [0, 0, 0, 0, 0]
   const add = (path: GlyphShapePath, color: Color, bounds: Box, clip?: Box) => {
     if (color[3] <= 0) return
     const previous = layers.at(-1)
@@ -374,6 +557,7 @@ export function captureSvg(
     depth = 0,
     inheritedClip: Box | undefined = style.overflow === 'visible' ? undefined : fullBounds,
     parentGroups: readonly (readonly [number, number])[] = [],
+    parentTransform?: WindfoilAffine,
   ): void => {
     if (depth > 8 || visiting.has(element)) {
       policy(element, context, 'cyclic or deeply nested use')
@@ -409,11 +593,23 @@ export function captureSvg(
     if (transform) {
       const list = (element as Partial<SVGGraphicsElement>).transform?.baseVal.consolidate()
       if (list) transform = multiply(transform, matrix(list.matrix))
+    } else if (element === svg) {
+      transform = rootTransform
+    } else if (
+      name !== 'svg' &&
+      !element.hasAttribute('transform') &&
+      !(element as Partial<SVGGraphicsElement>).transform?.baseVal.numberOfItems &&
+      (!computed.transform || computed.transform === 'none') &&
+      (!computed.translate || computed.translate === 'none') &&
+      (!computed.rotate || computed.rotate === 'none') &&
+      (!computed.scale || computed.scale === 'none') &&
+      !Object.hasOwn(element, 'getScreenCTM')
+    ) {
+      transform = parentTransform ?? IDENTITY
     } else {
-      const ctm = (element as Partial<SVGGraphicsElement>).getScreenCTM?.()
-      if (ctm) transform = multiply(boxTransform, matrix(ctm))
+      const elCtm = (element as Partial<SVGGraphicsElement>).getScreenCTM?.()
+      transform = elCtm ? multiply(boxTransform, matrix(elCtm)) : IDENTITY
     }
-    transform ??= IDENTITY
     if (!transform.every(Number.isFinite)) {
       policy(element, context, 'invalid transform')
       return
@@ -530,6 +726,7 @@ export function captureSvg(
           depth,
           clip,
           opacityGroups,
+          override ? undefined : transform,
         )
         if (name === 'switch') break
       }
@@ -537,7 +734,7 @@ export function captureSvg(
       return
     }
     if (s.visibility === 'hidden' || s.visibility === 'collapse') return
-    const d = shapePathData(element, computed)
+    const d = parseShape(element, computed, shapeBox)
     if (d === null) {
       policy(element, context, 'unsupported element')
       return
@@ -546,26 +743,46 @@ export function captureSvg(
     context.budget.pathData -= d.length
     if (context.budget.pathData < 0) throw new RangeError('SVG capture exceeds svg.maxPathData')
     let bounds = fullBounds
-    try {
-      const b = (element as SVGGraphicsElement).getBBox()
-      const x0 = transform[0] * b.x + transform[2] * b.y + transform[4],
-        y0 = transform[1] * b.x + transform[3] * b.y + transform[5],
-        dx0 = transform[0] * b.width,
-        dy0 = transform[1] * b.width,
-        dx1 = transform[2] * b.height,
-        dy1 = transform[3] * b.height
+    let bx = 0
+    let by = 0
+    let bw = 0
+    let bh = 0
+    let hasBox = false
+    if (shapeBox[4]) {
+      bx = shapeBox[0]!
+      by = shapeBox[1]!
+      bw = shapeBox[2]!
+      bh = shapeBox[3]!
+      hasBox = true
+    } else {
+      try {
+        const b = (element as SVGGraphicsElement).getBBox()
+        bx = b.x
+        by = b.y
+        bw = b.width
+        bh = b.height
+        hasBox = true
+      } catch {
+        /* A conservative viewport mask is safe on DOMs without getBBox. */
+      }
+    }
+    if (hasBox) {
+      const x0 = transform[0] * bx + transform[2] * by + transform[4],
+        y0 = transform[1] * bx + transform[3] * by + transform[5],
+        dx0 = transform[0] * bw,
+        dy0 = transform[1] * bw,
+        dx1 = transform[2] * bh,
+        dy1 = transform[3] * bh
       bounds = [
         x0 + Math.min(0, dx0, dx1, dx0 + dx1),
         y0 + Math.min(0, dy0, dy1, dy0 + dy1),
         x0 + Math.max(0, dx0, dx1, dx0 + dx1),
         y0 + Math.max(0, dy0, dy1, dy0 + dy1),
       ]
-    } catch {
-      /* A conservative viewport mask is safe on DOMs without getBBox. */
     }
     const order = (s.getPropertyValue('paint-order') || '').startsWith('stroke')
-      ? ['stroke', 'fill']
-      : ['fill', 'stroke']
+      ? PAINT_STROKE_FIRST
+      : PAINT_FILL_FIRST
     for (const paint of order) {
       let value =
         s.getPropertyValue(paint) ||
@@ -639,19 +856,30 @@ export function captureSvg(
       policy(svg, context, 'image is not decoded')
       return null
     }
-    const scratch = svg.ownerDocument.createElement('canvas')
-    scratch.width = scratch.height = 1
+    const doc = svg.ownerDocument
+    const cacheable = isNativeGetContext(doc)
+    const pair = cacheable ? scratchCanvases.get(doc) : undefined
+    let ctx: CanvasRenderingContext2D | null
+    if (pair) {
+      ctx = pair[1]
+    } else {
+      const scratch = doc.createElement('canvas')
+      scratch.width = scratch.height = 1
+      ctx = scratch.getContext('2d', { willReadFrequently: true })
+      if (cacheable && ctx) scratchCanvases.set(doc, [scratch, ctx])
+    }
     try {
-      const ctx = scratch.getContext('2d')!
-      ctx.drawImage(image, 0, 0, 1, 1)
-      ctx.getImageData(0, 0, 1, 1)
+      ctx!.drawImage(image, 0, 0, 1, 1)
+      ctx!.getImageData(0, 0, 1, 1)
     } catch {
+      if (cacheable) scratchCanvases.delete(doc)
       policy(svg, context, 'image is not CORS-clean')
       return null
     }
     layers.push({ paths: [], color: [1, 1, 1, context.opacity(svg)], bounds: fullBounds })
   } else walk(svg)
   if (!layers.length) return null
+  lastRectTop = rect.top
   const output = bitmap
     ? [
         {
@@ -779,34 +1007,39 @@ export function normalizeSvgLines(
     let end = i + 1
     while (end < glyphs.length && glyphs[end]!.shapeGroup === first.shapeGroup) end++
     const box = boxes.get(first.shapeGroup)!
-    const adj = [i > start ? glyphs[i - 1] : undefined, glyphs[end]].find(
-      (g) =>
-        g &&
-        g.shapeGroup === undefined &&
-        g.lineBottom < box[3] &&
-        g.lineBottom + g.fontSize > box[1],
-    )
+    const adjPrev = i > start ? glyphs[i - 1] : undefined
+    const adjNext = glyphs[end]
+    const adj =
+      adjPrev &&
+      adjPrev.shapeGroup === undefined &&
+      adjPrev.lineBottom < box[3] &&
+      adjPrev.lineBottom + adjPrev.fontSize > box[1]
+        ? adjPrev
+        : adjNext &&
+            adjNext.shapeGroup === undefined &&
+            adjNext.lineBottom < box[3] &&
+            adjNext.lineBottom + adjNext.fontSize > box[1]
+          ? adjNext
+          : undefined
     if (adj)
       for (let l = i; l < end; l++) {
-        glyphs[l] = {
-          ...glyphs[l]!,
-          lineBottom: adj.lineBottom,
-          baselineOffset: box[1] - adj.lineBottom,
-        }
+        const g = glyphs[l]! as { lineBottom: number; baselineOffset?: number }
+        g.lineBottom = adj.lineBottom
+        g.baselineOffset = box[1] - adj.lineBottom
       }
     i = end
   }
   const sequences = new Map<number, number>()
   let prev: GlyphLayout | undefined
   for (let i = start; i < glyphs.length; i++) {
-    const g = glyphs[i]!,
-      key = Math.round(g.lineBottom * 4),
-      same =
-        (g.shapeGroup !== undefined && g.shapeGroup === prev?.shapeGroup) ||
-        (!!g.motionOrigin && g.motionOrigin === prev?.motionOrigin),
-      seq = same ? glyphs[i - 1]!.sequence : (sequences.get(key) ?? 0)
+    const g = glyphs[i]!
+    const key = Math.round(g.lineBottom * 4)
+    const same =
+      (g.shapeGroup !== undefined && g.shapeGroup === prev?.shapeGroup) ||
+      (!!g.motionOrigin && g.motionOrigin === prev?.motionOrigin)
+    const seq = same ? glyphs[i - 1]!.sequence : (sequences.get(key) ?? 0)
     if (!same) sequences.set(key, seq + 1)
-    glyphs[i] = { ...g, sequence: seq }
+    if (g.sequence !== seq) (g as { sequence: number }).sequence = seq
     prev = g
   }
   return sequences.size
@@ -857,19 +1090,24 @@ export function createSvgRunner(
     options: opts,
     budget: { pathData: opts.maxPathData ?? 1_000_000 },
   }
+  let lastCaptureTop = 0
   const captureShape = (
     el: Element,
     blockIndex: number,
     clip: readonly [number, number, number, number],
     sequence: number,
   ): boolean => {
-    if (!el.matches(opts.selector ?? 'svg') && !(opts.images && el.localName === 'img'))
+    if (
+      !(opts.selector ? el.matches(opts.selector) : el.localName === 'svg') &&
+      !(opts.images && el.localName === 'img')
+    )
       return false
     const anc = el.parentElement?.closest('svg')
     if (anc && root.contains(anc)) return false
     capturedSvgs.add(el)
     const cap = captureSvg(el as SVGSVGElement, ctx)
     if (cap) {
+      lastCaptureTop = lastRectTop
       shapeBoxes.set(shapeGroup, cap.box)
       appendSvg(cap, glyphs, blockIndex, shapeGroup++, clip, depthOf(el, textDepth), sequence)
     }
@@ -897,7 +1135,7 @@ export function createSvgRunner(
       const last = glyphs[glyphs.length - 1]
       if (last?.shapeGroup !== undefined) {
         const seq = nextSequence(
-          rs.hasMarkAnchor ? rs.markAnchorLineKey : Math.round(el.getBoundingClientRect().top * 4),
+          rs.hasMarkAnchor ? rs.markAnchorLineKey : Math.round(lastCaptureTop * 4),
         )
         for (let i = glyphs.length - 1; i >= 0 && glyphs[i]!.shapeGroup === last.shapeGroup; i--) {
           ;(glyphs[i] as { sequence: number }).sequence = seq

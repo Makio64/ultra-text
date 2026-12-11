@@ -5,14 +5,21 @@ import {
   MeshBasicNodeMaterial,
   OrthographicCamera,
   Scene,
+  StorageBufferAttribute,
   WebGPURenderer,
   WGSLNodeBuilder,
   type Material,
   type Node,
 } from 'three/webgpu'
-import { renderGroup, vec4 } from 'three/tsl'
-import { windfoilKernelSkirt } from '../src/windfoil/coverage.js'
+import { renderGroup, storage, vec4, wgslFn } from 'three/tsl'
+import {
+  BoundStorageNode,
+  createWindfoilCoverage,
+  windfoilKernelSkirt,
+} from '../src/windfoil/coverage.js'
+import { UNIFORM_EM } from '../src/windfoil/geometry.js'
 import { buildWindfoilBackend } from '../src/windfoil/runtime.js'
+import { WindfoilMaterial } from '../src/windfoil/WindfoilMaterial.js'
 import type {
   DomLayoutSnapshot,
   GlyphRequest,
@@ -137,7 +144,7 @@ async function generate(
   const part = backend!.color ?? backend!,
     geometry = part.createGeometry(layout, 0).geometry,
     source = part.createMaterial({
-      motion: { enabled: false },
+      motion: { enabled: false, mode: 'slide-up' },
       maxSequence: 0,
       ...(customFill ? { fill: customFill === true ? () => vec4(0, 1, 0, 0.75) : customFill } : {}),
       ...(tone === undefined ? {} : { tone }),
@@ -213,7 +220,18 @@ describe('Windfoil shader graphs', () => {
     expect(shader.fragment).toContain('fn windfoil_integrate_linear')
     expect(shader.fragment).not.toContain('windfoil_integrate_inside')
     expect(shader.fragment).not.toContain('discard')
-    expect(shader.fragment).toMatch(/select\( 0\.0, .*, .*vUltraTextLocal\.x >= vUltraTextClip\.x/)
+    // Beauty pass evaluates pixel metrics in uniform control flow, then gates curve integration
+    // inside `If(this.insideClip, ...)` without `discard;`.
+    const beautyMain = shader.fragment.slice(shader.fragment.indexOf('@fragment'))
+    const metricsAt = beautyMain.indexOf('windfoil_pixel_metrics_auto(')
+    const clipAt = beautyMain.indexOf('vUltraTextLocal.x >= vUltraTextClip.x')
+    const evalAt = beautyMain.indexOf('windfoil_evaluate_face(')
+    expect(metricsAt).toBeGreaterThan(-1)
+    expect(clipAt).toBeGreaterThan(metricsAt)
+    expect(evalAt).toBeGreaterThan(clipAt)
+    expect(shader.fragment).toContain('fn windfoil_evaluate_face')
+    expect(shader.fragment).toContain('fn windfoil_integrate_face')
+    expect(shader.fragment).toContain('fn windfoil_profile_face')
     // Beauty pass uses WindfoilClipSpaceNode (colX * offset.x + colY * offset.y + clip0) with 1 mat4*vec4.
     expect(shader.vertex).toContain('fn windfoil_vertex_skirt')
     expect(shader.vertex).not.toContain('vec4<f32>( positionLocal, 1.0 )')
@@ -221,8 +239,8 @@ describe('Windfoil shader graphs', () => {
       createHash('sha256')
         .update(shader.vertex + '\0' + shader.fragment)
         .digest('hex'),
-    ).toBe('b0cac396d482786a0f83b845f07011f33d10466df854772b427ef50e210ba8f6')
-    // Depth-writing passes retain the pre-discard-removal shader graph verbatim.
+    ).toBe('dfea760bddac992dd4fedf79f2a57db489ee59213d522b65bb096aff641b8066')
+    // Depth-writing passes retain early discard before evaluating coverage.
     const depthShader = await generate(
       false,
       'layers',
@@ -234,12 +252,14 @@ describe('Windfoil shader graphs', () => {
       false,
       true,
     )
-    expect(depthShader.fragment).toContain('discard;')
+    const depthMain = depthShader.fragment.slice(depthShader.fragment.indexOf('@fragment'))
+    expect(depthMain.indexOf('discard;')).toBeGreaterThan(-1)
+    expect(depthMain.indexOf('discard;')).toBeLessThan(depthMain.indexOf('windfoil_evaluate_face('))
     expect(
       createHash('sha256')
         .update(depthShader.vertex + '\0' + depthShader.fragment)
         .digest('hex'),
-    ).toBe('005409750da2ff50d3077cc20a9c86da8f8f6e017edd56840e8f7ca8779c6d98')
+    ).toBe('8f6deaa2beaa090be7207abbad518b0e22078b0d200420a894f015cf80db6dca')
   })
   it('adds just one layer attribute and evaluates gradients with integer storage indices', async () => {
     const shader = await generate(true)
@@ -248,7 +268,11 @@ describe('Windfoil shader graphs', () => {
     expect(shader.fragment).toContain('ultraWindfoilPaints')
     expect(shader.fragment).toContain('unpack4x8unorm')
     expect(shader.fragment).not.toContain('discard')
-    expect(shader.fragment).toMatch(/select\( 0\.0, .*, .*vUltraTextLocal\.x >= vUltraTextClip\.x/)
+    const beautyMain = shader.fragment.slice(shader.fragment.indexOf('@fragment'))
+    expect(beautyMain.indexOf('vUltraTextLocal.x >= vUltraTextClip.x')).toBeGreaterThan(-1)
+    expect(beautyMain.indexOf('vUltraTextLocal.x >= vUltraTextClip.x')).toBeLessThan(
+      beautyMain.indexOf('windfoil_evaluate_face('),
+    )
     const depthShader = await generate(
       true,
       'layers',
@@ -260,10 +284,9 @@ describe('Windfoil shader graphs', () => {
       false,
       true,
     )
-    expect(depthShader.fragment.indexOf('discard;')).toBeGreaterThan(-1)
-    expect(depthShader.fragment.indexOf('discard;')).toBeLessThan(
-      depthShader.fragment.indexOf('for ('),
-    )
+    const depthMain = depthShader.fragment.slice(depthShader.fragment.indexOf('@fragment'))
+    expect(depthMain.indexOf('discard;')).toBeGreaterThan(-1)
+    expect(depthMain.indexOf('discard;')).toBeLessThan(depthMain.indexOf('windfoil_evaluate_face('))
   })
   // Three blends only the picture of a pass with several outputs: without `discard`, a glyph's
   // whole quad overwrites the normal under it.
@@ -277,9 +300,13 @@ describe('Windfoil shader graphs', () => {
       const drawn = (outputs: 1 | 2) =>
         generate(layered, compositing, false, false, false, false, undefined, false, false, outputs)
       const several = await drawn(2)
+      const severalMain = several.fragment.slice(several.fragment.indexOf('@fragment'))
+      const workAt = severalMain.search(
+        /\bfor \(|windfoil_(?:composite|evaluate_face|integrate_face)\(/,
+      )
       // Before the coverage loops, as a depth-writing pass has it.
-      expect(several.fragment.indexOf('discard;')).toBeGreaterThan(-1)
-      expect(several.fragment.indexOf('discard;')).toBeLessThan(several.fragment.indexOf('for ('))
+      expect(severalMain.indexOf('discard;')).toBeGreaterThan(-1)
+      expect(severalMain.indexOf('discard;')).toBeLessThan(workAt)
       // A pass with the picture alone is blended whole, and stays discard-free.
       expect((await drawn(1)).fragment).not.toContain('discard')
     },
@@ -301,11 +328,16 @@ describe('Windfoil shader graphs', () => {
         /@location\( \d+ \) (@interpolate\( flat, either \) )?(\w+) :/g,
       ))
         inputs.set(name!, flat !== undefined)
-      const truncated = [...shader.fragment.matchAll(/u32\( \(? ?(\w+)/g)]
+      const integerVaryings = [
+        ...shader.fragment.matchAll(/u32\( \(? ?(\w+)/g),
+        ...shader.fragment.matchAll(
+          /\bwindfoil_(?:evaluate_face|integrate_face|profile_face|composite\w*)\(\s*(\w+)/g,
+        ),
+      ]
         .map(([, name]) => name!)
         .filter((name) => inputs.has(name))
-      expect(truncated.length).toBeGreaterThan(0)
-      expect(truncated.filter((name) => !inputs.get(name))).toEqual([])
+      expect(integerVaryings.length).toBeGreaterThan(0)
+      expect(integerVaryings.filter((name) => !inputs.get(name))).toEqual([])
     }
   })
   it('hands a custom fill its glyph index through a flat varying', async () => {
@@ -342,7 +374,9 @@ describe('Windfoil shader graphs', () => {
     expect(shader.fragment).toContain('windfoilCell')
     expect(shader.fragment).toContain('0.998')
     expect(shader.fragment).not.toContain('discard')
-    expect(shader.fragment).toMatch(/select\( 0\.0, .*, .*vUltraTextLocal\.x >= vUltraTextClip\.x/)
+    expect(shader.fragment).toMatch(
+      /(?:select\( 0\.0, .*|if \(.*)vUltraTextLocal\.x >= vUltraTextClip\.x/,
+    )
     const depthShader = await generate(
       true,
       'shader',
@@ -354,10 +388,12 @@ describe('Windfoil shader graphs', () => {
       false,
       true,
     )
-    expect(depthShader.fragment.indexOf('discard;')).toBeGreaterThan(-1)
-    expect(depthShader.fragment.indexOf('discard;')).toBeLessThan(
-      depthShader.fragment.indexOf('for ('),
+    const depthMain = depthShader.fragment.slice(depthShader.fragment.indexOf('@fragment'))
+    const depthWork = depthMain.search(
+      /\bfor \(|windfoil_(?:composite|evaluate_face|integrate_face)\(/,
     )
+    expect(depthMain.indexOf('discard;')).toBeGreaterThan(-1)
+    expect(depthMain.indexOf('discard;')).toBeLessThan(depthWork)
   })
   it('omits gradient code and stop bindings for solid/foreground composite resources', async () => {
     const shader = await generate(true, 'shader', false, true, true, true)
@@ -367,7 +403,9 @@ describe('Windfoil shader graphs', () => {
     expect(shader.fragment).not.toContain('ultraWindfoilStops')
     expect(shader.fragment).not.toContain('atan2(')
     expect(shader.fragment).not.toContain('discard')
-    expect(shader.fragment).toMatch(/select\( 0\.0, .*, .*vUltraTextLocal\.x >= vUltraTextClip\.x/)
+    expect(shader.fragment).toMatch(
+      /(?:select\( 0\.0, .*|if \(.*)vUltraTextLocal\.x >= vUltraTextClip\.x/,
+    )
   })
   it('keeps shadow loops clipped and independent of paint tables with foreground fill and cloning', async () => {
     const shadow = await generate(true, 'shader', true, true, true)
@@ -375,8 +413,12 @@ describe('Windfoil shader graphs', () => {
     expect(shadow.fragment).toContain('windfoilCell')
     expect(shadow.fragment).not.toContain('ultraWindfoilPaints')
     expect(shadow.fragment).not.toContain('ultraWindfoilStops')
-    expect(shadow.fragment.indexOf('discard;')).toBeGreaterThan(-1)
-    expect(shadow.fragment.indexOf('discard;')).toBeLessThan(shadow.fragment.indexOf('for ('))
+    const shadowMain = shadow.fragment.slice(shadow.fragment.indexOf('@fragment'))
+    const shadowWork = shadowMain.search(
+      /\bfor \(|windfoil_(?:composite_shadow|composite|evaluate_face|integrate_face)\(/,
+    )
+    expect(shadowMain.indexOf('discard;')).toBeGreaterThan(-1)
+    expect(shadowMain.indexOf('discard;')).toBeLessThan(shadowWork)
     expect(shadow.attributes.length).toBeLessThanOrEqual(7)
     const beauty = await generate(true, 'layers', false, true, true)
     expect(beauty.attributes).toContain('windfoilLayer')
@@ -442,7 +484,7 @@ describe('Windfoil shader graphs', () => {
       createHash('sha256')
         .update(shader.vertex + '\0' + shader.fragment)
         .digest('hex'),
-    ).toBe('3e865911ba87a7b3bd1819e9c21a8723cd84ff0f2ed77da7ddb22324e1684ce9')
+    ).toBe('f0f5e05348f3a1c4f6e62f00b006028ff343e804623c9aafab0f1a76f5c705f8')
     const depthShader = await generate(
       false,
       'layers',
@@ -458,7 +500,7 @@ describe('Windfoil shader graphs', () => {
       createHash('sha256')
         .update(depthShader.vertex + '\0' + depthShader.fragment)
         .digest('hex'),
-    ).toBe('55fc53fe91b7c0c08f9d4d265525d29e0fdedd4a225477bbf13e08a8ba7ab9bc')
+    ).toBe('9e0d0c08e731c5084b926db44fd56bf7412066133b46d6466e36c1df19fb6caa')
     expect(shader.vertex + shader.fragment).not.toContain('vUltraTextTone')
   })
   it('tones text ink by default and never in a shadow mask', async () => {
@@ -554,21 +596,21 @@ describe('Windfoil shader graphs', () => {
     expect(shader.vertex).not.toMatch(/0\.5625|0\.9375/)
 
     // The fragment integrates a box 2d larger, sampled d lower on screen, and divides by one
-    // growth; the ink-profile test keeps the pixel's own size.
+    // growth; the ink-profile test keeps the pixel's own size. Derivatives run in uniform
+    // control flow before the clip branch.
     const box =
-      /let (\w+) = max\( vUltraWindfoilDilation, 0\.0 \);\n\tlet (\w+) = \( \( \1 \* 2\.0 \) \+ 1\.0 \);\n\t(?:let )?\w+ = dpdx\( vUltraWindfoilPosition \);\n\t(?:let )?(\w+) = - dpdy\( vUltraWindfoilPosition \);\n\t(?:let )?(\w+) = max\( vec2<f32>\( length/.exec(
+      /let (\w+) = - dpdy\( vUltraWindfoilPosition \);\r?\n\t+let (\w+) = windfoil_pixel_metrics\( vUltraWindfoilPosition, \1 \);[\s\S]*?let (\w+) = max\( vUltraWindfoilDilation, 0\.0 \);\r?\n\t+let (\w+) = \( \( \3 \* 2\.0 \) \+ 1\.0 \);/.exec(
         shader.fragment,
       )
     expect(box).not.toBeNull()
-    const [, amount, growth, down, pixel] = box!
-    expect(shader.fragment).toContain(`( ${pixel} * vec2<f32>( ${growth} ) )`)
+    const [, down, metrics, amount, growth] = box!
+    expect(shader.fragment).toContain(`( ${metrics}.xy * vec2<f32>( ${growth} ) )`)
     expect(shader.fragment).toContain(
       `( vUltraWindfoilPosition - ( ${down} * vec2<f32>( ${amount} ) ) )`,
     )
-    expect(shader.fragment).toContain(`if ( all( ( ( ${pixel} * vec2<f32>( 3.7 ) ) >= `)
-    expect(shader.fragment).toContain(
-      `abs( ( windfoilIntegral / ( ( ${pixel}.x * ${pixel}.y ) * ${growth} ) ) )`,
-    )
+    expect(shader.fragment).toContain(`if ( all( ( ( ${metrics}.xy * vec2<f32>( 3.7 ) ) >= `)
+    expect(shader.fragment).toContain(`( ( ${metrics}.z * ${metrics}.w ) / ${growth} )`)
+    expect(shader.fragment).toMatch(/clamp\( abs\( \( windfoilIntegral \* \w+ \) \), 0\.0, 1\.0 \)/)
     // The model's table stops with its dilation.
     expect(shader.fragment).toContain('( vUltraTextTone.z * step( 0.0, vUltraWindfoilDilation ) )')
 
@@ -576,15 +618,20 @@ describe('Windfoil shader graphs', () => {
     // stage writes and never reads it.
     const shadow = await model(macos, true, true)
     expect(shadow.fragment.split('vUltraWindfoilDilation').length - 1).toBe(1)
-    expect(shadow.fragment).toMatch(/abs\( \( windfoilIntegral \/ \( \w+\.x \* \w+\.y \) \) \)/)
+    expect(shadow.fragment).toMatch(
+      /windfoil_evaluate_face\( vUltraWindfoilBand, vUltraWindfoilBounds, vUltraWindfoilPosition, (\w+)\.xy, \( \1\.z \* \1\.w \) \)/,
+    )
 
     // Three multiplies a shadow map's silhouette by the beauty alpha: the pass still
     // integrates once, over the pixel's own box.
     const warn = vi.spyOn(console, 'warn')
     const pass = await model(macos, true, 'pass')
     expect(warn).not.toHaveBeenCalled()
-    expect(pass.fragment.split('var<private> windfoilIntegral').length - 1).toBe(1)
-    expect(pass.fragment).toMatch(/abs\( \( windfoilIntegral \/ \( \w+\.x \* \w+\.y \) \) \)/)
+    const passMain = pass.fragment.slice(pass.fragment.indexOf('@fragment'))
+    expect(passMain.split('windfoil_evaluate_face(').length - 1).toBe(1)
+    expect(passMain).toMatch(
+      /windfoil_evaluate_face\( vUltraWindfoilBand, vUltraWindfoilBounds, vUltraWindfoilPosition, (\w+)\.xy, \( \1\.z \* \1\.w \) \)/,
+    )
     expect(pass.fragment).not.toContain('max( vUltraWindfoilDilation, 0.0 )')
     // The conversion is for the beauty pass: none of it reaches a shadow map.
     expect(pass.fragment).not.toContain('0.305306011')
@@ -631,6 +678,162 @@ describe('Windfoil shader graphs', () => {
       createHash('sha256')
         .update(shadow.vertex + '\0' + shadow.fragment)
         .digest('hex'),
-    ).toBe('b85b4fa7bc6ca670ba07242f8d619adf7d0337f8113bb87dda3c033fa4187f16')
+    ).toBe('acbe8bdd2f95824197506c0e3f41885588a625b5b2a61a62667087dd4359108d')
+  })
+
+  it('omits vUltraTextLocal, vUltraTextClip, and insideClip branch when clipped is false', async () => {
+    vi.stubGlobal('GPUShaderStage', { VERTEX: 1, FRAGMENT: 2, COMPUTE: 4 })
+    const renderer = readyForShaderGeneration(
+      new WebGPURenderer({ canvas: document.createElement('canvas') }),
+    )
+    renderers.push(renderer)
+    vi.spyOn(renderer, 'init').mockResolvedValue(renderer)
+    vi.spyOn(renderer, 'setAnimationLoop').mockResolvedValue(undefined)
+    vi.spyOn(renderer, 'hasFeature').mockReturnValue(false)
+    const backend = await buildWindfoilBackend(
+      renderer,
+      [request],
+      { outlineProvider: () => outline },
+      new AbortController().signal,
+    )
+    const { geometry } = backend!.createGeometry(snapshot, 0, undefined, true, true)
+    const mat = backend!.createMaterial({
+      motion: false,
+      maxSequence: 0,
+      tone: false,
+      clipped: false,
+    })
+    const mesh = new Mesh(geometry, mat)
+    const scene = new Scene()
+    scene.add(mesh)
+    const builder = new WGSLNodeBuilder(mesh, renderer) as unknown as {
+      scene: Scene
+      camera: OrthographicCamera
+      material: Material
+      context: { material: Material }
+      build(): void
+      vertexShader: string
+      fragmentShader: string
+    }
+    builder.scene = scene
+    builder.camera = new OrthographicCamera(0, 20, 20, 0, 0.1, 10)
+    builder.material = mat
+    builder.context.material = mat
+    builder.build()
+    expect(builder.vertexShader).not.toContain('vUltraTextLocal')
+    expect(builder.vertexShader).not.toContain('vUltraTextClip')
+    expect(builder.fragmentShader).not.toContain('vUltraTextLocal')
+    expect(builder.fragmentShader).not.toContain('vUltraTextClip')
+    expect(builder.fragmentShader).not.toContain('discard;')
+    expect(builder.fragmentShader).toContain('windfoil_pixel_metrics_auto(')
+    mat.dispose()
+    geometry.dispose()
+    backend!.dispose()
+  })
+
+  it('supports UNIFORM_EM fallback when sdfMeta is omitted under macOS dilation and shares consolidated WGSL helpers across passes', async () => {
+    vi.stubGlobal('GPUShaderStage', { VERTEX: 1, FRAGMENT: 2, COMPUTE: 4 })
+    const renderer = readyForShaderGeneration(
+      new WebGPURenderer({ canvas: document.createElement('canvas') }),
+    )
+    renderers.push(renderer)
+    vi.spyOn(renderer, 'init').mockResolvedValue(renderer)
+    vi.spyOn(renderer, 'setAnimationLoop').mockResolvedValue(undefined)
+    vi.spyOn(renderer, 'hasFeature').mockReturnValue(false)
+    const backend = await buildWindfoilBackend(
+      renderer,
+      [request],
+      { outlineProvider: () => outline },
+      new AbortController().signal,
+    )
+    const { geometry } = backend!.createGeometry(snapshot, 0)
+    geometry.deleteAttribute('sdfClip')
+    geometry.deleteAttribute('sdfMeta')
+    ;(geometry as unknown as Record<symbol, number>)[UNIFORM_EM] = -24
+    const mat = backend!.createMaterial({
+      motion: false,
+      maxSequence: 0,
+      clipped: false,
+      tone: { model: 'macos' },
+    })
+    const build = (m: Material) => {
+      const mesh = new Mesh(geometry, m)
+      const scene = new Scene()
+      scene.add(mesh)
+      const builder = new WGSLNodeBuilder(mesh, renderer) as unknown as {
+        scene: Scene
+        camera: OrthographicCamera
+        material: Material
+        context: { material: Material }
+        updateNodes: readonly {
+          updateType?: string
+          value?: unknown
+          update?(frame: unknown): void
+        }[]
+        build(): void
+        vertexShader: string
+        fragmentShader: string
+      }
+      builder.scene = scene
+      builder.camera = new OrthographicCamera(0, 20, 20, 0, 0.1, 10)
+      builder.material = m
+      builder.context.material = m
+      builder.build()
+      return builder
+    }
+    const beauty1 = build(mat)
+    const beauty2 = build(mat)
+    expect(beauty2.fragmentShader).toBe(beauty1.fragmentShader)
+    expect(beauty1.vertexShader).not.toContain('vUltraTextClip')
+    expect(beauty1.fragmentShader).toContain('windfoil_pixel_metrics(')
+    for (const node of beauty1.updateNodes) {
+      if (node.updateType === 'object') node.update?.({ object: new Mesh(geometry, mat) })
+    }
+    expect(beauty1.updateNodes.some((n) => n.value === 24)).toBe(true)
+    for (const helper of [
+      'windfoil_integrate_linear',
+      'windfoil_integrate_piece',
+      'windfoil_integrate_face',
+      'windfoil_profile_face',
+      'windfoil_pixel_metrics',
+    ]) {
+      expect(beauty1.fragmentShader.match(new RegExp(`\\bfn ${helper}\\b`, 'g'))?.length).toBe(1)
+    }
+
+    // vec2 curve storage and BoundStorageNode custom vec4 nodeType both compile cleanly.
+    const vec2Curves = new StorageBufferAttribute(
+      new Float32Array([0, 0, 10, 0, 5, 0, 0, 0, 10, 0, 5, 0]),
+      2,
+    )
+    const vec2Rows = new StorageBufferAttribute(new Uint32Array([0, 1, 0, 0, 0, 0]), 1)
+    const curvesNode = storage(vec2Curves, 'vec2', vec2Curves.count).toReadOnly()
+    const rowsNode = storage(vec2Rows, 'uint', vec2Rows.count).toReadOnly()
+    const vec2Mat = new WindfoilMaterial({ curves: curvesNode, rows: rowsNode, motion: false })
+    const vec2Built = build(vec2Mat)
+    expect(vec2Built.fragmentShader).toContain('array< vec2<f32> >')
+    expect(vec2Built.fragmentShader).toContain('fn windfoil_integrate_face')
+    expect(vec2Built.fragmentShader).not.toContain('fn windfoil_integrate_linear')
+
+    const { wgsl } = createWindfoilCoverage({ curves: curvesNode, rows: rowsNode })
+    const wrapEvaluate = wgslFn<{ header: Node<'vec4'> }>(
+      `fn windfoil_test_wrap(header: vec4f) -> vec4f { return vec4f(windfoil_evaluate_face(header, vec4f(0.0, 0.0, 10.0, 10.0), vec2f(5.0), vec2f(1.0), 1.0)); }`,
+      [wgsl.evaluateFaceNode],
+    )
+    const customMat = new MeshBasicNodeMaterial()
+    customMat.colorNode = new BoundStorageNode(
+      () => wrapEvaluate({ header: vec4(0, 1, 10, 0.1) }),
+      wgsl.buffers,
+      'vec4',
+    ) as unknown as Node<'vec4'>
+    const customBuilt = build(customMat)
+    expect(customBuilt.fragmentShader).toContain('var<storage, read> ultraWindfoilRows')
+    expect(customBuilt.fragmentShader).toContain('fn windfoil_evaluate_face')
+    expect(customBuilt.fragmentShader).toContain('fn windfoil_test_wrap')
+
+    customMat.dispose()
+    vec2Mat.dispose()
+    mat.dispose()
+    geometry.dispose()
+    backend!.dispose()
   })
 })

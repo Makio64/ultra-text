@@ -4,7 +4,7 @@ import type {
   WindfoilGlyphOutline,
   WindfoilOutlineProvider,
 } from '../types.js'
-import { createCffGlyphDecoder } from './cff.js'
+import { createCffGlyphDecoder, i16 as readI16, u16 as readU16, u32 as readU32 } from './cff.js'
 
 export interface TrueTypeFont {
   readonly unitsPerEm: number
@@ -23,13 +23,10 @@ export interface FontOutlineProviderOptions {
   readonly decodeWoff2?: (bytes: Uint8Array) => Uint8Array | Promise<Uint8Array>
 }
 
-function isBinarySource(value: unknown): value is ArrayBuffer | ArrayBufferView {
-  return (
-    value instanceof ArrayBuffer ||
-    ArrayBuffer.isView(value) ||
-    Object.prototype.toString.call(value) === '[object ArrayBuffer]'
-  )
-}
+const isBinarySource = (value: unknown): value is ArrayBuffer | ArrayBufferView =>
+  value instanceof ArrayBuffer ||
+  ArrayBuffer.isView(value) ||
+  Object.prototype.toString.call(value) === '[object ArrayBuffer]'
 
 function toUint8View(source: ArrayBuffer | ArrayBufferView): Uint8Array {
   if (source instanceof Uint8Array) return source
@@ -38,6 +35,10 @@ function toUint8View(source: ArrayBuffer | ArrayBufferView): Uint8Array {
   }
   if (isBinarySource(source)) return new Uint8Array(source)
   throw new TypeError('parseTrueTypeFont: expected ArrayBuffer or ArrayBufferView')
+}
+
+const ttErr = (msg: string): never => {
+  throw new Error(`parseTrueTypeFont: ${msg}`)
 }
 
 const EMPTY_BBOX: WindfoilBoundingBox = Object.freeze([0, 0, 0, 0])
@@ -69,27 +70,6 @@ function growTyped<T extends Uint16Array | Uint8Array | Uint32Array | Float32Arr
   const next = new Ctor(nextPow2(arr.length, required))
   if (copyLen > 0) next.set(arr.subarray(0, copyLen))
   return next
-}
-
-function ensurePointScratch(count: number): void {
-  if (count <= ttFlags.length) return
-  const size = nextPow2(ttFlags.length, count)
-  ttFlags = new Uint8Array(size)
-  ttXs = new Int32Array(size)
-  ttYs = new Int32Array(size)
-}
-
-function ensureCompositePoints(required: number, currentLen: number): void {
-  if (required <= compX.length) return
-  compX = growTyped(compX, Float64Array, required, currentLen)
-  compY = growTyped(compY, Float64Array, required, currentLen)
-  compOn = growTyped(compOn, Uint8Array, required, currentLen)
-}
-
-function ensureCompositeContours(required: number, currentLen: number): void {
-  if (required <= compStarts.length) return
-  compStarts = growTyped(compStarts, Uint32Array, required, currentLen)
-  compLens = growTyped(compLens, Uint32Array, required, currentLen)
 }
 
 function pushTTQuad(
@@ -185,77 +165,82 @@ function emitContourRange(
  * outline reader for Slug. Supports Unicode `cmap` formats 4 and 12, simple & composite TrueType
  * contours, and CFF Type 2 CharStrings with adaptive cubic-to-quadratic conversion.
  */
+const SFNT_TAGS = 'headhheamaxpcmaplocaglyfCFF '
+
 export function parseTrueTypeFont(source: ArrayBuffer | ArrayBufferView): TrueTypeFont {
   const bytes = toUint8View(source)
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
-  if (view.byteLength < 12) {
-    throw new Error('parseTrueTypeFont: buffer too short')
-  }
-  const sfntVersion = view.getUint32(0)
-  if (sfntVersion === 0x774f4632) {
-    throw new Error('parseTrueTypeFont: WOFF2 requires decodeWoff2')
-  }
-  if (sfntVersion === 0x774f4646) {
-    throw new Error('parseTrueTypeFont: WOFF is unsupported')
-  }
+  const byteLen = bytes.byteLength
+  if (byteLen < 12) ttErr('buffer too short')
+  const u16 = (o: number): number => readU16(bytes, o)
+  const i16 = (o: number): number => readI16(bytes, o)
+  const u32 = (o: number): number => readU32(bytes, o)
 
-  const numTables = view.getUint16(4)
-  const tables = new Map<string, number>()
+  const sfntVersion = u32(0)
+  if (sfntVersion === 0x774f4632) ttErr('WOFF2 requires decodeWoff2')
+  if (sfntVersion === 0x774f4646) ttErr('WOFF is unsupported')
+
+  const numTables = u16(4)
+  const offs = [-1, -1, -1, -1, -1, -1, -1]
   for (let i = 0; i < numTables; i++) {
     const at = 12 + i * 16
-    if (at + 16 > view.byteLength) break
-    const tag = String.fromCharCode(
-      view.getUint8(at),
-      view.getUint8(at + 1),
-      view.getUint8(at + 2),
-      view.getUint8(at + 3),
-    )
-    tables.set(tag, view.getUint32(at + 8))
+    if (at + 16 > byteLen) break
+    const b0 = bytes[at]!
+    const b1 = bytes[at + 1]!
+    const b2 = bytes[at + 2]!
+    const b3 = bytes[at + 3]!
+    for (let k = 0; k < 7; k++) {
+      const t = k * 4
+      if (
+        b0 === SFNT_TAGS.charCodeAt(t) &&
+        b1 === SFNT_TAGS.charCodeAt(t + 1) &&
+        b2 === SFNT_TAGS.charCodeAt(t + 2) &&
+        b3 === SFNT_TAGS.charCodeAt(t + 3)
+      ) {
+        offs[k] = u32(at + 8)
+        break
+      }
+    }
   }
 
-  const isCff = sfntVersion === 0x4f54544f || (tables.has('CFF ') && !tables.has('glyf'))
-  const cffOffset = isCff ? tables.get('CFF ') : undefined
-  if (isCff && cffOffset === undefined) {
-    throw new Error('parseTrueTypeFont: missing "CFF " table')
-  }
+  const req = (k: number): number =>
+    offs[k]! >= 0 ? offs[k]! : ttErr(`missing "${SFNT_TAGS.slice(k * 4, k * 4 + 4)}" table`)
+  const cffOff = offs[6]!
+  const isCff = sfntVersion === 0x4f54544f || (cffOff >= 0 && offs[5]! < 0)
+  if (isCff) req(6)
 
-  const table = (tag: string): number => {
-    const offset = tables.get(tag)
-    if (offset === undefined) throw new Error(`parseTrueTypeFont: missing "${tag}" table`)
-    return offset
-  }
+  const head = req(0)
+  const unitsPerEm = u16(head + 18)
+  const hhea = req(1)
+  const ascent = i16(hhea + 4)
+  const descent = i16(hhea + 6)
+  const glyphCount = u16(req(2) + 4)
 
-  const head = table('head')
-  const unitsPerEm = view.getUint16(head + 18)
-  const hhea = table('hhea')
-  const ascent = view.getInt16(hhea + 4)
-  const descent = view.getInt16(hhea + 6)
-  const glyphCount = view.getUint16(table('maxp') + 4)
-
-  const cmapBase = table('cmap')
-  const subtableCount = view.getUint16(cmapBase + 2)
+  const cmapBase = req(3)
+  const subtableCount = u16(cmapBase + 2)
   let chosen = -1
   let chosenFormat = 0
   for (let i = 0; i < subtableCount; i++) {
     const at = cmapBase + 4 + i * 8
-    const platform = view.getUint16(at)
-    const encoding = view.getUint16(at + 2)
-    const offset = cmapBase + view.getUint32(at + 4)
-    const format = view.getUint16(offset)
-    const unicode = platform === 0 || (platform === 3 && (encoding === 1 || encoding === 10))
-    if (unicode && (format === 12 || (format === 4 && chosenFormat !== 12))) {
+    const platform = u16(at)
+    const encoding = u16(at + 2)
+    const offset = cmapBase + u32(at + 4)
+    const format = u16(offset)
+    if (
+      (platform === 0 || (platform === 3 && (encoding === 1 || encoding === 10))) &&
+      (format === 12 || (format === 4 && chosenFormat !== 12))
+    ) {
       chosen = offset
       chosenFormat = format
     }
   }
-  if (chosen < 0) throw new Error('parseTrueTypeFont: font has no Unicode cmap subtable')
+  if (chosen < 0) ttErr('font has no Unicode cmap subtable')
 
-  const f4Segments = chosenFormat === 4 ? view.getUint16(chosen + 6) >> 1 : 0
+  const f4Segments = chosenFormat === 4 ? u16(chosen + 6) >> 1 : 0
   const f4Ends = chosen + 14
   const f4Starts = f4Ends + f4Segments * 2 + 2
   const f4Deltas = f4Starts + f4Segments * 2
   const f4Ranges = f4Deltas + f4Segments * 2
-  const f12Groups = chosenFormat === 12 ? view.getUint32(chosen + 12) : 0
+  const f12Groups = chosenFormat === 12 ? u32(chosen + 12) : 0
   const f12Base = chosen + 16
   // Lazy binary search + small ASCII table avoids O(totalGlyphs) upfront Map builds on cold start.
   const asciiCmap = new Int32Array(256).fill(-2)
@@ -277,20 +262,19 @@ export function parseTrueTypeFont(source: ArrayBuffer | ArrayBufferView): TrueTy
         let hi = f4Segments - 1
         while (lo <= hi) {
           const mid = (lo + hi) >>> 1
-          const end = view.getUint16(f4Ends + mid * 2)
-          if (codePoint > end) lo = mid + 1
+          if (codePoint > u16(f4Ends + mid * 2)) lo = mid + 1
           else hi = mid - 1
         }
         if (lo < f4Segments) {
-          const start = view.getUint16(f4Starts + lo * 2)
+          const start = u16(f4Starts + lo * 2)
           if (codePoint >= start) {
-            const rangeOffset = view.getUint16(f4Ranges + lo * 2)
-            let glyph = codePoint
-            if (rangeOffset !== 0) {
-              glyph = view.getUint16(f4Ranges + lo * 2 + rangeOffset + (codePoint - start) * 2)
-            }
+            const rangeOffset = u16(f4Ranges + lo * 2)
+            let glyph =
+              rangeOffset !== 0
+                ? u16(f4Ranges + lo * 2 + rangeOffset + (codePoint - start) * 2)
+                : codePoint
             if (glyph !== 0) {
-              glyph = (glyph + view.getInt16(f4Deltas + lo * 2)) & 0xffff
+              glyph = (glyph + i16(f4Deltas + lo * 2)) & 0xffff
               if (glyph !== 0) result = glyph
             }
           }
@@ -301,16 +285,14 @@ export function parseTrueTypeFont(source: ArrayBuffer | ArrayBufferView): TrueTy
       let hi = f12Groups - 1
       while (lo <= hi) {
         const mid = (lo + hi) >>> 1
-        const start = view.getUint32(f12Base + mid * 12)
-        if (codePoint < start) hi = mid - 1
+        if (codePoint < u32(f12Base + mid * 12)) hi = mid - 1
         else lo = mid + 1
       }
       if (hi >= 0) {
         const at = f12Base + hi * 12
-        const start = view.getUint32(at)
-        const end = view.getUint32(at + 4)
-        if (codePoint <= end) {
-          const glyph = (view.getUint32(at + 8) + (codePoint - start)) >>> 0
+        const start = u32(at)
+        if (codePoint <= u32(at + 4)) {
+          const glyph = (u32(at + 8) + (codePoint - start)) >>> 0
           if (glyph !== 0) result = glyph
         }
       }
@@ -321,36 +303,34 @@ export function parseTrueTypeFont(source: ArrayBuffer | ArrayBufferView): TrueTy
     return result
   }
 
-  const decodeCff =
-    cffOffset !== undefined
-      ? createCffGlyphDecoder(view, cffOffset, unitsPerEm, ascent, descent)
-      : null
-  const longOffsets = decodeCff ? false : view.getInt16(head + 50) !== 0
-  const loca = decodeCff ? 0 : table('loca')
-  const glyf = decodeCff ? 0 : table('glyf')
-  const u16 = (o: number): number => (bytes[o]! << 8) | bytes[o + 1]!
-  const i16 = (o: number): number => (((bytes[o]! << 8) | bytes[o + 1]!) << 16) >> 16
+  const decodeCff = isCff ? createCffGlyphDecoder(bytes, cffOff, unitsPerEm, ascent, descent) : null
+  const longOffsets = decodeCff ? false : i16(head + 50) !== 0
+  const loca = decodeCff ? 0 : req(4)
+  const glyf = decodeCff ? 0 : req(5)
   const glyphOffset = (index: number): number =>
-    longOffsets ? view.getUint32(loca + index * 4) : u16(loca + index * 2) * 2
+    longOffsets ? u32(loca + index * 4) : u16(loca + index * 2) * 2
 
   function readSimplePoints(at: number, contourCount: number): number {
     if (contourCount === 0) return 0
-    if (contourCount > ttEnds.length)
+    if (contourCount > ttEnds.length) {
       ttEnds = new Uint16Array(nextPow2(ttEnds.length, contourCount))
-    for (let c = 0; c < contourCount; c++) {
-      ttEnds[c] = u16(at + 10 + c * 2)
     }
+    for (let c = 0; c < contourCount; c++) ttEnds[c] = u16(at + 10 + c * 2)
     const pointCount = ttEnds[contourCount - 1]! + 1
     let cursor = at + 10 + contourCount * 2
     cursor += 2 + u16(cursor)
-    ensurePointScratch(pointCount)
+    if (pointCount > ttFlags.length) {
+      const size = nextPow2(ttFlags.length, pointCount)
+      ttFlags = new Uint8Array(size)
+      ttXs = new Int32Array(size)
+      ttYs = new Int32Array(size)
+    }
     let fIdx = 0
     while (fIdx < pointCount) {
       const flag = bytes[cursor++]!
       ttFlags[fIdx++] = flag
       if (flag & 8) {
-        const repeat = bytes[cursor++]!
-        const end = Math.min(pointCount, fIdx + repeat)
+        const end = Math.min(pointCount, fIdx + bytes[cursor++]!)
         while (fIdx < end) ttFlags[fIdx++] = flag
       }
     }
@@ -377,23 +357,6 @@ export function parseTrueTypeFont(source: ArrayBuffer | ArrayBufferView): TrueTy
   const makeOutline = (bbox: WindfoilBoundingBox, quadratics: Float32Array): WindfoilGlyphOutline =>
     Object.freeze({ unitsPerEm, ascent, descent, bbox, quadratics })
 
-  function decodeSimpleGlyph(
-    at: number,
-    contourCount: number,
-    bbox: WindfoilBoundingBox,
-  ): WindfoilGlyphOutline {
-    if (contourCount === 0) return makeOutline(bbox, EMPTY_QUADRATICS)
-    readSimplePoints(at, contourCount)
-    let quadLen = 0
-    let first = 0
-    for (let c = 0; c < contourCount; c++) {
-      const last = ttEnds[c]!
-      quadLen = emitContourRange(ttXs, ttYs, ttFlags, first, last - first + 1, quadLen)
-      first = last + 1
-    }
-    return makeOutline(bbox, ttQuads.slice(0, quadLen))
-  }
-
   function appendGlyphContours(
     index: number,
     a: number,
@@ -409,13 +372,30 @@ export function parseTrueTypeFont(source: ArrayBuffer | ArrayBufferView): TrueTy
     const start = glyphOffset(index)
     if (glyphOffset(index + 1) <= start) return true
     const at = glyf + start
-    const contourCount = view.getInt16(at)
+    const contourCount = i16(at)
     if (contourCount >= 0) {
       const pointCount = readSimplePoints(at, contourCount)
       if (pointCount === 0) return true
-      ensureCompositePoints(state.pointLen + pointCount, state.pointLen)
-      ensureCompositeContours(state.contourLen + contourCount, state.contourLen)
       const ptBase = state.pointLen
+      if (ptBase + pointCount > compX.length) {
+        compX = growTyped(compX, Float64Array, ptBase + pointCount, ptBase)
+        compY = growTyped(compY, Float64Array, ptBase + pointCount, ptBase)
+        compOn = growTyped(compOn, Uint8Array, ptBase + pointCount, ptBase)
+      }
+      if (state.contourLen + contourCount > compStarts.length) {
+        compStarts = growTyped(
+          compStarts,
+          Uint32Array,
+          state.contourLen + contourCount,
+          state.contourLen,
+        )
+        compLens = growTyped(
+          compLens,
+          Uint32Array,
+          state.contourLen + contourCount,
+          state.contourLen,
+        )
+      }
       for (let p = 0; p < pointCount; p++) {
         const x = ttXs[p]!
         const y = ttYs[p]!
@@ -427,8 +407,7 @@ export function parseTrueTypeFont(source: ArrayBuffer | ArrayBufferView): TrueTy
       for (let k = 0; k < contourCount; k++) {
         const last = ttEnds[k]!
         compStarts[state.contourLen] = ptBase + first
-        compLens[state.contourLen] = last - first + 1
-        state.contourLen++
+        compLens[state.contourLen++] = last - first + 1
         first = last + 1
       }
       state.pointLen = ptBase + pointCount
@@ -437,68 +416,66 @@ export function parseTrueTypeFont(source: ArrayBuffer | ArrayBufferView): TrueTy
 
     let cursor = at + 10
     for (;;) {
-      const flags = view.getUint16(cursor)
-      const component = view.getUint16(cursor + 2)
+      const flags = u16(cursor)
+      const component = u16(cursor + 2)
       cursor += 4
       if (!(flags & 2)) return false
-      const cdx = flags & 1 ? view.getInt16(cursor) : view.getInt8(cursor)
-      const cdy = flags & 1 ? view.getInt16(cursor + 2) : view.getInt8(cursor + 1)
+      const cdx = flags & 1 ? i16(cursor) : (bytes[cursor]! << 24) >> 24
+      const cdy = flags & 1 ? i16(cursor + 2) : (bytes[cursor + 1]! << 24) >> 24
       cursor += flags & 1 ? 4 : 2
       let ca = 1,
         cb = 0,
         cc = 0,
         cd = 1
       if (flags & 8) {
-        ca = cd = view.getInt16(cursor) / 16384
+        ca = cd = i16(cursor) / 16384
         cursor += 2
       } else if (flags & 0x40) {
-        ca = view.getInt16(cursor) / 16384
-        cd = view.getInt16(cursor + 2) / 16384
+        ca = i16(cursor) / 16384
+        cd = i16(cursor + 2) / 16384
         cursor += 4
       } else if (flags & 0x80) {
-        ca = view.getInt16(cursor) / 16384
-        cb = view.getInt16(cursor + 2) / 16384
-        cc = view.getInt16(cursor + 4) / 16384
-        cd = view.getInt16(cursor + 6) / 16384
+        ca = i16(cursor) / 16384
+        cb = i16(cursor + 2) / 16384
+        cc = i16(cursor + 4) / 16384
+        cd = i16(cursor + 6) / 16384
         cursor += 8
       }
-      const ok = appendGlyphContours(
-        component,
-        a * ca + c * cb,
-        b * ca + d * cb,
-        a * cc + c * cd,
-        b * cc + d * cd,
-        a * cdx + c * cdy + dx,
-        b * cdx + d * cdy + dy,
-        depth + 1,
-        state,
-      )
-      if (!ok) return false
+      if (
+        !appendGlyphContours(
+          component,
+          a * ca + c * cb,
+          b * ca + d * cb,
+          a * cc + c * cd,
+          b * cc + d * cd,
+          a * cdx + c * cdy + dx,
+          b * cdx + d * cdy + dy,
+          depth + 1,
+          state,
+        )
+      ) {
+        return false
+      }
       if (!(flags & 0x20)) return true
     }
   }
 
-  const readBbox = (at: number): WindfoilBoundingBox =>
-    Object.freeze([i16(at + 2), i16(at + 4), i16(at + 6), i16(at + 8)])
-
-  function decodeCompositeGlyph(at: number, index: number): WindfoilGlyphOutline | null {
-    const bbox = readBbox(at)
-    const state = { pointLen: 0, contourLen: 0 }
-    if (!appendGlyphContours(index, 1, 0, 0, 1, 0, 0, 0, state)) return null
-    let quadLen = 0
-    for (let k = 0; k < state.contourLen; k++) {
-      quadLen = emitContourRange(compX, compY, compOn, compStarts[k]!, compLens[k]!, quadLen)
-    }
-    return makeOutline(bbox, ttQuads.slice(0, quadLen))
-  }
-
   const cache = new Map<number, WindfoilGlyphOutline | null>()
+  const asciiOutlines = new Array<WindfoilGlyphOutline | null | undefined>(128)
   const outlineForCodePoint = (codePoint: number): WindfoilGlyphOutline | null => {
+    const isAscii = codePoint >= 0 && codePoint < 128 && (codePoint | 0) === codePoint
+    if (isAscii) {
+      const hit = asciiOutlines[codePoint]
+      if (hit !== undefined) return hit
+    }
     const index = lookupGlyphIndex(codePoint)
-    if (index < 0) return null
+    if (index < 0) {
+      if (isAscii) asciiOutlines[codePoint] = null
+      return null
+    }
     let entry = cache.get(index)
     if (entry === undefined) {
-      if (index < 0 || index >= glyphCount) {
+      if (index >= glyphCount) {
         entry = null
       } else if (decodeCff) {
         entry = decodeCff(index)
@@ -509,27 +486,66 @@ export function parseTrueTypeFont(source: ArrayBuffer | ArrayBufferView): TrueTy
         } else {
           const at = glyf + start
           const contourCount = i16(at)
-          const bbox = readBbox(at)
-          entry =
-            contourCount >= 0
-              ? decodeSimpleGlyph(at, contourCount, bbox)
-              : decodeCompositeGlyph(at, index)
+          const bbox: WindfoilBoundingBox = Object.freeze([
+            i16(at + 2),
+            i16(at + 4),
+            i16(at + 6),
+            i16(at + 8),
+          ])
+          if (contourCount === 0) {
+            entry = makeOutline(bbox, EMPTY_QUADRATICS)
+          } else if (contourCount > 0) {
+            readSimplePoints(at, contourCount)
+            let quadLen = 0
+            let first = 0
+            for (let c = 0; c < contourCount; c++) {
+              const last = ttEnds[c]!
+              quadLen = emitContourRange(ttXs, ttYs, ttFlags, first, last - first + 1, quadLen)
+              first = last + 1
+            }
+            entry = makeOutline(bbox, ttQuads.slice(0, quadLen))
+          } else {
+            const state = { pointLen: 0, contourLen: 0 }
+            if (!appendGlyphContours(index, 1, 0, 0, 1, 0, 0, 0, state)) {
+              entry = null
+            } else {
+              let quadLen = 0
+              for (let k = 0; k < state.contourLen; k++) {
+                quadLen = emitContourRange(
+                  compX,
+                  compY,
+                  compOn,
+                  compStarts[k]!,
+                  compLens[k]!,
+                  quadLen,
+                )
+              }
+              entry = makeOutline(bbox, ttQuads.slice(0, quadLen))
+            }
+          }
         }
       }
       cache.set(index, entry)
     }
+    if (isAscii) asciiOutlines[codePoint] = entry
     return entry
   }
+
   return {
     unitsPerEm,
     ascent,
     descent,
     glyphCount,
-    has(codePoint: number): boolean {
-      return lookupGlyphIndex(codePoint) >= 0
-    },
+    has: (codePoint: number): boolean => lookupGlyphIndex(codePoint) >= 0,
     outlineForCodePoint,
     outline(character: string): WindfoilGlyphOutline | null {
+      if (character.length === 1) {
+        const c = character.charCodeAt(0)
+        if (c < 128) {
+          const hit = asciiOutlines[c]
+          return hit !== undefined ? hit : outlineForCodePoint(c)
+        }
+      }
       const code = character.codePointAt(0)
       if (code === undefined || character.length !== (code > 0xffff ? 2 : 1)) return null
       return outlineForCodePoint(code)
@@ -550,64 +566,50 @@ export const parseFont = parseTrueTypeFont
 
 type FontEntryResolver = () => TrueTypeFont | Promise<TrueTypeFont>
 
+const isParsedFont = (value: unknown): value is TrueTypeFont =>
+  typeof value === 'object' &&
+  value !== null &&
+  'outline' in value &&
+  typeof (value as { outline?: unknown }).outline === 'function'
+
 function compileFontEntry(
   entry: ArrayBuffer | ArrayBufferView | TrueTypeFont,
   decodeWoff2?: (bytes: Uint8Array) => Uint8Array | Promise<Uint8Array>,
 ): FontEntryResolver {
   if (isParsedFont(entry)) return () => entry
-  const binary = entry
-  const bytes = toUint8View(binary)
-  if (
-    bytes.byteLength >= 4 &&
-    bytes[0] === 0x77 &&
-    bytes[1] === 0x4f &&
-    bytes[2] === 0x46 &&
-    bytes[3] === 0x32
-  ) {
-    if (!decodeWoff2) parseTrueTypeFont(binary)
-    const decoder = decodeWoff2!
+  const bytes = toUint8View(entry)
+  if (bytes.byteLength >= 4 && readU32(bytes, 0) === 0x774f4632) {
+    if (!decodeWoff2) parseTrueTypeFont(entry)
     let cached: TrueTypeFont | null = null
     let pending: Promise<TrueTypeFont> | null = null
     return () => {
       if (cached) return cached
       if (pending) return pending
-      const decoded = decoder(bytes)
+      const decoded = decodeWoff2!(bytes)
       if (typeof (decoded as PromiseLike<Uint8Array>).then === 'function') {
-        pending = Promise.resolve(decoded).then(
+        return (pending = Promise.resolve(decoded).then(
           (out) => {
-            cached = parseTrueTypeFont(out)
             pending = null
-            return cached
+            return (cached = parseTrueTypeFont(out))
           },
           (error: unknown) => {
             pending = null
             throw error
           },
-        )
-        return pending
+        ))
       }
       return (cached = parseTrueTypeFont(decoded as Uint8Array))
     }
   }
-  const parsed = parseTrueTypeFont(binary)
+  const parsed = parseTrueTypeFont(entry)
   return () => parsed
 }
 
-function normalizeFamilyToken(family: string): string {
-  return family
+const normalizeFamilyToken = (family: string): string =>
+  family
     .trim()
     .replace(/^['"]|['"]$/g, '')
     .toLowerCase()
-}
-
-function isParsedFont(value: unknown): value is TrueTypeFont {
-  return (
-    typeof value === 'object' &&
-    value !== null &&
-    'outline' in value &&
-    typeof (value as { outline?: unknown }).outline === 'function'
-  )
-}
 
 function resolveSingleOutline(
   resolver: FontEntryResolver,
@@ -636,37 +638,31 @@ export function createTrueTypeOutlineProvider(
   }
 
   const families = new Map<string, FontEntryResolver>()
-  const entries =
-    source instanceof Map
-      ? (source as ReadonlyMap<string, ArrayBuffer | ArrayBufferView | TrueTypeFont>).entries()
-      : Object.entries(
-          source as Readonly<Record<string, ArrayBuffer | ArrayBufferView | TrueTypeFont>>,
-        )
-  for (const [key, value] of entries) {
+  for (const [key, value] of source instanceof Map
+    ? (source as ReadonlyMap<string, ArrayBuffer | ArrayBufferView | TrueTypeFont>).entries()
+    : Object.entries(
+        source as Readonly<Record<string, ArrayBuffer | ArrayBufferView | TrueTypeFont>>,
+      )) {
     families.set(
       key === '*' ? '*' : normalizeFamilyToken(key),
       compileFontEntry(value, decodeWoff2),
     )
   }
   const fallbackResolver = families.get('*') ?? null
-  // Consecutive glyphs normally share a family list. Keep raw token matches
-  // across style switches, including misses, without retaining every CSS name.
   const matches = new Map<string, FontEntryResolver | null>()
   let lastFamily: string | undefined
   let tokens: string[] = []
 
   const resolveChainAsync = async (
     resolvers: readonly FontEntryResolver[],
-    startIndex: number,
     firstPromise: Promise<TrueTypeFont>,
     character: string,
     signal?: AbortSignal,
   ): Promise<WindfoilGlyphOutline | null> => {
-    const firstFont = await firstPromise
+    const firstOutline = (await firstPromise).outline(character)
     signal?.throwIfAborted()
-    const firstOutline = firstFont.outline(character)
     if (firstOutline) return firstOutline
-    for (let i = startIndex + 1; i < resolvers.length; i++) {
+    for (let i = 1; i < resolvers.length; i++) {
       const next = resolvers[i]!()
       const font = isParsedFont(next) ? next : await next
       signal?.throwIfAborted()
@@ -707,13 +703,12 @@ export function createTrueTypeOutlineProvider(
           if (next) tail.push(next)
         }
         if (fallbackResolver) tail.push(fallbackResolver)
-        return resolveChainAsync(tail, 0, fontOrPromise, request.character, signal)
+        return resolveChainAsync(tail, fontOrPromise, request.character, signal)
       }
     }
-    if (fallbackResolver) {
-      return resolveSingleOutline(fallbackResolver, request.character, signal)
-    }
-    return null
+    return fallbackResolver
+      ? resolveSingleOutline(fallbackResolver, request.character, signal)
+      : null
   }
 }
 

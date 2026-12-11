@@ -7,7 +7,7 @@ import {
 } from 'three/webgpu'
 import { afterEach, beforeEach, describe, expect, expectTypeOf, it, vi, type Mock } from 'vitest'
 
-import { appendGlyphs } from '../src/atlas/appendAtlas.js'
+import { appendGlyphs, encodeGustavsonSdfPatch } from '../src/atlas/appendAtlas.js'
 import { buildSdfAtlas } from '../src/atlas/buildAtlas.js'
 import { buildCpuSdfAtlas } from '../src/atlas/cpuAtlas.js'
 import { rememberConfirmedColorKeys, takeConfirmedColorKeys } from '../src/atlas/colorGlyphs.js'
@@ -3040,5 +3040,832 @@ describe('rasterizeGlyphAtlas', () => {
 
   it('prewarms the optional colour-glyph module via prewarmColorGlyphs()', async () => {
     await expect(prewarmColorGlyphs()).resolves.toBeUndefined()
+  })
+
+  it('packs mixed-height 65-glyph sets tightly without exceeding the atlas width limit', async () => {
+    const entries: [string, [number, number]][] = []
+    const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-.:'
+    for (const ch of chars) {
+      const isUpper = ch >= 'A' && ch <= 'Z'
+      const isDesc = 'gjpqy'.includes(ch)
+      const isNarrow = 'ijlI1.:-'.includes(ch)
+      const isWide = 'mwMW'.includes(ch)
+      const w = isNarrow ? 48 : isWide ? 104 : isUpper ? 84 : 74
+      const h = isDesc ? 118 : isUpper || 'bdfhklt0123456789'.includes(ch) ? 102 : 82
+      entries.push([ch, [w, h]])
+    }
+    const { requests, sizes } = mockSlotSizes(entries)
+    const rawArea = entries.reduce((sum, [, [w, h]]) => sum + w * h, 0)
+    const atlas = await rasterizeGlyphAtlas(document, requests, {
+      padding: 2,
+      maxAtlasSize: 2048,
+    })
+    expect(layoutProblems(atlas, sizes)).toEqual([])
+    expect(atlas.width).toBeLessThanOrEqual(2048)
+    expect(atlas.height).toBeLessThanOrEqual(2048)
+    expect(atlas.width * atlas.height).toBeLessThanOrEqual(Math.ceil(rawArea * 1.05))
+  })
+
+  it('pre-sizes the bake canvas before calling getContext when shared measurement is active', async () => {
+    const view = document.defaultView as Window & {
+      OffscreenCanvas?: unknown
+      CanvasRenderingContext2D?: unknown
+    }
+    const getContextDesc = Object.getOwnPropertyDescriptor(
+      HTMLCanvasElement.prototype,
+      'getContext',
+    )!
+    const offscreenDesc = Object.getOwnPropertyDescriptor(view, 'OffscreenCanvas')
+    const ctx2dDesc = Object.getOwnPropertyDescriptor(view, 'CanvasRenderingContext2D')
+    const fontsDesc = Object.getOwnPropertyDescriptor(document, 'fonts')
+    const getContextSizes: [number, number][] = []
+    const nativeCtx = {
+      font: '',
+      fontKerning: 'auto',
+      fontStretch: 'normal',
+      fontVariantCaps: 'normal',
+      textAlign: 'start',
+      textBaseline: 'alphabetic',
+      fillStyle: '#fff',
+      textRendering: 'auto',
+      measureText: vi.fn(() => ({
+        width: 40,
+        actualBoundingBoxLeft: 0,
+        actualBoundingBoxRight: 40,
+        actualBoundingBoxAscent: 60,
+        actualBoundingBoxDescent: 10,
+        fontBoundingBoxAscent: 60,
+        fontBoundingBoxDescent: 10,
+      })),
+      clearRect: vi.fn(),
+      fillText: vi.fn(),
+      getImageData: vi.fn((_x: number, _y: number, w: number, h: number) => ({
+        data: new Uint8ClampedArray(w * h * 4),
+      })),
+    }
+    class FakeOffscreenCanvas {
+      getContext() {
+        return nativeCtx
+      }
+    }
+    Object.defineProperty(view, 'CanvasRenderingContext2D', {
+      configurable: true,
+      writable: true,
+      value: true,
+    })
+    Object.defineProperty(view, 'OffscreenCanvas', {
+      configurable: true,
+      writable: true,
+      value: FakeOffscreenCanvas,
+    })
+    Object.defineProperty(document, 'fonts', {
+      configurable: true,
+      value: {
+        status: 'loaded',
+        load: () => Promise.resolve([]),
+        check: () => true,
+        [Symbol.iterator]: () => [][Symbol.iterator](),
+      },
+    })
+    Object.defineProperty(HTMLCanvasElement.prototype, 'getContext', {
+      configurable: true,
+      writable: true,
+      value: function (this: HTMLCanvasElement) {
+        getContextSizes.push([this.width, this.height])
+        return nativeCtx
+      },
+    })
+    const origToStringDesc = Object.getOwnPropertyDescriptor(Function.prototype, 'toString')!
+    const origToString = origToStringDesc.value as (this: unknown) => string
+    vi.spyOn(Function.prototype, 'toString').mockImplementation(function (this: unknown) {
+      if (this === HTMLCanvasElement) return 'function HTMLCanvasElement() { [native code] }'
+      if (this === FakeOffscreenCanvas) return 'function OffscreenCanvas() { [native code] }'
+      return origToString.call(this)
+    })
+    try {
+      const atlas = await rasterizeGlyphAtlas(document, [request], { padding: 12 })
+      expect(getContextSizes).toEqual([[atlas.width, atlas.height]])
+      expect(atlas.width).toBeGreaterThan(1)
+      expect(atlas.height).toBeGreaterThan(1)
+    } finally {
+      Object.defineProperty(HTMLCanvasElement.prototype, 'getContext', getContextDesc)
+      if (offscreenDesc) Object.defineProperty(view, 'OffscreenCanvas', offscreenDesc)
+      else delete view.OffscreenCanvas
+      if (ctx2dDesc) Object.defineProperty(view, 'CanvasRenderingContext2D', ctx2dDesc)
+      else delete view.CanvasRenderingContext2D
+      if (fontsDesc) Object.defineProperty(document, 'fonts', fontsDesc)
+      else delete (document as unknown as { fonts?: unknown }).fonts
+    }
+  })
+
+  it('encodeGustavsonSdfPatch matches jfaWgslCore Scharr/Sobel + Gustavson separable EDT', () => {
+    const w = 48
+    const h = 56
+    const rgba = new Uint8ClampedArray(w * h * 4)
+    for (let y = 12; y < h - 12; y++) {
+      for (let x = 12; x < w - 12; x++) {
+        const dRing = Math.abs(Math.hypot(x - 24, (y - 28) / 1.2) - 10) - 2.5
+        const dStem = Math.max(Math.abs(x - 16) - 1.1, Math.abs(y - 28) - 14)
+        const d = Math.min(dRing, dStem)
+        rgba[(y * w + x) * 4 + 3] = Math.max(0, Math.min(255, Math.round((0.5 - d) * 255)))
+      }
+    }
+
+    // Reference matching `jfaWgslCore.ts` (`mkSeed` + horizontal/vertical scan + `ed`).
+    const refEncode = (pxRange: number): Uint8Array => {
+      const r = Math.max(1, Math.min(7, Math.ceil(pxRange * 0.5) + 1))
+      const NO = 0x7fff
+      const ra = (x: number, y: number) =>
+        rgba[(Math.max(0, Math.min(h - 1, y)) * w + Math.max(0, Math.min(w - 1, x))) * 4 + 3]!
+      const sx = new Int16Array(w * h).fill(NO)
+      const sy = new Int16Array(w * h)
+      for (let y = 0; y < h; y++) {
+        for (let x = 0; x < w; x++) {
+          const u = ra(x, y)
+          if (!u) continue
+          const n0 = ra(x - 1, y - 1)
+          const n1 = ra(x, y - 1)
+          const n2 = ra(x + 1, y - 1)
+          const n3 = ra(x - 1, y)
+          const n5 = ra(x + 1, y)
+          const n6 = ra(x - 1, y + 1)
+          const n7 = ra(x, y + 1)
+          const n8 = ra(x + 1, y + 1)
+          const ins = u >= 128
+          const h0 = (n0 & n1 & n2 & n3 & n5 & n6 & n7 & n8 & 128) === 0
+          const h1 = ((n0 | n1 | n2 | n3 | n5 | n6 | n7 | n8) & 128) !== 0
+          if (ins ? !h0 : !h1) continue
+          const aa =
+            (((n0 + 1) |
+              (n1 + 1) |
+              (n2 + 1) |
+              (n3 + 1) |
+              (n5 + 1) |
+              (n6 + 1) |
+              (n7 + 1) |
+              (n8 + 1)) &
+              0xfe) !==
+            0
+          const f32 = Math.fround
+          const wround = (v: number): number => {
+            const n = Math.floor(v)
+            const d = v - n
+            return d > 0.5 ? n + 1 : d < 0.5 ? n : (n & 1) === 0 ? n : n + 1
+          }
+          const gx = f32(f32(n2 - n0 + n8 - n6) + f32(f32(1.41421356) * f32(n5 - n3)))
+          const gy = f32(f32(n6 - n0 + n8 - n2) + f32(f32(1.41421356) * f32(n7 - n1)))
+          const l = f32(Math.sqrt(f32(f32(gx * gx) + f32(gy * gy))))
+          if (u === 255) {
+            if (aa) continue
+            const s = l < f32(1e-6) ? 0 : f32(f32(-64) / l)
+            sx[y * w + x] = wround(f32(gx * s))
+            sy[y * w + x] = wround(f32(gy * s))
+          } else if (l >= f32(102)) {
+            let ax = f32(Math.abs(gx) / l)
+            let ay = f32(Math.abs(gy) / l)
+            if (ax < ay) [ax, ay] = [ay, ax]
+            const a = f32(f32(u) / f32(255))
+            const a1 = f32(f32(0.5 * ay) / ax)
+            const g =
+              a < a1
+                ? f32(
+                    f32(0.5 * f32(ax + ay)) -
+                      f32(Math.sqrt(Math.max(0, f32(f32(2 * ax) * f32(ay * a))))),
+                  )
+                : a < f32(1 - a1)
+                  ? f32(f32(0.5 - a) * ax)
+                  : f32(
+                      f32(-0.5 * f32(ax + ay)) +
+                        f32(Math.sqrt(Math.max(0, f32(f32(2 * ax) * f32(ay * f32(1 - a)))))),
+                    )
+            const s = f32(f32(g * 128) / l)
+            sx[y * w + x] = wround(f32(gx * s))
+            sy[y * w + x] = wround(f32(gy * s))
+          } else if (ins && !aa) {
+            sx[y * w + x] = 0
+            sy[y * w + x] = 0
+          }
+        }
+      }
+      const hx = new Int16Array(w * h).fill(NO)
+      const hy = new Int16Array(w * h)
+      for (let y = 0; y < h; y++) {
+        for (let x = 0; x < w; x++) {
+          let bd = 0x7fffffff
+          let bx = NO
+          let by = 0
+          for (let dx = -r; dx <= r; dx++) {
+            const nx = x + dx
+            if (nx < 0 || nx >= w || sx[y * w + nx] === NO) continue
+            const vx = sx[y * w + nx]! + dx * 128
+            const vy = sy[y * w + nx]!
+            const d2 = vx * vx + vy * vy
+            if (d2 < bd) {
+              bd = d2
+              bx = vx
+              by = vy
+            }
+          }
+          hx[y * w + x] = bx
+          hy[y * w + x] = by
+        }
+      }
+      const out = new Uint8Array(w * h)
+      for (let y = 0; y < h; y++) {
+        for (let x = 0; x < w; x++) {
+          const ins = ra(x, y) >= 128
+          let bd = 0x7fffffff
+          for (let dy = -r; dy <= r; dy++) {
+            const ny = y + dy
+            if (ny < 0 || ny >= h || hx[ny * w + x] === NO) continue
+            const vx = hx[ny * w + x]!
+            const vy = hy[ny * w + x]! + dy * 128
+            const d2 = vx * vx + vy * vy
+            if (d2 < bd) bd = d2
+          }
+          if (bd === 0x7fffffff) {
+            out[y * w + x] = ins ? 255 : 0
+          } else {
+            const f32 = Math.fround
+            const inv = f32(0.0078125 / pxRange)
+            const f = Math.max(
+              0,
+              Math.min(1, f32(f32(f32(Math.sqrt(f32(bd))) * (ins ? inv : -inv)) + 0.5)),
+            )
+            out[y * w + x] = Math.trunc(f32(f32(f * 255) + 0.5))
+          }
+        }
+      }
+      return out
+    }
+
+    for (const pxRange of [4, 8, 12]) {
+      const ref = refEncode(pxRange)
+      const got = encodeGustavsonSdfPatch(rgba, w, h, pxRange)
+      expect(got).not.toBeNull()
+      let maxDiff = 0
+      for (let i = 0; i < ref.length; i++) {
+        const d = Math.abs(ref[i]! - got![i]!)
+        if (d > maxDiff) maxDiff = d
+      }
+      expect(maxDiff).toBe(0)
+    }
+
+    // All-blank and all-opaque edge cases.
+    const blank = encodeGustavsonSdfPatch(new Uint8ClampedArray(16 * 16 * 4), 16, 16, 12)
+    expect(blank).not.toBeNull()
+    expect(blank!.every((b) => b === 0)).toBe(true)
+    const solidRgba = new Uint8ClampedArray(16 * 16 * 4)
+    for (let i = 3; i < solidRgba.length; i += 4) solidRgba[i] = 255
+    const solid = encodeGustavsonSdfPatch(solidRgba, 16, 16, 12)
+    expect(solid).not.toBeNull()
+    expect(solid!.every((b) => b === 255)).toBe(true)
+
+    // WebAssembly unavailable or CSP-blocked falls back cleanly by returning null.
+    vi.stubGlobal('WebAssembly', undefined)
+    try {
+      expect(encodeGustavsonSdfPatch(rgba, w, h, 12)).toBeNull()
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('returns null from encodeGustavsonSdfPatch when WebAssembly compilation is CSP-blocked', async () => {
+    vi.resetModules()
+    const OriginalWebAssembly = globalThis.WebAssembly
+    vi.stubGlobal('WebAssembly', {
+      ...OriginalWebAssembly,
+      Module: vi.fn(function () {
+        throw new Error('CompileError: CSP wasm-unsafe-eval blocked')
+      }),
+    })
+    try {
+      const mod = await import('../src/atlas/appendAtlas.js')
+      const rgba = new Uint8ClampedArray(8 * 8 * 4)
+      expect(mod.encodeGustavsonSdfPatch(rgba, 8, 8, 12)).toBeNull()
+      // Second call uses cached failure without throwing.
+      expect(mod.encodeGustavsonSdfPatch(rgba, 8, 8, 12)).toBeNull()
+    } finally {
+      vi.unstubAllGlobals()
+      vi.resetModules()
+    }
+  })
+
+  it('routes small monochrome GPU appends through queue.writeTexture and falls back when mipmapped or failing', async () => {
+    const view = document.defaultView as Window & {
+      OffscreenCanvas?: unknown
+      CanvasRenderingContext2D?: unknown
+    }
+    const getContextDesc = Object.getOwnPropertyDescriptor(
+      HTMLCanvasElement.prototype,
+      'getContext',
+    )!
+    const offscreenDesc = Object.getOwnPropertyDescriptor(view, 'OffscreenCanvas')
+    const ctx2dDesc = Object.getOwnPropertyDescriptor(view, 'CanvasRenderingContext2D')
+    const fontsDesc = Object.getOwnPropertyDescriptor(document, 'fonts')
+    const glyphA: GlyphRequest = { ...request, key: 'face\u0000A', character: 'A' }
+    const glyphB: GlyphRequest = { ...request, key: 'face\u0000B', character: 'B' }
+    const glyphC: GlyphRequest = { ...request, key: 'face\u0000C', character: 'C' }
+    const createdCanvases: { width: number; height: number; readFreq: boolean }[] = []
+    const nativeCtx = {
+      font: '',
+      fontKerning: 'auto',
+      fontStretch: 'normal',
+      fontVariantCaps: 'normal',
+      textAlign: 'start',
+      textBaseline: 'alphabetic',
+      fillStyle: '#fff',
+      textRendering: 'auto',
+      measureText: vi.fn(() => ({
+        width: 24,
+        actualBoundingBoxLeft: 0,
+        actualBoundingBoxRight: 24,
+        actualBoundingBoxAscent: 32,
+        actualBoundingBoxDescent: 4,
+        fontBoundingBoxAscent: 32,
+        fontBoundingBoxDescent: 4,
+      })),
+      clearRect: vi.fn(),
+      fillText: vi.fn(),
+      getImageData: vi.fn((_x: number, _y: number, w: number, h: number) => {
+        const data = new Uint8ClampedArray(w * h * 4)
+        for (let y = 14; y < h - 14; y++) {
+          for (let x = 14; x < w - 14; x++) data[(y * w + x) * 4 + 3] = 255
+        }
+        return { data }
+      }),
+    }
+    class FakeOffscreenCanvas {
+      getContext() {
+        return nativeCtx
+      }
+    }
+    Object.defineProperty(view, 'CanvasRenderingContext2D', {
+      configurable: true,
+      writable: true,
+      value: true,
+    })
+    Object.defineProperty(view, 'OffscreenCanvas', {
+      configurable: true,
+      writable: true,
+      value: FakeOffscreenCanvas,
+    })
+    Object.defineProperty(document, 'fonts', {
+      configurable: true,
+      value: {
+        status: 'loaded',
+        load: () => Promise.resolve([]),
+        check: () => true,
+        [Symbol.iterator]: () => [][Symbol.iterator](),
+      },
+    })
+    Object.defineProperty(HTMLCanvasElement.prototype, 'getContext', {
+      configurable: true,
+      writable: true,
+      value: function (
+        this: HTMLCanvasElement,
+        _type: string,
+        opts?: { willReadFrequently?: boolean },
+      ) {
+        createdCanvases.push({
+          width: this.width,
+          height: this.height,
+          readFreq: opts?.willReadFrequently === true,
+        })
+        return nativeCtx
+      },
+    })
+    const origToStringDesc = Object.getOwnPropertyDescriptor(Function.prototype, 'toString')!
+    const origToString = origToStringDesc.value as (this: unknown) => string
+    vi.spyOn(Function.prototype, 'toString').mockImplementation(function (this: unknown) {
+      if (this === HTMLCanvasElement) return 'function HTMLCanvasElement() { [native code] }'
+      if (this === FakeOffscreenCanvas) return 'function OffscreenCanvas() { [native code] }'
+      return origToString.call(this)
+    })
+
+    const initial = await rasterizeGlyphAtlas(document, [glyphA], {
+      padding: 12,
+      appendable: 'headroom',
+    })
+    createdCanvases.length = 0
+
+    const writeTexture = vi.fn()
+    const copyExternalImageToTexture = vi.fn()
+    const submit = vi.fn()
+    const liveGpuTexture = { mipLevelCount: 1, createView: vi.fn(), destroy: vi.fn() }
+    const tex = Object.assign(new Texture(), { sourceTexture: liveGpuTexture })
+    const gpuAtlas: SdfAtlas = {
+      texture: tex,
+      width: initial.width,
+      height: initial.height,
+      pxRange: initial.pxRange,
+      bakeSize: initial.bakeSize,
+      glyphs: initial.glyphs,
+      mode: 'gpu',
+      dispose: vi.fn(),
+    }
+    const renderer = {
+      backend: {
+        device: {
+          queue: { writeTexture, copyExternalImageToTexture, submit },
+        },
+      },
+    } as unknown as WebGPURenderer
+
+    try {
+      const next = await appendGlyphs(
+        renderer,
+        document,
+        gpuAtlas,
+        [glyphA, glyphB],
+        { bakeSize: initial.bakeSize },
+        new AbortController().signal,
+      )
+      expect(next).not.toBeNull()
+      expect(next!.glyphs.has(glyphB.key)).toBe(true)
+      expect(writeTexture).toHaveBeenCalledTimes(1)
+      expect(copyExternalImageToTexture).not.toHaveBeenCalled()
+      expect(submit).not.toHaveBeenCalled()
+      const drawCanvasInit = createdCanvases.find((c) => c.readFreq)
+      expect(drawCanvasInit).toBeDefined()
+      expect(drawCanvasInit!.width).toBeGreaterThanOrEqual(64)
+      expect(drawCanvasInit!.height).toBeGreaterThanOrEqual(64)
+
+      // When writeTexture throws, appendGlyphs cleanly returns null so caller rebuilds.
+      writeTexture.mockImplementationOnce(() => {
+        throw new Error('device lost')
+      })
+      const failed = await appendGlyphs(
+        renderer,
+        document,
+        next!,
+        [glyphA, glyphB, glyphC],
+        { bakeSize: initial.bakeSize },
+        new AbortController().signal,
+      )
+      expect(failed).toBeNull()
+
+      // When WebAssembly is unavailable, direct writeTexture shortcut is skipped cleanly.
+      vi.stubGlobal('WebAssembly', undefined)
+      writeTexture.mockClear()
+      try {
+        const noWasm = await appendGlyphs(
+          renderer,
+          document,
+          next!,
+          [glyphA, glyphB, glyphC],
+          { bakeSize: initial.bakeSize },
+          new AbortController().signal,
+        )
+        expect(writeTexture).not.toHaveBeenCalled()
+        expect(noWasm).toBeNull()
+      } finally {
+        vi.unstubAllGlobals()
+      }
+
+      // Mipmapped GPU atlases do not take the single-level writeTexture shortcut.
+      liveGpuTexture.mipLevelCount = 4
+      writeTexture.mockClear()
+      const mipAttempt = await appendGlyphs(
+        renderer,
+        document,
+        next!,
+        [glyphA, glyphB, glyphC],
+        { bakeSize: initial.bakeSize },
+        new AbortController().signal,
+      )
+      expect(writeTexture).not.toHaveBeenCalled()
+      expect(mipAttempt).toBeNull()
+    } finally {
+      Object.defineProperty(HTMLCanvasElement.prototype, 'getContext', getContextDesc)
+      if (offscreenDesc) Object.defineProperty(view, 'OffscreenCanvas', offscreenDesc)
+      else delete view.OffscreenCanvas
+      if (ctx2dDesc) Object.defineProperty(view, 'CanvasRenderingContext2D', ctx2dDesc)
+      else delete view.CanvasRenderingContext2D
+      if (fontsDesc) Object.defineProperty(document, 'fonts', fontsDesc)
+      else delete (document as unknown as { fonts?: unknown }).fonts
+      for (const el of Array.from(document.documentElement.querySelectorAll('canvas'))) el.remove()
+    }
+  })
+})
+
+describe('compact color probing, reuseScratch, and deferred bleed classification', () => {
+  function createPixelDocument(monochromeChars = new Set<string>()) {
+    const canvases: {
+      width: number
+      height: number
+      pixels: Uint8ClampedArray
+      fillTexts: { text: string; fillStyle: string }[]
+    }[] = []
+    const noop = (): void => undefined
+
+    const createCanvas = () => {
+      let w = 300
+      let h = 150
+      const rec = {
+        width: w,
+        height: h,
+        pixels: new Uint8ClampedArray(w * h * 4),
+        fillTexts: [] as { text: string; fillStyle: string }[],
+      }
+      const resize = (nw: number, nh: number) => {
+        const iw = Math.max(0, nw | 0)
+        const ih = Math.max(0, nh | 0)
+        if (iw !== w || ih !== h) {
+          w = iw
+          h = ih
+          rec.width = iw
+          rec.height = ih
+          rec.pixels = new Uint8ClampedArray(iw * ih * 4)
+        }
+      }
+      let fillStyle = '#000000'
+      let tx = 0
+      let ty = 0
+      const stack: { fillStyle: string; tx: number; ty: number }[] = []
+
+      const ctx = {
+        get fillStyle() {
+          return fillStyle
+        },
+        set fillStyle(v: string) {
+          fillStyle = v
+        },
+        font: '64px sans-serif',
+        textAlign: 'left',
+        textBaseline: 'alphabetic',
+        globalAlpha: 1,
+        globalCompositeOperation: 'source-over',
+        save() {
+          stack.push({ fillStyle, tx, ty })
+        },
+        restore() {
+          const top = stack.pop()
+          if (top) {
+            fillStyle = top.fillStyle
+            tx = top.tx
+            ty = top.ty
+          }
+        },
+        setTransform(a: number, _b: number, _c: number, _d: number, e: number, f: number) {
+          if (a === 1 && e === 0 && f === 0) {
+            tx = 0
+            ty = 0
+          } else {
+            tx = e
+            ty = f
+          }
+        },
+        translate(dx: number, dy: number) {
+          tx += dx
+          ty += dy
+        },
+        scale: noop,
+        rotate: noop,
+        clearRect(rx: number, ry: number, rw: number, rh: number) {
+          const x0 = Math.max(0, Math.floor(rx))
+          const y0 = Math.max(0, Math.floor(ry))
+          const x1 = Math.min(w, Math.ceil(rx + rw))
+          const y1 = Math.min(h, Math.ceil(ry + rh))
+          for (let y = y0; y < y1; y++) {
+            rec.pixels.fill(0, (y * w + x0) * 4, (y * w + x1) * 4)
+          }
+        },
+        fillRect(rx: number, ry: number, rw: number, rh: number) {
+          const whiteFill = fillStyle.includes('255') || fillStyle.toLowerCase().includes('#fff')
+          const x0 = Math.max(0, Math.floor(rx))
+          const y0 = Math.max(0, Math.floor(ry))
+          const x1 = Math.min(w, Math.ceil(rx + rw))
+          const y1 = Math.min(h, Math.ceil(ry + rh))
+          const c = whiteFill ? 255 : 0
+          for (let y = y0; y < y1; y++) {
+            for (let x = x0; x < x1; x++) {
+              const i = (y * w + x) * 4
+              rec.pixels[i] = c
+              rec.pixels[i + 1] = c
+              rec.pixels[i + 2] = c
+              rec.pixels[i + 3] = 255
+            }
+          }
+        },
+        measureText(_text: string) {
+          const em = Number.parseFloat(this.font) || 64
+          const scale = em / 64
+          return {
+            width: Math.round(72 * scale),
+            actualBoundingBoxLeft: 0,
+            actualBoundingBoxRight: Math.round(72 * scale),
+            actualBoundingBoxAscent: Math.round(56 * scale),
+            actualBoundingBoxDescent: Math.round(16 * scale),
+            fontBoundingBoxAscent: Math.round(56 * scale),
+            fontBoundingBoxDescent: Math.round(16 * scale),
+          }
+        },
+        fillText(text: string, x: number, y: number) {
+          rec.fillTexts.push({ text, fillStyle })
+          const em = Number.parseFloat(this.font) || 64
+          const box = Math.max(12, Math.round(em * 0.6))
+          const x0 = Math.max(0, Math.floor(tx + x + 4))
+          const y0 = Math.max(0, Math.floor(ty + y - box * 0.75))
+          const x1 = Math.min(w, x0 + box)
+          const y1 = Math.min(h, y0 + box)
+          const isMono = monochromeChars.has(text)
+          const whiteFill = fillStyle.includes('255') || fillStyle.toLowerCase().includes('#fff')
+          const r = isMono ? (whiteFill ? 255 : 0) : 240
+          const g = isMono ? (whiteFill ? 255 : 0) : 120
+          const b = isMono ? (whiteFill ? 255 : 0) : 40
+          for (let py = y0; py < y1; py++) {
+            for (let px = x0; px < x1; px++) {
+              const i = (py * w + px) * 4
+              rec.pixels[i] = r
+              rec.pixels[i + 1] = g
+              rec.pixels[i + 2] = b
+              rec.pixels[i + 3] = 255
+            }
+          }
+        },
+        getImageData(sx: number, sy: number, sw: number, sh: number) {
+          const data = new Uint8ClampedArray(sw * sh * 4)
+          for (let row = 0; row < sh; row++) {
+            const syClamped = sy + row
+            if (syClamped < 0 || syClamped >= h) continue
+            const srcStart = (syClamped * w + sx) * 4
+            data.set(rec.pixels.subarray(srcStart, srcStart + sw * 4), row * sw * 4)
+          }
+          return { data, width: sw, height: sh }
+        },
+        putImageData(
+          img: { data: Uint8ClampedArray; width: number; height: number },
+          dx: number,
+          dy: number,
+        ) {
+          for (let row = 0; row < img.height; row++) {
+            const tyRow = dy + row
+            if (tyRow < 0 || tyRow >= h) continue
+            const dstOff = (tyRow * w + dx) * 4
+            rec.pixels.set(
+              img.data.subarray(row * img.width * 4, (row + 1) * img.width * 4),
+              dstOff,
+            )
+          }
+        },
+        drawImage(
+          src: { _rec?: typeof rec },
+          a: number,
+          b: number,
+          c?: number,
+          d?: number,
+          e?: number,
+          f?: number,
+          g?: number,
+          hh?: number,
+        ) {
+          const sRec = src._rec
+          if (!sRec) return
+          const [sx, sy, sw, sh, dx, dy] =
+            hh !== undefined ? [a, b, c!, d!, e!, f!] : [0, 0, sRec.width, sRec.height, a, b]
+          for (let row = 0; row < sh; row++) {
+            const syRow = sy + row
+            const dyRow = dy + row
+            if (syRow < 0 || syRow >= sRec.height || dyRow < 0 || dyRow >= h) continue
+            const copyW = Math.min(sw, sRec.width - sx, w - dx)
+            if (copyW <= 0) continue
+            rec.pixels.set(
+              sRec.pixels.subarray(
+                (syRow * sRec.width + sx) * 4,
+                (syRow * sRec.width + sx + copyW) * 4,
+              ),
+              (dyRow * w + dx) * 4,
+            )
+          }
+        },
+      }
+
+      const canvas = {
+        _rec: rec,
+        style: { cssText: '' },
+        dir: '',
+        lang: '',
+        remove: noop,
+        get width() {
+          return rec.width
+        },
+        set width(v: number) {
+          resize(v, rec.height)
+        },
+        get height() {
+          return rec.height
+        },
+        set height(v: number) {
+          resize(rec.width, v)
+        },
+        getContext() {
+          return ctx
+        },
+      }
+      canvases.push(rec)
+      return canvas
+    }
+
+    return {
+      canvases,
+      doc: {
+        documentElement: { append: noop },
+        createElement(tag: string) {
+          if (tag === 'canvas') return createCanvas()
+          throw new Error(`unexpected tag ${tag}`)
+        },
+      } as unknown as Document,
+    }
+  }
+
+  const makeReq = (key: string, character: string, size = 160): GlyphRequest => ({
+    key,
+    character,
+    font: {
+      key: `emoji-font-${size}`,
+      canvasFont: `${size}px "Apple Color Emoji"`,
+      family: '"Apple Color Emoji"',
+      weight: '400',
+      style: 'normal',
+      stretch: 'normal',
+      variant: 'normal',
+      kerning: 'auto',
+      featureSettings: 'normal',
+      variationSettings: 'normal',
+      opticalSizing: 'auto',
+      size,
+    },
+  })
+
+  it('packs >4 probe candidates tightly and hits reuseScratch with deferColorBleed skipping eager encode', async () => {
+    const { doc, canvases } = createPixelDocument()
+    const emojis = ['😀', '🚀', '✨', '🌈', '🔥', '💎', '🎨', '🌊', '🍕', '🦊']
+    const reqs = emojis.map((ch, idx) => makeReq(`e-${idx}`, ch, 160))
+
+    const atlas = await rasterizeGlyphAtlas(doc, reqs, {
+      bakeSize: 160,
+      padding: 12,
+      maxAtlasSize: 2048,
+      colorGlyphs: 'all',
+      deferColorBleed: true,
+    })
+
+    // Near-square probe canvas must NOT stretch to 2048px wide when packing 10 color candidates
+    expect(atlas.width).toBeLessThan(1024)
+    expect(atlas.colorBand).toBeDefined()
+    expect(atlas.colorBand!.data.length).toBe(atlas.width * atlas.colorBand!.height * 4)
+    expect(atlas.width * atlas.colorBand!.height).toBeGreaterThanOrEqual(131_072)
+
+    // Eager colorBand.data must stay zeroed until CPU fallback runs
+    let maxEager = 0
+    for (const v of atlas.colorBand!.data) {
+      if (v > maxEager) maxEager = v
+    }
+    expect(maxEager).toBe(0)
+
+    const deferred = peekDeferredColorBleed(atlas.colorBand!.data)
+    expect(deferred).toBeDefined()
+
+    // ReuseScratch: scratch canvases drew each emoji only during probe (black+white = 2 calls/glyph), never redrawn on atlas canvas
+    const totalFillTexts = canvases.reduce((sum, c) => sum + c.fillTexts.length, 0)
+    expect(totalFillTexts).toBe(emojis.length * 2)
+
+    // Applying CPU fallback lazily fills the bled sRGB premultiplied pixels
+    const resolved = takeDeferredColorBleed(atlas.colorBand!.data)!
+    resolved.applyCpu()
+    expect(atlas.colorBand!.data[0]).toBe(240)
+    expect(atlas.colorBand!.data[1]).toBe(120)
+    expect(atlas.colorBand!.data[2]).toBe(40)
+    expect(atlas.colorBand!.data[3]).toBe(255)
+  })
+
+  it('does not hit reuseScratch when a confirmed colored glyph shares the band with a false monochrome candidate', async () => {
+    const { doc } = createPixelDocument(new Set(['M']))
+    const confirmedKey = 'confirmed-😀'
+    rememberConfirmedColorKeys(doc, [confirmedKey])
+    try {
+      const reqs = [makeReq(confirmedKey, '😀', 96), makeReq('mono-M', 'M', 96)]
+      const atlas = await rasterizeGlyphAtlas(doc, reqs, {
+        bakeSize: 96,
+        padding: 8,
+        colorGlyphs: 'all',
+      })
+      expect(atlas.glyphs.get(confirmedKey)?.color).toBe(true)
+      expect(atlas.glyphs.get('mono-M')?.color).toBe(false)
+      expect(atlas.colorBand).toBeDefined()
+      // Confirmed glyph sits in the color band at (240, 120, 40, 255)
+      let foundOrange = false
+      const data = atlas.colorBand!.data
+      for (let i = 0; i < data.length; i += 4) {
+        if (data[i] === 240 && data[i + 1] === 120 && data[i + 2] === 40 && data[i + 3] === 255) {
+          foundOrange = true
+          break
+        }
+      }
+      expect(foundOrange).toBe(true)
+    } finally {
+      takeConfirmedColorKeys(doc)
+    }
   })
 })

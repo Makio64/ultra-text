@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
+  Fog,
+  LinearFilter,
   Matrix4,
   Mesh,
   MeshBasicNodeMaterial,
@@ -7,6 +9,7 @@ import {
   OrthographicCamera,
   PerspectiveCamera,
   Scene,
+  StorageBufferAttribute,
   Texture,
   UniformNode,
   WebGPUBackend,
@@ -34,8 +37,19 @@ vi.mock('three/tsl', async (importOriginal) => {
 
 import { vec2, vec3, vec4 } from 'three/tsl'
 
+import {
+  SNAPSHOT_FLAG_IMMUTABLE_DOM,
+  SNAPSHOT_FLAG_RUN_MOTION,
+  SNAPSHOT_FLAG_UNCLIPPED,
+  isDomSnapshot,
+  isUnclippedSnapshot,
+  needsRunMotion,
+  snapshotFlags,
+} from '../src/dom/markup.js'
+import { buildSlugBackend } from '../src/slug/runtime.js'
 import type { GlyphKeepHook, GlyphTextMaterial } from '../src/text/GlyphTextMaterial.js'
 import {
+  createBatchedGlyphGeometry,
   createGlyphGeometry,
   glyphContentFits,
   updateGlyphContent,
@@ -286,6 +300,9 @@ describe('windfoil.sdfBelowPx validation', () => {
     0,
     -0,
     -1,
+    1e-35,
+    1e-45,
+    Number.MIN_VALUE,
     Number.NaN,
     Number.POSITIVE_INFINITY,
     Number.NEGATIVE_INFINITY,
@@ -321,7 +338,8 @@ describe('windfoil.sdfBelowPx validation', () => {
   it('accepts any positive threshold the GPU can represent and leaves the default unset', () => {
     for (const value of [1e-6, 0.5, 96, 1e9, 1e37])
       expect(() => assertThreshold(value)).not.toThrow()
-    expect(() => assertThreshold(undefined)).toThrow(/sdfBelowPx must be a finite number/)
+    expect(() => assertThreshold(undefined)).toThrow(/^DomSdf: sdfBelowPx must be a finite number/)
+    expect(() => assertThreshold(1e-35)).toThrow(/^DomSdf: sdfBelowPx must be a finite number/)
   })
 })
 
@@ -513,13 +531,13 @@ describe('size-switch layouts', () => {
     // negative one, and an SVG shape, which has no font size, zero.
     const switching = await build(['a', 'layered'], { sdfBelowPx: 96, outlines: { layered } })
     const plain = switching.createGeometry(captured, 0).geometry
-    expect(ems(plain)).toEqual([10, 0, 10])
+    expect(ems(plain)).toEqual([10, 0, 0])
     switching.setGlyphEm(true)
     expect(switching.contentFits(plain, captured)).toBe(true)
     const sized = switching.createGeometry(captured, 0).geometry
-    expect(ems(sized)).toEqual([10, -10, 10])
+    expect(ems(sized)).toEqual([10, -10, 0])
     expect(switching.updateGeometry(plain, captured, 0)).not.toBeNull()
-    expect(ems(plain)).toEqual([10, -10, 10])
+    expect(ems(plain)).toEqual([10, -10, 0])
     plain.dispose()
     sized.dispose()
     switching.dispose()
@@ -925,8 +943,11 @@ async function generateGraphs(sdfBelowPx?: number): Promise<SwitchedGraphs> {
     companionBuilder(),
   ))!
   const primary = backend.createGeometry(captured, 0).geometry
-  const material = backend.createMaterial({ motion: { enabled: false }, maxSequence: 1 })
-  const extras = createExtraTextParts(captured, backend, {}, { enabled: false })
+  const material = backend.createMaterial({
+    motion: { enabled: false, mode: 'slide-up' },
+    maxSequence: 1,
+  })
+  const extras = createExtraTextParts(captured, backend, {}, { enabled: false, mode: 'slide-up' })
   const part = extras.meshes[0]!
   const windfoilClone = material.clone()
   const sdfClone = part.material.clone()
@@ -947,12 +968,24 @@ async function generateGraphs(sdfBelowPx?: number): Promise<SwitchedGraphs> {
   return graphs
 }
 
-/** Every function of a stage, with generated names numbered by first use. */
+/** Every function of a stage, with generated names numbered by first use and @location params sorted by name. */
 function canonicalFunctions(shader: string): string {
   const names = new Map<string, string>()
   const counts = new Map<string, number>()
   return shader
     .slice(shader.search(/^fn /m))
+    .replace(
+      /(fn main\()([\s\S]*?)(\)\s*->)/,
+      (_, prefix: string, params: string, suffix: string) => {
+        const sorted = params
+          .split(',')
+          .map((p) => p.replace(/@location\(\s*\d+\s*\)\s*/g, '').trim())
+          .filter(Boolean)
+          .sort()
+          .join(', ')
+        return `${prefix} ${sorted} ${suffix}`
+      },
+    )
     .replace(/\b(nodeUniform|nodeVar|nodeConst)\d+/g, (name, kind: string) => {
       let renamed = names.get(name)
       if (!renamed) {
@@ -1003,22 +1036,30 @@ describe('size-switch shader graphs', () => {
     expect(graphs.sdf.attributes).toContain('sdfRunMotion')
   })
 
-  it('decides from the un-animated motion anchor, depth, and em of each batch', async () => {
+  it('decides from the un-animated motion anchor, depth, and em of each batch using column-form MVP', async () => {
     const graphs = await generateGraphs(96)
-    for (const [stage, anchor, drop] of [
-      [graphs.windfoil, 'windfoilLayer', '! ( '],
-      [graphs.windfoilShadow, 'windfoilLayer', '! ( '],
-      [graphs.sdf, 'sdfRunMotion', ''],
-      [graphs.sdfShadow, 'sdfRunMotion', ''],
+    for (const [stage, anchor, drop, beauty] of [
+      [graphs.windfoil, 'windfoilLayer', '! ( ', true],
+      [graphs.windfoilShadow, 'windfoilLayer', '! ( ', false],
+      [graphs.sdf, 'sdfRunMotion', '', true],
+      [graphs.sdfShadow, 'sdfRunMotion', '', false],
     ] as const) {
+      // Never multiplies full mat4 * mat4 per vertex.
+      expect(stage.vertex).not.toContain('cameraProjectionMatrix * modelViewMatrix )')
       const call =
-        /let (\w+) = ultraProjectedEm\( \( (\w+) \* vec4<f32>\( (\w+), sdfMeta\.y, 1\.0 \) \), \( \2 \* vec4<f32>\( 1\.0, 0\.0, 0\.0, 0\.0 \) \), \( \2 \* vec4<f32>\( 0\.0, 1\.0, 0\.0, 0\.0 \) \), \( render\.(\w+)\.zw \* vec2<f32>\( 0\.5 \) \), sdfMeta\.z \);/.exec(
+        /let (\w+) = ultraProjectedEm\( \( \( \( (\w+) \* vec4<f32>\( (\w+)\.x \) \) \+ \( (\w+) \* vec4<f32>\( \3\.y \) \) \) \+ (\w+) \), \2, \4, \( render\.(\w+)\.zw \* vec2<f32>\( 0\.5 \) \), sdfMeta\.z \);/.exec(
           stage.vertex,
         )
       expect(call).not.toBeNull()
-      const [, emPixels, product, center] = call!
+      const [, emPixels, colX, center, colY, colZW] = call!
       expect(stage.vertex).toContain(
-        `${product} = ( render.cameraProjectionMatrix * modelViewMatrix );`,
+        `let ${colX} = ( render.cameraProjectionMatrix * modelViewMatrix[ 0u ] );`,
+      )
+      expect(stage.vertex).toContain(
+        `let ${colY} = ( render.cameraProjectionMatrix * modelViewMatrix[ 1u ] );`,
+      )
+      expect(stage.vertex).toContain(
+        `let ${colZW} = ( render.cameraProjectionMatrix * ( ( modelViewMatrix[ 2u ] * vec4<f32>( sdfMeta.y ) ) + modelViewMatrix[ 3u ] ) );`,
       )
       expect(stage.vertex).toContain(`let ${center} = ${anchor}.xy;`)
       // The same local is the scale motion's centre, so motion never moves the decision.
@@ -1031,6 +1072,12 @@ describe('size-switch shader graphs', () => {
         `if \\( \\( \\( sdfMeta\\.z <= 0\\.0 \\) \\|\\| \\( ${drop.replace(/[()!]/g, '\\$&')}${emPixels!} < object\\.\\w+ \\)`,
       )
       expect(stage.vertex).toMatch(condition)
+      // Beauty passes reject dropped vertices in clip space (`vec4(2, 2, 2, 1)`); shadow passes collapse to anchor.
+      if (beauty) {
+        expect(stage.vertex).toContain('vec4<f32>( 2.0, 2.0, 2.0, 1.0 )')
+      } else {
+        expect(stage.vertex).not.toContain('vec4<f32>( 2.0, 2.0, 2.0, 1.0 )')
+      }
     }
   })
 
@@ -1513,7 +1560,7 @@ describe('CPU twin of the projected-em gate', () => {
     for (const value of [behind, onPlane, invalid]) expect(value).toBe(Math.fround(3e38))
   })
 
-  it('partitions every projected em between the batches, overlapping only just above T', async () => {
+  it('partitions every projected em between the batches, overlapping only just below T so em === T draws once', async () => {
     const graphs = await generateGraphs(96)
     const sizeSwitch = graphs.backend.sizeSwitch
     // The switch was disposed with its backend, but its hooks are plain node factories.
@@ -1526,8 +1573,9 @@ describe('CPU twin of the projected-em gate', () => {
       return found
     }
     const T = 96
-    expect(thresholds(sizeSwitch!.windfoil)).toEqual([T])
-    expect(thresholds(sizeSwitch!.sdf)).toEqual([T * (1 + 2 ** -12)])
+    const belowBand = T * (1 - 2 ** -12)
+    expect(thresholds(sizeSwitch!.sdf)).toEqual([T])
+    expect(thresholds(sizeSwitch!.windfoil)).toEqual([belowBand])
     const gate = (vertex: string, threshold: number) => {
       const condition = /let (\w+) = ultraProjectedEm\([^;]*;\s*if \( (.*) \) \{/.exec(vertex)
       expect(condition).not.toBeNull()
@@ -1541,20 +1589,21 @@ describe('CPU twin of the projected-em gate', () => {
           object: { [uniform]: Math.fround(threshold) },
         }) as boolean
     }
-    const windfoil = gate(graphs.windfoil.vertex, T)
-    const sdf = gate(graphs.sdf.vertex, T * (1 + 2 ** -12))
-    const windfoilShadow = gate(graphs.windfoilShadow.vertex, T)
-    const sdfShadow = gate(graphs.sdfShadow.vertex, T * (1 + 2 ** -12))
+    const windfoil = gate(graphs.windfoil.vertex, belowBand)
+    const sdf = gate(graphs.sdf.vertex, T)
+    const windfoilShadow = gate(graphs.windfoilShadow.vertex, belowBand)
+    const sdfShadow = gate(graphs.sdfShadow.vertex, T)
     const samples = [
       0,
       1,
       T / 2,
+      T * (1 - 2 ** -10),
+      belowBand * (1 - 2 ** -22),
+      belowBand,
+      T * (1 - 2 ** -14),
       T * (1 - 2 ** -20),
       T,
-      T * (1 + 2 ** -14),
-      T * (1 + 2 ** -12) * (1 - 2 ** -22),
-      T * (1 + 2 ** -12),
-      T * (1 + 2 ** -10),
+      T * (1 + 2 ** -20),
       2 * T,
       3e38,
       Number.NaN,
@@ -1563,7 +1612,7 @@ describe('CPU twin of the projected-em gate', () => {
       const f = Math.fround(pixels)
       const keeps = [sdf(10, pixels), windfoil(10, pixels)]
       expect([sdfShadow(10, pixels), windfoilShadow(10, pixels)]).toEqual(keeps)
-      const band = f >= T && f < Math.fround(T * (1 + 2 ** -12))
+      const band = f >= Math.fround(belowBand) && f < T
       const expected = Number.isNaN(f)
         ? [false, true]
         : band
@@ -1575,6 +1624,252 @@ describe('CPU twin of the projected-em gate', () => {
       // A zero em marks a glyph that never switches: every batch holding it draws it.
       expect([sdf(0, pixels), windfoil(0, pixels)]).toEqual([true, true])
     }
+    // Static exact-hit size `em === T` draws once in Windfoil/Slug without double-drawing.
+    expect([sdf(10, T), windfoil(10, T)]).toEqual([false, true])
+  })
+
+  it('handles extreme clip.w without f32 overflow in ultraProjectedEm', async () => {
+    const graphs = await generateGraphs(96)
+    const evaluator = wgslEvaluator(projectedEmFunction(graphs.windfoil.vertex))
+    const value = evaluator.call(
+      [1e20, 2e20, 3e20, 1e20],
+      [1, 0, 0, 0],
+      [0, 1, 0, 0],
+      [400, 300],
+      10,
+    ) as number
+    expect(Number.isFinite(value)).toBe(true)
+    expect(value).toBeGreaterThan(0)
+    expect(value).toBeCloseTo(400 * 1e-20 * 10, 22)
+  })
+
+  it('excludes inline SVG shapes from switchableRequests, propagates snapshotFlags, and invalidates layout on addKeys', () => {
+    const svgReq: GlyphRequest = {
+      ...request('svg-icon'),
+      shape: {
+        paths: [],
+        box: [16, 16],
+        bounds: [0, 0, 16, 16],
+      },
+    }
+    const textReq = request('a')
+    const resolved = [
+      { request: textReq, outline: square },
+      { request: request('b'), outline: square },
+      { request: svgReq, outline: square },
+    ]
+    const headers = preprocessWindfoilGlyphs(resolved, {}).glyphs
+    expect(switchableRequests([resolved[0]!, resolved[2]!], headers).map((r) => r.key)).toEqual([
+      'a',
+    ])
+
+    const sw = createSizeSwitch(96, new Set(['a']), headers, (s) =>
+      Float32Array.from({ length: s.glyphs.length }, (_, i) => i),
+    )
+    const snap = layout(['a', 'b', 'a'], (i) => (i === 2 ? { shapeGroup: 0 } : {}))
+    snapshotFlags.set(snap, SNAPSHOT_FLAG_IMMUTABLE_DOM | SNAPSHOT_FLAG_UNCLIPPED)
+    const first = sw.layout(snap)
+    expect(first.glyphs.map((g) => g.switchEm)).toEqual([10, 0, 0])
+    expect(isDomSnapshot(first)).toBe(true)
+    expect(isUnclippedSnapshot(first)).toBe(true)
+    expect(needsRunMotion(first)).toBe(true)
+    expect((snapshotFlags.get(first) ?? 0) & SNAPSHOT_FLAG_RUN_MOTION).toBe(
+      SNAPSHOT_FLAG_RUN_MOTION,
+    )
+
+    sw.addKeys(['b'])
+    expect(sw.keys.has('b')).toBe(true)
+    const second = sw.layout(snap)
+    expect(second).not.toBe(first)
+    expect(second.glyphs.map((g) => g.switchEm)).toEqual([10, 10, 0])
+  })
+
+  it('gates Slug dilation, color/tone pow, custom vertex, and shares MVP columns with clip-space reject', async () => {
+    const renderer = shaderRenderer()
+    const captured = layout(['a', 'm'])
+    const backend = (await buildSlugBackend(
+      renderer,
+      captured.requests,
+      { outlineProvider: provider({ m: null }), fallback: 'sdf-glyphs', sdfBelowPx: 96 },
+      new AbortController().signal,
+      companionBuilder(),
+    ))!
+    const primary = backend.createGeometry(captured, 0).geometry
+    const plainMat = backend.createMaterial({ motion: false, maxSequence: 1 })
+    const customMat = backend.createMaterial({
+      motion: false,
+      maxSequence: 1,
+      vertex: ({ position }) => vec3(position.x.add(7.25), position.y, position.z),
+    })
+    const plainShader = generate(renderer, primary, plainMat)
+    const customShader = generate(renderer, primary, customMat)
+
+    // Column-form MVP shared once across sizeSwitch and slugVertexExtension (zero mat4*mat4, single col0).
+    expect(plainShader.vertex).not.toContain('cameraProjectionMatrix * modelViewMatrix )')
+    expect(
+      plainShader.vertex.match(/cameraProjectionMatrix \* modelViewMatrix\[ 0u \]/g),
+    ).toHaveLength(1)
+    expect(plainShader.vertex).toContain('vec4<f32>( 2.0, 2.0, 2.0, 1.0 )')
+    expect(plainShader.vertex).toMatch(/varyings\.builtinClipSpace = nodeConst\d+;/)
+    // Dilation, bands, color pow, and tone pow are all inside `if (keep) { ... }` in main().
+    const mainBody = plainShader.vertex.slice(plainShader.vertex.indexOf('@vertex'))
+    const bodyStart = mainBody.indexOf('// code')
+    const keepStart = mainBody.indexOf('if ( ( ( sdfMeta.z <= 0.0 )')
+    expect(bodyStart).toBeGreaterThan(-1)
+    expect(keepStart).toBeGreaterThan(bodyStart)
+    const beforeKeep = mainBody.slice(bodyStart, keepStart)
+    const afterKeep = mainBody.slice(keepStart)
+    expect(beforeKeep).not.toContain('slug_vertex_dilated')
+    expect(beforeKeep).not.toContain('vUltraSlugBands')
+    expect(beforeKeep).not.toContain('vUltraTextColor')
+    expect(beforeKeep).not.toContain('vUltraTextTone')
+    expect(afterKeep).toContain('slug_vertex_dilated')
+    expect(afterKeep).toContain('vUltraSlugBands')
+    expect(afterKeep).toContain('vUltraTextColor')
+    expect(afterKeep).toContain('vUltraTextTone')
+
+    // Custom vertex statements are also gated inside `if (keep) { ... }`.
+    const customBody = customShader.vertex.slice(customShader.vertex.indexOf('@vertex'))
+    const customBodyStart = customBody.indexOf('// code')
+    const customKeepStart = customBody.indexOf('if ( ( ( sdfMeta.z <= 0.0 )')
+    expect(customKeepStart).toBeGreaterThan(customBodyStart)
+    expect(customBody.slice(customBodyStart, customKeepStart)).not.toContain('7.25')
+    expect(customBody.slice(customKeepStart)).toContain('7.25')
+    expect(customShader.vertex).toContain('vec4<f32>( 2.0, 2.0, 2.0, 1.0 )')
+
+    // Fog falls back cleanly from fast clip space so fog depth stays valid.
+    const fogScene = new Scene()
+    fogScene.fog = new Fog(0xffffff, 1, 100)
+    const fogMesh = new Mesh(primary, plainMat)
+    fogScene.add(fogMesh)
+    const fogBuilder = new WGSLNodeBuilder(fogMesh, renderer) as unknown as {
+      scene: Scene
+      camera: OrthographicCamera
+      material: Material
+      context: { material: Material }
+      build(): void
+      vertexShader: string
+    }
+    fogBuilder.scene = fogScene
+    fogBuilder.camera = new OrthographicCamera(0, 100, 100, 0, 0.1, 100)
+    fogBuilder.material = plainMat
+    fogBuilder.context.material = plainMat
+    fogBuilder.build()
+    expect(fogBuilder.vertexShader).not.toContain('vec4<f32>( 2.0, 2.0, 2.0, 1.0 )')
+
+    plainMat.dispose()
+    customMat.dispose()
+    primary.dispose()
+    backend.dispose()
+  })
+
+  it('restores sdfTrim on size-switched SDF companions (7 VBs unclipped, 8 VBs clipped) inside If(keep)', async () => {
+    const renderer = shaderRenderer()
+    const linearCompanion = () => {
+      const base = companionBuilder()
+      return {
+        build: vi.fn((requests: readonly GlyphRequest[]) => {
+          const atlas = companionAtlas(requests)
+          atlas.texture.minFilter = LinearFilter
+          atlas.texture.generateMipmaps = false
+          return Promise.resolve(atlas)
+        }),
+        base,
+      }
+    }
+    const captured = layout(['a', 'm'], () => ({
+      originX: 10,
+      lineBottom: 10,
+      clip: [0, 0, 100, 100],
+    }))
+    const backend = (await buildWindfoilBackend(
+      renderer,
+      captured.requests,
+      { outlineProvider: provider({ m: null }), fallback: 'sdf-glyphs', sdfBelowPx: 96 },
+      new AbortController().signal,
+      linearCompanion(),
+    ))!
+    const unclippedExtras = createExtraTextParts(captured, backend, {}, false, 0, true)
+    const clippedExtras = createExtraTextParts(captured, backend, {}, false, 0, false)
+    const unclippedMesh = unclippedExtras.meshes[0]!
+    const clippedMesh = clippedExtras.meshes[0]!
+    expect(unclippedMesh.geometry.hasAttribute('sdfTrim')).toBe(true)
+    expect(unclippedMesh.geometry.hasAttribute('sdfRunMotion')).toBe(true)
+    expect(unclippedMesh.geometry.hasAttribute('sdfClip')).toBe(false)
+    expect(clippedMesh.geometry.hasAttribute('sdfTrim')).toBe(true)
+    expect(clippedMesh.geometry.hasAttribute('sdfClip')).toBe(true)
+
+    const unclippedShader = generate(renderer, unclippedMesh.geometry, unclippedMesh.material)
+    const clippedShader = generate(renderer, clippedMesh.geometry, clippedMesh.material)
+    expect(unclippedShader.attributes.length).toBe(7)
+    expect(unclippedShader.attributes).toContain('sdfTrim')
+    expect(clippedShader.attributes.length).toBe(8)
+    expect(clippedShader.attributes).toContain('sdfTrim')
+    const mainBody = unclippedShader.vertex.slice(unclippedShader.vertex.indexOf('@vertex'))
+    const bodyStart = mainBody.indexOf('// code')
+    const keepStart = mainBody.indexOf('if ( ( ( sdfMeta.z <= 0.0 )')
+    expect(keepStart).toBeGreaterThan(bodyStart)
+    expect(mainBody.slice(bodyStart, keepStart)).not.toContain('sdfTrim')
+    expect(mainBody.slice(keepStart)).toContain('sdfTrim')
+
+    disposeParts(unclippedExtras)
+    disposeParts(clippedExtras)
+    backend.dispose()
+  })
+
+  it('supports batched SdfTextMaterial with keepGlyph via sdfGroupTransforms and rejects batched analytic size switching', async () => {
+    const renderer = shaderRenderer()
+    const atlas = companionAtlas([request('a')])
+    atlas.texture.minFilter = LinearFilter
+    atlas.texture.generateMipmaps = false
+    const captured = layout(['a'], () => ({ switchEm: 10, clip: [-20, -20, 100, 100] }))
+    const sw = createSizeSwitch(96, new Set(['a']), new Map(), () => Float32Array.of(0))
+
+    // Batched SDF + keepGlyph transforms anchor & axes by sdfGroupTransforms before ultraProjectedEm.
+    const batched = createBatchedGlyphGeometry([captured], atlas, [{}], 0, {
+      omitUnclipped: true,
+    })
+    const sdfMat = new SdfTextMaterial({
+      atlas: atlas.texture,
+      atlasWidth: 64,
+      atlasHeight: 64,
+      pxRange: 12,
+      motion: false,
+      keepGlyph: sw.sdf,
+    })
+    const sdfShader = generate(renderer, batched.geometry, sdfMat)
+    expect(sdfShader.vertex).toContain('sdfGroupTransforms')
+    expect(sdfShader.vertex).toContain('ultraProjectedEm')
+    expect(sdfShader.attributes.length).toBeLessThanOrEqual(8)
+    const groupLoad = sdfShader.vertex.indexOf('sdfGroupTransforms')
+    const emCall = sdfShader.vertex.indexOf('ultraProjectedEm(')
+    expect(groupLoad).toBeGreaterThan(-1)
+    expect(groupLoad).toBeLessThan(emCall)
+
+    // Batched Windfoil/Slug + keepGlyph throws a clear error (would exceed the 8-VB limit).
+    for (const buildBackend of [buildWindfoilBackend, buildSlugBackend]) {
+      const backend = (await buildBackend(
+        renderer,
+        captured.requests,
+        { outlineProvider: provider(), fallback: 'sdf-glyphs', sdfBelowPx: 96 },
+        new AbortController().signal,
+        companionBuilder(),
+      ))!
+      const geom = backend.createGeometry(captured, 0).geometry
+      geom.setAttribute('sdfGroupIndex', new StorageBufferAttribute(new Uint32Array([0]), 1))
+      geom.setAttribute('sdfGroupTransforms', new StorageBufferAttribute(new Float32Array(8), 4))
+      const mat = backend.createMaterial({ motion: false, maxSequence: 1 })
+      expect(() => generate(renderer, geom, mat)).toThrow(
+        /batched glyph geometry does not support analytic size switching/,
+      )
+      mat.dispose()
+      geom.dispose()
+      backend.dispose()
+    }
+
+    sdfMat.dispose()
+    batched.geometry.dispose()
+    atlas.dispose()
   })
 
   it('computes the same emitted function without a backend', () => {

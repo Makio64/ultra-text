@@ -33,9 +33,16 @@ async function resolveSvgOutline(shape: NonNullable<GlyphRequest['shape']>, sign
 }
 /** Release a late companion result when abort wins the race, exactly once. */
 export async function buildCompanion(
-  builder: { build(requests: readonly GlyphRequest[], signal: AbortSignal): Promise<SdfAtlas> },
+  builder: {
+    build(
+      requests: readonly GlyphRequest[],
+      signal: AbortSignal,
+      appendable?: boolean | 'headroom',
+    ): Promise<SdfAtlas>
+  },
   requests: readonly GlyphRequest[],
   signal: AbortSignal,
+  appendable?: boolean | 'headroom',
 ) {
   let atlas: SdfAtlas | null = null,
     disposed = false
@@ -45,7 +52,10 @@ export async function buildCompanion(
       atlas.dispose()
     }
   }
-  const pending = builder.build(requests, signal)
+  const pending =
+    appendable === undefined
+      ? builder.build(requests, signal)
+      : builder.build(requests, signal, appendable)
   void pending.then(
     (result) => {
       atlas = result

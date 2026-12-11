@@ -101,23 +101,38 @@ describe('TSL materials', () => {
       vertex,
       keepGlyph: () => bool(true),
     })
-    const buildPosition = (graph: Node | null): Node => {
+    const hasWave = (graph: Node | null): boolean => {
       const call = ((graph as unknown as { positionNode?: Node } | null)?.positionNode ??
         graph) as unknown as {
         shaderNode: { jsFunc(): Node }
       }
-      setCurrentStack(stack())
+      let found = false
+      const walk = (root: Node): void => {
+        root.traverse((node) => {
+          if (node === wave) found = true
+          const fn = (node as unknown as { jsFunc?: () => Node | undefined }).jsFunc
+          if (typeof fn === 'function') {
+            const branch = stack()
+            setCurrentStack(branch)
+            try {
+              const out = fn()
+              if (out) walk(out)
+            } finally {
+              setCurrentStack(null)
+            }
+            walk(branch)
+          }
+        })
+      }
+      const current = stack()
+      setCurrentStack(current)
       try {
-        return call.shaderNode.jsFunc()
+        const result = call.shaderNode.jsFunc()
+        walk(result)
       } finally {
         setCurrentStack(null)
       }
-    }
-    const hasWave = (graph: Node | null): boolean => {
-      let found = false
-      buildPosition(graph).traverse((node) => {
-        if (node === wave) found = true
-      })
+      walk(current)
       return found
     }
     expect(hasWave(staticMaterial.positionNode)).toBe(true)

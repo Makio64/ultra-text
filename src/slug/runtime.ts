@@ -1,5 +1,11 @@
 import { WebGPUBackend, type WebGPURenderer } from 'three/webgpu'
-import type { DomLayoutSnapshot, GlyphRequest, SdfAtlas } from '../types.js'
+import type {
+  DomLayoutSnapshot,
+  GlyphRequest,
+  GlyphSlot,
+  SdfAtlas,
+  WindfoilGlyphOutline,
+} from '../types.js'
 import type { WindfoilColorResources } from '../windfoil/color.js'
 import {
   createAnalyticGeometry,
@@ -41,7 +47,16 @@ export async function buildSlugBackend(
   options: WindfoilBuildOptions,
   signal: AbortSignal,
   companionBuilder?: {
-    build(requests: readonly GlyphRequest[], signal: AbortSignal): Promise<SdfAtlas>
+    build(
+      requests: readonly GlyphRequest[],
+      signal: AbortSignal,
+      appendable?: boolean | 'headroom',
+    ): Promise<SdfAtlas>
+    append?(
+      atlas: SdfAtlas,
+      requests: readonly GlyphRequest[],
+      signal: AbortSignal,
+    ): Promise<SdfAtlas | null>
     /** The caller's outline and drop shadow, which the companion then bakes every glyph for. */
     readonly effects?: TextEffects
     readonly headroom?: boolean
@@ -49,44 +64,6 @@ export async function buildSlugBackend(
 ): Promise<WindfoilBackend | null> {
   const headroom = companionBuilder?.headroom === true
   const sdfBelow = options.sdfBelowPx
-  const switchModule =
-    sdfBelow === undefined ? null : await abortable(import('../windfoil/sizeSwitch.js'), signal)
-  switchModule?.assertThreshold(sdfBelow)
-  if (!(renderer as { initialized?: boolean }).initialized) {
-    await abortable(renderer.init(), signal)
-    throwIfAborted(signal)
-  }
-  const fallback = options.fallback === 'sdf' || options.fallback === 'sdf-glyphs'
-  if (!(renderer.backend instanceof WebGPUBackend)) {
-    if (fallback) return null
-    throw new Error(
-      'DomSdf: the Slug text backend requires WebGPU; set slug.fallback to "sdf" to fall back',
-    )
-  }
-  const limits = (
-    renderer.backend as unknown as {
-      device?: {
-        limits?: {
-          maxVertexBuffers?: number
-          maxStorageBuffersPerShaderStage?: number
-          maxStorageBuffersInFragmentStage?: number
-        }
-      }
-    }
-  ).device?.limits
-  const limit = limits?.maxVertexBuffers ?? 8
-  const fragStorage = Math.min(
-    limits?.maxStorageBuffersInFragmentStage ?? 8,
-    limits?.maxStorageBuffersPerShaderStage ?? 8,
-  )
-  if (limit < 7 || fragStorage < 2) {
-    if (fallback) return null
-    throw new Error(
-      limit < 7
-        ? 'DomSdf: Slug requires at least seven vertex buffers'
-        : 'DomSdf: Slug requires at least two fragment storage buffers',
-    )
-  }
   const effects = companionBuilder?.effects ? drawnEffects(companionBuilder.effects) : null
   const hasShapes = requests.some((request) => request.shape)
   const extended =
@@ -95,19 +72,98 @@ export async function buildSlugBackend(
     options.fallback === 'sdf-glyphs' ||
     options.compositing === 'shader' ||
     sdfBelow !== undefined
-  const extensionsPromise = extended ? abortable(import('../windfoil/requests.js'), signal) : null
+  const switchPromise = sdfBelow === undefined ? null : import('../windfoil/sizeSwitch.js')
+  const extensionsPromise = extended ? import('../windfoil/requests.js') : null
+  void switchPromise?.catch(() => undefined)
   void extensionsPromise?.catch(() => undefined)
-  let extensions = hasShapes && extensionsPromise ? await extensionsPromise : null
+  const validThresholdHint =
+    sdfBelow === undefined ||
+    (typeof sdfBelow === 'number' && sdfBelow >= 1e-30 && sdfBelow < 2.9e38)
+  if (!validThresholdHint) {
+    const sw = await abortable(switchPromise!, signal)
+    sw.assertThreshold(sdfBelow)
+  }
+  const initPromise = !(renderer as { initialized?: boolean }).initialized ? renderer.init() : null
+  const [switchModule, initialExtensions] = await abortable(
+    Promise.all([
+      switchPromise ?? Promise.resolve(null),
+      hasShapes && extensionsPromise ? extensionsPromise : Promise.resolve(null),
+      initPromise ?? Promise.resolve(undefined),
+    ]),
+    signal,
+  )
+  throwIfAborted(signal)
+  switchModule?.assertThreshold(sdfBelow)
+  const fallback = options.fallback === 'sdf' || options.fallback === 'sdf-glyphs'
+  const backend = renderer.backend as unknown
+  if (
+    typeof (WebGPUBackend as unknown) === 'function'
+      ? !(backend instanceof WebGPUBackend)
+      : (backend as { isWebGPUBackend?: boolean } | null | undefined)?.isWebGPUBackend !== true
+  ) {
+    if (fallback) return null
+    throw new Error(
+      'DomSdf: the Slug text backend requires WebGPU; set slug.fallback to "sdf" to fall back',
+    )
+  }
+  const limits = (
+    backend as
+      | {
+          device?: {
+            limits?: {
+              maxVertexBuffers?: number
+              maxStorageBuffersPerShaderStage?: number
+              maxStorageBuffersInFragmentStage?: number
+            }
+          }
+        }
+      | null
+      | undefined
+  )?.device?.limits
+  const limit = limits?.maxVertexBuffers ?? 8
+  const fragStorage = Math.min(
+    limits?.maxStorageBuffersInFragmentStage ?? 8,
+    limits?.maxStorageBuffersPerShaderStage ?? 8,
+  )
+  const needsEightVb = sdfBelow !== undefined && companionBuilder !== undefined
+  if (limit < (needsEightVb ? 8 : 7) || fragStorage < 2) {
+    if (fallback) return null
+    throw new Error(
+      limit < 7
+        ? 'DomSdf: Slug requires at least seven vertex buffers'
+        : limit < 8
+          ? 'DomSdf: layered Slug requires eight vertex buffers'
+          : 'DomSdf: Slug requires at least two fragment storage buffers',
+    )
+  }
+  const companionAppendable =
+    companionBuilder?.append &&
+    !effects &&
+    (sdfBelow !== undefined || options.fallback === 'sdf-glyphs')
+      ? headroom
+        ? ('headroom' as const)
+        : true
+      : undefined
+  let extensions = initialExtensions
   const op = options.outlineProvider as unknown as Record<symbol, unknown>
   const registerEarlyMissing = op[Symbol.for('ultraTextEarlyMissing')] as
-    | ((signal: AbortSignal, listener: ((missing: readonly GlyphRequest[]) => void) | null) => void)
+    | ((
+        signal: AbortSignal,
+        listener:
+          | ((
+              missing: readonly GlyphRequest[],
+              plain?: readonly GlyphRequest[],
+              batchSize?: number,
+            ) => void)
+          | null,
+      ) => void)
     | undefined
   const registerSlugPrecompute = op[Symbol.for('ultraTextSlugPrecompute')] as
     ((signal: AbortSignal, target: number | null) => void) | undefined
   const early: {
-    missing: readonly GlyphRequest[] | null
+    keys: ReadonlySet<string> | null
     companion: Promise<{ atlas: SdfAtlas; dispose(): void }> | null
-  } = { missing: null, companion: null }
+  } = { keys: null, companion: null }
   const disposeEarlyCompanion = (): void => {
     const pending = early.companion
     early.companion = null
@@ -125,19 +181,32 @@ export async function buildSlugBackend(
     if (
       companionBuilder &&
       !effects &&
-      sdfBelow === undefined &&
-      options.fallback === 'sdf-glyphs' &&
+      (sdfBelow !== undefined || options.fallback === 'sdf-glyphs') &&
       extensionsPromise &&
       typeof registerEarlyMissing === 'function'
     ) {
-      registerEarlyMissing(signal, (earlyMissing) => {
-        if (earlyMissing.length > 0 && earlyMissing.length < requests.length && !signal.aborted) {
-          early.missing = earlyMissing
-          early.companion = extensionsPromise.then((ext) =>
-            ext.buildCompanion(companionBuilder, earlyMissing, signal),
+      registerEarlyMissing(signal, (earlyMissing, earlyPlain, batchSize) => {
+        if (signal.aborted) return
+        let earlyReqs: readonly GlyphRequest[]
+        if (sdfBelow !== undefined && switchModule) {
+          if (!earlyPlain || batchSize !== requests.length) return
+          const dummyOutline = {} as WindfoilGlyphOutline
+          const dummyHeader = { monotonePieceCount: 1 } as WindfoilGlyphHeader
+          const earlySwitchable = switchModule.switchableRequests(
+            earlyPlain.map((request) => ({ request, outline: dummyOutline })),
+            new Map(earlyPlain.map((request) => [request.key, dummyHeader])),
           )
-          void early.companion.catch(() => undefined)
+          earlyReqs = [...earlyMissing, ...earlySwitchable]
+        } else {
+          if (earlyMissing.length === 0 || earlyMissing.length >= requests.length) return
+          earlyReqs = earlyMissing
         }
+        if (earlyReqs.length === 0) return
+        early.keys = new Set(earlyReqs.map((req) => req.key))
+        early.companion = abortable(extensionsPromise, signal).then((ext) =>
+          ext.buildCompanion(companionBuilder, earlyReqs, signal, companionAppendable),
+        )
+        void early.companion.catch(() => undefined)
       })
     }
     const resolveOutlines = async (
@@ -169,7 +238,7 @@ export async function buildSlugBackend(
       extensions,
     )
     throwIfAborted(signal)
-    extensions ??= extensionsPromise ? await extensionsPromise : null
+    extensions ??= extensionsPromise ? await abortable(extensionsPromise, signal) : null
     const { missing, nonNull, hasLayers, hasClipBox } = partitionResolvedOutlines(resolved)
     const skippedKeys =
       missing.length && !companionBuilder && options.missingGlyphs === 'skip'
@@ -254,14 +323,15 @@ export async function buildSlugBackend(
       throw new Error(`DomSdf: Slug requires ${needFragStorage} fragment storage buffers`)
     }
     const colorPromise = wantsColor ? import('../windfoil/color.js') : null
+    void colorPromise?.catch(() => undefined)
     let companionResource: { atlas: SdfAtlas; dispose(): void } | null = null
     if ((missing.length || companionReqs.length) && companionBuilder) {
+      const expectedCompanionReqs = [...missing.map((item) => item.request), ...companionReqs]
       const canReuseEarly =
         early.companion !== null &&
-        early.missing !== null &&
-        companionReqs.length === 0 &&
-        missing.length === early.missing.length &&
-        missing.every((item, index) => item.request.key === early.missing![index]!.key)
+        early.keys !== null &&
+        expectedCompanionReqs.length === early.keys.size &&
+        expectedCompanionReqs.every((req) => early.keys!.has(req.key))
       if (canReuseEarly) {
         companionResource = await abortable(early.companion!, signal)
         early.companion = null
@@ -269,14 +339,16 @@ export async function buildSlugBackend(
         disposeEarlyCompanion()
         companionResource = await extensions!.buildCompanion(
           companionBuilder,
-          [...missing.map((item) => item.request), ...companionReqs],
+          expectedCompanionReqs,
           signal,
+          companionAppendable,
         )
       }
     } else {
       disposeEarlyCompanion()
     }
-    let companion = companionResource?.atlas ?? null
+    let rawCompanion: SdfAtlas | null = companionResource?.atlas ?? null
+    let companion = rawCompanion
     const view =
       companion && switchable.length
         ? switchModule!.companionView(
@@ -287,7 +359,11 @@ export async function buildSlugBackend(
         : null
     if (view && !effects) {
       companion = view.atlas
-      if (!companion) companionResource!.dispose()
+      if (!companion) {
+        companionResource!.dispose()
+        companionResource = null
+        rawCompanion = null
+      }
     }
     let coverage: RetainedSlugStorage | RetainedWindfoilStorage | undefined,
       colorResources: WindfoilColorResources | null = null
@@ -341,6 +417,7 @@ export async function buildSlugBackend(
         sizeSwitch?.layout(snapshot, glyphEm) ?? snapshot
       let geometryLayered = layered,
         disposed = false
+      const isDisposed = (): boolean => disposed
       const retained = coverage
       return {
         kind: 'slug',
@@ -349,6 +426,10 @@ export async function buildSlugBackend(
         effects,
         color: colorResources?.composite ?? null,
         sizeSwitch,
+        get glyphEm() {
+          return glyphEm
+        },
+        switchedLayout: switched,
         motionOrdinals,
         glyphs,
         covers(key) {
@@ -376,8 +457,15 @@ export async function buildSlugBackend(
             { omitUnclipped, omitZeroMeta },
           )
         },
-        reflowGeometry(this: WindfoilBackend, geometry, snapshot, padding) {
-          return reflowWindfoilGlyphGeometry(geometry, snapshot, this, padding, glyphEm)
+        reflowGeometry(this: WindfoilBackend, geometry, snapshot, padding, trustedSameGlyphs) {
+          return reflowWindfoilGlyphGeometry(
+            geometry,
+            snapshot,
+            this,
+            padding,
+            glyphEm,
+            trustedSameGlyphs,
+          )
         },
         createGeometry(snapshot, padding, ordinals, omitUnclipped = false, omitZeroMeta = false) {
           snapshot = switched(snapshot)
@@ -440,11 +528,31 @@ export async function buildSlugBackend(
             hasLayers: deltaHasLayers,
             hasClipBox: deltaHasClipBox,
           } = partitionResolvedOutlines(deltaResolved)
+          const canAppendCompanion = Boolean(companionBuilder?.append && rawCompanion && companion)
           if (deltaMissing.length > 0) {
-            if (!skippedKeys || companionBuilder) return false
+            if (!skippedKeys && !(options.fallback === 'sdf-glyphs' && canAppendCompanion)) {
+              return false
+            }
           }
           if (nonNull.length === 0) {
-            for (const item of deltaMissing) skippedKeys?.add(item.request.key)
+            if (skippedKeys) {
+              for (const item of deltaMissing) skippedKeys.add(item.request.key)
+              return true
+            }
+            const patched = await companionBuilder!.append!(
+              rawCompanion!,
+              deltaMissing.map((item) => item.request),
+              appendSignal,
+            )
+            if (!patched) return false
+            throwIfAborted(appendSignal)
+            if (isDisposed()) return false
+            rawCompanion = patched
+            const companionGlyphs = companion!.glyphs as Map<string, GlyphSlot>
+            for (const item of deltaMissing) {
+              const slot = patched.glyphs.get(item.request.key)
+              if (slot) companionGlyphs.set(item.request.key, slot)
+            }
             return true
           }
           if (!layerModule && (deltaHasLayers || deltaHasClipBox)) {
@@ -458,12 +566,12 @@ export async function buildSlugBackend(
             if (isPackingRangeError(error)) return false
             throw error
           }
-          if (delta.layered && !layered) return false
-          if (
-            companionBuilder &&
-            switchModule &&
-            switchModule.switchableRequests(deltaResolved, delta.glyphs).length > 0
-          ) {
+          if (delta.layered && !prepared.layered) return false
+          const deltaSwitchable =
+            companionBuilder && switchModule
+              ? switchModule.switchableRequests(deltaResolved, delta.glyphs)
+              : []
+          if (deltaSwitchable.length > 0 && (!sizeSwitch || !canAppendCompanion)) {
             return false
           }
           for (const header of delta.glyphs.values()) {
@@ -475,15 +583,56 @@ export async function buildSlugBackend(
           ) {
             return false
           }
+          const companionDelta =
+            !skippedKeys && (deltaMissing.length > 0 || deltaSwitchable.length > 0)
+              ? [...deltaMissing.map((item) => item.request), ...deltaSwitchable]
+              : null
+          let patchedCompanion: SdfAtlas | null = null
+          if (companionDelta) {
+            patchedCompanion = await companionBuilder!.append!(
+              rawCompanion!,
+              companionDelta,
+              appendSignal,
+            )
+            if (!patchedCompanion) return false
+            throwIfAborted(appendSignal)
+          }
           throwIfAborted(appendSignal)
+          if (isDisposed()) return false
           retained.writeCurves(usedCurves, delta.curves)
           retained.writeRows(usedRows, delta.rows)
           usedCurves += delta.curves.length
           usedRows += delta.rows.length
-          for (const item of deltaMissing) skippedKeys?.add(item.request.key)
+          if (skippedKeys) {
+            for (const item of deltaMissing) skippedKeys.add(item.request.key)
+          }
           for (const [key, header] of delta.glyphs) {
             glyphs.set(key, header)
             if (plainGlyphs !== glyphs) plainGlyphs.set(key, header)
+          }
+          if (patchedCompanion) {
+            rawCompanion = patchedCompanion
+            const companionGlyphs = companion!.glyphs as Map<string, GlyphSlot>
+            for (const item of deltaMissing) {
+              const slot = patchedCompanion.glyphs.get(item.request.key)
+              if (slot) companionGlyphs.set(item.request.key, slot)
+            }
+            if (deltaSwitchable.length > 0 && sizeSwitch) {
+              const addedSwitchKeys: string[] = []
+              for (const req of deltaSwitchable) {
+                const slot = patchedCompanion.glyphs.get(req.key)
+                if (slot && slot.color !== true) {
+                  companionGlyphs.set(req.key, slot)
+                  addedSwitchKeys.push(req.key)
+                }
+              }
+              if (addedSwitchKeys.length > 0) {
+                const addKeys = (sizeSwitch as { addKeys?: (keys: Iterable<string>) => void })
+                  .addKeys
+                if (addKeys) addKeys.call(sizeSwitch, addedSwitchKeys)
+                else for (const key of addedSwitchKeys) (sizeSwitch.keys as Set<string>).add(key)
+              }
+            }
           }
           stats = mergePreprocessStats(stats, delta.stats, glyphs.size)
           return true
@@ -496,6 +645,7 @@ export async function buildSlugBackend(
             curves: retained.curves,
             rows: retained.rows,
             layered: geometryLayered,
+            paintLayers: prepared.layered,
             paintFunctions: colorResources?.paintFunctions,
             ...materialOptions,
             keepGlyph: sizeSwitch?.windfoil,

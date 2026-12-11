@@ -5,10 +5,16 @@ import {
   type Node,
   type StorageBufferNode,
 } from 'three/webgpu'
-import { NodeAccess, storage } from 'three/tsl'
+import { Fn, NodeAccess, storage, wgslFn } from 'three/tsl'
 import { describe, expect, it } from 'vitest'
 
 import { resolveTextTone } from '../src/text/tone.js'
+import {
+  BoundStorageNode,
+  createWindfoilCoverage,
+  perBuilder,
+  windfoilPixelMetrics,
+} from '../src/windfoil/coverage.js'
 import { WindfoilMaterial } from '../src/windfoil/WindfoilMaterial.js'
 
 function createStorage(): {
@@ -40,7 +46,11 @@ function countReferences(root: Node, target: Node): number {
 
 describe('Windfoil TSL material', () => {
   it('clones by rebuilding the graph from its construction options', () => {
-    const material = new WindfoilMaterial({ ...createStorage(), side: DoubleSide })
+    const material = new WindfoilMaterial({
+      ...createStorage(),
+      side: DoubleSide,
+      motion: { mode: 'slide-up' },
+    })
     material.shadowCutoff.value = 0.3
     material.setMotion({ speed: 3 })
 
@@ -225,5 +235,40 @@ describe('Windfoil TSL material', () => {
     expect(twin.tone!.dilation).not.toBe(tone.dilation)
     expect(twin.tone!.dilation.value.toArray()).toEqual([0.01, 0.5, 128])
     for (const material of [macos, plain, twin]) material.dispose()
+  })
+
+  it('exposes perBuilder, BoundStorageNode, windfoilPixelMetrics, and wgsl kernels on createWindfoilCoverage', () => {
+    const buffers = createStorage()
+    const cov = createWindfoilCoverage(buffers)
+    expect(typeof cov.integrateFace).toBe('function')
+    expect(typeof cov.profileFace).toBe('function')
+    expect(typeof cov.evaluateFace).toBe('function')
+    expect(cov.wgsl.buffers).toEqual([buffers.rows, buffers.curves])
+    expect(cov.wgsl.integrateFaceNode).toBeTruthy()
+    expect(cov.wgsl.profileFaceNode).toBeTruthy()
+    expect(cov.wgsl.evaluateFaceNode).toBeTruthy()
+
+    let calls = 0
+    const forBuilder = perBuilder(() => ({ n: ++calls }))
+    const b1 = {} as never
+    const b2 = {} as never
+    expect(forBuilder(b1)).toBe(forBuilder(b1))
+    expect(forBuilder(b2)).not.toBe(forBuilder(b1))
+    expect(calls).toBe(2)
+
+    const innerFn = wgslFn('fn test_custom_vec4() -> vec4f { return vec4f(1.0); }')
+    const node = new BoundStorageNode(() => Fn(() => innerFn())(), cov.wgsl.buffers, 'vec4')
+    expect(node.getChildren()).toEqual([buffers.rows, buffers.curves])
+    expect(node.setup({} as never)).toBeTruthy()
+    expect(node.getChildren().length).toBe(3)
+    expect(windfoilPixelMetrics).toBeTypeOf('function')
+  })
+
+  it('accepts clipped: false without throwing and preserves clone parity', () => {
+    const mat = new WindfoilMaterial({ ...createStorage(), clipped: false, motion: false })
+    const twin = mat.clone()
+    expect(twin).toBeInstanceOf(WindfoilMaterial)
+    mat.dispose()
+    twin.dispose()
   })
 })

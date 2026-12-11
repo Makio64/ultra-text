@@ -26,17 +26,24 @@ const domMocks = vi.hoisted(() => ({
         options?: RasterizeOptions,
       ) => Promise<RasterAtlas>
     >(),
+  takeSlices: vi.fn<typeof RasterModule.takeRasterSlices>(),
 }))
 
 vi.mock('../src/dom/snapshot.js', () => ({
   collectDomSnapshot: domMocks.snapshot,
 }))
 
-vi.mock('../src/atlas/rasterize.js', async (importOriginal) => ({
-  ...(await importOriginal<typeof RasterModule>()),
-  rasterizeGlyphAtlas: domMocks.rasterize,
-}))
+vi.mock('../src/atlas/rasterize.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof RasterModule>()
+  domMocks.takeSlices.mockImplementation(actual.takeRasterSlices)
+  return {
+    ...actual,
+    rasterizeGlyphAtlas: domMocks.rasterize,
+    takeRasterSlices: domMocks.takeSlices,
+  }
+})
 
+import { gpuAtlasDevices } from '../src/atlas/coldAtlas.js'
 import {
   destroyDeviceGpuPool,
   getDeviceGpuPool,
@@ -44,6 +51,7 @@ import {
   POOL_RING_BYTES,
   poolSizeClass,
   registerDeferredColorBleed,
+  TILED_MAX_TEXELS,
   trimDeviceGpuPool,
 } from '../src/atlas/gpuCommon.js'
 import {
@@ -52,7 +60,8 @@ import {
   getDeviceSpdMipPipeline,
 } from '../src/atlas/gpuMipmaps.js'
 import * as vanilla from '../src/vanilla.js'
-import { markUnclippedSnapshot } from '../src/dom/markup.js'
+import { getGlyphDirtyRanges } from '../src/atlas/vanillaCore.js'
+import { isImmutableCapture, markUnclippedSnapshot } from '../src/dom/markup.js'
 import {
   buildSdfAtlas,
   buildVanillaCpuSdfAtlas,
@@ -316,6 +325,7 @@ describe('ultra-text/vanilla module boundary', () => {
   it('has zero runtime imports from three, three/webgpu, or three/tsl', () => {
     for (const file of [
       'src/vanilla.ts',
+      'src/atlas/coldAtlas.ts',
       'src/atlas/vanillaCore.ts',
       'src/atlas/vanillaCpuAtlas.ts',
       'src/atlas/vanillaExtras.ts',
@@ -1192,5 +1202,312 @@ describe('VanillaDomText and VanillaText lifecycle', () => {
     } finally {
       vi.unstubAllGlobals()
     }
+  })
+
+  it('selects CPU for small cold monochrome Windows atlases in auto mode and honors overrides', async () => {
+    const platformSpy = vi.spyOn(navigator, 'platform', 'get').mockReturnValue('Win32')
+    const nvidia = {
+      vendor: 'nvidia',
+      architecture: 'blackwell',
+      device: '',
+      description: '',
+      isFallbackAdapter: false,
+    }
+    const amd = {
+      vendor: 'amd',
+      architecture: 'rdna-3',
+      device: '',
+      description: '',
+      isFallbackAdapter: false,
+    }
+    try {
+      for (const info of [
+        nvidia,
+        amd,
+        { ...nvidia, device: '0x2d59' },
+        { ...amd, description: 'AMD Radeon(TM) 780M Graphics' },
+      ]) {
+        const { device } = makeMockGpuDevice()
+        Object.assign(device, { adapterInfo: info })
+        const autoAtlas = await buildVanillaSdfAtlas(device, makeRaster(false), {
+          cpuWorker: false,
+        })
+        expect(autoAtlas.mode).toBe('cpu')
+        autoAtlas.dispose()
+
+        const forcedGpu = await buildVanillaSdfAtlas(device, makeRaster(false), { mode: 'gpu' })
+        expect(forcedGpu.mode).toBe('gpu')
+        forcedGpu.dispose()
+        // GPU build marks the device so subsequent auto calls stay on GPU.
+        const subsequentAuto = await buildVanillaSdfAtlas(device, makeRaster(false))
+        expect(subsequentAuto.mode).toBe('gpu')
+        subsequentAuto.dispose()
+        destroyDeviceGpuPool(device)
+      }
+
+      // Unprofiled adapter, prewarmed symbol, non-Windows, mipmaps, wide padding, shapes, colour, >TILED_MAX_TEXELS stay GPU.
+      for (const info of [
+        { ...nvidia, device: '0x2b85' },
+        { ...amd, description: 'Radeon RX 7700 XT' },
+        { ...nvidia, architecture: 'ampere' },
+        { ...nvidia, vendor: 'intel' },
+      ]) {
+        const { device } = makeMockGpuDevice()
+        Object.assign(device, { adapterInfo: info })
+        const atlas = await buildVanillaSdfAtlas(device, makeRaster(false))
+        expect(atlas.mode).toBe('gpu')
+        atlas.dispose()
+        destroyDeviceGpuPool(device)
+      }
+
+      const prewarmed = makeMockGpuDevice().device
+      Object.assign(prewarmed, {
+        adapterInfo: nvidia,
+        [Symbol.for('ultraTextPrewarmedAtlas')]: {},
+      })
+      const prewarmedAtlas = await buildVanillaSdfAtlas(prewarmed, makeRaster(false))
+      expect(prewarmedAtlas.mode).toBe('gpu')
+      prewarmedAtlas.dispose()
+      destroyDeviceGpuPool(prewarmed)
+
+      const tracked = makeMockGpuDevice().device
+      Object.assign(tracked, { adapterInfo: amd })
+      gpuAtlasDevices.add(tracked)
+      const trackedAtlas = await buildVanillaSdfAtlas(tracked, makeRaster(false))
+      expect(trackedAtlas.mode).toBe('gpu')
+      trackedAtlas.dispose()
+      destroyDeviceGpuPool(tracked)
+
+      const fresh = makeMockGpuDevice().device
+      Object.assign(fresh, { adapterInfo: nvidia })
+      expect(1025 * 1024).toBeGreaterThan(TILED_MAX_TEXELS)
+      for (const [mask, opts] of [
+        [{ ...makeRaster(false), pxRange: 13 }, {}],
+        [{ ...makeRaster(false), shapeTop: 0 } as RasterAtlas, {}],
+        [makeRaster(true), {}],
+        [{ ...makeRaster(false), width: 1025, height: 1024 }, {}],
+        [makeRaster(false), { mipmaps: true }],
+      ] as const) {
+        const { device } = makeMockGpuDevice()
+        Object.assign(device, { adapterInfo: nvidia })
+        const atlas = await buildVanillaSdfAtlas(device, mask, opts)
+        expect(atlas.mode).toBe('gpu')
+        atlas.dispose()
+        destroyDeviceGpuPool(device)
+      }
+
+      platformSpy.mockReturnValue('Linux x86_64')
+      const linuxAtlas = await buildVanillaSdfAtlas(fresh, makeRaster(false))
+      expect(linuxAtlas.mode).toBe('gpu')
+      linuxAtlas.dispose()
+      destroyDeviceGpuPool(fresh)
+    } finally {
+      platformSpy.mockRestore()
+    }
+  })
+
+  it('uses zero-copy takeRasterSlices in buildVanillaCpuSdfAtlas and skips GPU passes in VanillaDomText cold Windows auto', async () => {
+    const platformSpy = vi.spyOn(navigator, 'platform', 'get').mockReturnValue('Win32')
+    const base = makeRaster(false)
+    const half = (base.width * base.height * 4) / 2
+    const top = new Uint8ClampedArray(half)
+    const bottom = new Uint8ClampedArray(half)
+    top[3] = 255
+    domMocks.takeSlices.mockReturnValueOnce({ top, bottom })
+    try {
+      const slicedAtlas = await buildVanillaCpuSdfAtlas(
+        {
+          ...base,
+          canvas: {
+            width: base.width,
+            height: base.height,
+            getContext: () => {
+              throw new Error('unexpected getImageData readback')
+            },
+          } as unknown as HTMLCanvasElement,
+        },
+        { cpuWorker: false },
+      )
+      expect(slicedAtlas.mode).toBe('cpu')
+      expect(slicedAtlas.data).toHaveLength(base.width * base.height)
+      slicedAtlas.dispose()
+
+      const { device } = makeMockGpuDevice()
+      const shaderSpy = vi.spyOn(device, 'createShaderModule')
+      Object.assign(device, {
+        adapterInfo: {
+          vendor: 'amd',
+          architecture: 'rdna-3',
+          device: '',
+          description: '',
+          isFallbackAdapter: false,
+        },
+      })
+      const el = document.createElement('div')
+      el.textContent = 'Hello Windows vanilla cold start'
+      document.body.appendChild(el)
+      domMocks.snapshot.mockReturnValueOnce(makeSnapshot('AB', 200))
+      domMocks.rasterize.mockResolvedValueOnce(makeRaster(false))
+      const text = await VanillaDomText.create(el, device, {
+        cpuWorker: false,
+        observe: false,
+      })
+      expect(text.stats.atlasMode).toBe('cpu')
+      expect(shaderSpy).not.toHaveBeenCalled()
+      expect(domMocks.rasterize).toHaveBeenCalledWith(
+        document,
+        expect.any(Array),
+        expect.objectContaining({ gpuUpload: false }),
+      )
+      text.dispose()
+      el.remove()
+      destroyDeviceGpuPool(device)
+
+      // When DOM capture discovers a colour emoji candidate, VanillaDomText re-enables GPU upload/passes.
+      const colorDev = makeMockGpuDevice().device
+      const colorShaderSpy = vi.spyOn(colorDev, 'createShaderModule')
+      Object.assign(colorDev, {
+        adapterInfo: {
+          vendor: 'nvidia',
+          architecture: 'blackwell',
+          device: '',
+          description: '',
+          isFallbackAdapter: false,
+        },
+      })
+      const emojiEl = document.createElement('div')
+      emojiEl.textContent = 'Hello 🎨'
+      document.body.appendChild(emojiEl)
+      domMocks.snapshot.mockReturnValueOnce(makeSnapshot('🎨', 200))
+      domMocks.rasterize.mockResolvedValueOnce(makeRaster(true))
+      const emojiText = await VanillaDomText.create(emojiEl, colorDev, {
+        cpuWorker: false,
+        observe: false,
+      })
+      expect(emojiText.stats.atlasMode).toBe('gpu')
+      expect(colorShaderSpy).toHaveBeenCalled()
+      expect(domMocks.rasterize).toHaveBeenLastCalledWith(
+        document,
+        expect.any(Array),
+        expect.objectContaining({ gpuUpload: true, deferColorBleed: true }),
+      )
+      emojiText.dispose()
+      emojiEl.remove()
+      destroyDeviceGpuPool(colorDev)
+    } finally {
+      platformSpy.mockRestore()
+    }
+  })
+
+  it('updates VanillaGlyphInstances in place within capacity, tracks dirty ranges, and shrinks past threshold', async () => {
+    const raster = makeRaster(true)
+    const atlas = await buildVanillaCpuSdfAtlas(raster, { cpuWorker: false })
+    const snap2 = makeSnapshot('AB', 200)
+    const packed = packGlyphInstances(snap2, atlas, 10, undefined, { capacity: 16 })
+    expect(packed.count).toBe(2)
+
+    // Grow within capacity (2 -> 3): only slot 2 is marked dirty.
+    const snap3: DomLayoutSnapshot = {
+      ...snap2,
+      glyphs: [
+        snap2.glyphs[0]!,
+        snap2.glyphs[1]!,
+        { ...snap2.glyphs[0]!, originX: 32, sequence: 2 },
+      ],
+    }
+    expect(updateGlyphContentInstances(packed, snap3, atlas, 10)).toBe(2)
+    expect(packed.count).toBe(3)
+    expect(packed.rects.length).toBe(12)
+    const growDirty = getGlyphDirtyRanges(packed)!
+    expect(growDirty.rects).toEqual([8, 12])
+    expect(growDirty.colors).toEqual([8, 12])
+
+    // Color-only edit on slot 1 leaves rects, uvRects, clips, metadata unchanged.
+    const recolored: DomLayoutSnapshot = {
+      ...snap3,
+      glyphs: [
+        snap3.glyphs[0]!,
+        { ...snap3.glyphs[1]!, color: [0.9, 0.1, 0.2, 1] },
+        snap3.glyphs[2]!,
+      ],
+    }
+    expect(updateGlyphContentInstances(packed, recolored, atlas, 10)).toBe(2)
+    const colorDirty = getGlyphDirtyRanges(packed)!
+    expect(colorDirty.colors).toEqual([4, 8])
+    expect(colorDirty.rects).toEqual([0, -1])
+    expect(colorDirty.uvRects).toEqual([0, -1])
+    expect(colorDirty.metadata).toEqual([0, -1])
+
+    // Reflow position move on glyph 2 only updates rects dirty span [8, 12) and leaves colors/uvRects clean.
+    const reflowed: DomLayoutSnapshot = {
+      ...recolored,
+      width: 240,
+      glyphs: [
+        recolored.glyphs[0]!,
+        recolored.glyphs[1]!,
+        { ...recolored.glyphs[2]!, originX: 48 },
+      ],
+    }
+    expect(updateGlyphInstances(packed, reflowed, atlas, 10)).toBe(2)
+    const reflowDirty = getGlyphDirtyRanges(packed)!
+    expect(reflowDirty.rects).toEqual([8, 12])
+    expect(reflowDirty.colors).toEqual([0, -1])
+    expect(reflowDirty.uvRects).toEqual([0, -1])
+
+    // Overflow beyond capacity returns null without mutating count.
+    const overSnap = makeSnapshot('A'.repeat(17), 400)
+    expect(updateGlyphContentInstances(packed, overSnap, atlas, 10)).toBeNull()
+    expect(packed.count).toBe(3)
+    atlas.dispose()
+  })
+
+  it('wraps collectDomSnapshot with withImmutableCapture, uses snapshotsEqual, and zeros raster.canvas in finally', async () => {
+    const captureDepths: boolean[] = []
+    domMocks.snapshot.mockImplementation(() => {
+      captureDepths.push(isImmutableCapture())
+      return makeSnapshot('AB', 200)
+    })
+    const instance = await VanillaDomText.create(element, null, {
+      cpuWorker: false,
+      observe: false,
+    })
+    expect(captureDepths).toEqual([true])
+
+    // Identical fresh snapshot object skips atlas/geometry rebuild via snapshotsEqual.
+    await instance.rebuild()
+    expect(captureDepths).toEqual([true, true])
+    expect(instance.stats.atlasBuildMs).toBe(0)
+    expect(instance.stats.geometryBuildMs).toBe(0)
+
+    // Growing once overflows initial tight capacity (2 -> 3) and activates headroom for +1 (3 -> 4).
+    domMocks.snapshot.mockImplementation(() => makeSnapshot('ABA', 240))
+    await instance.rebuild()
+    const grownGlyphs = instance.glyphs
+    expect(grownGlyphs.count).toBe(3)
+
+    domMocks.snapshot.mockImplementation(() => makeSnapshot('ABAB', 260))
+    await instance.rebuild()
+    expect(instance.glyphs).toBe(grownGlyphs)
+    expect(instance.glyphs.count).toBe(4)
+    instance.dispose()
+
+    // raster.canvas dimensions are zeroed in finally even if atlas build aborts/fails.
+    const failingRaster = makeRaster(false)
+    const abortCtrl = new AbortController()
+    domMocks.rasterize.mockImplementationOnce(() => {
+      abortCtrl.abort(new Error('atlas aborted'))
+      return Promise.resolve(failingRaster)
+    })
+    const brokenEl = document.body.appendChild(document.createElement('div'))
+    await expect(
+      VanillaDomText.create(brokenEl, null, {
+        cpuWorker: false,
+        observe: false,
+        signal: abortCtrl.signal,
+      }),
+    ).rejects.toThrow()
+    expect(failingRaster.canvas.width).toBe(0)
+    expect(failingRaster.canvas.height).toBe(0)
+    brokenEl.remove()
   })
 })

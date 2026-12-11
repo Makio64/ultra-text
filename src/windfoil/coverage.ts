@@ -1,30 +1,7 @@
-import { Node, type StorageBufferNode } from 'three/webgpu'
-import {
-  Break,
-  Continue,
-  Fn,
-  If,
-  Loop,
-  abs,
-  bitcast,
-  cameraProjectionMatrix,
-  clamp,
-  dFdx,
-  dFdy,
-  float,
-  floor,
-  length,
-  max,
-  min,
-  modelViewMatrix,
-  uint,
-  vec2,
-  vec4,
-  viewportSize,
-  wgslFn,
-} from 'three/tsl'
+import { Node, type NodeBuilder, type StorageBufferNode } from 'three/webgpu'
+import { cameraProjectionMatrix, max, modelViewMatrix, vec2, viewportSize, wgslFn } from 'three/tsl'
 
-import type { GlyphVertexExtension } from '../text/GlyphTextMaterial.js'
+import { isBatchedGlyphGeometry, type GlyphVertexExtension } from '../text/GlyphTextMaterial.js'
 import { windfoilKernelSkirt, type WindfoilDilation } from './skirt.js'
 import type { WindfoilStorage } from './WindfoilMaterial.js'
 
@@ -82,13 +59,6 @@ const vertexDilated = wgslFn<{
     'return vec3f(u * mult, signed);}',
 )
 
-const selectQ2 = wgslFn<{
-  q2Pair: Node<'vec4'>
-  idx: Node<'uint'>
-}>(
-  'fn windfoil_select_q2(q2Pair: vec4f, idx: u32) -> vec2f {return select(q2Pair.xy, q2Pair.zw, (idx & 1u) != 0u);}',
-)
-
 const integrateLinear = wgslFn<{
   q1: Node<'vec2'>
   q3: Node<'vec2'>
@@ -117,6 +87,10 @@ fn windfoil_integrate_linear(q1: vec2f, q3: vec2f, lo: f32, hi: f32, hx: f32) ->
   return fma(select(yq - V.x, V.y - yq, x_rising), hx * 2.0, acc);
 }
 `)
+
+const integrateLinearNode = (
+  integrateLinear({} as never) as unknown as { readonly functionNode: Node }
+).functionNode
 
 /*
  * Adapted from texel-org/windfoil's Apache-2.0 reference implementation,
@@ -180,42 +154,9 @@ fn windfoil_integrate_piece(q1: vec2f, q2: vec2f, q3: vec2f, lo: f32, hi: f32, h
 }
 `)
 
-// Reciprocal and direct heights round independently. Include a neighbour only
-// if the selected windows miss part of the pixel, matching their shared edges.
-const bandRange = wgslFn<{
-  origin: Node<'float'>
-  halfY: Node<'float'>
-  height: Node<'float'>
-  inverseHeight: Node<'float'>
-  count: Node<'uint'>
-}>(`
-fn windfoil_band_range(origin: f32, halfY: f32, height: f32, inverseHeight: f32, count: u32) -> vec2u {
-  let limit = f32(count) - 1.0;
-  var first = u32(clamp(floor((-origin - halfY) * inverseHeight), 0.0, limit));
-  var last = u32(clamp(floor((-origin + halfY) * inverseHeight), 0.0, limit));
-  first -= select(0u, 1u, first > 0u && origin + f32(first) * height > -halfY);
-  last += select(0u, 1u, last + 1u < count && origin + f32(last + 1u) * height < halfY);
-  return vec2u(first, last);
-}
-`)
-
-const bandWindow = wgslFn<{
-  origin: Node<'float'>
-  halfY: Node<'float'>
-  height: Node<'float'>
-  count: Node<'uint'>
-  band: Node<'uint'>
-}>(`
-fn windfoil_band_window(origin: f32, halfY: f32, height: f32, count: u32, band: u32) -> vec2f {
-  if (count <= 1u) { return vec2f(-halfY, halfY); }
-  return vec2f(
-    max(-halfY, origin + f32(band) * height),
-    min(halfY, origin + f32(band + 1u) * height)
-  );
-}
-`)
-
-const ROW_STRIDE = 6
+const integratePieceNode = (
+  integratePiece({} as never) as unknown as { readonly functionNode: Node }
+).functionNode
 
 export function windfoilVertexExtension(
   bounds: Node<'vec4'>,
@@ -272,22 +213,167 @@ export function windfoilVertexExtension(
   }
 }
 
-type AssignableNode<T extends string> = Node<T> & {
-  toVar(name?: string): Node<T> & { setAssignable(value: boolean): Node<T> }
+/** One value per NodeBuilder build, made on first use and never shared across passes or builders. */
+export function perBuilder<T extends object>(
+  make: (builder: NodeBuilder) => T,
+): (builder: NodeBuilder) => T {
+  const values = new WeakMap<NodeBuilder, T>()
+  return (builder) => {
+    let value = values.get(builder)
+    if (!value) values.set(builder, (value = make(builder)))
+    return value
+  }
 }
 
-export function createWindfoilCoverage(storage: WindfoilStorage) {
-  const { curves, rows } = storage
-  const isVec2 =
-    (curves as { readonly bufferType?: string; readonly nodeType?: string }).bufferType ===
-      'vec2' || (curves as { readonly nodeType?: string }).nodeType === 'vec2'
-  const vec2Curves = isVec2 ? (curves as StorageBufferNode<'vec2'>) : null
-  const vec4Curves = isVec2 ? null : (curves as StorageBufferNode<'vec4'>)
-  const localVar = <T extends string>(node: Node<T>, name?: string): Node<T> =>
-    (node as AssignableNode<T>).toVar(name).setAssignable(true)
-  const overlap = Fn<[Node<'float'>, Node<'float'>, Node<'float'>, Node<'float'>], Node<'float'>>(
-    ([a0, a1, b0, b1]) => max(min(a1, b1).sub(max(a0, b0)), 0),
-  )
+export class BoundStorageNode extends Node {
+  static readonly type = 'UltraWindfoilBoundStorageNode'
+  readonly #r: (builder: NodeBuilder) => Node
+  readonly #b: readonly StorageBufferNode<'vec4' | 'vec2' | 'uint'>[]
+  #c: Node | null = null
+
+  constructor(
+    makeTarget: (builder: NodeBuilder) => Node,
+    buffers: readonly StorageBufferNode<'vec4' | 'vec2' | 'uint'>[],
+    nodeType: string | null = 'float',
+  ) {
+    super(nodeType)
+    this.#r = perBuilder(makeTarget)
+    this.#b = buffers
+  }
+
+  override setup(builder: NodeBuilder): Node {
+    return (this.#c = this.#r(builder))
+  }
+
+  override analyze(builder: NodeBuilder, output?: Node | null): void {
+    for (const buf of this.#b) buf.build(builder)
+    super.analyze(builder, output)
+  }
+
+  override generate(builder: NodeBuilder, output?: string | null): string {
+    for (const buf of this.#b) buf.build(builder)
+    return (this.#r(builder).build(builder, output ?? undefined) as string | undefined) ?? ''
+  }
+
+  override getChildren(): Node[] {
+    return this.#c ? [...this.#b, this.#c] : [...this.#b]
+  }
+}
+
+export class WindfoilClipSpaceNode extends Node {
+  static readonly type = 'UltraWindfoilClipSpaceNode'
+
+  constructor(
+    readonly clipBox: { current?: WindfoilVertexClip },
+    readonly fallback: Node,
+  ) {
+    super('vec4')
+  }
+
+  override setup(builder: NodeBuilder): Node {
+    const clip = this.clipBox.current
+    const mat = builder.material as { isShadowPassMaterial?: boolean; fog?: boolean }
+    const geometry = (builder as { geometry?: { hasAttribute(name: string): boolean } | null })
+      .geometry
+    if (
+      clip &&
+      !mat.isShadowPassMaterial &&
+      !((builder as { fogNode?: Node | null }).fogNode && mat.fog) &&
+      !isBatchedGlyphGeometry(geometry)
+    ) {
+      return clip.clip0.add(clip.colX.mul(clip.offset.x)).add(clip.colY.mul(clip.offset.y))
+    }
+    return this.fallback
+  }
+}
+
+const PIXEL_METRICS_TAIL =
+  'let lenSq = max(vec2f(fma(dx.x, dx.x, dy.x * dy.x), fma(dx.y, dx.y, dy.y * dy.y)), vec2f(1e-18));' +
+  'let inv = inverseSqrt(lenSq);' +
+  'return vec4f(lenSq * inv, inv);}'
+
+const pixelMetricsAuto = wgslFn<{ p: Node<'vec2'> }>(
+  'fn windfoil_pixel_metrics_auto(p: vec2f) -> vec4f {' +
+    'let dx = dpdx(p);let dy = dpdy(p);' +
+    PIXEL_METRICS_TAIL,
+)
+
+const pixelMetricsFromDy = wgslFn<{ p: Node<'vec2'>; dy: Node<'vec2'> }>(
+  'fn windfoil_pixel_metrics(p: vec2f, dy: vec2f) -> vec4f {let dx = dpdx(p);' + PIXEL_METRICS_TAIL,
+)
+
+export function windfoilPixelMetrics(glyphPosition: Node<'vec2'>, dy?: Node<'vec2'>): Node<'vec4'> {
+  if (!dy) return pixelMetricsAuto({ p: glyphPosition }) as unknown as Node<'vec4'>
+  return pixelMetricsFromDy({ p: glyphPosition, dy }) as unknown as Node<'vec4'>
+}
+
+export function windfoilPixelBox(glyphPosition: Node<'vec2'>, dy?: Node<'vec2'>): Node<'vec2'> {
+  return windfoilPixelMetrics(glyphPosition, dy).xy
+}
+
+function buildCoverageKernels(curvesName: string, rowsName: string, isVec2: boolean) {
+  const curves = `${curvesName}.value`
+  const rows = `${rowsName}.value`
+
+  const loadEndpoints = isVec2
+    ? `let base = listStart + (k << 1u);let q1 = ${curves}[base] - center;let q3 = ${curves}[base + 1u] - center;`
+    : `let curve = ${curves}[listStart + k];let q1 = curve.xy - center;let q3 = curve.zw - center;`
+
+  const pieceLoop = (solve: string): string =>
+    `for (var k = 0u; k < pieceCount; k++) {` +
+    loadEndpoints +
+    `let sx1 = q1.x * direction;let sx3 = q3.x * direction;` +
+    `if (max(sx1, sx3) <= -halfX) { break; }` +
+    `let yMinimum = min(q1.y, q3.y);let yMaximum = max(q1.y, q3.y);` +
+    `let low = max(windowLow, yMinimum);let high = min(windowHigh, yMaximum);` +
+    `let spanY = high - low;` +
+    `if (spanY <= 0.0) { continue; }` +
+    `if (min(sx1, sx3) >= halfX) {` +
+    `let rise = spanY * select(-1.0, 1.0, q3.y >= q1.y);` +
+    `bandAcc = fma(size.x, rise, bandAcc);continue;` +
+    `}` +
+    `if (abs(sx3 - sx1) + (yMaximum - yMinimum) <= ulp16) {` +
+    `let rise = spanY * select(-1.0, 1.0, q3.y >= q1.y);` +
+    `bandAcc = fma(clamp((sx1 + sx3) * 0.5, -halfX, halfX) + halfX, rise, bandAcc);continue;` +
+    `}` +
+    `${solve}}`
+
+  const bandBody = isVec2
+    ? `let pieceCount = rawCount;` +
+      `if (pieceCount == 0u) { continue; }` +
+      `let split = bitcast<f32>(${rows}[row + 5u]);` +
+      `let leftward = center.x < split;` +
+      `let listStart = (${rows}[row] + select(0u, pieceCount, leftward)) * 3u;` +
+      `let q2Base = listStart + (pieceCount << 1u);` +
+      `let direction = select(1.0, -1.0, leftward);` +
+      `var bandAcc = 0.0;` +
+      pieceLoop(
+        `let q2 = ${curves}[q2Base + k] - center;` +
+          `bandAcc += windfoil_integrate_piece(vec2f(sx1, q1.y), vec2f(q2.x * direction, q2.y), vec2f(sx3, q3.y), low, high, halfX);`,
+      )
+    : `let pieceCount = rawCount & 0x7fffffffu;` +
+      `if (pieceCount == 0u) { continue; }` +
+      `let rowXMin = bitcast<f32>(${rows}[row + 3u]);` +
+      `let rowXMax = bitcast<f32>(${rows}[row + 4u]);` +
+      `if (center.x + halfX <= rowXMin || center.x - halfX >= rowXMax) { continue; }` +
+      `let allLinear = (rawCount & 0x80000000u) != 0u;` +
+      `let split = bitcast<f32>(${rows}[row + 5u]);` +
+      `let leftward = center.x < split;` +
+      `let listStart = ${rows}[row] + select(0u, pieceCount + select((pieceCount + 1u) >> 1u, 0u, allLinear), leftward);` +
+      `let direction = select(1.0, -1.0, leftward);` +
+      `var bandAcc = 0.0;` +
+      `if (allLinear) {` +
+      pieceLoop(
+        `bandAcc += windfoil_integrate_linear(vec2f(sx1, q1.y), vec2f(sx3, q3.y), low, high, halfX);`,
+      ) +
+      `} else {` +
+      `let q2Base = listStart + pieceCount;` +
+      pieceLoop(
+        `let q2Pair = ${curves}[q2Base + (k >> 1u)];` +
+          `let q2 = select(q2Pair.xy, q2Pair.zw, (k & 1u) != 0u) - center;` +
+          `bandAcc += windfoil_integrate_piece(vec2f(sx1, q1.y), vec2f(q2.x * direction, q2.y), vec2f(sx3, q3.y), low, high, halfX);`,
+      ) +
+      `}`
 
   // Left of a row's split, fewer pieces start before the pixel than end after it: the row's
   // second copy, by ascending x-minimum, is walked toward the right edge instead. Mirroring x
@@ -295,209 +381,177 @@ export function createWindfoilCoverage(storage: WindfoilStorage) {
   // edge. Every closed contour rises and falls by the same amount inside a row window, so both
   // sums are equal and each walk can stop at the first piece wholly on its far side. Pieces on
   // the near side cost one full-width span.
-  const integrateFace = Fn<
-    [Node<'vec4'>, Node<'float'>, Node<'vec2'>, Node<'vec2'>],
-    Node<'float'>
-  >(([header, y0, center, size]) => {
-    const rowBase = uint(header.x).toConst()
-    const count = uint(header.y).toConst()
-    const halfX = size.x.mul(0.5).toConst()
-    const halfY = size.y.mul(0.5).toConst()
-    const relativeOrigin = y0.sub(center.y).toConst()
-    const ulp16 = max(abs(center.x), abs(center.y)).mul(1.92e-6).toConst()
-    const range = (
-      bandRange({
-        origin: relativeOrigin,
-        halfY,
-        height: header.z,
-        inverseHeight: header.w,
-        count,
-      }) as Node<'uvec2'>
-    ).toConst()
-    const accumulated = localVar(float(0), 'windfoilFaceIntegral')
-    Loop({ start: range.x, end: range.y, type: 'uint', condition: '<=' }, ({ i }) => {
-      const win = (
-        bandWindow({
-          origin: relativeOrigin,
-          halfY,
-          height: header.z,
-          count,
-          band: i,
-        }) as Node<'vec2'>
-      ).toConst()
-      const windowLow = win.x
-      const windowHigh = win.y
-      If(windowHigh.lessThanEqual(windowLow), () => {
-        Continue()
-      })
-      const row = rowBase.add(i).mul(ROW_STRIDE).toConst()
-      const rawCount = uint(rows.element(row.add(1))).toConst()
-      const pieceCount = (vec2Curves ? rawCount : rawCount.bitAnd(uint(0x7fffffff))).toConst()
-      const allLinear = vec2Curves
-        ? null
-        : rawCount.bitAnd(uint(0x80000000)).notEqual(uint(0)).toConst()
-      const split = (
-        bitcast(rows.element(row.add(5)), 'float') as unknown as Node<'float'>
-      ).toConst()
-      const leftward = center.x.lessThan(split).toConst()
-      const leftF = float(leftward).toConst()
-      const listStart = (
-        vec2Curves
-          ? uint(rows.element(row)).add(uint(leftward).mul(pieceCount)).mul(uint(3))
-          : uint(rows.element(row)).add(
-              uint(leftward).mul(
-                pieceCount.add(
-                  allLinear!.select(uint(0), pieceCount.add(uint(1)).shiftRight(uint(1))),
-                ),
-              ),
-            )
-      ).toConst()
-      const q2Base = (
-        vec2Curves ? listStart.add(pieceCount.shiftLeft(uint(1))) : listStart.add(pieceCount)
-      ).toConst()
-      const direction = float(1).sub(leftF.mul(2)).toConst()
-      const bandAcc = localVar(float(0))
-      Loop({ start: uint(0), end: pieceCount, type: 'uint' }, ({ i: k }) => {
-        let q1: Node<'vec2'>
-        let q3: Node<'vec2'>
-        if (vec2Curves) {
-          const base = listStart.add(k.shiftLeft(uint(1))).toConst()
-          q1 = vec2(vec2Curves.element(base)).sub(center).toConst()
-          q3 = vec2(vec2Curves.element(base.add(uint(1))))
-            .sub(center)
-            .toConst()
-        } else {
-          const curve = vec4(vec4Curves!.element(listStart.add(k))).toConst()
-          q1 = curve.xy.sub(center).toConst()
-          q3 = curve.zw.sub(center).toConst()
-        }
-        const sx1 = q1.x.mul(direction).toConst()
-        const sx3 = q3.x.mul(direction).toConst()
-        If(max(sx1, sx3).lessThanEqual(halfX.negate()), () => {
-          Break()
-        })
-        const yMinimum = min(q1.y, q3.y).toConst()
-        const yMaximum = max(q1.y, q3.y).toConst()
-        const low = max(windowLow, yMinimum).toConst()
-        const high = min(windowHigh, yMaximum).toConst()
-        const spanY = high.sub(low).toConst()
-        If(spanY.lessThanEqual(0), () => {
-          Continue()
-        })
-        If(min(sx1, sx3).greaterThanEqual(halfX), () => {
-          const rise = spanY.mul(float(q3.y.greaterThanEqual(q1.y)).mul(2).sub(1))
-          bandAcc.addAssign(size.x.mul(rise))
-          Continue()
-        })
-        If(abs(sx3.sub(sx1)).add(yMaximum.sub(yMinimum)).lessThanEqual(ulp16), () => {
-          const rise = spanY.mul(float(q3.y.greaterThanEqual(q1.y)).mul(2).sub(1))
-          bandAcc.addAssign(
-            clamp(sx1.add(sx3).mul(0.5), halfX.negate(), halfX).add(halfX).mul(rise),
-          )
-          Continue()
-        })
-        if (allLinear) {
-          If(allLinear, () => {
-            bandAcc.addAssign(
-              integrateLinear({
-                q1: vec2(sx1, q1.y),
-                q3: vec2(sx3, q3.y),
-                lo: low,
-                hi: high,
-                hx: halfX,
-              }) as Node<'float'>,
-            )
-          }).Else(() => {
-            const q2Pair = vec4(vec4Curves!.element(q2Base.add(k.shiftRight(uint(1))))).toConst()
-            const q2 = (selectQ2({ q2Pair, idx: k }) as unknown as Node<'vec2'>)
-              .sub(center)
-              .toConst()
-            bandAcc.addAssign(
-              integratePiece({
-                q1: vec2(sx1, q1.y),
-                q2: vec2(q2.x.mul(direction), q2.y),
-                q3: vec2(sx3, q3.y),
-                lo: low,
-                hi: high,
-                hx: halfX,
-              }) as Node<'float'>,
-            )
-          })
-        } else {
-          const q2 = vec2(vec2Curves!.element(q2Base.add(k)))
-            .sub(center)
-            .toConst()
-          bandAcc.addAssign(
-            integratePiece({
-              q1: vec2(sx1, q1.y),
-              q2: vec2(q2.x.mul(direction), q2.y),
-              q3: vec2(sx3, q3.y),
-              lo: low,
-              hi: high,
-              hx: halfX,
-            }) as Node<'float'>,
-          )
-        }
-      })
-      accumulated.addAssign(direction.mul(bandAcc))
-    })
-    return accumulated
-  })
-
-  const profileFace = Fn<[Node<'vec4'>, Node<'vec4'>, Node<'vec2'>, Node<'vec2'>], Node<'float'>>(
-    ([header, box, center, size]) => {
-      const half = size.mul(0.5).toConst()
-      const pixelLow = center.sub(half).toConst()
-      const pixelHigh = center.add(half).toConst()
-      const ink = localVar(float(0), 'windfoilProfileIntegral')
-      If(min(pixelHigh.x, box.z).greaterThan(max(pixelLow.x, box.x)), () => {
-        const rowBase = uint(header.x).toConst()
-        const limit = header.y.sub(1).toConst()
-        const first = uint(clamp(floor(pixelLow.y.sub(box.y).mul(header.w)), 0, limit)).toConst()
-        const last = uint(clamp(floor(pixelHigh.y.sub(box.y).mul(header.w)), 0, limit)).toConst()
-        Loop({ start: first, end: last, type: 'uint', condition: '<=' }, ({ i }) => {
-          const row = rowBase.add(i).mul(ROW_STRIDE).toConst()
-          const edgeLow = box.y.add(float(i).mul(header.z)).toConst()
-          const edgeHigh = edgeLow.add(header.z)
-          const overlapY = overlap(pixelLow.y, pixelHigh.y, edgeLow, edgeHigh)
-          const rowXMin = bitcast(rows.element(row.add(3)), 'float') as unknown as Node<'float'>
-          const rowXMax = bitcast(rows.element(row.add(4)), 'float') as unknown as Node<'float'>
-          const density = bitcast(rows.element(row.add(2)), 'float') as unknown as Node<'float'>
-          const overlapX = overlap(pixelLow.x, pixelHigh.x, rowXMin, rowXMax)
-          ink.addAssign(density.mul(overlapY).mul(overlapX))
-        })
-      })
-      return ink
-    },
+  // Reciprocal and direct heights round independently. Include a neighbour only
+  // if the selected windows miss part of the pixel, matching their shared edges.
+  const integrateFace = wgslFn<{
+    header: Node<'vec4'>
+    y0: Node<'float'>
+    center: Node<'vec2'>
+    size: Node<'vec2'>
+  }>(
+    `fn windfoil_integrate_face(header: vec4f, y0: f32, center: vec2f, size: vec2f) -> f32 {` +
+      `let rowBase = u32(header.x);let count = u32(header.y);` +
+      `if (count == 0u) { return 0.0; }` +
+      `let halfX = size.x * 0.5;let halfY = size.y * 0.5;` +
+      `let relativeOrigin = y0 - center.y;` +
+      `let ulp16 = max(abs(center.x), abs(center.y)) * 1.92e-6;` +
+      `let limit = f32(count) - 1.0;` +
+      `var first = u32(clamp(floor((-relativeOrigin - halfY) * header.w), 0.0, limit));` +
+      `var last = u32(clamp(floor((-relativeOrigin + halfY) * header.w), 0.0, limit));` +
+      `first -= select(0u, 1u, first > 0u && fma(f32(first), header.z, relativeOrigin) > -halfY);` +
+      `last += select(0u, 1u, last + 1u < count && fma(f32(last + 1u), header.z, relativeOrigin) < halfY);` +
+      `var accumulated = 0.0;` +
+      `for (var i = first; i <= last; i++) {` +
+      `var windowLow = -halfY;var windowHigh = halfY;` +
+      `if (count > 1u) {` +
+      `windowLow = max(windowLow, fma(f32(i), header.z, relativeOrigin));` +
+      `windowHigh = min(windowHigh, fma(f32(i + 1u), header.z, relativeOrigin));` +
+      `}` +
+      `if (windowHigh <= windowLow) { continue; }` +
+      `let row = (rowBase + i) * 6u;` +
+      `let rawCount = ${rows}[row + 1u];` +
+      bandBody +
+      `accumulated = fma(direction, bandAcc, accumulated);}` +
+      `return accumulated;}`,
+    isVec2 ? [integratePieceNode] : [integrateLinearNode, integratePieceNode],
   )
+  const integrateFaceNode = (
+    integrateFace({} as never) as unknown as { readonly functionNode: Node }
+  ).functionNode
 
-  return { integrateFace, profileFace }
+  const profileFace = wgslFn<{
+    header: Node<'vec4'>
+    box: Node<'vec4'>
+    center: Node<'vec2'>
+    size: Node<'vec2'>
+  }>(
+    `fn windfoil_profile_face(header: vec4f, box: vec4f, center: vec2f, size: vec2f) -> f32 {` +
+      `let half = size * 0.5;` +
+      `let pixelLow = center - half;let pixelHigh = center + half;` +
+      `if (min(pixelHigh.x, box.z) <= max(pixelLow.x, box.x)) { return 0.0; }` +
+      `let rowBase = u32(header.x);let count = u32(header.y);` +
+      `if (count == 0u) { return 0.0; }` +
+      `let limit = header.y - 1.0;` +
+      `let first = u32(clamp(floor((pixelLow.y - box.y) * header.w), 0.0, limit));` +
+      `let last = u32(clamp(floor((pixelHigh.y - box.y) * header.w), 0.0, limit));` +
+      `var ink = 0.0;` +
+      `for (var i = first; i <= last; i++) {` +
+      `let row = (rowBase + i) * 6u;` +
+      `let edgeLow = fma(f32(i), header.z, box.y);` +
+      `let edgeHigh = edgeLow + header.z;` +
+      `let overlapY = max(min(pixelHigh.y, edgeHigh) - max(pixelLow.y, edgeLow), 0.0);` +
+      `let rowXMin = bitcast<f32>(${rows}[row + 3u]);` +
+      `let rowXMax = bitcast<f32>(${rows}[row + 4u]);` +
+      `let density = bitcast<f32>(${rows}[row + 2u]);` +
+      `let overlapX = max(min(pixelHigh.x, rowXMax) - max(pixelLow.x, rowXMin), 0.0);` +
+      `ink = fma(density * overlapY, overlapX, ink);}` +
+      `return ink;}`,
+  )
+  const profileFaceNode = (profileFace({} as never) as unknown as { readonly functionNode: Node })
+    .functionNode
+
+  const evaluateFace = wgslFn<{
+    header: Node<'vec4'>
+    box: Node<'vec4'>
+    center: Node<'vec2'>
+    size: Node<'vec2'>
+    invArea: Node<'float'>
+  }>(
+    `fn windfoil_evaluate_face(header: vec4f, box: vec4f, center: vec2f, size: vec2f, invArea: f32) -> f32 {` +
+      `if (all(size * 3.7 >= box.zw - box.xy)) {` +
+      `return saturate(abs(windfoil_profile_face(header, box, center, size) * invArea));` +
+      `}` +
+      `return saturate(abs(windfoil_integrate_face(header, box.y, center, size) * invArea));}`,
+    [profileFaceNode, integrateFaceNode],
+  )
+  const evaluateFaceNode = (evaluateFace({} as never) as unknown as { readonly functionNode: Node })
+    .functionNode
+
+  return {
+    integrateFace,
+    profileFace,
+    evaluateFace,
+    integrateFaceNode,
+    profileFaceNode,
+    evaluateFaceNode,
+  }
 }
 
-export function windfoilPixelBox(
-  glyphPosition: Node<'vec2'>,
-  dy: Node<'vec2'> = dFdy(glyphPosition),
-): Node<'vec2'> {
-  const dx = dFdx(glyphPosition)
-  return vec2(length(vec2(dx.x, dy.x)), length(vec2(dx.y, dy.y))).max(vec2(1e-9))
+type CoverageKernels = ReturnType<typeof buildCoverageKernels>
+const defaultKernels: [CoverageKernels | null, CoverageKernels | null] = [null, null]
+
+export function createWindfoilCoverage(storage: WindfoilStorage) {
+  const { curves, rows } = storage
+  const isVec2 =
+    (curves as { readonly bufferType?: string; readonly nodeType?: string }).bufferType ===
+      'vec2' || (curves as { readonly nodeType?: string }).nodeType === 'vec2'
+  const curvesName = curves.name || (curves.setName('ultraWindfoilCurves'), 'ultraWindfoilCurves')
+  const rowsName = rows.name || (rows.setName('ultraWindfoilRows'), 'ultraWindfoilRows')
+  const kernels =
+    curvesName === 'ultraWindfoilCurves' && rowsName === 'ultraWindfoilRows'
+      ? (defaultKernels[isVec2 ? 1 : 0] ??= buildCoverageKernels(curvesName, rowsName, isVec2))
+      : buildCoverageKernels(curvesName, rowsName, isVec2)
+  const buffers = [rows, curves] as const
+
+  const integrateFace = (
+    header: Node<'vec4'>,
+    y0: Node<'float'>,
+    center: Node<'vec2'>,
+    size: Node<'vec2'>,
+  ): Node<'float'> =>
+    new BoundStorageNode(
+      () => kernels.integrateFace({ header, y0, center, size }),
+      buffers,
+    ) as unknown as Node<'float'>
+
+  const profileFace = (
+    header: Node<'vec4'>,
+    box: Node<'vec4'>,
+    center: Node<'vec2'>,
+    size: Node<'vec2'>,
+  ): Node<'float'> =>
+    new BoundStorageNode(
+      () => kernels.profileFace({ header, box, center, size }),
+      buffers,
+    ) as unknown as Node<'float'>
+
+  const evaluateFace = (
+    header: Node<'vec4'>,
+    box: Node<'vec4'>,
+    center: Node<'vec2'>,
+    size: Node<'vec2'>,
+    invArea: Node<'float'>,
+  ): Node<'float'> =>
+    new BoundStorageNode(
+      () => kernels.evaluateFace({ header, box, center, size, invArea }),
+      buffers,
+    ) as unknown as Node<'float'>
+
+  return {
+    integrateFace,
+    profileFace,
+    evaluateFace,
+    wgsl: {
+      integrateFaceNode: kernels.integrateFaceNode,
+      profileFaceNode: kernels.profileFaceNode,
+      evaluateFaceNode: kernels.evaluateFaceNode,
+      buffers,
+    },
+  }
 }
 
 class LazyFloatNode extends Node {
   static readonly type = 'UltraTextLazyFloatNode'
-  readonly #m: () => Node<'float'>
+  readonly #m: (builder: NodeBuilder) => Node<'float'>
   #b: Node<'float'> | null = null
 
-  constructor(make: () => Node<'float'>) {
-    super()
-    this.#m = make
+  constructor(make: (builder: NodeBuilder) => Node<'float'>) {
+    super('float')
+    this.#m = perBuilder(make)
   }
 
-  override generateNodeType(): string {
-    return 'float'
-  }
-
-  override setup(): Node<'float'> {
-    return (this.#b ??= this.#m())
+  override setup(builder: NodeBuilder): Node<'float'> {
+    return (this.#b = this.#m(builder))
   }
 
   override getChildren(): Node[] {
@@ -506,6 +560,6 @@ class LazyFloatNode extends Node {
 }
 
 /** Defers constructing a float subgraph (e.g. shadow coverage) until a builder actually evaluates it. */
-export function lazyFloat(make: () => Node<'float'>): Node<'float'> {
+export function lazyFloat(make: (builder: NodeBuilder) => Node<'float'>): Node<'float'> {
   return new LazyFloatNode(make) as unknown as Node<'float'>
 }

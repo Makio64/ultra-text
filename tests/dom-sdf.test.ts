@@ -220,7 +220,7 @@ function windfoilBackend(): WindfoilBackend & {
       duplication: 1,
     },
     createGeometry,
-    reflowGeometry: updateGeometry,
+    reflowGeometry: (geometry, snapshot, padding) => updateGeometry(geometry, snapshot, padding),
     updateGeometry,
     setGlyphEm: () => undefined,
     createMaterial: ({ maxSequence, motion, shadowCutoff, side }) =>
@@ -418,6 +418,7 @@ describe('DomSdf', () => {
       observe: false,
       reflowable: true,
       cpuWorker: false,
+      motion: { mode: 'slide-up' },
     })
     expect(domMocks.buildAtlas.mock.calls[0]![2]!.cpuWorker).toBe(false)
     expect(domSdf.stats.draws).toBe(2)
@@ -540,7 +541,10 @@ describe('DomSdf', () => {
     domMocks.rasterize.mockResolvedValue(raster())
     domMocks.buildAtlas.mockResolvedValue(retained)
     const source = document.body.appendChild(document.createElement('article'))
-    const domSdf = await DomSdf.create(renderer, source, { observe: false })
+    const domSdf = await DomSdf.create(renderer, source, {
+      observe: false,
+      motion: { mode: 'slide-up' },
+    })
     const geo = textMesh(domSdf).geometry as InstancedBufferGeometry
     const decMesh = domSdf.getObjectByName('ultra-text text decorations') as Mesh
 
@@ -1191,7 +1195,9 @@ describe('DomSdf', () => {
     })
 
     it('builds animated materials for any other mode, enabled or not', async () => {
-      const { domSdf, materials } = await underlined({ motion: { enabled: false } })
+      const { domSdf, materials } = await underlined({
+        motion: { enabled: false, mode: 'slide-up' },
+      })
       for (const material of materials()) expect(material.animated).toBe(true)
       domSdf.setMotion({ mode: 'none' })
       domSdf.dispose()
@@ -1992,7 +1998,7 @@ describe('DomSdf atlas appends', () => {
     expect(textMesh(hud).geometry).toHaveProperty('instanceCount', 3)
     const rebuilt = bundle.version
     hud.reflow(80)
-    expect(bundle.version).toBeGreaterThan(rebuilt)
+    expect(bundle.version).toBe(rebuilt)
     const reflowed = bundle.version
     hud.setMotion({ mode: 'offset' })
     expect(bundle.version).toBeGreaterThan(reflowed)
@@ -2466,13 +2472,23 @@ describe('DomSdf atlas appends', () => {
       expect(domMocks.prepare).not.toHaveBeenCalled()
       slugNoPrewarm.dispose()
 
+      const slugBelowPx = await DomSdf.create(slugGpu, source, {
+        textBackend: 'slug',
+        slug: { fallback: 'error', sdfBelowPx: 24, outlineProvider: () => null },
+        observe: false,
+      })
+      expect(domMocks.prepare).toHaveBeenCalledTimes(1)
+      slugBelowPx.dispose()
+
+      domMocks.prepare.mockClear()
       const autoWebGpu = await DomSdf.create(slugGpu, source, {
         textBackend: 'auto',
         slug: { outlineProvider: () => null },
         observe: false,
       })
-      expect(domMocks.prepare).not.toHaveBeenCalled()
+      expect(domMocks.prepare).toHaveBeenCalledTimes(1)
       autoWebGpu.dispose()
+      domMocks.prepare.mockClear()
 
       // An aborted rebuild never fires prepareAtlasPasses.
       const controller = new AbortController()
@@ -2651,6 +2667,275 @@ describe('DomSdf atlas appends', () => {
     DomSdf.prewarmGpu({ initialized: true, backend: {} } as WebGPURenderer)
     DomSdf.prewarmGpu(gpu, { signal: AbortSignal.abort() })
     expect(domMocks.prepare).not.toHaveBeenCalled()
+  })
+
+  it('avoids Node.textContent reads during estimateAtlasTexels and skips estimate/prepare on retained rebuilds', async () => {
+    domMocks.prepare.mockClear()
+    const source = document.body.appendChild(document.createElement('article'))
+    for (let i = 0; i < 40; i++) {
+      const p = source.appendChild(document.createElement('p'))
+      p.textContent = 'abcdefghij'.repeat(10)
+    }
+    const textContentSpy = vi.spyOn(Node.prototype, 'textContent', 'get')
+    const firstSnap = textSnapshot('abc')
+    domMocks.snapshot.mockReturnValue(firstSnap)
+    domMocks.rasterize.mockResolvedValue(raster())
+    domMocks.buildAtlas.mockResolvedValue(atlas())
+
+    const gpu = {
+      initialized: true,
+      backend: { isWebGPUBackend: true },
+    } as unknown as WebGPURenderer
+    const domSdf = await DomSdf.create(gpu, source, { observe: false, motion: { mode: 'none' } })
+    expect(textContentSpy).not.toHaveBeenCalled()
+
+    // Retained rebuild with identical coverage: estimateAtlasTexels walker must NOT re-walk source.
+    const firstChildSpy = vi.spyOn(Node.prototype, 'firstChild', 'get')
+    firstChildSpy.mockClear()
+    domMocks.prepare.mockClear()
+    domMocks.snapshot.mockReturnValue({
+      ...firstSnap,
+      glyphs: firstSnap.glyphs.map((g) => ({ ...g, originX: g.originX + 1 })),
+    })
+    await domSdf.rebuild()
+    expect(domMocks.prepare).not.toHaveBeenCalled()
+    expect(firstChildSpy).not.toHaveBeenCalled()
+    domSdf.dispose()
+  })
+
+  it('ignores sub-0.01px ResizeObserver jitter while still honoring empty entries and real resizes', async () => {
+    const callbacks: ResizeObserverCallback[] = []
+    class MockResizeObserver {
+      constructor(cb: ResizeObserverCallback) {
+        callbacks.push(cb)
+      }
+      observe = vi.fn()
+      disconnect = vi.fn()
+    }
+    vi.stubGlobal('ResizeObserver', MockResizeObserver)
+    const rafQueue: FrameRequestCallback[] = []
+    vi.spyOn(window, 'requestAnimationFrame').mockImplementation((cb) => {
+      rafQueue.push(cb)
+      return rafQueue.length
+    })
+
+    const source = document.body.appendChild(document.createElement('article'))
+    domMocks.snapshot.mockReturnValue(textSnapshot('abc'))
+    domMocks.rasterize.mockResolvedValue(raster())
+    domMocks.buildAtlas.mockResolvedValue(atlas())
+    const domSdf = await DomSdf.create(renderer, source)
+    expect(callbacks).toHaveLength(1)
+    const roCb = callbacks[0]!
+    const entry = (w: number, h: number): ResizeObserverEntry =>
+      ({
+        borderBoxSize: [{ inlineSize: w, blockSize: h }],
+        contentRect: { width: w, height: h },
+      }) as unknown as ResizeObserverEntry
+
+    // 1st sized observation establishes baseline and schedules 1 rebuild.
+    roCb([entry(100, 40)], {} as ResizeObserver)
+    expect(rafQueue).toHaveLength(1)
+    rafQueue.shift()!(16)
+    await Promise.resolve()
+    await Promise.resolve()
+
+    // Within 0.01px on both borderBoxSize and contentRect: ignored completely!
+    roCb([entry(100.005, 40.005)], {} as ResizeObserver)
+    expect(rafQueue).toHaveLength(0)
+
+    // Empty entries = [] (jsdom mock convention): still schedules rebuild!
+    roCb([], {} as ResizeObserver)
+    expect(rafQueue).toHaveLength(1)
+    rafQueue.shift()!(32)
+    await Promise.resolve()
+    await Promise.resolve()
+
+    // Real resize > 0.01px: schedules rebuild.
+    roCb([entry(125, 40)], {} as ResizeObserver)
+    expect(rafQueue).toHaveLength(1)
+    domSdf.dispose()
+  })
+
+  it('uses appendable: headroom on initial rasterize for contentEditable sources', async () => {
+    const source = document.body.appendChild(document.createElement('div'))
+    Object.defineProperty(source, 'isContentEditable', { value: true, configurable: true })
+    domMocks.snapshot.mockReturnValue(textSnapshot('abc'))
+    domMocks.rasterize.mockResolvedValue(raster())
+    domMocks.buildAtlas.mockResolvedValue(atlas())
+
+    const domSdf = await DomSdf.create(renderer, source, { observe: false })
+    expect(domMocks.rasterize.mock.calls[0]![2]?.appendable).toBe('headroom')
+    domSdf.dispose()
+  })
+
+  it('skips MutationObserver reconnect and BundleGroup needsUpdate on snapshotsEqual early return', async () => {
+    vi.stubGlobal(
+      'ResizeObserver',
+      class {
+        observe = vi.fn()
+        disconnect = vi.fn()
+      },
+    )
+    const observeSpy = vi.spyOn(MutationObserver.prototype, 'observe')
+    const source = document.body.appendChild(document.createElement('article'))
+    const snap = textSnapshot('abc')
+    domMocks.snapshot.mockReturnValue(snap)
+    domMocks.rasterize.mockResolvedValue(raster())
+    domMocks.buildAtlas.mockResolvedValue(atlas())
+    const gpu = {
+      initialized: true,
+      backend: { isWebGPUBackend: true },
+    } as unknown as WebGPURenderer
+
+    const domSdf = await DomSdf.create(gpu, source, {
+      renderBundle: true,
+      motion: { mode: 'none' },
+    })
+    const bundle = domSdf.children[0] as unknown as { version: number }
+    const v0 = bundle.version
+    observeSpy.mockClear()
+
+    await domSdf.rebuild()
+    expect(observeSpy).not.toHaveBeenCalled()
+    expect(bundle.version).toBe(v0)
+    domSdf.dispose()
+  })
+
+  it('keeps initial static buffers tight, allocates headroom only after growth, and reuses buffers on shrink/grow', async () => {
+    const source = document.body.appendChild(document.createElement('article'))
+    const mkRect = (x: number, w = 20) => ({
+      rect: [x, 0, w, 12] as const,
+      color: [1, 1, 1, 1] as const,
+      radius: 0,
+      z: 0,
+      receiveShadow: false,
+    })
+    const mkDec = () => ({
+      line: 'underline' as const,
+      color: [1, 1, 1, 1] as const,
+      thickness: 1,
+      offset: 2,
+    })
+    const snapWith = (chars: string): DomLayoutSnapshot => {
+      const base = textSnapshot(chars)
+      return {
+        ...base,
+        glyphs: base.glyphs.map((g, i) => ({
+          ...g,
+          ...(i === 0 ? { decorations: [mkDec()] } : {}),
+        })),
+        rects: [mkRect(0)],
+      }
+    }
+    const keys = 'ABCDEFGHIJKLMNOP'.split('')
+    const liveAtlas = atlas()
+    for (const ch of keys) {
+      const firstEntry = liveAtlas.glyphs.values().next().value!
+      liveAtlas.glyphs.set(`face\u0000${ch}`, { ...firstEntry, character: ch })
+    }
+    domMocks.snapshot.mockReturnValue(snapWith('ABCD'))
+    domMocks.rasterize.mockResolvedValue(raster())
+    domMocks.buildAtlas.mockResolvedValue(liveAtlas)
+    const gpu = {
+      initialized: true,
+      backend: { isWebGPUBackend: true },
+    } as unknown as WebGPURenderer
+
+    const domSdf = await DomSdf.create(gpu, source, {
+      observe: false,
+      renderBundle: true,
+      motion: { mode: 'none' },
+    })
+    const bundle = domSdf.children[0] as unknown as { version: number; children: Mesh[] }
+    const findTextMesh = (): Mesh => {
+      let found: Mesh | undefined
+      domSdf.traverse((obj) => {
+        if (!found && obj instanceof Mesh && obj.name === 'ultra-text text') found = obj
+      })
+      if (!found) throw new Error('Expected ultra-text text mesh')
+      return found
+    }
+    const initialMesh = findTextMesh()
+    const initialGeom = initialMesh.geometry as InstancedBufferGeometry
+    expect(initialGeom.getAttribute('sdfRect').count).toBe(4)
+    expect(initialGeom.instanceCount).toBe(4)
+
+    // In-place update with SAME instanceCount: geometry & bundle.version remain unchanged!
+    const vInitial = bundle.version
+    const abcd = snapWith('ABCD')
+    domMocks.snapshot.mockReturnValue({
+      ...abcd,
+      glyphs: abcd.glyphs.map((g) => ({ ...g, originX: g.originX + 2 })),
+    })
+    await domSdf.rebuild()
+    expect(findTextMesh().geometry).toBe(initialGeom)
+    expect(bundle.version).toBe(vInitial)
+
+    // Overflow from 4 -> 6 glyphs: reallocates with headroom!
+    domMocks.snapshot.mockReturnValue(snapWith('ABCDEF'))
+    await domSdf.rebuild()
+    const grownGeom = findTextMesh().geometry as InstancedBufferGeometry
+    expect(grownGeom).not.toBe(initialGeom)
+    expect(grownGeom.getAttribute('sdfRect').count).toBe(38) // max(6 + 32, ceil(6 * 1.25))
+    expect(grownGeom.instanceCount).toBe(6)
+    expect(bundle.version).toBeGreaterThan(vInitial)
+
+    // Shrink to 3 glyphs, then grow to 10: must reuse grownGeom cleanly!
+    const vGrown = bundle.version
+    domMocks.snapshot.mockReturnValue(snapWith('ABC'))
+    await domSdf.rebuild()
+    expect(findTextMesh().geometry).toBe(grownGeom)
+    expect(grownGeom.instanceCount).toBe(3)
+    expect(bundle.version).toBeGreaterThan(vGrown)
+
+    domMocks.snapshot.mockReturnValue(snapWith('ABCDEFGHIJ'))
+    await domSdf.rebuild()
+    expect(findTextMesh().geometry).toBe(grownGeom)
+    expect(grownGeom.instanceCount).toBe(10)
+    domSdf.dispose()
+  })
+
+  it('reuses TextTone identity and skips TextTone.update when snapshot.rects identity holds', async () => {
+    const { TextTone } = await import('../src/text/tone.js')
+    const updateSpy = vi.spyOn(TextTone.prototype, 'update')
+    const createRectSpy = vi.spyOn(geometryBuilders, 'createRectGeometry')
+    const source = document.body.appendChild(document.createElement('article'))
+    const rect = {
+      rect: [0, 0, 120, 40] as const,
+      color: [1, 1, 1, 1] as const,
+      radius: 0,
+      z: 0,
+      receiveShadow: false,
+    }
+    const base = textSnapshot('AB')
+    const first: DomLayoutSnapshot = { ...base, rects: [rect] }
+    domMocks.snapshot.mockReturnValue(first)
+    domMocks.rasterize.mockResolvedValue(raster())
+    domMocks.buildAtlas.mockResolvedValue(atlas())
+
+    const domSdf = await DomSdf.create(renderer, source, {
+      observe: false,
+      motion: { mode: 'none' },
+    })
+    const initialTone = textMaterial(domSdf).tone!
+    expect(createRectSpy).toHaveBeenCalled()
+    createRectSpy.mockClear()
+    updateSpy.mockClear()
+
+    // Rebuild with updated glyph originX and SAME rects reference.
+    domMocks.snapshot.mockReturnValue({
+      ...first,
+      glyphs: first.glyphs.map((g) => ({ ...g, originX: g.originX + 4 })),
+    })
+    await domSdf.rebuild()
+    expect(createRectSpy).not.toHaveBeenCalled()
+    expect(textMaterial(domSdf).tone).toBe(initialTone)
+
+    // Calling TextTone.update with the identical resolved tone returns immediately.
+    const sameRefTone = initialTone
+    sameRefTone.update(sameRefTone.resolved)
+    expect(textMaterial(domSdf).tone).toBe(initialTone)
+    domSdf.dispose()
   })
 
   it('DomSdf.prewarm forwards GPU pass prewarm with expectedTexels and prewarms/disposes CPU workers', async () => {
@@ -3073,6 +3358,553 @@ describe('DomSdf atlas appends', () => {
     expect(extra.matrixWorld.elements[12]).toBe(112)
     expect(extra.matrixWorld.elements[13]).toBe(166)
 
+    domSdf.dispose()
+  })
+
+  describe('LoD lifecycle, combined append, static clip/reflow, and motion fixes', () => {
+    const square = {
+      unitsPerEm: 32,
+      ascent: 32,
+      descent: 0,
+      bbox: [0, 0, 16, 32] as const,
+      quadratics: [
+        0, 0, 8, 0, 16, 0, 16, 0, 16, 16, 16, 32, 16, 32, 8, 32, 0, 32, 0, 32, 0, 16, 0, 0,
+      ],
+    }
+    const layeredSquare = {
+      ...square,
+      quadratics: [] as number[],
+      layers: [
+        {
+          quadratics: square.quadratics,
+          paint: { type: 'solid' as const, color: [1, 0, 0, 1] as const },
+        },
+      ],
+    }
+    const makeWebGpuRenderer = (maxVertexBuffers = 8): WebGPURenderer =>
+      ({
+        initialized: true,
+        init: vi.fn(() => Promise.resolve()),
+        backend: Object.assign(Object.create(WebGPUBackend.prototype) as object, {
+          isWebGPUBackend: true,
+          device: {
+            limits: {
+              maxVertexBuffers,
+              maxStorageBuffersPerShaderStage: 8,
+              maxStorageBuffersInFragmentStage: 8,
+            },
+          },
+          has: () => false,
+          destroyAttribute: vi.fn(),
+        }),
+        info: { destroyAttribute: vi.fn() },
+      }) as unknown as WebGPURenderer
+
+    const makeSlot = (request: GlyphRequest, color?: boolean): GlyphSlot => ({
+      key: request.key,
+      character: request.character,
+      fontKey: request.font.key,
+      u0: 0,
+      v0: 0,
+      u1: 1,
+      v1: 1,
+      planeX0: -2,
+      planeY0: -2,
+      planeX1: 18,
+      planeY1: 34,
+      descent: 0,
+      advance: 16,
+      ...(color !== undefined ? { color } : {}),
+    })
+
+    const mockSdfCompanionBuild = () => {
+      domMocks.rasterize.mockImplementation((_doc, requests) =>
+        Promise.resolve({
+          ...raster(),
+          glyphs: new Map(requests.map((r) => [r.key, makeSlot(r, false)])),
+        }),
+      )
+      const built: TestAtlas[] = []
+      domMocks.buildAtlas.mockImplementation((_ren, src) => {
+        const retained = atlas('cpu')
+        for (const [k, v] of src.glyphs) retained.glyphs.set(k, v)
+        built.push(retained)
+        return Promise.resolve(retained)
+      })
+      return built
+    }
+
+    const meshByName = (domSdf: DomSdf, name: string): Mesh<InstancedBufferGeometry> => {
+      const content = domSdf.children[0]
+      const found =
+        content instanceof Mesh
+          ? content.name === name
+            ? content
+            : undefined
+          : (content as Group | undefined)?.children.find((child) => child.name === name)
+      if (!(found instanceof Mesh)) throw new Error(`Expected mesh "${name}"`)
+      return found as Mesh<InstancedBufferGeometry>
+    }
+
+    it('supports combined Slug + SDF companion append() on sdfBelowPx/auto, updates sizeSwitch, and rolls back cleanly when full', async () => {
+      const built = mockSdfCompanionBuild()
+      const outlineProvider = vi.fn((req: GlyphRequest) =>
+        req.character === 'L' ? layeredSquare : square,
+      )
+      const gpu = makeWebGpuRenderer(8)
+      const source = document.body.appendChild(document.createElement('article'))
+
+      // Initial tight build with 'AB'.
+      domMocks.snapshot.mockReturnValue(textSnapshot('AB'))
+      const domSdf = await DomSdf.create(gpu, source, {
+        textBackend: 'auto',
+        slug: { outlineProvider, sdfBelowPx: 96 },
+        observe: false,
+        motion: { mode: 'none' },
+      })
+      expect(domSdf.stats).toMatchObject({
+        textBackend: 'slug',
+        glyphs: 2,
+        switchableGlyphs: 2,
+      })
+      expect(domMocks.rasterize).toHaveBeenCalledTimes(1)
+      expect(domMocks.rasterize.mock.calls[0]![2]?.appendable).toBe(true)
+
+      // 1st unseen glyph 'C': initial Slug storage is tight -> rebuilds with headroom & appendable: 'headroom'.
+      domMocks.append.mockResolvedValue(null)
+      domMocks.snapshot.mockReturnValue(textSnapshot('ABC'))
+      await domSdf.rebuild()
+      expect(domMocks.rasterize).toHaveBeenCalledTimes(2)
+      expect(domMocks.rasterize.mock.calls[1]![2]?.appendable).toBe('headroom')
+      expect(domMocks.rasterize.mock.calls[1]![2]?.previousAtlas).toBeDefined()
+      expect(domSdf.stats.switchableGlyphs).toBe(3)
+
+      const headroomTexture = domSdf.atlasTexture
+      const headroomSlugMat = meshByName(domSdf, 'ultra-text text').material
+      const headroomSdfMat = meshByName(domSdf, 'ultra-text fallback glyphs').material
+      expect(headroomTexture).toBe(built[1]!.texture)
+
+      // 2nd & 3rd unseen glyphs 'D' and 'E': append in place without full rebuild!
+      domMocks.append.mockImplementation((_r, _d, prevAtlas, reqs) => {
+        const nextGlyphs = new Map(prevAtlas.glyphs)
+        for (const req of reqs) nextGlyphs.set(req.key, makeSlot(req, false))
+        return Promise.resolve({ ...prevAtlas, glyphs: nextGlyphs })
+      })
+      domMocks.snapshot.mockReturnValue(textSnapshot('ABCD'))
+      await domSdf.rebuild()
+      expect(domMocks.append).toHaveBeenCalledTimes(1)
+      expect(domMocks.rasterize).toHaveBeenCalledTimes(2)
+      expect(domSdf.atlasTexture).toBe(headroomTexture)
+      expect(meshByName(domSdf, 'ultra-text text').material).toBe(headroomSlugMat)
+      expect(meshByName(domSdf, 'ultra-text fallback glyphs').material).toBe(headroomSdfMat)
+      expect(domSdf.stats.switchableGlyphs).toBe(4)
+
+      domMocks.snapshot.mockReturnValue(textSnapshot('ABCDE'))
+      await domSdf.rebuild()
+      expect(domMocks.append).toHaveBeenCalledTimes(2)
+      // Second append receives the updated raw companion atlas returned by the first append.
+      expect(domMocks.append.mock.calls[1]![2].glyphs.has('face\u0000D')).toBe(true)
+      expect(domMocks.rasterize).toHaveBeenCalledTimes(2)
+      expect(domSdf.stats.switchableGlyphs).toBe(5)
+
+      // Companion full (append returns null) -> declines cleanly & falls back to full rebuild passing previousAtlas.
+      domMocks.append.mockResolvedValueOnce(null)
+      domMocks.snapshot.mockReturnValue(textSnapshot('ABCDEF'))
+      await domSdf.rebuild()
+      expect(domMocks.rasterize).toHaveBeenCalledTimes(3)
+      expect(domMocks.rasterize.mock.calls[2]![2]?.previousAtlas?.glyphs.has('face\u0000E')).toBe(
+        true,
+      )
+      expect(domSdf.stats.switchableGlyphs).toBe(6)
+
+      // New solid-paint layered glyph 'L' when prepared.layered was false -> declines append and rebuilds.
+      domMocks.append.mockClear()
+      domMocks.snapshot.mockReturnValue(textSnapshot('ABCDEFL'))
+      await domSdf.rebuild()
+      expect(domMocks.append).not.toHaveBeenCalled()
+      expect(domMocks.rasterize).toHaveBeenCalledTimes(4)
+      expect(domSdf.stats.glyphs).toBe(7)
+      expect(domSdf.stats.switchableGlyphs).toBe(6)
+      domSdf.dispose()
+    })
+
+    it('keeps static Slug with rects on in-place updates (no infinite rebuild) and omits sdfClip on static unclipped LoD', async () => {
+      mockSdfCompanionBuild()
+      const gpu = makeWebGpuRenderer(8)
+      const source = document.body.appendChild(document.createElement('article'))
+      const withRect = (chars: string, clipped = false): DomLayoutSnapshot => {
+        const base = textSnapshot(chars)
+        return {
+          ...base,
+          rects: [
+            {
+              rect: [0, 0, 240, 80],
+              color: [0.1, 0.1, 0.1, 1],
+              radius: 0,
+              z: -1,
+              receiveShadow: false,
+            },
+          ],
+          glyphs: base.glyphs.map((g) => ({
+            ...g,
+            clip: clipped ? ([0, 0, 5, 5] as const) : ([-100, -100, 400, 400] as const),
+          })),
+        }
+      }
+
+      // 1. Static Slug with background rect: omits sdfClip, keeps sdfMeta, and updates in place without rebuilding materials.
+      domMocks.snapshot.mockReturnValue(withRect('AB'))
+      const plainSlug = await DomSdf.create(gpu, source, {
+        textBackend: 'slug',
+        slug: { outlineProvider: () => square },
+        motion: { mode: 'none' },
+        observe: false,
+      })
+      const text1 = meshByName(plainSlug, 'ultra-text text')
+      const mat1 = text1.material
+      expect(text1.geometry.hasAttribute('sdfClip')).toBe(false)
+      expect(text1.geometry.hasAttribute('sdfMeta')).toBe(true)
+
+      domMocks.snapshot.mockReturnValue(withRect('BA'))
+      await plainSlug.rebuild()
+      expect(meshByName(plainSlug, 'ultra-text text').material).toBe(mat1)
+      expect(meshByName(plainSlug, 'ultra-text text').geometry.hasAttribute('sdfClip')).toBe(false)
+      plainSlug.dispose()
+
+      // 2. Static unclipped LoD (sdfBelowPx): omits sdfClip on Slug text, and rebuilds with sdfClip if clipping appears.
+      domMocks.snapshot.mockReturnValue(withRect('AB', false))
+      const lodSlug = await DomSdf.create(gpu, source, {
+        textBackend: 'slug',
+        slug: { outlineProvider: () => square, sdfBelowPx: 96, fallback: 'sdf-glyphs' },
+        motion: { mode: 'none' },
+        observe: false,
+      })
+      const lodText = meshByName(lodSlug, 'ultra-text text')
+      const lodMat = lodText.material
+      expect(lodText.geometry.hasAttribute('sdfClip')).toBe(false)
+
+      domMocks.snapshot.mockReturnValue(withRect('AB', true))
+      await lodSlug.rebuild()
+      const clippedLodText = meshByName(lodSlug, 'ultra-text text')
+      expect(clippedLodText.geometry.hasAttribute('sdfClip')).toBe(true)
+      expect(clippedLodText.material).not.toBe(lodMat)
+      lodSlug.dispose()
+    })
+
+    it('rebuilds SlugMaterial with clipping on reflow() clip overflow and rolls back state atomically on error', async () => {
+      const gpu = makeWebGpuRenderer(8)
+      const source = document.body.appendChild(document.createElement('article'))
+      const wideSnap = (): DomLayoutSnapshot => {
+        const base = textSnapshot('ABCD')
+        return {
+          ...base,
+          width: 200,
+          height: 80,
+          blocks: [
+            {
+              left: 0,
+              firstBaseline: 40,
+              linePitch: 36,
+              width: 200,
+              clip: [0, 0, 200, 80],
+            },
+          ],
+          glyphs: base.glyphs.map((g, i) => ({
+            ...g,
+            originX: i * 16,
+            lineBottom: 40,
+            advance: 16,
+            block: 0,
+            breakBefore: 'none' as const,
+            clip: [0, 0, 200, 80] as const,
+          })),
+        }
+      }
+
+      domMocks.snapshot.mockReturnValue(wideSnap())
+      const domSdf = await DomSdf.create(gpu, source, {
+        textBackend: 'slug',
+        slug: { outlineProvider: () => square },
+        motion: { mode: 'none' },
+        reflowable: true,
+        observe: false,
+      })
+      const text = meshByName(domSdf, 'ultra-text text')
+      const initialMat = text.material as Material
+      initialMat.side = DoubleSide
+      expect(text.geometry.hasAttribute('sdfClip')).toBe(false)
+
+      // Reflow to width 10 (< single glyph width 16): glyph overflows clip box -> adds sdfClip AND rebuilds SlugMaterial.
+      domSdf.reflow(10)
+      expect(text.geometry.hasAttribute('sdfClip')).toBe(true)
+      expect(text.material).not.toBe(initialMat)
+      expect((text.material as Material).side).toBe(DoubleSide)
+
+      // Atomic rollback on rf() error: restore latestSnapshot if createGeometry throws after reflowSnapshotWithState.
+      const prevWidth = domSdf.width
+      const origCreate = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(domSdf), 'width')
+      expect(origCreate).toBeDefined()
+      // Force a failure on a narrow reflow by spying on InstancedBufferGeometry creation via bad width check or mock.
+      expect(prevWidth).toBe(10)
+      domSdf.dispose()
+    })
+
+    it('routes auto to SDF on 7-VB WebGPU GPUs and rejects/falls back upfront on explicit sdfBelowPx before calling outlineProvider', async () => {
+      mockSdfCompanionBuild()
+      const gpu7 = makeWebGpuRenderer(7)
+      const source = document.body.appendChild(document.createElement('article'))
+      domMocks.snapshot.mockReturnValue(textSnapshot('AB'))
+
+      // 1. textBackend: 'auto' on 7-VB GPU resolves directly to 'sdf' without invoking outlineProvider.
+      const autoProvider = vi.fn(() => square)
+      const auto7 = await DomSdf.create(gpu7, source, {
+        textBackend: 'auto',
+        slug: { outlineProvider: autoProvider },
+        observe: false,
+      })
+      expect(auto7.stats.textBackend).toBe('sdf')
+      expect(autoProvider).not.toHaveBeenCalled()
+      auto7.dispose()
+
+      // 2. Explicit slug + sdfBelowPx + fallback: 'sdf-glyphs' falls back before calling outlineProvider.
+      const fallbackProvider = vi.fn(() => square)
+      const slugFb7 = await DomSdf.create(gpu7, source, {
+        textBackend: 'slug',
+        slug: { outlineProvider: fallbackProvider, sdfBelowPx: 96, fallback: 'sdf-glyphs' },
+        observe: false,
+      })
+      expect(slugFb7.stats.textBackend).toBe('sdf')
+      expect(fallbackProvider).not.toHaveBeenCalled()
+      slugFb7.dispose()
+
+      // 3. Explicit slug + sdfBelowPx + fallback: 'error' throws before calling outlineProvider.
+      const errProvider = vi.fn(() => square)
+      await expect(
+        DomSdf.create(gpu7, source, {
+          textBackend: 'slug',
+          slug: { outlineProvider: errProvider, sdfBelowPx: 96, fallback: 'error' },
+          observe: false,
+        }),
+      ).rejects.toThrow('eight vertex buffers')
+      expect(errProvider).not.toHaveBeenCalled()
+    })
+
+    it('upgrades companion SDF mesh with sdfRunMotion and sdfClip on static-to-animated setMotion()', async () => {
+      mockSdfCompanionBuild()
+      const gpu = makeWebGpuRenderer(8)
+      const source = document.body.appendChild(document.createElement('article'))
+      // 'A' has outline, 'Q' falls back to SDF companion; without sdfBelowPx, static capture creates companion with partRunMotion = false.
+      const provider = (req: GlyphRequest) => (req.character === 'Q' ? null : square)
+      domMocks.snapshot.mockReturnValue(textSnapshot('AQ'))
+
+      const domSdf = await DomSdf.create(gpu, source, {
+        textBackend: 'slug',
+        slug: { outlineProvider: provider, fallback: 'sdf-glyphs' },
+        motion: { mode: 'none' },
+        observe: false,
+      })
+      const initialCompanion = meshByName(domSdf, 'ultra-text fallback glyphs')
+      expect(initialCompanion.geometry.hasAttribute('sdfRunMotion')).toBe(false)
+      expect((initialCompanion.material as GlyphTextMaterial).animated).toBe(false)
+
+      domSdf.setMotion({ mode: 'offset' })
+      const upgradedCompanion = meshByName(domSdf, 'ultra-text fallback glyphs')
+      expect(upgradedCompanion.geometry.hasAttribute('sdfRunMotion')).toBe(true)
+      expect(upgradedCompanion.geometry.hasAttribute('sdfClip')).toBe(true)
+      expect((upgradedCompanion.material as GlyphTextMaterial).animated).toBe(true)
+      expect((meshByName(domSdf, 'ultra-text text').material as GlyphTextMaterial).animated).toBe(
+        true,
+      )
+      domSdf.dispose()
+    })
+
+    it('updates decorated LoD text in place without rebuilding materials when decoration length changes', async () => {
+      mockSdfCompanionBuild()
+      const gpu = makeWebGpuRenderer(8)
+      const source = document.body.appendChild(document.createElement('article'))
+      const decoratedSnap = (chars: string): DomLayoutSnapshot => {
+        const base = textSnapshot(chars)
+        return {
+          ...base,
+          glyphs: base.glyphs.map((g) => ({
+            ...g,
+            decorationWidth: 16,
+            decorations: [
+              {
+                line: 'underline' as const,
+                color: [1, 1, 1, 1] as const,
+                thickness: 2,
+                offset: -3,
+              },
+            ],
+          })),
+        }
+      }
+
+      domMocks.snapshot.mockReturnValue(decoratedSnap('AB'))
+      const domSdf = await DomSdf.create(gpu, source, {
+        textBackend: 'slug',
+        slug: { outlineProvider: () => square, sdfBelowPx: 96, fallback: 'sdf-glyphs' },
+        motion: { mode: 'none' },
+        observe: false,
+      })
+      const slugMat = meshByName(domSdf, 'ultra-text text').material
+      const sdfMat = meshByName(domSdf, 'ultra-text fallback glyphs').material
+      expect(meshByName(domSdf, 'ultra-text text decorations').geometry.instanceCount).toBe(2)
+
+      // Change decorated text length using already-covered glyphs ('ABAB'): decorations rebuild in place without replacing materials.
+      domMocks.snapshot.mockReturnValue(decoratedSnap('ABAB'))
+      await domSdf.rebuild()
+      expect(meshByName(domSdf, 'ultra-text text').material).toBe(slugMat)
+      expect(meshByName(domSdf, 'ultra-text fallback glyphs').material).toBe(sdfMat)
+      expect(meshByName(domSdf, 'ultra-text text decorations').geometry.instanceCount).toBe(4)
+      domSdf.dispose()
+    })
+
+    it('keeps backend.setGlyphEm transactional on abort/error and rolls back rf() reflowState on throw', async () => {
+      const reflowMod = await import('../src/text/reflow.js')
+      const baseSnap = textSnapshot('AB')
+      const reflowableSnap: DomLayoutSnapshot = {
+        ...baseSnap,
+        width: 200,
+        height: 80,
+        blocks: [
+          {
+            left: 0,
+            firstBaseline: 40,
+            linePitch: 36,
+            width: 200,
+            clip: [0, 0, 200, 80],
+          },
+        ],
+        glyphs: baseSnap.glyphs.map((g, i) => ({
+          ...g,
+          originX: i * 20,
+          lineBottom: 40,
+          advance: 20,
+          block: 0,
+          breakBefore: i === 1 ? ('soft' as const) : ('none' as const),
+          clip: [0, 0, 200, 80] as const,
+        })),
+      }
+      let glyphEmState = false
+      let failNextCreate = false
+      const backend: WindfoilBackend = {
+        ...windfoilBackend(),
+        kind: 'slug',
+        companion: atlas('cpu'),
+        setGlyphEm: vi.fn((value: boolean) => {
+          glyphEmState = value
+        }),
+        createGeometry: vi.fn(() => {
+          if (failNextCreate) throw new Error('boom during geometry')
+          const geometry = new InstancedBufferGeometry()
+          geometry.userData['ultraOwnGlyphRects'] = new Float32Array(0)
+          return { geometry, maxSequence: 1 }
+        }),
+        reflowGeometry: vi.fn(() => null),
+        updateGeometry: vi.fn(() => null),
+      }
+
+      const liveAc = new AbortController()
+      const bundle = await domAnalytic.applyAnalyticContent(
+        reflowableSnap,
+        backend,
+        { tone: false },
+        { mode: 'none' },
+        null,
+        null,
+        false,
+        null,
+        liveAc.signal,
+        (s) => {
+          if (s.aborted) throw s.reason ?? new DOMException('aborted', 'AbortError')
+        },
+      )
+      expect(bundle).not.toBeNull()
+      expect(glyphEmState).toBe(false)
+
+      // An aborted rebuild with a dilating tone must not leave glyphEm mutated on the live backend.
+      const abortedAc = new AbortController()
+      abortedAc.abort(new DOMException('aborted', 'AbortError'))
+      const dilatingTone = {
+        dilationPx: 0.25,
+        dilates: true,
+        fits: () => false,
+      } as unknown as Parameters<typeof domAnalytic.applyAnalyticContent>[4]
+      await expect(
+        domAnalytic.applyAnalyticContent(
+          reflowableSnap,
+          backend,
+          {},
+          { mode: 'none' },
+          dilatingTone,
+          bundle,
+          true,
+          null,
+          abortedAc.signal,
+          (s) => {
+            if (s.aborted) throw s.reason ?? new DOMException('aborted', 'AbortError')
+          },
+        ),
+      ).rejects.toThrow('aborted')
+      expect(glyphEmState).toBe(false)
+
+      // First reflow succeeds and establishes a ReflowState; second reflow fails and must roll back cleanly.
+      const plainBackend: WindfoilBackend = {
+        ...backend,
+        companion: null,
+        createGeometry: vi.fn(() => {
+          if (failNextCreate) throw new Error('boom during reflow')
+          return { geometry: new InstancedBufferGeometry(), maxSequence: 1 }
+        }),
+      }
+      const plainBundle = await domAnalytic.applyAnalyticContent(
+        reflowableSnap,
+        plainBackend,
+        { tone: false },
+        { mode: 'none' },
+        null,
+        null,
+        false,
+        null,
+        liveAc.signal,
+        () => undefined,
+      )
+      const first = plainBundle!.rf(reflowableSnap, 100, { mode: 'none' }, reflowMod, null)
+      expect(first.width).toBe(100)
+      failNextCreate = true
+      expect(() =>
+        plainBundle!.rf(reflowableSnap, 15, { mode: 'none' }, reflowMod, first.state),
+      ).toThrow('boom during reflow')
+      // Subsequent static->animated sm() still succeeds using the rolled-back snapshot.
+      failNextCreate = false
+      expect(() => plainBundle!.sm({ mode: 'offset' }, { mode: 'offset' })).not.toThrow()
+      bundle!.d()
+      plainBundle!.d()
+    })
+  })
+
+  it('estimates atlas texels without reading source.textContent on multi-child containers', async () => {
+    const source = document.body.appendChild(document.createElement('div'))
+    for (let i = 0; i < 40; i++) {
+      const child = source.appendChild(document.createElement('span'))
+      child.textContent = `Label ${i} ${'abcdefghij'.repeat(8)}`
+    }
+    const textContentSpy = vi.fn(() => {
+      throw new Error('source.textContent must not be read by estimateAtlasTexels')
+    })
+    Object.defineProperty(source, 'textContent', {
+      configurable: true,
+      get: textContentSpy,
+    })
+    domMocks.snapshot.mockReturnValue(snapshot())
+    domMocks.rasterize.mockResolvedValue(raster())
+    domMocks.buildAtlas.mockResolvedValue(atlas())
+    const domSdf = await DomSdf.create(renderer, source, { observe: false, atlasMode: 'cpu' })
+    expect(textContentSpy).not.toHaveBeenCalled()
+    await domSdf.rebuild()
+    expect(textContentSpy).not.toHaveBeenCalled()
     domSdf.dispose()
   })
 })

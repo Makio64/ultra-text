@@ -10,47 +10,62 @@ import { createSharedMeasureContext, isNativeMeasureBrowser } from './fontCanvas
 import type { InlineStyle } from './snapshot.js'
 import { transformText, type TextTransform } from './textTransform.js'
 
-const MAX_FONT_METRICS_CACHE = 64
+const MAX_EMOJI_CACHE = 64
+const MAX_LINE_CACHE = 512
 const ASCII_CHARS = Array.from({ length: 128 }, (_, i) => String.fromCharCode(i))
-interface FontMetricsEntry {
-  advances: Map<string, number>
-  asciiWidths: Float64Array
-  pairWidths: Map<number, number>
-  emojiCorrection: number
-}
-const sharedFontMetricsCache = new Map<string, FontMetricsEntry>()
-let lastPretextFontSetSize = -1
+type MaterializedLine = ReturnType<typeof materializeRichInlineLineRange>
+const sharedEmojiCorrection = new Map<string, number>()
+const sharedLineCache = new Map<string, MaterializedLine[]>()
+let lastPretextFontState = -1
+let lastPretextFaces: FontFace[] = []
 
-function acquireFontEntry(
-  cache: Map<string, FontMetricsEntry>,
-  layoutFont: string,
-): FontMetricsEntry {
-  let entry = cache.get(layoutFont)
-  if (entry) {
-    if (cache.size > 1) {
-      cache.delete(layoutFont)
-      cache.set(layoutFont, entry)
-    }
-    return entry
+function pretextFontsReadyState(fonts: FontFaceSet | undefined): number {
+  if (!fonts) return -1
+  const status: string = fonts.status
+  if (status === 'loading') return -1
+  if (typeof (fonts as { [Symbol.iterator]?: unknown })[Symbol.iterator] !== 'function') {
+    return status === 'loaded' ? fonts.size : -1
   }
-  if (cache.size >= MAX_FONT_METRICS_CACHE) {
-    const oldestKey = cache.keys().next().value!
-    entry = cache.get(oldestKey)!
-    cache.delete(oldestKey)
-    entry.advances.clear()
-    entry.asciiWidths.fill(-1)
-    entry.pairWidths.clear()
-    entry.emojiCorrection = NaN
-  } else {
-    entry = {
-      advances: new Map(),
-      asciiWidths: new Float64Array(128).fill(-1),
-      pairWidths: new Map(),
-      emojiCorrection: NaN,
-    }
+  let loaded = 0
+  for (const face of fonts as unknown as Iterable<FontFace>) {
+    if (face.status === 'loading') return -1
+    if (face.status === 'loaded') loaded++
   }
-  cache.set(layoutFont, entry)
-  return entry
+  return fonts.size * 65536 + loaded
+}
+
+function facesChanged(fonts: FontFaceSet | undefined): boolean {
+  if (!fonts || typeof (fonts as { [Symbol.iterator]?: unknown })[Symbol.iterator] !== 'function') {
+    const changed = lastPretextFaces.length > 0
+    if (changed) lastPretextFaces = []
+    return changed
+  }
+  let i = 0
+  let changed = false
+  for (const face of fonts as unknown as Iterable<FontFace>) {
+    if (lastPretextFaces[i] !== face) {
+      changed = true
+      break
+    }
+    i++
+  }
+  if (!changed && i === lastPretextFaces.length) return false
+  lastPretextFaces = Array.from(fonts as unknown as Iterable<FontFace>)
+  return true
+}
+
+function getLru<V>(cache: Map<string, V>, key: string): V | undefined {
+  const value = cache.get(key)
+  if (value !== undefined && cache.size > 1) {
+    cache.delete(key)
+    cache.set(key, value)
+  }
+  return value
+}
+
+function setLru<V>(cache: Map<string, V>, key: string, value: V, max: number): void {
+  if (cache.size >= max) cache.delete(cache.keys().next().value!)
+  cache.set(key, value)
 }
 
 type MutableGlyph = { -readonly [K in keyof GlyphLayout]: GlyphLayout[K] }
@@ -89,57 +104,68 @@ export function createPretextCapture(
   trackLayoutGrid: (box: { readonly left: number; readonly width: number }) => void,
   resolveLayoutScale: (context: CanvasRenderingContext2D) => number | undefined,
   canBreakCjk: (p: string, c: string) => boolean,
+  snapEpoch?: number,
 ) {
   const context = createSharedMeasureContext(document)
   if (!context) {
     throw new Error('collectDomSnapshot: Canvas 2D is unavailable')
   }
   const nativeMeasure = isNativeMeasureBrowser(document)
+  let shareCaches = false
   if (nativeMeasure) {
-    const fontCount = (document.fonts as FontFaceSet | undefined)?.size ?? 0
-    if (fontCount !== lastPretextFontSetSize) {
-      lastPretextFontSetSize = fontCount
-      sharedFontMetricsCache.clear()
+    const fonts = document.fonts as FontFaceSet | undefined
+    const fontState = pretextFontsReadyState(fonts)
+    const swapped = facesChanged(fonts)
+    if (fontState < 0 || fontState !== lastPretextFontState || swapped) {
+      lastPretextFontState = fontState
+      sharedEmojiCorrection.clear()
+      sharedLineCache.clear()
     }
-  }
-
-  const measureAdvance = (
-    advances: Map<string, number>,
-    previous: string,
-    character: string,
-  ): number => {
-    const cacheKey = previous ? previous + '\u0001' + character : character
-    let advance = advances.get(cacheKey)
-    if (advance === undefined) {
-      advance = previous
-        ? context.measureText(previous + character).width - measureAdvance(advances, '', previous)
-        : context.measureText(character).width
-      advances.set(cacheKey, advance)
-    }
-    return advance
+    shareCaches = fontState >= 0
   }
 
   let layoutScale: number | undefined
   if (measuresBaselines && deviceScale !== 1) {
     const range = document.createRange()
-    const walker = document.createTreeWalker(root, 4)
     const nonWs = /\S/gu
     let samples = 4
-    for (let node = walker.nextNode(); node && samples > 0; node = walker.nextNode()) {
-      const text = node as Text
-      const record = text.parentElement ? resolveParent(text.parentElement) : null
-      if (!record?.inline || !record.owner) continue
-      nonWs.lastIndex = 0
-      let match: RegExpExecArray | null
-      while (samples > 0 && (match = nonWs.exec(text.data)) !== null) {
-        range.setStart(text, match.index)
-        range.setEnd(text, match.index + match[0].length)
-        const box = range.getBoundingClientRect()
-        const height = box.height
-        if (box.width <= 0 || height <= 0) continue
-        trackLayoutGrid(box)
-        if (!boxHeights.has(record.inline[1])) boxHeights.set(record.inline[1], height)
-        samples--
+    let node: Node | null = root.firstChild
+    while (node && samples > 0) {
+      let enterChild: Node | null = null
+      if (node.nodeType === 3) {
+        const text = node as Text
+        const record = text.parentElement ? resolveParent(text.parentElement) : null
+        if (record?.inline && record.owner) {
+          nonWs.lastIndex = 0
+          let match: RegExpExecArray | null
+          while (samples > 0 && (match = nonWs.exec(text.data)) !== null) {
+            range.setStart(text, match.index)
+            range.setEnd(text, match.index + match[0].length)
+            const box = range.getBoundingClientRect()
+            const height = box.height
+            if (box.width <= 0 || height <= 0) continue
+            trackLayoutGrid(box)
+            if (!boxHeights.has(record.inline[1])) boxHeights.set(record.inline[1], height)
+            samples--
+          }
+        }
+      } else if (node.nodeType === 1) {
+        const el = node as Element
+        if (!displayNone(el) && !ignored(el)) enterChild = el.firstChild
+      }
+      if (enterChild) {
+        node = enterChild
+      } else {
+        let back: Node | null = node
+        while (back && back !== root) {
+          const sib: Node | null = back.nextSibling
+          if (sib) {
+            node = sib
+            break
+          }
+          back = back.parentNode
+        }
+        if (!back || back === root) node = null
       }
     }
     layoutScale = resolveLayoutScale(context)
@@ -147,14 +173,172 @@ export function createPretextCapture(
   const pretextScale = layoutScale ?? 1
 
   const runMetrics = new Map<FontStyleSnapshot, readonly [number, number]>()
-  const fontMetricsCache = nativeMeasure
-    ? sharedFontMetricsCache
-    : new Map<string, FontMetricsEntry>()
-  const lineCache = new Map<string, ReturnType<typeof materializeRichInlineLineRange>[]>()
+  const emojiCorrectionCache = shareCaches ? sharedEmojiCorrection : new Map<string, number>()
+  const lineCache = shareCaches ? sharedLineCache : new Map<string, MaterializedLine[]>()
   const blockStyleCache = new Map<
     CSSStyleDeclaration,
     readonly [number, number, number, number, number, 'pre-wrap' | 'normal', 'keep-all' | 'normal']
   >()
+  const cjkEnabled = options.cjkLineBreaking !== false
+  const scratchBox = { left: 0, top: 0, bottom: 0, width: 0, height: 0 }
+
+  let curInline!: PretextInlineStyle
+  let curInlineFont!: FontStyleSnapshot
+  let curLayoutFont = ''
+  let curAdvances!: Map<string, number>
+  let curAsciiWidths!: Float64Array
+  let curPairWidths!: Map<number, number>
+  let curAsciiKeys!: (string | undefined)[]
+  let curAsciiEpoch: Int32Array | undefined
+  let curBlockIndex = 0
+  let curClip!: readonly [number, number, number, number]
+  let curJustified = false
+  let curRangeIndex = 0
+  let curLineBottom = 0
+  let curDescent = 0
+  let curPenX = 0
+  let curRunWidth = 0
+  let curRendered = 0
+  let curPrevChar = ''
+  let curPrevCode = -1
+  let curEmojiFragment = false
+  let curSequence = 0
+  let curLinePrevious: MutableGlyph | undefined
+  let curHardPending = false
+  let curPrevBreakChar = ''
+  let curAfterSpace = true
+  let curJoined = false
+  let measuredFont = ''
+
+  const measureAdvance = (
+    advances: Map<string, number>,
+    asciiWidths: Float64Array,
+    previous: string,
+    character: string,
+  ): number => {
+    const cacheKey = previous ? previous + '\u0001' + character : character
+    let advance = advances.get(cacheKey)
+    if (advance === undefined) {
+      if (previous) {
+        const pCode = previous.length === 1 ? previous.charCodeAt(0) : -1
+        const prevW =
+          pCode >= 0 && pCode < 128 && asciiWidths[pCode]! >= 0
+            ? asciiWidths[pCode]!
+            : measureAdvance(advances, asciiWidths, '', previous)
+        advance = context.measureText(previous + character).width - prevW
+      } else {
+        advance = context.measureText(character).width
+      }
+      advances.set(cacheKey, advance)
+    }
+    return advance
+  }
+
+  const pushVisibleGlyph = (
+    key: string,
+    ch: string,
+    advance: number,
+    spacing: number,
+    kerning: number,
+    isCjkSoft: boolean,
+  ): void => {
+    const originX = (curPenX + curRunWidth + spacing + kerning) * invScale
+    if (curLinePrevious) {
+      if (curAfterSpace || isCjkSoft || curJoined)
+        curLinePrevious.decorationWidth ??= curLinePrevious.advance
+      curLinePrevious.advance = originX - curLinePrevious.originX
+    }
+    const glyph: MutableGlyph = {
+      glyphKey: key,
+      fontSize: curInline[5],
+      originX,
+      lineBottom: curLineBottom,
+      baselineOffset: curDescent,
+      advance: advance * invScale,
+      block: curBlockIndex,
+      breakBefore: curHardPending
+        ? 'hard'
+        : curAfterSpace || curSequence === 0 || isCjkSoft
+          ? 'soft'
+          : 'none',
+      clip: curClip,
+      color: curInline[15],
+      sequence: curSequence,
+      z: curInline[16],
+    }
+    if (isCjkSoft) glyph.gapBefore = 0
+    else if (curLinePrevious ? (curAfterSpace || curJoined) && curJustified : curRangeIndex > 0)
+      glyph.gapBefore = curLinePrevious
+        ? curLinePrevious.advance - curLinePrevious.decorationWidth!
+        : (measureAdvance(curAdvances, curAsciiWidths, '', ' ') + curInline[10]) * invScale
+    if (curInline[0].length) {
+      glyph.decorations = curInline[0]
+      glyph.decorationWidth = glyph.advance
+    }
+    glyphs.push(glyph)
+    curLinePrevious = glyph
+    curHardPending = false
+    if (cjkEnabled) curPrevBreakChar = ch
+    curAfterSpace = curJoined = false
+    curSequence++
+  }
+
+  const emitChar = (ch: string, code: number, isAscii: boolean): void => {
+    let lone = isAscii ? curAsciiWidths[code]! : -1
+    if (lone < 0) {
+      lone = isAscii
+        ? context.measureText(ch).width
+        : measureAdvance(curAdvances, curAsciiWidths, '', ch)
+      if (isAscii) curAsciiWidths[code] = lone
+    }
+    let advance = lone
+    if (curPrevChar) {
+      if (isAscii && curPrevCode >= 0 && curPrevCode < 128) {
+        const pk = (curPrevCode << 7) | code
+        let pairW = curPairWidths.get(pk)
+        if (pairW === undefined) {
+          pairW = context.measureText(curPrevChar + ch).width
+          curPairWidths.set(pk, pairW)
+        }
+        advance = pairW - curAsciiWidths[curPrevCode]!
+      } else {
+        advance = measureAdvance(curAdvances, curAsciiWidths, curPrevChar, ch)
+      }
+    }
+    const kerning = advance - lone
+    if (!isAscii && curEmojiFragment && isEmojiGrapheme(ch)) {
+      let correction = getLru(emojiCorrectionCache, curLayoutFont)
+      if (correction === undefined) {
+        const probe = prepareRichInline([{ text: '\u{1F600}', font: curLayoutFont }])
+        let corrected = 0
+        walkRichInlineLineRanges(probe, 1e6, (probeLine) => {
+          corrected = probeLine.width
+        })
+        context.font = measuredFont = curLayoutFont
+        correction = Math.max(0, context.measureText('\u{1F600}').width - corrected)
+        setLru(emojiCorrectionCache, curLayoutFont, correction, MAX_EMOJI_CACHE)
+      }
+      advance -= correction
+    }
+    const spacing = curRendered > 0 ? curInline[10] : 0
+    const nextWidth = curRunWidth + spacing + advance
+    if (code <= 32 ? code === 32 || (code >= 9 && code <= 13) : code >= 0x85 && /^\s$/u.test(ch)) {
+      if (code === 0xa0) curJoined = true
+      else if (!/[\u2007\u202f\ufeff]/.test(ch)) curAfterSpace = true
+      curPrevBreakChar = ''
+    } else {
+      const key =
+        (isAscii && snapEpoch !== undefined && curAsciiEpoch?.[code] === snapEpoch
+          ? curAsciiKeys[code]
+          : undefined) ?? requestKey(curInlineFont, curInline[2], ch)
+      const isCjkSoft = cjkEnabled && canBreakCjk(curPrevBreakChar, ch)
+      pushVisibleGlyph(key, ch, nextWidth - curRunWidth - kerning, spacing, kerning, isCjkSoft)
+    }
+    curRunWidth = nextWidth
+    curPrevChar = ch
+    curPrevCode = code
+    curRendered++
+  }
 
   return [
     context,
@@ -221,60 +405,93 @@ export function createPretextCapture(
           }
           return p
         }
-        const walker = document.createTreeWalker(block, 5)
-        for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+        let node: Node | null = block.firstChild
+        while (node) {
+          let enterChild: Node | null = null
           if (node.nodeType !== 3) {
-            const element = node as HTMLElement
-            if (element.tagName === 'BR') {
-              if (
-                !ignored(element) &&
-                !displayNone(element) &&
-                resolveParent(element).owner === block
-              ) {
-                segments.push((current = []))
+            if (node.nodeType === 1) {
+              const element = node as HTMLElement
+              if (!displayNone(element)) {
+                if (element.tagName === 'BR') {
+                  if (!ignored(element) && resolveParent(element).owner === block) {
+                    segments.push((current = []))
+                  }
+                } else {
+                  const skipSubtree = ignored(element) || resolveParent(element).owner !== block
+                  if ((current.length > 0 || currentParagraph !== null) && !inlineBox(element)) {
+                    if (current.length > 0) segments.push((current = []))
+                    currentParagraph = null
+                  }
+                  if (!skipSubtree) enterChild = element.firstChild
+                }
               }
-            } else if (
-              (current.length > 0 || currentParagraph !== null) &&
-              !displayNone(element) &&
-              !inlineBox(element)
-            ) {
-              if (current.length > 0) segments.push((current = []))
-              currentParagraph = null
             }
-            continue
+          } else {
+            const textNode = node as Text
+            const parent = textNode.parentElement
+            const record = parent ? resolveParent(parent) : null
+            if (record?.inline && record.owner === block) {
+              const para = paragraphOf(parent!)
+              if (para !== currentParagraph) {
+                if (currentParagraph !== null && current.length > 0) segments.push((current = []))
+                currentParagraph = para
+              }
+              if (textNode.data.length > 0) {
+                const { inline } = record
+                const transform = inline[17]
+                const shown = transform
+                  ? transformText(textNode.data, transform, transformSeed(textNode, transform))
+                  : textNode.data
+                const text = options.reshape ? options.reshape(shown) : shown
+                current.push({
+                  text,
+                  font: inline[6],
+                  letterSpacing: inline[10],
+                  inline,
+                })
+              }
+            }
           }
-          const textNode = node as Text
-          const parent = textNode.parentElement
-          const record = parent ? resolveParent(parent) : null
-          if (!record?.inline || record.owner !== block) continue
-          const para = paragraphOf(parent!)
-          if (para !== currentParagraph) {
-            if (currentParagraph !== null && current.length > 0) segments.push((current = []))
-            currentParagraph = para
-          }
-          if (textNode.data.length > 0) {
-            const { inline } = record
-            const transform = inline[17]
-            const shown = transform
-              ? transformText(textNode.data, transform, transformSeed(textNode, transform))
-              : textNode.data
-            const text = options.reshape ? options.reshape(shown) : shown
-            current.push({
-              text,
-              font: inline[6],
-              letterSpacing: inline[10],
-              inline,
-            })
+          if (enterChild) {
+            node = enterChild
+          } else {
+            let back: Node | null = node
+            while (back && back !== block) {
+              const sib: Node | null = back.nextSibling
+              if (sib) {
+                node = sib
+                break
+              }
+              back = back.parentNode
+            }
+            if (!back || back === block) node = null
           }
         }
       }
 
       let bm = blockStyleCache.get(blockStyle)
       if (!bm) {
-        const inset = (side: 'Left' | 'Right' | 'Top'): number =>
-          (/none|hidden/.test(blockStyle[`border${side}Style`])
-            ? 0
-            : parsePx(blockStyle[`border${side}Width`])) + parsePx(blockStyle[`padding${side}`])
+        const bwLeft = blockStyle.borderLeftWidth
+        const insetLeft =
+          (bwLeft !== '0px' &&
+          blockStyle.borderLeftStyle !== 'none' &&
+          blockStyle.borderLeftStyle !== 'hidden'
+            ? parsePx(bwLeft)
+            : 0) + (blockStyle.paddingLeft === '0px' ? 0 : parsePx(blockStyle.paddingLeft))
+        const bwRight = blockStyle.borderRightWidth
+        const insetRight =
+          (bwRight !== '0px' &&
+          blockStyle.borderRightStyle !== 'none' &&
+          blockStyle.borderRightStyle !== 'hidden'
+            ? parsePx(bwRight)
+            : 0) + (blockStyle.paddingRight === '0px' ? 0 : parsePx(blockStyle.paddingRight))
+        const bwTop = blockStyle.borderTopWidth
+        const insetTop =
+          (bwTop !== '0px' &&
+          blockStyle.borderTopStyle !== 'none' &&
+          blockStyle.borderTopStyle !== 'hidden'
+            ? parsePx(bwTop)
+            : 0) + (blockStyle.paddingTop === '0px' ? 0 : parsePx(blockStyle.paddingTop))
         const cssSize = parsePx(blockStyle.fontSize, 16)
         const blockSize = cssSize * pretextScale
         const [bAscent, bDescent] = fontMetrics(
@@ -291,13 +508,14 @@ export function createPretextCapture(
             ? lineUnits / 64
             : lineHeight * pretextScale
         const leading = lineLayout - bAscent - bDescent
+        const ws = blockStyle.whiteSpace
         bm = [
-          inset('Left'),
-          inset('Right'),
-          inset('Top'),
+          insetLeft,
+          insetRight,
+          insetTop,
           lineHeight,
           Math.floor(leading / 2) / pretextScale + ascent,
-          /pre(?!-l)|bre/.test(blockStyle.whiteSpace) ? 'pre-wrap' : 'normal',
+          ws === 'pre' || ws === 'pre-wrap' || ws === 'break-spaces' ? 'pre-wrap' : 'normal',
           blockStyle.wordBreak === 'keep-all' ? 'keep-all' : 'normal',
         ]
         blockStyleCache.set(blockStyle, bm)
@@ -321,30 +539,29 @@ export function createPretextCapture(
         }
       let lines = 0
       let lineIndex = 0
-      let measuredFont = ''
-      let afterSpace = true
-      let joined = false
-      let lastEntryFont = ''
-      let lastEntry: FontMetricsEntry | undefined
-      const justified = align === 'justify' || lastAlign === 'justify'
+      curBlockIndex = blockIndex
+      curClip = clip
+      curAfterSpace = true
+      curJoined = false
+      curJustified = align === 'justify' || lastAlign === 'justify'
       for (let segmentIndex = 0; segmentIndex < segments.length; segmentIndex++) {
         const segment = segments[segmentIndex]!
         if (segment.length === 0) {
           if (segments.length > 1) lineIndex++
           continue
         }
-        let hardPending = segmentIndex > 0
-        let previousBreakCharacter = ''
+        curHardPending = segmentIndex > 0
+        curPrevBreakChar = ''
         let prepKey = `${contentWidth}|${whiteSpace}|${wordBreak}`
         for (const s of segment) prepKey += `\u0001${s.font}\u0002${s.letterSpacing}\u0002${s.text}`
-        let materializedLines = lineCache.get(prepKey)
+        let materializedLines = getLru(lineCache, prepKey)
         if (!materializedLines) {
           const prepared = prepareRichInline(segment, { whiteSpace, wordBreak })
           materializedLines = []
           walkRichInlineLineRanges(prepared, contentWidth, (lineRange) =>
             materializedLines!.push(materializeRichInlineLineRange(prepared, lineRange)),
           )
-          lineCache.set(prepKey, materializedLines)
+          setLru(lineCache, prepKey, materializedLines, MAX_LINE_CACHE)
         }
         for (let rangeIndex = 0; rangeIndex < materializedLines.length; rangeIndex++) {
           const line = materializedLines[rangeIndex]!
@@ -352,149 +569,54 @@ export function createPretextCapture(
           const slack = contentWidth - line.width
           const baselineCss = contentTop + baselineOffset + lineIndex * lineHeight
           lines++
-          let penX =
+          curRangeIndex = rangeIndex
+          curPenX =
             contentLeft + (lineAlign === 'center' ? slack * 0.5 : lineAlign === 'right' ? slack : 0)
-          let sequence = 0
-          let linePrevious: MutableGlyph | undefined
+          curSequence = 0
+          curLinePrevious = undefined
           const lineStart = glyphs.length
 
           for (const fragment of line.fragments) {
             const item = segment[fragment.itemIndex]
             if (!item) continue
-            const { inline } = item
+            const inline = item.inline
             if (fragment.gapBefore > 0) {
-              previousBreakCharacter = ''
-              afterSpace = true
+              curPrevBreakChar = ''
+              curAfterSpace = true
             }
-            penX += fragment.gapBefore
+            curPenX += fragment.gapBefore
             const layoutFont = inline[6]
             const inlineFont = inline[1]
             if (measuredFont !== layoutFont) context.font = measuredFont = layoutFont
             const [runAscent, runDescent] = runMetrics.get(inlineFont)!
             const descent = runDescent * invScale
-            const lineBottom = (rootRect.height - baselineCss) * invScale - descent
+            curLineBottom = (rootRect.height - baselineCss) * invScale - descent
+            curDescent = descent
             const top = rootRect.top + baselineCss - runAscent
             const bottom = rootRect.top + baselineCss + descent / invScale
-            includeTextBox({
-              left: rootRect.left + penX,
-              top,
-              bottom,
-              width: fragment.occupiedWidth,
-              height: bottom - top,
-            })
-            let previousCharacter = ''
-            let previousCode = -1
-            let runWidth = 0
-            let renderedCharacters = 0
+            scratchBox.left = rootRect.left + curPenX
+            scratchBox.top = top
+            scratchBox.bottom = bottom
+            scratchBox.width = fragment.occupiedWidth
+            scratchBox.height = bottom - top
+            includeTextBox(scratchBox)
 
-            const entry =
-              lastEntryFont === layoutFont
-                ? lastEntry!
-                : ((lastEntryFont = layoutFont),
-                  (lastEntry = acquireFontEntry(fontMetricsCache, layoutFont)))
-            const advances = inline[7]
-            const asciiWidths = inline[8]
-            const pairWidths = inline[9]
-            const asciiKeys = inline[4] ? undefined : inline[3]
-            let emojiFragment = false
-            const emit = (ch: string, code: number, isAscii: boolean): void => {
-              let lone = isAscii ? asciiWidths[code]! : -1
-              if (lone < 0) {
-                lone = measureAdvance(advances, '', ch)
-                if (isAscii) asciiWidths[code] = lone
-              }
-              let advance = lone
-              if (previousCharacter) {
-                if (isAscii && previousCode >= 0 && previousCode < 128) {
-                  const pk = (previousCode << 7) | code
-                  let pairW = pairWidths.get(pk)
-                  if (pairW === undefined) {
-                    pairW = context.measureText(previousCharacter + ch).width
-                    pairWidths.set(pk, pairW)
-                  }
-                  advance = pairW - asciiWidths[previousCode]!
-                } else {
-                  advance = measureAdvance(advances, previousCharacter, ch)
-                }
-              }
-              const kerning = advance - lone
-              if (emojiFragment && isEmojiGrapheme(ch)) {
-                if (Number.isNaN(entry.emojiCorrection)) {
-                  const probe = prepareRichInline([{ text: '\u{1F600}', font: layoutFont }])
-                  let corrected = 0
-                  walkRichInlineLineRanges(probe, 1e6, (probeLine) => {
-                    corrected = probeLine.width
-                  })
-                  context.font = measuredFont = layoutFont
-                  entry.emojiCorrection = Math.max(
-                    0,
-                    context.measureText('\u{1F600}').width - corrected,
-                  )
-                }
-                advance -= entry.emojiCorrection
-              }
-              const spacing = renderedCharacters > 0 ? inline[10] : 0
-              const nextWidth = runWidth + spacing + advance
-              if (
-                code <= 32
-                  ? code === 32 || (code >= 9 && code <= 13)
-                  : code >= 0x85 && /^\s$/u.test(ch)
-              ) {
-                if (code === 0xa0) joined = true
-                else if (!/[\u2007\u202f\ufeff]/.test(ch)) afterSpace = true
-                previousBreakCharacter = ''
-              } else {
-                const key =
-                  (isAscii && asciiKeys ? asciiKeys[code] : undefined) ??
-                  requestKey(inlineFont, inline[2], ch)
-                if (isAscii && asciiKeys && asciiKeys[code] === undefined) asciiKeys[code] = key
-                const isCjkSoft =
-                  options.cjkLineBreaking !== false && canBreakCjk(previousBreakCharacter, ch)
-                const originX = (penX + runWidth + spacing + kerning) * invScale
-                if (linePrevious) {
-                  if (afterSpace || isCjkSoft || joined)
-                    linePrevious.decorationWidth ??= linePrevious.advance
-                  linePrevious.advance = originX - linePrevious.originX
-                }
-                const glyph: MutableGlyph = {
-                  glyphKey: key,
-                  fontSize: inline[5],
-                  originX,
-                  lineBottom,
-                  baselineOffset: descent,
-                  advance: (nextWidth - runWidth - kerning) * invScale,
-                  block: blockIndex,
-                  breakBefore: hardPending
-                    ? 'hard'
-                    : afterSpace || sequence === 0 || isCjkSoft
-                      ? 'soft'
-                      : 'none',
-                  clip,
-                  color: inline[15],
-                  sequence,
-                  z: inline[16],
-                }
-                if (isCjkSoft) glyph.gapBefore = 0
-                else if (linePrevious ? (afterSpace || joined) && justified : rangeIndex > 0)
-                  glyph.gapBefore = linePrevious
-                    ? linePrevious.advance - linePrevious.decorationWidth!
-                    : (measureAdvance(advances, '', ' ') + inline[10]) * invScale
-                if (inline[0].length) {
-                  glyph.decorations = inline[0]
-                  glyph.decorationWidth = glyph.advance
-                }
-                glyphs.push(glyph)
-                linePrevious = glyph
-                hardPending = false
-                if (options.cjkLineBreaking !== false) previousBreakCharacter = ch
-                afterSpace = joined = false
-                sequence++
-              }
-              runWidth = nextWidth
-              previousCharacter = ch
-              previousCode = code
-              renderedCharacters++
-            }
+            curInline = inline
+            curInlineFont = inlineFont
+            curLayoutFont = layoutFont
+            curAdvances = inline[7]
+            curAsciiWidths = inline[8]
+            curPairWidths = inline[9]
+            curAsciiKeys = inline[3]
+            curAsciiEpoch = inline[4]
+            const letterSpacing = inline[10]
+            const inlineKeys = inline[2]
+            curPrevChar = ''
+            curPrevCode = -1
+            curRunWidth = 0
+            curRendered = 0
+            curEmojiFragment = false
+
             const text = fragment.text
             let index = 0
             while (index < text.length) {
@@ -504,18 +626,65 @@ export function createPretextCapture(
                 (index + 1 < text.length && (text.charCodeAt(index + 1) >= 128 || code === 13))
               )
                 break
-              emit(ASCII_CHARS[code]!, code, true)
+              const ch = ASCII_CHARS[code]!
+              let lone = curAsciiWidths[code]!
+              if (lone < 0) {
+                lone = context.measureText(ch).width
+                curAsciiWidths[code] = lone
+              }
+              let advance = lone
+              if (curPrevChar) {
+                if (curPrevCode >= 0 && curPrevCode < 128) {
+                  const pk = (curPrevCode << 7) | code
+                  let pairW = curPairWidths.get(pk)
+                  if (pairW === undefined) {
+                    pairW = context.measureText(curPrevChar + ch).width
+                    curPairWidths.set(pk, pairW)
+                  }
+                  advance = pairW - curAsciiWidths[curPrevCode]!
+                } else {
+                  advance = measureAdvance(curAdvances, curAsciiWidths, curPrevChar, ch)
+                }
+              }
+              const spacing = curRendered > 0 ? letterSpacing : 0
+              const nextWidth = curRunWidth + spacing + advance
+              if (code === 32 || (code >= 9 && code <= 13)) {
+                curAfterSpace = true
+                curPrevBreakChar = ''
+              } else {
+                const key =
+                  (snapEpoch !== undefined && curAsciiEpoch?.[code] === snapEpoch
+                    ? curAsciiKeys[code]
+                    : undefined) ?? requestKey(inlineFont, inlineKeys, ch)
+                const isCjkSoft =
+                  cjkEnabled &&
+                  curPrevBreakChar.length > 0 &&
+                  curPrevBreakChar.charCodeAt(0) >= 0x2e80 &&
+                  canBreakCjk(curPrevBreakChar, ch)
+                pushVisibleGlyph(
+                  key,
+                  ch,
+                  nextWidth - curRunWidth - (advance - lone),
+                  spacing,
+                  advance - lone,
+                  isCjkSoft,
+                )
+              }
+              curRunWidth = nextWidth
+              curPrevChar = ch
+              curPrevCode = code
+              curRendered++
               index++
             }
             if (index < text.length) {
               const tail = index === 0 ? text : text.slice(index)
-              emojiFragment = isEmojiGrapheme(tail)
+              curEmojiFragment = isEmojiGrapheme(tail)
               for (const ch of glyphClusters(tail)) {
                 const code = ch.length === 1 ? ch.charCodeAt(0) : -1
-                emit(ch, code, code >= 0 && code < 128)
+                emitChar(ch, code, code >= 0 && code < 128)
               }
             }
-            penX += fragment.occupiedWidth
+            curPenX += fragment.occupiedWidth
           }
           if (lineAlign === 'justify' && slack > 0) {
             let spaces = 0
@@ -530,7 +699,7 @@ export function createPretextCapture(
               glyphs[i]!.originX += k * share
             }
           }
-          afterSpace = true
+          curAfterSpace = true
           lineIndex++
         }
       }

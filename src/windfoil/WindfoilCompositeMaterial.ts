@@ -6,53 +6,38 @@ import {
   type UniformNode,
 } from 'three/webgpu'
 import {
-  Break,
-  Continue,
   Fn,
   If,
-  Loop,
-  abs,
   attribute,
-  bitcast,
   clamp,
   float,
-  floor,
-  mix,
-  step,
   uint,
   uniform,
   varying,
   varyingProperty,
-  vec2,
   vec4,
   wgslFn,
   workingToColorSpace,
 } from 'three/tsl'
+
 import {
   GlyphTextMaterial,
+  runBeautyClipDiffuseColor,
   srgbAttributeToWorking,
   type GlyphTextMaterialOptions,
 } from '../text/GlyphTextMaterial.js'
 import {
+  BoundStorageNode,
   createWindfoilCoverage,
   lazyFloat,
-  windfoilPixelBox,
+  perBuilder,
+  windfoilPixelMetrics,
   windfoilVertexExtension,
+  type WindfoilVertexClip,
 } from './coverage.js'
-import { runBeautyClipDiffuseColor, type WindfoilMaterialOptions } from './WindfoilMaterial.js'
 import { WINDFOIL_SOLID, WINDFOIL_TREE_DEPTH } from './layerGrid.js'
-
-const swapVec2 = wgslFn<{ v: Node<'vec2'>; swap: Node<'bool'> }>(`
-fn windfoil_swap2(v: vec2f, swap: bool) -> vec2f {
-  return select(v, v.yx, swap);
-}
-`)
-
-const swapVec4 = wgslFn<{ v: Node<'vec4'>; swap: Node<'bool'> }>(`
-fn windfoil_swap4(v: vec4f, swap: bool) -> vec4f {
-  return select(v, v.yxwz, swap);
-}
-`)
+import type { createWindfoilPaintFunctions } from './paintNodes.js'
+import type { WindfoilMaterialOptions } from './WindfoilMaterial.js'
 
 const clipCoverageFn = wgslFn<{
   layerCount: Node<'float'>
@@ -60,25 +45,226 @@ const clipCoverageFn = wgslFn<{
   pixelHigh: Node<'vec2'>
   clipBounds: Node<'vec4'>
   invArea: Node<'float'>
-}>(`
-fn windfoil_clip_coverage(layerCount: f32, pixelLow: vec2f, pixelHigh: vec2f, clipBounds: vec4f, invArea: f32) -> f32 {
-  if (layerCount >= 0.0) { return 1.0; }
-  let overlap = max(min(pixelHigh, clipBounds.zw) - max(pixelLow, clipBounds.xy), vec2f(0.0));
-  return overlap.x * overlap.y * invArea;
-}
-`)
+}>(
+  'fn windfoil_clip_coverage(layerCount: f32, pixelLow: vec2f, pixelHigh: vec2f, clipBounds: vec4f, invArea: f32) -> f32 {' +
+    'if (layerCount >= 0.0) { return 1.0; }' +
+    'let overlap = max(min(pixelHigh, clipBounds.zw) - max(pixelLow, clipBounds.xy), vec2f(0.0));' +
+    'return overlap.x * overlap.y * invArea;}',
+)
+const clipCoverageNode = (clipCoverageFn({} as never) as unknown as { readonly functionNode: Node })
+  .functionNode
 
-const cellFitsFn = wgslFn<{
-  pixelLow: Node<'vec2'>
-  pixelHigh: Node<'vec2'>
-  corner: Node<'vec2'>
-  extent: Node<'float'>
-}>(`
-fn windfoil_cell_fits(pixelLow: vec2f, pixelHigh: vec2f, corner: vec2f, extent: f32) -> bool {
-  let margin = extent * 0.125;
-  return all(pixelLow >= corner - margin) && all(pixelHigh <= corner + (extent + margin));
+function buildLayerKernels(layersName: string) {
+  const layers = `${layersName}.value`
+  const layerListFn = wgslFn<{
+    layerStart: Node<'uint'>
+    position: Node<'vec2'>
+    pixelLow: Node<'vec2'>
+    pixelHigh: Node<'vec2'>
+  }>(
+    `fn windfoil_layer_list(layerStart: u32, position: vec2f, pixelLow: vec2f, pixelHigh: vec2f) -> vec2u {` +
+      `let windfoilGrid = ${layers}[layerStart * 12u + 11u];` +
+      `var windfoilCell = windfoilGrid + 4u;` +
+      `if (${layers}[windfoilGrid] > 0u) {` +
+      `var origin = vec2f(bitcast<f32>(${layers}[windfoilGrid + 1u]), bitcast<f32>(${layers}[windfoilGrid + 2u]));` +
+      `var side = bitcast<f32>(${layers}[windfoilGrid + 3u]);` +
+      `var candidate = windfoilGrid + 8u;` +
+      `let top = ${layers}[windfoilGrid + 4u];` +
+      `let span = f32(1u << top);` +
+      `let cellStep = side / span;` +
+      `let invCellStep = span / side;` +
+      `let index = clamp(floor((position - origin) * invCellStep), vec2f(0.0), vec2f(span - 1.0));` +
+      `let corner = fma(index, vec2f(cellStep), origin);` +
+      `let topMargin = cellStep * 0.125;` +
+      `var descend = true;` +
+      `if (all(pixelLow >= corner - vec2f(topMargin)) && all(pixelHigh <= corner + vec2f(cellStep + topMargin))) {` +
+      `let topCell = ${layers}[${layers}[windfoilGrid + 7u] + u32(fma(index.y, span, index.x))];` +
+      `windfoilCell = topCell;` +
+      `let firstChild = ${layers}[topCell];` +
+      `if (firstChild == 0u) { descend = false; } else {` +
+      `let halfStep = cellStep * 0.5;` +
+      `let stepXY = step(corner + vec2f(halfStep), position);` +
+      `origin = fma(stepXY, vec2f(halfStep), corner);` +
+      `side = halfStep;` +
+      `candidate = firstChild + u32(fma(stepXY.y, 6.0, stepXY.x * 3.0));` +
+      `}` +
+      `}` +
+      `if (descend) {` +
+      `for (var d = 0u; d < ${WINDFOIL_TREE_DEPTH + 1}u; d++) {` +
+      `let margin = side * 0.125;` +
+      `if (!(all(pixelLow >= origin - vec2f(margin)) && all(pixelHigh <= origin + vec2f(side + margin)))) { break; }` +
+      `windfoilCell = candidate;` +
+      `let child = ${layers}[candidate];` +
+      `if (child == 0u) { break; }` +
+      `side *= 0.5;` +
+      `let stepXY = step(origin + vec2f(side), position);` +
+      `origin = fma(stepXY, vec2f(side), origin);` +
+      `candidate = child + u32(fma(stepXY.y, 6.0, stepXY.x * 3.0));` +
+      `}` +
+      `}` +
+      `}` +
+      `let offset = windfoilCell + 1u;` +
+      `return vec2u(${layers}[offset], ${layers}[offset + 1u]);}`,
+  )
+  const layerListNode = (layerListFn({} as never) as unknown as { readonly functionNode: Node })
+    .functionNode
+  return {
+    layers,
+    layerListNode,
+    byFace: new WeakMap<Node, FaceCompositeKernels>(),
+  }
 }
-`)
+
+function buildBeautyKernel(
+  layers: string,
+  layerListNode: Node,
+  entryCoverageNode: Node,
+  evaluatePaintNode: Node,
+) {
+  return wgslFn<{
+    layerStart: Node<'uint'>
+    layerCount: Node<'float'>
+    clipBounds: Node<'vec4'>
+    position: Node<'vec2'>
+    metrics: Node<'vec4'>
+    foreground: Node<'vec4'>
+  }>(
+    `fn windfoil_composite(layerStart: u32, layerCount: f32, clipBounds: vec4f, position: vec2f, metrics: vec4f, foreground: vec4f) -> vec4f {` +
+      `let halfSize = metrics.xy * 0.5;` +
+      `let pixelLow = position - halfSize;` +
+      `let pixelHigh = position + halfSize;` +
+      `let invArea = metrics.z * metrics.w;` +
+      `var windfoilComposite = vec4f(0.0);` +
+      `let clipped = windfoil_clip_coverage(layerCount, pixelLow, pixelHigh, clipBounds, invArea);` +
+      `if (clipped >= ${1 / 1024}) {` +
+      `let range = windfoil_layer_list(layerStart, position, pixelLow, pixelHigh);` +
+      `for (var i = range.x; i < range.y; i++) {` +
+      `let entry = ${layers}[i];` +
+      `let row = (entry & ${WINDFOIL_SOLID - 1}u) * 12u;` +
+      `let coverage = windfoil_entry_coverage(entry, row, position, metrics.xy, pixelLow, pixelHigh, invArea);` +
+      `if (coverage < ${1 / 1024}) { continue; }` +
+      `let paint = windfoil_evaluate_paint(${layers}[row + 8u], position, foreground);` +
+      `windfoilComposite += paint * (coverage * (1.0 - windfoilComposite.a));` +
+      `if (windfoilComposite.a > 0.998) { break; }` +
+      `}` +
+      `}` +
+      `if (windfoilComposite.a > 0.0) {` +
+      `return vec4f(windfoilComposite.rgb / windfoilComposite.a, windfoilComposite.a * clipped);` +
+      `}` +
+      `return vec4f(0.0);}`,
+    [clipCoverageNode, layerListNode, entryCoverageNode, evaluatePaintNode],
+  )
+}
+
+function buildShadowKernel(layers: string, layerListNode: Node, entryCoverageNode: Node) {
+  return wgslFn<{
+    layerStart: Node<'uint'>
+    layerCount: Node<'float'>
+    clipBounds: Node<'vec4'>
+    position: Node<'vec2'>
+    metrics: Node<'vec4'>
+    shadowCutoff: Node<'float'>
+    fgAlpha: Node<'float'>
+  }>(
+    `fn windfoil_composite_shadow(layerStart: u32, layerCount: f32, clipBounds: vec4f, position: vec2f, metrics: vec4f, shadowCutoff: f32, fgAlpha: f32) -> f32 {` +
+      `let halfSize = metrics.xy * 0.5;` +
+      `let pixelLow = position - halfSize;` +
+      `let pixelHigh = position + halfSize;` +
+      `let invArea = metrics.z * metrics.w;` +
+      `var windfoilShadowUnion = 0.0;` +
+      `let clipped = windfoil_clip_coverage(layerCount, pixelLow, pixelHigh, clipBounds, invArea);` +
+      `if (clipped > shadowCutoff) {` +
+      `let range = windfoil_layer_list(layerStart, position, pixelLow, pixelHigh);` +
+      `let cutoff = shadowCutoff / clipped;` +
+      `for (var i = range.x; i < range.y; i++) {` +
+      `let entry = ${layers}[i];` +
+      `let row = (entry & ${WINDFOIL_SOLID - 1}u) * 12u;` +
+      `let coverage = windfoil_entry_coverage(entry, row, position, metrics.xy, pixelLow, pixelHigh, invArea);` +
+      `if (coverage < ${1 / 1024}) { continue; }` +
+      `var layerAlpha = bitcast<f32>(${layers}[row + 10u]);` +
+      `if (fgAlpha < 1.0 && (${layers}[row + 9u] & 1u) != 0u) { layerAlpha *= fgAlpha; }` +
+      `windfoilShadowUnion = fma(coverage * layerAlpha, 1.0 - windfoilShadowUnion, windfoilShadowUnion);` +
+      `if (windfoilShadowUnion > cutoff) { break; }` +
+      `}` +
+      `}` +
+      `return windfoilShadowUnion * clipped;}`,
+    [clipCoverageNode, layerListNode, entryCoverageNode],
+  )
+}
+
+interface FaceCompositeKernels {
+  readonly entryCoverageNode: Node
+  shadowFn?: ReturnType<typeof buildShadowKernel>
+  readonly byPaint: WeakMap<Node, ReturnType<typeof buildBeautyKernel>>
+}
+
+type LayerKernels = ReturnType<typeof buildLayerKernels>
+let defaultLayerKernels: LayerKernels | null = null
+
+function getCompositeKernels(layersName: string, evaluateFaceNode: Node, evaluatePaintNode: Node) {
+  const layerKernels =
+    layersName === 'ultraWindfoilLayers'
+      ? (defaultLayerKernels ??= buildLayerKernels(layersName))
+      : buildLayerKernels(layersName)
+  let faceKernels = layerKernels.byFace.get(evaluateFaceNode)
+  if (!faceKernels) {
+    const entryCoverageFn = wgslFn<{
+      entry: Node<'uint'>
+      row: Node<'uint'>
+      position: Node<'vec2'>
+      size: Node<'vec2'>
+      pixelLow: Node<'vec2'>
+      pixelHigh: Node<'vec2'>
+      invArea: Node<'float'>
+    }>(
+      `fn windfoil_entry_coverage(entry: u32, row: u32, position: vec2f, size: vec2f, pixelLow: vec2f, pixelHigh: vec2f, invArea: f32) -> f32 {` +
+        `if (entry >= ${WINDFOIL_SOLID}u) { return 1.0; }` +
+        `let box = vec4f(` +
+        `bitcast<f32>(${layerKernels.layers}[row + 4u]),` +
+        `bitcast<f32>(${layerKernels.layers}[row + 5u]),` +
+        `bitcast<f32>(${layerKernels.layers}[row + 6u]),` +
+        `bitcast<f32>(${layerKernels.layers}[row + 7u])` +
+        `);` +
+        `if (any(pixelHigh < box.xy) || any(pixelLow > box.zw)) { return 0.0; }` +
+        `let header = vec4f(` +
+        `f32(${layerKernels.layers}[row]),` +
+        `f32(${layerKernels.layers}[row + 1u]),` +
+        `bitcast<f32>(${layerKernels.layers}[row + 2u]),` +
+        `bitcast<f32>(${layerKernels.layers}[row + 3u])` +
+        `);` +
+        `let swap = (${layerKernels.layers}[row + 9u] & 2u) != 0u;` +
+        `let center = select(position, position.yx, swap);` +
+        `let extent = select(size, size.yx, swap);` +
+        `let bounds = select(box, box.yxwz, swap);` +
+        `return windfoil_evaluate_face(header, bounds, center, extent, invArea);}`,
+      [evaluateFaceNode],
+    )
+    const entryCoverageNode = (
+      entryCoverageFn({} as never) as unknown as { readonly functionNode: Node }
+    ).functionNode
+    faceKernels = { entryCoverageNode, byPaint: new WeakMap() }
+    layerKernels.byFace.set(evaluateFaceNode, faceKernels)
+  }
+  let beautyFn = faceKernels.byPaint.get(evaluatePaintNode)
+  if (!beautyFn) {
+    beautyFn = buildBeautyKernel(
+      layerKernels.layers,
+      layerKernels.layerListNode,
+      faceKernels.entryCoverageNode,
+      evaluatePaintNode,
+    )
+    faceKernels.byPaint.set(evaluatePaintNode, beautyFn)
+  }
+  return {
+    beautyFn,
+    getShadowFn: () =>
+      (faceKernels.shadowFn ??= buildShadowKernel(
+        layerKernels.layers,
+        layerKernels.layerListNode,
+        faceKernels.entryCoverageNode,
+      )),
+  }
+}
 
 type AssignableNode<T extends string> = Node<T> & {
   toVar(name?: string): Node<T> & { setAssignable(value: boolean): Node<T> }
@@ -91,22 +277,66 @@ function localVar<T extends string>(node: Node<T>, name?: string): Node<T> {
 export interface WindfoilCompositeMaterialOptions
   extends WindfoilMaterialOptions, GlyphTextMaterialOptions {
   readonly layers: StorageBufferNode<'uint'>
-  readonly paintFunctions: NonNullable<WindfoilMaterialOptions['paintFunctions']>
+  readonly paintFunctions: ReturnType<typeof createWindfoilPaintFunctions>
+  /** @internal Set `false` when every glyph rect lies inside its clip box and no custom fill/vertex can cross it. */
+  readonly clipped?: boolean
 }
+
 /** Composites in encoded sRGB before the shared DOM/motion alpha multiplier. */
 export class WindfoilCompositeMaterial extends GlyphTextMaterial {
   readonly shadowCutoff: UniformNode<'float', number> = uniform(0.5)
   /** The layer table with each glyph's cell index (see `appendWindfoilLayerGrids`). */
   readonly windfoilLayers: StorageBufferNode<'uint'>
+  readonly #k: boolean
+  readonly #u: boolean
+  readonly #c: { current?: WindfoilVertexClip | undefined }
+
+  /** @internal Skips `vUltraTextLocal` when every glyph is unclipped and no custom hook reads it. */
+  protected override needsLocalVarying(_builder: NodeBuilder): boolean {
+    return !this.#u
+  }
 
   /** @internal */
+  protected override copySubclassUniforms(target: this): void {
+    target.shadowCutoff.value = this.shadowCutoff.value
+  }
+
+  /**
+   * Keeps alpha-blended beauty draws discard-free on TBDR GPUs (`insideClip` gates coverage to 0),
+   * while opaque cutout (`transparent: false`), depth-writing, wireframe, shadow, and
+   * multiple-output draws still keep `maskNode` early discard.
+   */
   override setupDiffuseColor(builder: NodeBuilder): void {
-    runBeautyClipDiffuseColor(this, builder, this.insideClip, () => {
+    runBeautyClipDiffuseColor(this, builder, null, () => {
       super.setupDiffuseColor(builder)
     })
   }
+
+  /** @internal */
+  protected override hasFastClip(): boolean {
+    return this.#k
+  }
+
+  /** @internal */
+  protected override supportsBatchedKeepGlyph(): boolean {
+    return false
+  }
+
+  /** @internal */
+  protected override extensionClipSpace(_builder: NodeBuilder): Node<'vec4'> | null {
+    const clip = this.#k ? this.#c.current : undefined
+    this.#c.current = undefined
+    return clip
+      ? clip.clip0.add(clip.colX.mul(clip.offset.x)).add(clip.colY.mul(clip.offset.y))
+      : null
+  }
+
   constructor(options: WindfoilCompositeMaterialOptions) {
     const bounds = attribute<'vec4'>('windfoilBounds', 'vec4')
+    const fragmentBounds = varying(bounds, 'vUltraWindfoilBounds').setInterpolation(
+      'flat',
+      'either',
+    )
     const range = attribute<'vec3'>('windfoilLayers', 'vec3')
     // The fragment truncates the first layer to an index: interpolated, that constant can arrive
     // a hair under itself (Safari's relaxed math on Apple GPUs) and walk another glyph's layer
@@ -114,243 +344,121 @@ export class WindfoilCompositeMaterial extends GlyphTextMaterial {
     // index from `range.z`.
     const layerRange = varying(range.xy, 'vUltraWindfoilLayers').setInterpolation('flat', 'either')
     const position = varyingProperty('vec2', 'vUltraWindfoilPosition')
-    const foreground = varyingProperty('vec3', 'vUltraWindfoilForeground')
-    const extend = windfoilVertexExtension(bounds, position)
-    super(
-      options,
-      (quad, rect, local, depth, scale, uv) => {
-        foreground.assign(attribute<'vec4'>('sdfColor', 'vec4').rgb)
-        return extend(quad, rect, local, depth, scale, uv)
-      },
-      range.z,
-    )
+    const foreground = options.fill
+      ? null
+      : varying(
+          attribute<'vec4'>('sdfColor', 'vec4').rgb,
+          'vUltraWindfoilForeground',
+        ).setInterpolation('flat', 'either')
+    const clipBox: { current?: WindfoilVertexClip | undefined } = {}
+    const extend = windfoilVertexExtension(bounds, position, undefined, (clip) => {
+      clipBox.current = clip
+    })
+    super(options, extend, range.z)
+    this.#k = !options.vertex && !options.keepGlyph
+    const unclipped = (this.#u = options.clipped === false && !options.fill && !options.vertex)
+    this.#c = clipBox
     this.name = 'ultra-text TSL Windfoil colour'
     this.windfoilLayers = options.layers
     this.shadowCutoff.value = Math.min(1, Math.max(0, options.shadowCutoff ?? 0.5))
-    // Share the rounded-edge correction with the per-layer renderer. Most pixels
-    // need only their intersecting bands, rather than two unconditional neighbours.
-    const { profileFace, integrateFace } = createWindfoilCoverage(options)
+
     const { layers } = options
-    const clipCoverage = (
-      pixelLow: Node<'vec2'>,
-      pixelHigh: Node<'vec2'>,
-      invArea: Node<'float'>,
-    ): Node<'float'> =>
-      clipCoverageFn({
-        layerCount: layerRange.y,
-        pixelLow,
-        pixelHigh,
-        clipBounds: bounds,
-        invArea,
-      }) as Node<'float'>
-    /**
-     * Word range of this pixel's top-down layer list: the deepest quadtree cell whose
-     * footprint allowance (an eighth of its side) holds the pixel box, or every layer.
-     */
-    const layerList = (
-      pixelLow: Node<'vec2'>,
-      pixelHigh: Node<'vec2'>,
-    ): [Node<'uint'>, Node<'uint'>] => {
-      const block = uint(layers.element(uint(layerRange.x).mul(uint(12)).add(uint(11)))).toConst(
-        'windfoilGrid',
-      )
-      const cell = localVar(block.add(uint(4)), 'windfoilCell')
-      If(uint(layers.element(block)).greaterThan(uint(0)), () => {
-        const word = (offset: number): Node<'float'> =>
-          bitcast(layers.element(block.add(uint(offset))), 'float') as unknown as Node<'float'>
-        const origin = localVar(vec2(word(1), word(2))),
-          side = localVar(word(3)),
-          candidate = localVar(block.add(uint(8)))
-        const fits = (corner: Node<'vec2'>, extent: Node<'float'>): Node<'bool'> =>
-          cellFitsFn({ pixelLow, pixelHigh, corner, extent }) as Node<'bool'>
-        // Start at the top grid's cell, a direct index, when the footprint fits it.
-        const span = float(uint(1).shiftLeft(uint(layers.element(block.add(uint(4)))))).toConst()
-        const cellStep = side.div(span).toConst()
-        const index = clamp(
-          floor(position.sub(origin).div(cellStep)),
-          vec2(0),
-          vec2(span.sub(1)),
-        ).toConst()
-        const corner = origin.add(index.mul(cellStep)).toConst()
-        const descend = localVar(uint(1))
-        If(fits(corner, cellStep), () => {
-          const topCell = uint(
-            layers.element(
-              uint(layers.element(block.add(uint(7)))).add(uint(index.y.mul(span).add(index.x))),
-            ),
-          ).toConst()
-          cell.assign(topCell)
-          const firstChild = uint(layers.element(topCell)).toConst()
-          If(firstChild.equal(uint(0)), () => {
-            descend.assign(uint(0))
-          }).Else(() => {
-            const halfStep = cellStep.mul(0.5).toConst()
-            const stepXY = step(corner.add(halfStep), position).toConst()
-            origin.assign(corner.add(halfStep.mul(stepXY)))
-            side.assign(halfStep)
-            candidate.assign(firstChild.add(uint(stepXY.x.mul(3).add(stepXY.y.mul(6)))))
-          })
-        })
-        If(descend.greaterThan(uint(0)), () => {
-          Loop(WINDFOIL_TREE_DEPTH + 1, () => {
-            If(fits(origin, side).not(), () => {
-              Break()
-            })
-            cell.assign(candidate)
-            const child = uint(layers.element(candidate)).toConst()
-            If(child.equal(uint(0)), () => {
-              Break()
-            })
-            side.mulAssign(0.5)
-            const stepXY = step(origin.add(side), position).toConst()
-            origin.addAssign(side.mul(stepXY))
-            candidate.assign(child.add(uint(stepXY.x.mul(3).add(stepXY.y.mul(6)))))
-          })
-        })
-      })
-      const offset = cell.add(uint(1)).toConst()
-      return [
-        uint(layers.element(offset)).toConst(),
-        uint(layers.element(offset.add(uint(1)))).toConst(),
-      ]
-    }
-    /** Coverage of list entry `entry`: 1 for a cell-covering layer, else the pixel integral. */
-    const entryCoverage = (
-      entry: Node<'uint'>,
-      row: Node<'uint'>,
-      size: Node<'vec2'>,
-      pixelLow: Node<'vec2'>,
-      pixelHigh: Node<'vec2'>,
-      invArea: Node<'float'>,
-    ) => {
-      const coverage = localVar(float(1))
-      If(entry.lessThan(uint(WINDFOIL_SOLID)), () => {
-        const read = (index: number): Node<'float'> =>
-          bitcast(layers.element(row.add(uint(index))), 'float') as unknown as Node<'float'>
-        const box = vec4(read(4), read(5), read(6), read(7)).toConst()
-        const outside = pixelHigh.lessThan(box.xy).any().or(pixelLow.greaterThan(box.zw).any())
-        If(outside, () => {
-          Continue()
-        })
-        const header = vec4(
-          float(layers.element(row)),
-          float(layers.element(row.add(uint(1)))),
-          read(2),
-          read(3),
-        ).toConst()
-        // A transposed layer's pieces and bands run along x: integrate it in swapped axes.
-        const swap = uint(layers.element(row.add(uint(9))))
-          .bitAnd(uint(2))
-          .notEqual(uint(0))
-          .toConst()
-        const center = (swapVec2({ v: position, swap }) as Node<'vec2'>).toConst(),
-          extent = (swapVec2({ v: size, swap }) as Node<'vec2'>).toConst(),
-          bounds = (swapVec4({ v: box, swap }) as Node<'vec4'>).toConst()
-        If(size.mul(3.7).greaterThanEqual(box.zw.sub(box.xy)).all(), () => {
-          coverage.assign(
-            clamp(abs(profileFace(header, bounds, center, extent).mul(invArea)), 0, 1),
-          )
-        }).Else(() => {
-          coverage.assign(
-            clamp(abs(integrateFace(header, bounds.y, center, extent).mul(invArea)), 0, 1),
-          )
-        })
-      })
-      return coverage
-    }
-    const composite = Fn<Node<'vec4'>>(() => {
-      const size = windfoilPixelBox(position).toConst()
-      const halfSize = size.mul(0.5).toConst()
-      const pixelLow = position.sub(halfSize).toConst(),
-        pixelHigh = position.add(halfSize).toConst(),
-        invArea = float(1).div(size.x.mul(size.y)).toConst()
-      const acc = localVar(vec4(0), 'windfoilComposite')
-      const clipped = clipCoverage(pixelLow, pixelHigh, invArea).toConst()
-      If(clipped.greaterThanEqual(1 / 1024), () => {
-        const [begin, finish] = layerList(pixelLow, pixelHigh)
-        const fg = this.fillNode
-          ? vec4(
-              (workingToColorSpace(this.fillNode.rgb, SRGBColorSpace) as unknown as Node<'vec4'>)
-                .rgb,
-              clamp(this.fillNode.a, 0, 1),
-            ).toConst()
-          : vec4(foreground, 1).toConst()
-        Loop({ start: begin, end: finish, type: 'uint', condition: '<' }, ({ i }) => {
-          const entry = uint(layers.element(i)).toConst()
-          const row = entry
-            .bitAnd(uint(WINDFOIL_SOLID - 1))
-            .mul(uint(12))
-            .toConst()
-          const coverage = entryCoverage(entry, row, size, pixelLow, pixelHigh, invArea)
-          If(coverage.lessThan(1 / 1024), () => {
-            Continue()
-          })
-          const paint = options.paintFunctions.evaluatePaint(
-            uint(layers.element(row.add(uint(8)))),
-            position,
-            fg,
-          )
-          acc.addAssign(paint.mul(coverage.mul(acc.a.oneMinus())))
-          If(acc.a.greaterThan(0.998), () => {
-            Break()
-          })
-        })
-        If(acc.a.greaterThan(0), () => {
-          acc.assign(vec4(srgbAttributeToWorking(acc.rgb.div(acc.a)), acc.a.mul(clipped)))
-        })
-      })
-      return acc
-    })()
-    const shadow = lazyFloat(() =>
-      Fn<Node<'float'>>(() => {
-        const size = windfoilPixelBox(position).toConst()
-        const halfSize = size.mul(0.5).toConst()
-        const pixelLow = position.sub(halfSize).toConst(),
-          pixelHigh = position.add(halfSize).toConst(),
-          invArea = float(1).div(size.x.mul(size.y)).toConst()
-        const acc = localVar(float(0), 'windfoilShadowUnion')
-        const clipped = clipCoverage(pixelLow, pixelHigh, invArea).toConst()
-        If(clipped.greaterThan(this.shadowCutoff), () => {
-          const [begin, finish] = layerList(pixelLow, pixelHigh)
-          const fgAlpha = this.fillNode ? clamp(this.fillNode.a, 0, 1).toConst() : null
-          const cutoff = this.shadowCutoff.div(clipped).toConst()
-          Loop({ start: begin, end: finish, type: 'uint', condition: '<' }, ({ i }) => {
-            const entry = uint(layers.element(i)).toConst()
-            const row = entry
-              .bitAnd(uint(WINDFOIL_SOLID - 1))
-              .mul(uint(12))
-              .toConst()
-            const coverage = entryCoverage(entry, row, size, pixelLow, pixelHigh, invArea)
-            If(coverage.lessThan(1 / 1024), () => {
-              Continue()
-            })
-            const alpha = bitcast(
-              layers.element(row.add(uint(10))),
-              'float',
-            ) as unknown as Node<'float'>
-            const layerAlpha = fgAlpha
-              ? alpha.mul(
-                  mix(
-                    float(1),
-                    fgAlpha,
-                    float(uint(layers.element(row.add(uint(9)))).bitAnd(uint(1))),
-                  ),
-                )
-              : alpha
-            acc.addAssign(coverage.mul(layerAlpha).mul(acc.oneMinus()))
-            If(acc.greaterThan(cutoff), () => {
-              Break()
-            })
-          })
-        })
-        return acc.mul(clipped)
-      })(),
+    const layersName = layers.name || (layers.setName('ultraWindfoilLayers'), 'ultraWindfoilLayers')
+    const coverage = createWindfoilCoverage(options)
+    const { evaluatePaintNode, buffers: paintBuffers } = options.paintFunctions.wgsl
+    const kernels = getCompositeKernels(
+      layersName,
+      coverage.wgsl.evaluateFaceNode,
+      evaluatePaintNode,
     )
+    const shadowBuffers = [...coverage.wgsl.buffers, layers]
+    const compositeBuffers = [...shadowBuffers, ...paintBuffers]
+
+    // Screen-space derivatives must run in uniform control flow outside `If(this.insideClip)`.
+    const getMetrics = perBuilder<Node<'vec4'>>(() => windfoilPixelMetrics(position).toConst())
+    const getForeground = (): Node<'vec4'> =>
+      this.fillNode
+        ? vec4(
+            (workingToColorSpace(this.fillNode.rgb, SRGBColorSpace) as unknown as Node<'vec4'>).rgb,
+            clamp(this.fillNode.a, 0, 1),
+          ).toConst()
+        : vec4(foreground!, 1).toConst()
+
+    const composite = Fn<Node<'vec4'>>((builder) => {
+      const metrics = getMetrics(builder)
+      const callComposite = () =>
+        new BoundStorageNode(
+          () =>
+            kernels.beautyFn({
+              layerStart: uint(layerRange.x),
+              layerCount: layerRange.y,
+              clipBounds: fragmentBounds,
+              position,
+              metrics,
+              foreground: getForeground(),
+            }),
+          compositeBuffers,
+          'vec4',
+        ) as unknown as Node<'vec4'>
+      const out = unclipped ? localVar(callComposite()) : localVar(vec4(0))
+      const toneVisible = () => {
+        If(out.a.greaterThan(0), () => {
+          out.assign(vec4(srgbAttributeToWorking(out.rgb), out.a))
+        })
+      }
+      if (unclipped) {
+        toneVisible()
+      } else {
+        If(this.insideClip, () => {
+          out.assign(callComposite())
+          toneVisible()
+        })
+      }
+      return out
+    })().toConst()
+
+    const shadow = lazyFloat(() =>
+      Fn<Node<'float'>>((builder) => {
+        const metrics = getMetrics(builder)
+        return new BoundStorageNode(
+          () =>
+            kernels.getShadowFn()({
+              layerStart: uint(layerRange.x),
+              layerCount: layerRange.y,
+              clipBounds: fragmentBounds,
+              position,
+              metrics,
+              shadowCutoff: this.shadowCutoff,
+              fgAlpha: this.fillNode ? clamp(this.fillNode.a, 0, 1) : float(1),
+            }),
+          shadowBuffers,
+          'float',
+        ) as unknown as Node<'float'>
+      })().toConst(),
+    )
+
     this.applyCoverage(composite.a, shadow, this.shadowCutoff, composite)
-    const clip = Fn(() => {
-      this.insideClip.not().discard()
-    })()
-    this.maskNode = this.maskNode!.bypass(clip)
-    if (this.maskShadowNode) this.maskShadowNode = this.maskShadowNode.bypass(clip)
+    const clipTest = this.insideClip
+    const stripClip = (node: Node): Node<'bool'> => {
+      const op = node as unknown as {
+        isOperatorNode?: boolean
+        op?: string
+        aNode?: Node
+        bNode?: Node
+      }
+      if (!op.isOperatorNode || op.op !== '&&') return node as Node<'bool'>
+      if (op.aNode === clipTest) return op.bNode as Node<'bool'>
+      const left = stripClip(op.aNode!)
+      return left === op.aNode ? (node as Node<'bool'>) : left.and(op.bNode as Node<'bool'>)
+    }
+    const clip = unclipped
+      ? null
+      : Fn(() => {
+          clipTest.not().discard()
+        })()
+    const patchMask = (n: Node | null): Node<'bool'> | null =>
+      n && ((clip ? stripClip(n).bypass(clip) : stripClip(n)) as unknown as Node<'bool'>)
+    this.maskNode = patchMask(this.maskNode)!
+    this.maskShadowNode = patchMask(this.maskShadowNode)
   }
 }

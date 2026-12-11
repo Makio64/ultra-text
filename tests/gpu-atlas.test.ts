@@ -13,6 +13,7 @@ import { appendGlyphs } from '../src/atlas/appendAtlas.js'
 import { encodeColorBand } from '../src/atlas/colorGlyphs.js'
 import { createColorLayer } from '../src/atlas/colorTexture.js'
 import { buildSdfAtlas } from '../src/atlas/buildAtlas.js'
+import { COLOR_BLEED_WGSL, encodeGpuColorBleed } from '../src/atlas/gpuColorBleed.js'
 import {
   buildGpuSdfAtlas,
   encodeGpuAtlasPatch,
@@ -1717,6 +1718,33 @@ describe('atlas GPU resource pool and explicit layouts', () => {
     destroyDeviceGpuPool(h.device)
   })
 
+  it('skips speculative tiled12 compilation when sep12 is already prewarmed on the device', async () => {
+    vi.stubGlobal('GPUTextureUsage', { ...TEXTURE_USAGE, STORAGE_BINDING: 8 })
+    const h = rendererHarness()
+    const computeCalls: string[] = []
+    Object.assign(h.device, {
+      limits: {
+        ...h.device.limits,
+        maxComputeInvocationsPerWorkgroup: 256,
+        maxComputeWorkgroupSizeX: 256,
+        maxComputeWorkgroupSizeY: 256,
+      },
+      features: { has: (name: string) => name === 'texture-formats-tier1' },
+      createComputePipelineAsync: vi.fn(async (desc: { compute: { entryPoint: string } }) => {
+        computeCalls.push(desc.compute.entryPoint)
+        await Promise.resolve()
+        return { entryPoint: desc.compute.entryPoint, getBindGroupLayout: () => ({}) }
+      }),
+    })
+    // Prewarm sep12 (> 1_048_576 texels), then call prepareAtlasPasses with a smaller tiled12 estimate.
+    prepareAtlasPasses(h.renderer, 8, false, undefined, 1_200_000)
+    await vi.dynamicImportSettled()
+    prepareAtlasPasses(h.renderer, 8, false, undefined, 200_000)
+    await vi.dynamicImportSettled()
+    expect(computeCalls).toEqual(['sepHorizPx12', 'sepVertPx12'])
+    destroyDeviceGpuPool(h.device)
+  })
+
   it('pops already-pushed error scopes if a later pushErrorScope throws', () => {
     const pushed: string[] = []
     let popped = 0
@@ -3275,5 +3303,313 @@ describe('atlas GPU resource pool and explicit layouts', () => {
     expect(h.device.queue.submit.mock.calls[0]).toEqual([[]])
     atlas.dispose()
     destroyDeviceGpuPool(h.device)
+  })
+})
+
+describe('gpuColorBleed full-band shader and headroom dispatch', () => {
+  it('includes full-band cooperative horizontal scan, hLim uniform cutoff, and barrier preservation', () => {
+    expect(COLOR_BLEED_WGSL).toContain('struct BleedParams{w:u32,h:u32,r:u32,hLim:u32}')
+    expect(COLOR_BLEED_WGSL).toContain('fn classifyMain(')
+    expect(COLOR_BLEED_WGSL).toContain('fn horizMain(')
+    expect(COLOR_BLEED_WGSL).toContain('fn bleedVert(')
+    expect(COLOR_BLEED_WGSL).toContain('fn bleedResolveFrag(')
+    expect(COLOR_BLEED_WGSL).toContain('workgroupUniformLoad')
+    expect(COLOR_BLEED_WGSL).toContain('let tileHasInk=(bm0|bm1)!=0u')
+    expect(COLOR_BLEED_WGSL).toContain('if(x>=B.w||y>=B.hLim){return vec4f(0.0);}')
+    expect(COLOR_BLEED_WGSL).toContain('if(d2min>=bestD2){break;}')
+  })
+
+  it('matches brute-force row nearest-seed across 64-tile boundaries, barriers, ties, and arbitrary widths', () => {
+    const firstTrailingBit = (v: number): number => {
+      const u = v >>> 0
+      if (u === 0) return 0
+      return 31 - Math.clz32(u & -u)
+    }
+    const firstLeadingBit = (v: number): number => {
+      const u = v >>> 0
+      if (u === 0) return 0
+      return 31 - Math.clz32(u)
+    }
+
+    const horizMirror = (rowRaw: Uint32Array): Uint32Array => {
+      const w = rowRaw.length
+      const out = new Uint32Array(w)
+      const tiles = Math.ceil(w / 64)
+      for (let t = 0; t < tiles; t++) {
+        const bx = t * 64
+        let bm0 = 0
+        let bm1 = 0
+        const hwRaw = new Uint32Array(64)
+        for (let lid = 0; lid < 64; lid++) {
+          const x = bx + lid
+          const r0 = x < w ? rowRaw[x]! : 0
+          hwRaw[lid] = r0
+          if (r0 !== 0) {
+            if (lid < 32) bm0 = (bm0 | (1 << lid)) >>> 0
+            else bm1 = (bm1 | (1 << (lid - 32))) >>> 0
+          }
+        }
+        const tileHasInk = (bm0 | bm1) !== 0
+        let leftSeed = 0
+        if (bx > 0 && (bm0 & 1) === 0) {
+          const firstInk = tileHasInk
+            ? bm0 !== 0
+              ? firstTrailingBit(bm0)
+              : 32 + firstTrailingBit(bm1)
+            : 0
+          const minSx = tileHasInk ? Math.max(0, bx - firstInk) : 0
+          let foundLeft = false
+          for (let sb = bx - 64; !foundLeft && sb + 63 >= minSx; sb -= 64) {
+            let c0 = 0
+            let c1 = 0
+            for (let lid = 0; lid < 64; lid++) {
+              const sx = sb + lid
+              if (sx >= minSx && rowRaw[sx]! !== 0) {
+                if (lid < 32) c0 = (c0 | (1 << lid)) >>> 0
+                else c1 = (c1 | (1 << (lid - 32))) >>> 0
+              }
+            }
+            if ((c0 | c1) !== 0) {
+              const bestLid = c1 !== 0 ? 32 + firstLeadingBit(c1) : firstLeadingBit(c0)
+              const sxu = sb + bestLid
+              const rv = rowRaw[sxu]!
+              const tag = (rv >>> 24 !== 0 ? 1 : 2) << 30
+              leftSeed = (sxu | tag) >>> 0
+              foundLeft = true
+            }
+          }
+        }
+        let rightSeed = 0
+        const lastInk = tileHasInk
+          ? bm1 !== 0
+            ? 32 + firstLeadingBit(bm1)
+            : firstLeadingBit(bm0)
+          : 0
+        if (bx + 64 < w && (bm1 & 0x80000000) === 0 && (!tileHasInk || lastInk < 62)) {
+          const maxRx = tileHasInk ? Math.min(w - 1, bx + 125 - lastInk) : w - 1
+          let foundRight = false
+          for (let sb = bx + 64; !foundRight && sb <= maxRx; sb += 64) {
+            let c0 = 0
+            let c1 = 0
+            for (let lid = 0; lid < 64; lid++) {
+              const rx = sb + lid
+              if (rx <= maxRx && rowRaw[rx]! !== 0) {
+                if (lid < 32) c0 = (c0 | (1 << lid)) >>> 0
+                else c1 = (c1 | (1 << (lid - 32))) >>> 0
+              }
+            }
+            if ((c0 | c1) !== 0) {
+              const bestLid = c0 !== 0 ? firstTrailingBit(c0) : 32 + firstTrailingBit(c1)
+              const rxu = sb + bestLid
+              const rv = rowRaw[rxu]!
+              const tag = (rv >>> 24 !== 0 ? 1 : 2) << 30
+              rightSeed = (rxu | tag) >>> 0
+              foundRight = true
+            }
+          }
+        }
+        for (let lid = 0; lid < 64; lid++) {
+          const x = bx + lid
+          if (x >= w) continue
+          const r0 = hwRaw[lid]!
+          if (r0 !== 0) {
+            const tag = (r0 >>> 24 !== 0 ? 1 : 2) << 30
+            out[x] = (x | tag) >>> 0
+            continue
+          }
+          const loL = lid < 32 ? (bm0 & (((1 << lid) - 1) >>> 0)) >>> 0 : bm0
+          const hiL = lid < 32 ? 0 : (bm1 & (((1 << (lid - 32)) - 1) >>> 0)) >>> 0
+          const loR = lid < 32 ? (bm0 & (lid === 31 ? 0 : (~1 << lid) >>> 0)) >>> 0 : 0
+          const hiR =
+            lid < 32 ? bm1 : (bm1 & (lid - 32 === 31 ? 0 : (~1 << (lid - 32)) >>> 0)) >>> 0
+          let leftV = leftSeed
+          if ((loL | hiL) !== 0) {
+            const llid = hiL !== 0 ? 32 + firstLeadingBit(hiL) : firstLeadingBit(loL)
+            const rv = hwRaw[llid]!
+            const tag = (rv >>> 24 !== 0 ? 1 : 2) << 30
+            leftV = ((bx + llid) | tag) >>> 0
+          }
+          let rightV = rightSeed
+          if ((loR | hiR) !== 0) {
+            const rlid = loR !== 0 ? firstTrailingBit(loR) : 32 + firstTrailingBit(hiR)
+            const rv = hwRaw[rlid]!
+            const tag = (rv >>> 24 !== 0 ? 1 : 2) << 30
+            rightV = ((bx + rlid) | tag) >>> 0
+          }
+          const dL = leftV !== 0 ? (x - (leftV & 0x3fffffff)) >>> 0 : 0xffffffff
+          const dR = rightV !== 0 ? ((rightV & 0x3fffffff) - x) >>> 0 : 0xffffffff
+          out[x] = dL <= dR ? leftV : rightV
+        }
+      }
+      return out
+    }
+
+    const horizOracle = (rowRaw: Uint32Array): Uint32Array => {
+      const w = rowRaw.length
+      const out = new Uint32Array(w)
+      for (let x = 0; x < w; x++) {
+        let bestD = Infinity
+        let bestSeed = 0
+        for (let sx = 0; sx < w; sx++) {
+          const rv = rowRaw[sx]!
+          if (rv === 0) continue
+          const d = Math.abs(sx - x)
+          if (d < bestD) {
+            bestD = d
+            const tag = (rv >>> 24 !== 0 ? 1 : 2) << 30
+            bestSeed = (sx | tag) >>> 0
+          }
+        }
+        out[x] = bestSeed
+      }
+      return out
+    }
+
+    let seed = 0x13579bdf
+    const next = () => {
+      seed = (seed * 1664525 + 1013904223) >>> 0
+      return seed
+    }
+    for (const w of [1, 17, 63, 64, 65, 127, 128, 129, 200]) {
+      for (let t = 0; t < 8; t++) {
+        const row = new Uint32Array(w)
+        if (t > 0) {
+          const count = 1 + (next() % Math.min(w, 6))
+          for (let k = 0; k < count; k++) {
+            const pos = next() % w
+            row[pos] = k % 2 === 0 ? 2 : 0xff112233
+          }
+          if (w >= 97 && t === 1) {
+            row[32] = 0xffaa0000
+            row[96] = 2 // exact tie at x=64 across tile boundary -> left color must win!
+          }
+        }
+        expect(Array.from(horizMirror(row))).toEqual(Array.from(horizOracle(row)))
+      }
+    }
+  })
+
+  it('encodes full-band radius and tight activeBleedHeight headroom on GPU dispatch', () => {
+    const runWith = (w: number, h: number, pxRange: number, lastInkRow: number | null) => {
+      const noop = (): void => undefined
+      const uniforms: number[][] = []
+      const uploads: number[] = []
+      const dispatches: [number, number][] = []
+      const device = {
+        createShaderModule: () => ({}),
+        createBindGroupLayout: () => ({}),
+        createPipelineLayout: () => ({}),
+        createComputePipeline: () => ({ getBindGroupLayout: () => ({}) }),
+        createRenderPipeline: () => ({ getBindGroupLayout: () => ({}) }),
+        createBindGroup: () => ({}),
+        createTexture: (desc: { size: [number, number] }) => ({
+          createView: () => ({}),
+          destroy: noop,
+          _size: desc.size,
+        }),
+        queue: {
+          writeBuffer(_b: unknown, _o: number, data: ArrayBufferView) {
+            const view = new Uint32Array(data.buffer, data.byteOffset, 4)
+            uniforms.push(Array.from(view))
+          },
+          writeTexture(
+            _d: unknown,
+            _data: unknown,
+            layout: { rowsPerImage?: number },
+            size: [number, number],
+          ) {
+            uploads.push(layout.rowsPerImage ?? size[1])
+          },
+        },
+      }
+      const encoder = {
+        beginComputePass: () => ({
+          setPipeline: noop,
+          setBindGroup: noop,
+          dispatchWorkgroups(x: number, y = 1) {
+            dispatches.push([x, y])
+          },
+          end: noop,
+        }),
+        beginRenderPass: () => ({
+          setPipeline: noop,
+          setBindGroup: noop,
+          draw: noop,
+          end: noop,
+        }),
+      }
+      const pool = {
+        uploadTexture: (tw: number, th: number) => ({
+          createView: () => ({}),
+          destroy: noop,
+          _size: [tw, th],
+        }),
+        buffer: () => ({ destroy: noop }),
+        ringAlloc: () => ({ buffer: {}, offset: 0 }),
+      }
+      const white = new Uint8ClampedArray(w * h * 4)
+      const black = new Uint8ClampedArray(w * h * 4)
+      if (lastInkRow !== null) {
+        const i = (lastInkRow * w + 10) * 4
+        white[i] = 240
+        white[i + 1] = 120
+        white[i + 2] = 40
+        white[i + 3] = 255
+        black[i] = 240
+        black[i + 1] = 120
+        black[i + 2] = 40
+        black[i + 3] = 255
+      }
+      const bleed = {
+        white,
+        black,
+        width: w,
+        height: h,
+        pxRange,
+        bandTop: 0,
+        data: new Uint8Array(w * h * 4),
+        applyCpu: noop,
+      }
+      encodeGpuColorBleed(device as never, encoder, bleed, pool as never, [], undefined)
+      return { uniforms: uniforms[0], uploads, dispatches }
+    }
+
+    // Standard <=512 band uses full height and full max(w, hLim) radius (not capped at 32)
+    expect(runWith(128, 128, 4, 10)).toEqual({
+      uniforms: [128, 128, 128, 128],
+      uploads: [128, 128],
+      dispatches: [
+        [2, 128],
+        [2, 128],
+      ],
+    })
+
+    // Tall headroom band (>512 height, >256 empty trailing rows) trims hLim to lastRow + 1 + max(pxRange*4, 128)
+    expect(runWith(600, 1800, 12, 100)).toEqual({
+      uniforms: [600, 1800, 600, 229],
+      uploads: [229, 229],
+      dispatches: [
+        [10, 229],
+        [10, 229],
+      ],
+    })
+    expect(runWith(600, 1200, 48, 50)).toEqual({
+      uniforms: [600, 1200, 600, 243],
+      uploads: [243, 243],
+      dispatches: [
+        [10, 243],
+        [10, 243],
+      ],
+    })
+
+    // Empty band sets hLim = 0 and skips writeTexture uploads
+    expect(runWith(600, 800, 12, null)).toEqual({
+      uniforms: [600, 800, 600, 0],
+      uploads: [],
+      dispatches: [
+        [10, 1],
+        [10, 1],
+      ],
+    })
   })
 })

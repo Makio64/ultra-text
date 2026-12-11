@@ -2,7 +2,7 @@ import type { BuildSdfAtlasOptions, RasterAtlas } from '../types.js'
 import type * as CpuSdfModule from './cpuSdf.js'
 import type { PreparedCpuWorker } from './cpuWorker.js'
 import { shouldUseCpuWorker } from './cpuWorkerPolicy.js'
-import { takeRasterRgba, type ShapeRows } from './rasterize.js'
+import { takeRasterRgba, takeRasterSlices, type ShapeRows } from './rasterize.js'
 import {
   createGpuColorLayer,
   resolveGpuDevice,
@@ -14,6 +14,7 @@ import {
 } from './vanillaGpuHelpers.js'
 
 let loadedVanillaEncoder: typeof CpuSdfModule.encodeSdfFromRgba | undefined
+let loadedVanillaSliceEncoder: typeof CpuSdfModule.encodeSdfFromRgbaSlices | undefined
 let vanillaEncoderPromise: Promise<typeof CpuSdfModule> | undefined
 
 /** @internal Overlap the main-thread encoder import and WASM compile with a CPU capture. */
@@ -22,6 +23,7 @@ export const loadVanillaCpuEncoder = () =>
     .then((mod) => {
       if (Object.hasOwn(mod, 'prewarmCpuSdfWasm')) mod.prewarmCpuSdfWasm()
       loadedVanillaEncoder = mod.encodeSdfFromRgba
+      loadedVanillaSliceEncoder = mod.encodeSdfFromRgbaSlices
       return mod
     })
     .catch((error: unknown) => {
@@ -55,9 +57,9 @@ export async function buildVanillaCpuSdfAtlas(
       )
     : options.cpuWorker !== false && typeof Worker !== 'undefined'
   const workerImport = useWorker ? import('./cpuWorker.js') : undefined
-  let rgba = readRasterPixels(raster)
   let sdf: Uint8Array | undefined
   if (workerImport) {
+    let rgba = readRasterPixels(raster)
     try {
       const { encodeInWorker } = await workerImport
       sdf = await encodeInWorker(
@@ -72,17 +74,32 @@ export async function buildVanillaCpuSdfAtlas(
       options.signal?.throwIfAborted()
       if (rgba.byteLength === 0) rgba = readRasterPixels(raster)
     }
+    options.signal?.throwIfAborted()
+    if (!sdf) {
+      let encode = loadedVanillaEncoder
+      if (!encode) {
+        encode = (await loadVanillaCpuEncoder()).encodeSdfFromRgba
+        options.signal?.throwIfAborted()
+      }
+      sdf = encode(rgba, raster.width, raster.height, raster.pxRange)
+    }
   } else {
     preparedWorker?.dispose()
-  }
-  options.signal?.throwIfAborted()
-  if (!sdf) {
-    let encode = loadedVanillaEncoder
-    if (!encode) {
-      encode = (await loadVanillaCpuEncoder()).encodeSdfFromRgba
+    const slices = takeRasterSlices(raster.canvas)
+    if (
+      slices &&
+      slices.top.byteLength + slices.bottom.byteLength === raster.width * raster.height * 4
+    ) {
+      const encodeSlices =
+        loadedVanillaSliceEncoder ?? (await loadVanillaCpuEncoder()).encodeSdfFromRgbaSlices
       options.signal?.throwIfAborted()
+      sdf = encodeSlices(slices.top, slices.bottom, raster.width, raster.height, raster.pxRange)
+    } else {
+      const rgba = readRasterPixels(raster)
+      const encode = loadedVanillaEncoder ?? (await loadVanillaCpuEncoder()).encodeSdfFromRgba
+      options.signal?.throwIfAborted()
+      sdf = encode(rgba, raster.width, raster.height, raster.pxRange)
     }
-    sdf = encode(rgba, raster.width, raster.height, raster.pxRange)
   }
 
   const device = resolveGpuDevice(options.device)

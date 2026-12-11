@@ -33,6 +33,13 @@ export interface RetainedWindfoilStorage extends WindfoilStorage {
   readonly rowCapacityUints: number
   writeCurves(offsetFloats: number, source: Float32Array): void
   writeRows(offsetUints: number, source: Uint32Array): void
+  grow?(
+    needCurves: number,
+    needRows: number,
+    usedCurves: number,
+    usedRows: number,
+    headroom: WindfoilStorageHeadroom,
+  ): boolean
   dispose(): void
 }
 
@@ -48,6 +55,13 @@ export interface RetainedSlugStorage extends SlugStorage {
   readonly rowCapacityUints: number
   writeCurves(offsetFloats: number, source: Float32Array): void
   writeRows(offsetUints: number, source: Uint32Array): void
+  grow?(
+    needCurves: number,
+    needRows: number,
+    usedCurves: number,
+    usedRows: number,
+    headroom: WindfoilStorageHeadroom,
+  ): boolean
   dispose(): void
 }
 
@@ -92,10 +106,7 @@ function backendHas(renderer: WebGPURenderer, attribute: BufferAttribute): boole
   )
 }
 
-function alignUp(value: number, align: number): number {
-  const rem = value % align
-  return rem === 0 ? value : value + align - rem
-}
+const alignUp = (value: number, align: number): number => Math.ceil(value / align) * align
 
 function headroomCapacity(
   used: number,
@@ -135,6 +146,13 @@ function createRetainedCurveStorage<T extends 'vec2' | 'vec4'>(
   readonly rows: StorageBufferNode<'uint'>
   writeCurves(offsetFloats: number, source: Float32Array): void
   writeRows(offsetUints: number, source: Uint32Array): void
+  grow(
+    needCurves: number,
+    needRows: number,
+    usedCurves: number,
+    usedRows: number,
+    headroom: WindfoilStorageHeadroom,
+  ): boolean
   dispose(): void
 } {
   const attributes: StorageBufferAttribute[] = []
@@ -144,44 +162,49 @@ function createRetainedCurveStorage<T extends 'vec2' | 'vec4'>(
     disposed = true
     for (const attribute of attributes) disposeWindfoilStorage(renderer, attribute)
   }
+  const cap = (hr: WindfoilStorageHeadroom) => {
+    const limits = (
+      renderer.backend as unknown as {
+        device?: { limits?: { maxStorageBufferBindingSize?: number; maxBufferSize?: number } }
+      }
+    ).device?.limits
+    const maxBytes = Math.min(
+      limits?.maxStorageBufferBindingSize ?? 128 * 1024 * 1024,
+      limits?.maxBufferSize ?? 256 * 1024 * 1024,
+    )
+    const rowAlign = hr.rowAlign ?? 1
+    return [
+      Math.min(
+        Math.floor(maxBytes / (curveComponents * 4)) * curveComponents,
+        hr.maxCurveFloats ?? Infinity,
+      ),
+      Math.floor(maxBytes / (4 * rowAlign)) * rowAlign,
+      rowAlign,
+    ] as const
+  }
+  const allocC = (src: Float32Array, need: number, hr: WindfoilStorageHeadroom, maxC: number) =>
+    allocHeadroom(
+      Float32Array,
+      src,
+      headroomCapacity(need, hr.minCurveFloats ?? 4096, curveComponents, maxC, curveComponents),
+    )
+  const allocR = (
+    src: Uint32Array,
+    need: number,
+    hr: WindfoilStorageHeadroom,
+    maxR: number,
+    align: number,
+  ) =>
+    allocHeadroom(Uint32Array, src, headroomCapacity(need, hr.minRowUints ?? 512, align, maxR, 1))
   try {
+    const cLen = data.curves.length
     let curvesData: Float32Array
     let rowsData: Uint32Array
     if (headroom) {
-      const limits = (
-        renderer.backend as unknown as {
-          device?: { limits?: { maxStorageBufferBindingSize?: number; maxBufferSize?: number } }
-        }
-      ).device?.limits
-      const maxBindingBytes = Math.min(
-        limits?.maxStorageBufferBindingSize ?? 128 * 1024 * 1024,
-        limits?.maxBufferSize ?? 256 * 1024 * 1024,
-      )
-      const curveBytesPerItem = curveComponents * 4
-      const maxCurveFloats = Math.min(
-        Math.floor(maxBindingBytes / curveBytesPerItem) * curveComponents,
-        headroom.maxCurveFloats ?? Infinity,
-      )
-      const rowAlign = headroom.rowAlign ?? 1
-      const maxRowUints = Math.floor(maxBindingBytes / (4 * rowAlign)) * rowAlign
-      curvesData = allocHeadroom(
-        Float32Array,
-        data.curves,
-        headroomCapacity(
-          data.curves.length,
-          headroom.minCurveFloats ?? 4096,
-          curveComponents,
-          maxCurveFloats,
-          curveComponents,
-        ),
-      )
-      rowsData = allocHeadroom(
-        Uint32Array,
-        data.rows,
-        headroomCapacity(data.rows.length, headroom.minRowUints ?? 512, rowAlign, maxRowUints, 1),
-      )
+      const [maxC, maxR, rowAlign] = cap(headroom)
+      curvesData = allocC(data.curves, cLen, headroom, maxC)
+      rowsData = allocR(data.rows, data.rows.length, headroom, maxR, rowAlign)
     } else {
-      const cLen = data.curves.length
       curvesData =
         cLen === 0
           ? new Float32Array(curveComponents)
@@ -190,9 +213,17 @@ function createRetainedCurveStorage<T extends 'vec2' | 'vec4'>(
             : data.curves
       rowsData = data.rows.length ? data.rows : new Uint32Array(1)
     }
-    const curveAttribute = new StorageBufferAttribute(curvesData, curveComponents)
-    const rowAttribute = new StorageBufferAttribute(rowsData, 1)
-    attributes.push(curveAttribute, rowAttribute)
+    attributes.push(
+      new StorageBufferAttribute(curvesData, curveComponents),
+      new StorageBufferAttribute(rowsData, 1),
+    )
+    const curves = storage(attributes[0]!, curveType, attributes[0]!.count)
+      .toReadOnly()
+      .setName('ultraWindfoilCurves')
+    const rows = storage(attributes[1]!, 'uint', attributes[1]!.count)
+      .toReadOnly()
+      .setName('ultraWindfoilRows')
+    const bufs: [Float32Array, Uint32Array] = [curvesData, rowsData]
     const write = <A extends Float32Array | Uint32Array>(
       dst: A,
       attr: StorageBufferAttribute,
@@ -206,22 +237,61 @@ function createRetainedCurveStorage<T extends 'vec2' | 'vec4'>(
         attr.needsUpdate = true
       }
     }
-    return {
+    const growAxis = (
+      i: 0 | 1,
+      need: number,
+      used: number,
+      hr: WindfoilStorageHeadroom,
+      maxCap: number,
+      align: number,
+    ): boolean => {
+      const cur = bufs[i]
+      if (need <= cur.length) return true
+      if (need > maxCap) return false
+      const sub = used === cur.length ? cur : cur.subarray(0, used)
+      let next: Float32Array | Uint32Array
+      if (i === 0) {
+        next = bufs[0] = allocC(sub as Float32Array, need, hr, maxCap)
+        out.curveCapacityFloats = next.length
+      } else {
+        next = bufs[1] = allocR(sub as Uint32Array, need, hr, maxCap, align)
+        out.rowCapacityUints = next.length
+      }
+      const old = attributes[i]!
+      const attr = new StorageBufferAttribute(next, i === 0 ? curveComponents : 1)
+      attributes[i] = attr
+      ;(i === 0 ? curves : rows).value = attr
+      disposeWindfoilStorage(renderer, old)
+      return true
+    }
+    const out = {
       storageBytes: headroom
         ? curvesData.byteLength + rowsData.byteLength
         : data.curves.byteLength + data.rows.byteLength,
       curveCapacityFloats: curvesData.length,
       rowCapacityUints: rowsData.length,
-      curves: storage(curveAttribute, curveType, curveAttribute.count)
-        .toReadOnly()
-        .setName('ultraWindfoilCurves'),
-      rows: storage(rowAttribute, 'uint', rowAttribute.count)
-        .toReadOnly()
-        .setName('ultraWindfoilRows'),
-      writeCurves: (off, src) => write(curvesData, curveAttribute, off, src),
-      writeRows: (off, src) => write(rowsData, rowAttribute, off, src),
+      curves,
+      rows,
+      writeCurves: (off: number, src: Float32Array) => write(bufs[0], attributes[0]!, off, src),
+      writeRows: (off: number, src: Uint32Array) => write(bufs[1], attributes[1]!, off, src),
+      grow(
+        needCurves: number,
+        needRows: number,
+        usedCurves: number,
+        usedRows: number,
+        hr: WindfoilStorageHeadroom,
+      ): boolean {
+        if (disposed) return false
+        const [maxC, maxR, rowAlign] = cap(hr)
+        const ok =
+          growAxis(0, needCurves, usedCurves, hr, maxC, curveComponents) &&
+          growAxis(1, needRows, usedRows, hr, maxR, rowAlign)
+        out.storageBytes = bufs[0].byteLength + bufs[1].byteLength
+        return ok
+      },
       dispose,
     }
+    return out
   } catch (error) {
     dispose()
     throw error

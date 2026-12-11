@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import { glyphClusters } from '../src/dom/clusters.js'
+import { glyphClusters, isEmojiCandidate, isEmojiGrapheme } from '../src/dom/clusters.js'
 import { layoutSignatureOf } from '../src/dom/layoutSignature.js'
 import { isUnclippedSnapshot } from '../src/text/geometryUtils.js'
 import { withImmutableCapture } from '../src/dom/markup.js'
@@ -19,9 +19,11 @@ import {
 import {
   collectDomSnapshotIncremental,
   getIncrementalPatch,
+  hasIncrementalCache,
   isIncrementalSnapshot,
   patchMatchesPrevSnapshot,
 } from '../src/dom/snapshotIncremental.js'
+import { snapshotsEqual } from '../src/dom/snapshotsEqual.js'
 import { DomSdf } from '../src/dom/DomSdf.js'
 import * as glyphGeometryModule from '../src/text/glyphGeometry.js'
 import { createGlyphGeometry, updateGlyphContent } from '../src/text/glyphGeometry.js'
@@ -4036,9 +4038,9 @@ describe('emoji cluster capture', () => {
         height: 24,
       }))
       vi.spyOn(root, 'getBoundingClientRect').mockImplementation(() => domRect(rootBox))
-      blocks.forEach((b, i) => {
-        vi.spyOn(b, 'getBoundingClientRect').mockImplementation(() => domRect(boxes[i]!))
-      })
+      const rectSpies = blocks.map((b, i) =>
+        vi.spyOn(b, 'getBoundingClientRect').mockImplementation(() => domRect(boxes[i]!)),
+      )
 
       const rangeReadBlocks: number[] = []
       const createRange = document.createRange.bind(document)
@@ -4143,7 +4145,21 @@ describe('emoji cluster capture', () => {
       expect(isIncrementalSnapshot(snapMarginFallback)).toBe(false)
       expect(snapMarginFallback).toEqual(withImmutableCapture(() => collectDomSnapshot(root, opts)))
 
-      // 5. Horizontal width/wrap change on a sibling falls back cleanly.
+      // 5. Horizontal display: block skips clean-sibling getBoundingClientRect when dRootH === 0
+      // and dirty boxes keep their size; non-block flex layout measures clean siblings and falls back.
+      root.style.display = 'block'
+      const base5Block = withImmutableCapture(() => collectDomSnapshotIncremental(root, opts, null))
+      const sibRectSpy = rectSpies[3]!
+      sibRectSpy.mockClear()
+      ;(blocks[1]!.firstChild as Text).data = 'PARA_1_SAME'
+      const snapSkipCleanSib = withImmutableCapture(() =>
+        collectDomSnapshotIncremental(root, opts, base5Block),
+      )
+      expect(isIncrementalSnapshot(snapSkipCleanSib)).toBe(true)
+      expect(sibRectSpy).not.toHaveBeenCalled()
+      expect(snapSkipCleanSib).toEqual(withImmutableCapture(() => collectDomSnapshot(root, opts)))
+
+      root.style.display = 'flex'
       const base5 = withImmutableCapture(() => collectDomSnapshotIncremental(root, opts, null))
       ;(blocks[1]!.firstChild as Text).data = 'PARA_1_WRAP'
       boxes[3] = { left: 0, top: boxes[3]!.top, width: 180, height: 24 }
@@ -4654,11 +4670,21 @@ describe('emoji cluster capture', () => {
       expect(patchGrowNew.maxSequence).toBe(14)
       expect(patchGrowNew.needsRequestRebuild).toBe(true)
 
-      // 3. Invalid hints (non-Text node, unknown node) fall back cleanly to full validation / full capture.
+      // 3. Valid block Element hints skip root.getBoundingClientRect(), while unknown nodes fall back cleanly.
+      dirtyText.data = 'LBL_05_BK'
+      rootRectSpy.mockClear()
+      const snapBlockHint = withImmutableCapture(() =>
+        collectDomSnapshotIncremental(root, opts, snapGrowNew, new Set([blocks[dirtyIdx]!])),
+      )
+      expect(isIncrementalSnapshot(snapBlockHint)).toBe(true)
+      expect(rootRectSpy).not.toHaveBeenCalled()
+      expect(snapBlockHint).toEqual(withImmutableCapture(() => collectDomSnapshot(root, opts)))
+
       dirtyText.data = 'LBL_05_AB'
       rootRectSpy.mockClear()
+      const unknownHint = document.createElement('div')
       const snapInvalidHint = withImmutableCapture(() =>
-        collectDomSnapshotIncremental(root, opts, snapGrowNew, new Set([blocks[dirtyIdx]!])),
+        collectDomSnapshotIncremental(root, opts, snapBlockHint, new Set([unknownHint])),
       )
       expect(isIncrementalSnapshot(snapInvalidHint)).toBe(true)
       expect(rootRectSpy).toHaveBeenCalledTimes(1)
@@ -6091,6 +6117,17 @@ describe('emoji cluster capture', () => {
     face.status = 'loaded'
     const afterLoad = fontsReadyState(fakeFonts)
     expect(afterLoad).toBeGreaterThan(initial)
+
+    // Chromium C1 immediately after `await face.load()`: face.status is already 'loaded' while
+    // document.fonts.status can still report 'loading' for a microtask. Must stay >= 0 (native fast path).
+    const c1RaceFonts = {
+      status: 'loading',
+      size: 1,
+      *[Symbol.iterator]() {
+        yield { status: 'loaded' } as FontFace
+      },
+    } as unknown as FontFaceSet
+    expect(fontsReadyState(c1RaceFonts)).toBe(65537)
   })
 })
 
@@ -6214,14 +6251,14 @@ describe('Wave 1 dom-fast optimizations', () => {
       pairSpy,
       wordSpy,
     )
-    // 'abc' zero-kern short-circuits -> 0 pairSpy calls for 'abc';
-    // 'AVa' measures pairs ('AV', 'Va') once -> 2 pairSpy calls total across all 4 words!
-    expect(wordSpy).toHaveBeenCalledTimes(4)
+    // 'abc' zero-kern short-circuits and caches word width -> 1 wordSpy call, 0 pairSpy calls;
+    // 'AVa' checks word width once, caches pairs ('AV', 'Va') -> 2nd 'AVa' hits pairWidths directly!
+    expect(wordSpy).toHaveBeenCalledTimes(2)
     expect(pairSpy).toHaveBeenCalledTimes(2)
     expect([fastXs[4], fastXs[5], fastXs[6]]).toEqual([0, 7, 16])
     expect([fastXs[12], fastXs[13], fastXs[14]]).toEqual([0, 7, 16])
 
-    // Re-running with non-zero letterSpacing reuses cached pairWidths with zero extra pairSpy calls.
+    // Re-running with non-zero letterSpacing reuses cached pairWidths and word widths with zero extra calls.
     wordSpy.mockClear()
     pairSpy.mockClear()
     const wc2 = scanFastWords(text, '16px sans-serif', 2, widths, asciiWidths, canvasWidth)
@@ -6240,9 +6277,57 @@ describe('Wave 1 dom-fast optimizations', () => {
       pairSpy,
       wordSpy,
     )
-    expect(wordSpy).toHaveBeenCalledTimes(4)
+    expect(wordSpy).not.toHaveBeenCalled()
     expect(pairSpy).not.toHaveBeenCalled()
     expect([fastXs[4], fastXs[5], fastXs[6]]).toEqual([0, 9, 20])
+
+    // Rollback safety: an unkerned word sharing a cached kerned prefix pair ('AV') must restore
+    // unkerned xs positions when wordSpy reports unkerned total width.
+    const rollbackWordSpy = vi.fn((_font: string, word: string): number =>
+      Array.from(word).reduce((s, ch) => s + (charWMap[ch] ?? 8), 0),
+    )
+    const rollbackText = 'AVx'
+    const wc3 = scanFastWords(rollbackText, '16px sans-serif', 0, widths, asciiWidths, canvasWidth)
+    kernFastWords(
+      wc3,
+      fastWStart,
+      fastWEnd,
+      fastWWidth,
+      fastXs,
+      fastCharW,
+      '16px sans-serif',
+      0,
+      widths,
+      pairWidths,
+      rollbackText,
+      pairSpy,
+      rollbackWordSpy,
+    )
+    expect(rollbackWordSpy).toHaveBeenCalledTimes(1)
+    expect([fastXs[0], fastXs[1], fastXs[2]]).toEqual([0, 10, 20])
+    expect(fastWWidth[0]).toBe(28)
+    // Repeating 'AVx' hits the cached unkerned word width with zero wordSpy / pairSpy calls.
+    rollbackWordSpy.mockClear()
+    pairSpy.mockClear()
+    const wc4 = scanFastWords(rollbackText, '16px sans-serif', 0, widths, asciiWidths, canvasWidth)
+    kernFastWords(
+      wc4,
+      fastWStart,
+      fastWEnd,
+      fastWWidth,
+      fastXs,
+      fastCharW,
+      '16px sans-serif',
+      0,
+      widths,
+      pairWidths,
+      rollbackText,
+      pairSpy,
+      rollbackWordSpy,
+    )
+    expect(rollbackWordSpy).not.toHaveBeenCalled()
+    expect(pairSpy).not.toHaveBeenCalled()
+    expect([fastXs[0], fastXs[1], fastXs[2]]).toEqual([0, 10, 20])
   })
 
   it('supports single-block incremental capture for U1, U2, and R1 width relayout with exact parity', () => {
@@ -6324,6 +6409,7 @@ describe('Wave 1 dom-fast optimizations', () => {
 
       let spanWidth = 100
       let tailLine0Left = 150
+      let tailRelayoutShift = 0
       const spanRect = () => domRect({ left: 50, top: 24, width: spanWidth, height: 20 })
       const createRange = document.createRange.bind(document)
       vi.spyOn(document, 'createRange').mockImplementation(() => {
@@ -6336,7 +6422,16 @@ describe('Wave 1 dom-fast optimizations', () => {
             if (range.startContainer === tailNode) {
               return [
                 domRect({ left: tailLine0Left, top: 24, width: 60, height: 20 }),
-                ...tailLines.slice(1),
+                ...tailLines.slice(1).map((r) =>
+                  tailRelayoutShift
+                    ? domRect({
+                        left: r.left,
+                        top: r.top + tailRelayoutShift,
+                        width: r.width,
+                        height: r.height,
+                      })
+                    : r,
+                ),
               ]
             }
             return []
@@ -6403,9 +6498,39 @@ describe('Wave 1 dom-fast optimizations', () => {
       expect(patchR1.geometryOnly).toBe(true)
       expect(patchR1.needsRequestRebuild).toBe(false)
       expect(snapR1.requests).toBe(snapU2.requests)
+      expect(hasIncrementalCache(snapR1)).toBe(true)
       const freshR1 = withImmutableCapture(() => collectDomSnapshot(root, opts))
       expect(snapR1.glyphs).toEqual(freshR1.glyphs)
       expect(snapR1.blocks).toEqual(freshR1.blocks)
+
+      // 3b. Consecutive R1 width change with shifted tail lines directly reuses SingleBlockCache without re-hydrating styles.
+      const gcsSpy = vi.spyOn(window, 'getComputedStyle')
+      currentWidth = 240
+      tailRelayoutShift = 2
+      root.style.width = '240px'
+      const snapR1b = withImmutableCapture(() => collectDomSnapshotIncremental(root, opts, snapR1))
+      expect(isIncrementalSnapshot(snapR1b)).toBe(true)
+      expect(getIncrementalPatch(snapR1b)?.geometryOnly).toBe(true)
+      expect(hasIncrementalCache(snapR1b)).toBe(true)
+      expect(gcsSpy).not.toHaveBeenCalled()
+      gcsSpy.mockRestore()
+      const freshR1b = withImmutableCapture(() => collectDomSnapshot(root, opts))
+      expect(snapR1b.glyphs).toEqual(freshR1b.glyphs)
+      expect(snapR1b.blocks).toEqual(freshR1b.blocks)
+
+      // 3c. Localized U1 edit immediately after R1 lazily rebuilds suffix tables and stays incremental.
+      spanWidth = 96
+      tailLine0Left = 146
+      span.textContent = 'AVabcdefgZ'
+      const snapU1AfterR1 = withImmutableCapture(() =>
+        collectDomSnapshotIncremental(root, opts, snapR1b),
+      )
+      expect(isIncrementalSnapshot(snapU1AfterR1)).toBe(true)
+      const patchAfterR1 = getIncrementalPatch(snapU1AfterR1)!
+      expect(patchAfterR1.dirtyOldEnd).toBeLessThan(snapR1b.glyphs.length)
+      const freshAfterR1 = withImmutableCapture(() => collectDomSnapshot(root, opts))
+      expect(snapU1AfterR1.glyphs).toEqual(freshAfterR1.glyphs)
+      expect(snapU1AfterR1.blocks).toEqual(freshAfterR1.blocks)
     } finally {
       Reflect.deleteProperty(window, 'OffscreenCanvas')
       if (originalCanvas2D)
@@ -7470,6 +7595,796 @@ describe('Wave 1 dom-fast optimizations', () => {
       else Reflect.deleteProperty(window, 'CanvasRenderingContext2D')
       if (originalFonts) Object.defineProperty(document, 'fonts', originalFonts)
       else Reflect.deleteProperty(document, 'fonts')
+    }
+  })
+
+  it('skips Range.getClientRects on identical-style nowrap siblings and falls back cleanly on mismatch', () => {
+    const originalFonts = Object.getOwnPropertyDescriptor(document, 'fonts')
+    const originalCanvas2D = Object.getOwnPropertyDescriptor(window, 'CanvasRenderingContext2D')
+    const origCreateRange = document.createRange.bind(document)
+    const removedStyles = Array.from(document.querySelectorAll('style'))
+    for (const s of removedStyles) s.remove()
+    const offscreenContext = {
+      font: '',
+      letterSpacing: '0px',
+      measureText: (text: string) => {
+        let w = text.length * 10
+        if (text.includes('AV')) w -= 4
+        return {
+          width: w,
+          actualBoundingBoxAscent: 12,
+          actualBoundingBoxDescent: 4,
+          fontBoundingBoxAscent: 12,
+          fontBoundingBoxDescent: 4,
+        }
+      },
+    }
+    class MockOffscreenCanvas {
+      getContext() {
+        return offscreenContext
+      }
+    }
+    Object.defineProperty(window, 'CanvasRenderingContext2D', {
+      configurable: true,
+      value: function CanvasRenderingContext2D() {
+        return undefined
+      },
+    })
+    Object.defineProperty(window, 'OffscreenCanvas', {
+      configurable: true,
+      value: function () {
+        return new MockOffscreenCanvas()
+      }.bind(null),
+    })
+    Object.defineProperty(document, 'fonts', {
+      configurable: true,
+      get: () => ({ status: 'loaded', size: 1, load: () => Promise.resolve([]) }),
+    })
+
+    const buildContainer = () => {
+      const c = document.body.appendChild(document.createElement('div'))
+      c.style.cssText =
+        'position:absolute;left:0px;top:0px;width:400px;height:200px;font-family:sans-serif;font-size:16px;line-height:20px'
+      c.getBoundingClientRect = () => domRect({ left: 0, top: 0, width: 400, height: 200 })
+      for (let i = 0; i < texts.length; i++) {
+        const lbl = c.appendChild(document.createElement('div'))
+        lbl.setAttribute('data-sdf-block', '')
+        lbl.style.cssText = `position:absolute;left:${i * 12}px;top:${i * 24}px;white-space:nowrap`
+        lbl.textContent = texts[i]!
+        const w = offscreenContext.measureText(texts[i]!).width
+        const box = domRect({ left: i * 12, top: i * 24, width: w, height: 20 })
+        lbl.getBoundingClientRect = () => box
+        rectByNode.set(
+          lbl.firstChild!,
+          domRect({ left: box.left, top: box.top + 2, width: w, height: 16 }),
+        )
+      }
+      return c
+    }
+
+    const texts = ['Alpha 1', 'AVoid 2', 'Gamma 3', 'Delta 4', 'Omega 5']
+    const rectByNode = new Map<Node, DOMRect>()
+    const container = buildContainer()
+    const refContainer = buildContainer()
+
+    let getClientRectsCalls = 0
+    document.createRange = function () {
+      const range = origCreateRange()
+      let target: Node | null = null
+      range.selectNodeContents = (node: Node) => {
+        target = node
+      }
+      Object.defineProperty(range, 'getClientRects', {
+        configurable: true,
+        value: () => {
+          getClientRectsCalls++
+          const r = target ? rectByNode.get(target) : undefined
+          return r ? [r] : []
+        },
+      })
+      return range
+    }
+
+    try {
+      const opts = { includeRootBackground: false } as const
+      const qsaSpy = vi.spyOn(container, 'querySelectorAll')
+      const fastSnap = withImmutableCapture(() => collectDomSnapshot(container, opts))
+      // Only sibling 0 should query Range.getClientRects; siblings 1..4 use the sibling nowrap path.
+      expect(getClientRectsCalls).toBe(1)
+      // Flat multi-block root without rect/extra-glyphs attributes skips the 2 extra querySelectorAll scans.
+      expect(qsaSpy).toHaveBeenCalledTimes(1)
+      qsaSpy.mockRestore()
+
+      // Compare against a fresh uncached capture with style sharing disabled via a pseudo-class stylesheet.
+      const blockerStyle = document.createElement('style')
+      blockerStyle.textContent = 'div:nth-child(1) { opacity: 1; }'
+      document.head.append(blockerStyle)
+      getClientRectsCalls = 0
+      const refSnap = withImmutableCapture(() => collectDomSnapshot(refContainer, opts))
+      blockerStyle.remove()
+      expect(getClientRectsCalls).toBe(texts.length)
+      expect(fastSnap.glyphs).toEqual(refSnap.glyphs)
+      expect(fastSnap.blocks).toEqual(refSnap.blocks)
+      expect(fastSnap.lineCount).toBe(refSnap.lineCount)
+
+      // Fallback check: non-ASCII sibling and mismatched-width sibling must fall back to Range cleanly.
+      const nonAscii = container.appendChild(document.createElement('div'))
+      nonAscii.setAttribute('data-sdf-block', '')
+      nonAscii.style.cssText = 'position:absolute;left:10px;top:120px;white-space:nowrap'
+      nonAscii.textContent = 'Café'
+      const nonAsciiBox = domRect({ left: 10, top: 120, width: 40, height: 20 })
+      nonAscii.getBoundingClientRect = () => nonAsciiBox
+      rectByNode.set(nonAscii.firstChild!, domRect({ left: 10, top: 122, width: 40, height: 16 }))
+
+      const mismatch = container.appendChild(document.createElement('div'))
+      mismatch.setAttribute('data-sdf-block', '')
+      mismatch.style.cssText = 'position:absolute;left:10px;top:144px;white-space:nowrap'
+      mismatch.textContent = 'Wide'
+      const mismatchBox = domRect({ left: 10, top: 144, width: 90, height: 20 })
+      mismatch.getBoundingClientRect = () => mismatchBox
+      rectByNode.set(mismatch.firstChild!, domRect({ left: 10, top: 146, width: 40, height: 16 }))
+
+      getClientRectsCalls = 0
+      const mixedSnap = withImmutableCapture(() => collectDomSnapshot(container, opts))
+      // Siblings 0..4 hit block templates or sibling nowrap; nonAscii + mismatch call Range.
+      expect(getClientRectsCalls).toBeGreaterThanOrEqual(2)
+      const blocker2 = document.createElement('style')
+      blocker2.textContent = 'div:nth-child(1) { opacity: 1; }'
+      document.head.append(blocker2)
+      const mixedRef = withImmutableCapture(() => collectDomSnapshot(container, opts))
+      blocker2.remove()
+      expect(mixedSnap.glyphs).toEqual(mixedRef.glyphs)
+      expect(mixedSnap.blocks).toEqual(mixedRef.blocks)
+    } finally {
+      container.remove()
+      refContainer.remove()
+      for (const s of removedStyles) document.head.append(s)
+      document.createRange = origCreateRange
+      Reflect.deleteProperty(window, 'OffscreenCanvas')
+      if (originalCanvas2D)
+        Object.defineProperty(window, 'CanvasRenderingContext2D', originalCanvas2D)
+      else Reflect.deleteProperty(window, 'CanvasRenderingContext2D')
+      if (originalFonts) Object.defineProperty(document, 'fonts', originalFonts)
+      else Reflect.deleteProperty(document, 'fonts')
+    }
+  })
+})
+
+describe('dom-reader capture optimizations', () => {
+  function installNativeEnv(
+    measureText = (text: string) => ({ width: Array.from(text).length * 10 }),
+  ) {
+    const originalFonts = Object.getOwnPropertyDescriptor(document, 'fonts')
+    const originalCanvas2D = Object.getOwnPropertyDescriptor(window, 'CanvasRenderingContext2D')
+    const originalOffscreen = Object.getOwnPropertyDescriptor(window, 'OffscreenCanvas')
+    const ctx = {
+      canvas: { lang: '' },
+      font: '',
+      letterSpacing: '0px',
+      measureText: (text: string) => ({
+        actualBoundingBoxAscent: 8,
+        actualBoundingBoxDescent: 2,
+        fontBoundingBoxAscent: 8,
+        fontBoundingBoxDescent: 2,
+        ...measureText(text),
+      }),
+    }
+    Object.defineProperty(window, 'CanvasRenderingContext2D', {
+      configurable: true,
+      value: function CanvasRenderingContext2D() {
+        return undefined
+      },
+    })
+    Object.defineProperty(window, 'OffscreenCanvas', {
+      configurable: true,
+      value: function () {
+        return { getContext: () => ctx }
+      }.bind(null),
+    })
+    Object.defineProperty(document, 'fonts', {
+      configurable: true,
+      get: () => ({
+        status: 'loaded',
+        size: 1,
+        load: () => Promise.resolve([]),
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      }),
+    })
+    return {
+      ctx,
+      restore: () => {
+        if (originalOffscreen) Object.defineProperty(window, 'OffscreenCanvas', originalOffscreen)
+        else Reflect.deleteProperty(window, 'OffscreenCanvas')
+        if (originalCanvas2D)
+          Object.defineProperty(window, 'CanvasRenderingContext2D', originalCanvas2D)
+        else Reflect.deleteProperty(window, 'CanvasRenderingContext2D')
+        if (originalFonts) Object.defineProperty(document, 'fonts', originalFonts)
+        else Reflect.deleteProperty(document, 'fonts')
+      },
+    }
+  }
+
+  it('Contract A: populates pendingMultiRoots on rootBgOnly (1 root rect) and skips when child [data-text-rect] exists', () => {
+    const env = installNativeEnv()
+    const root = document.body.appendChild(document.createElement('section'))
+    root.style.cssText = 'background-color: rgb(10, 20, 30); font: 16px TestContractA; color: #fff;'
+    root.innerHTML = '<p data-text-block>Alpha</p><p data-text-block>Beta</p>'
+    const blocks = Array.from(root.querySelectorAll('p')) as HTMLElement[]
+    setBox(root, { left: 0, top: 0, width: 300, height: 100 })
+    setBox(blocks[0]!, { left: 0, top: 0, width: 200, height: 24 })
+    setBox(blocks[1]!, { left: 0, top: 32, width: 200, height: 24 })
+    const createRange = document.createRange.bind(document)
+    vi.spyOn(document, 'createRange').mockImplementation(() => {
+      const range = createRange()
+      Object.defineProperty(range, 'getClientRects', {
+        configurable: true,
+        value: () => {
+          const t = range.startContainer as Text
+          const p = t.parentElement!
+          const top = p === blocks[0] ? 0 : 32
+          return [domRect({ left: 0, top, width: t.data.length * 10, height: 24 })]
+        },
+      })
+      return range
+    })
+    try {
+      const base = withImmutableCapture(() => collectDomSnapshotIncremental(root, {}, null))
+      expect(base.rects).toHaveLength(1)
+      ;(blocks[0]!.firstChild as Text).data = 'Gamma'
+      const inc = withImmutableCapture(() => collectDomSnapshotIncremental(root, {}, base))
+      expect(isIncrementalSnapshot(inc)).toBe(true)
+      expect(inc).toEqual(withImmutableCapture(() => collectDomSnapshot(root, {})))
+
+      root.style.backgroundColor = 'transparent'
+      blocks[0]!.setAttribute('data-text-rect', '')
+      blocks[0]!.style.backgroundColor = 'rgb(20, 30, 40)'
+      const baseChild = withImmutableCapture(() => collectDomSnapshotIncremental(root, {}, null))
+      expect(baseChild.rects).toHaveLength(1)
+      ;(blocks[0]!.firstChild as Text).data = 'Delta'
+      const noMulti = withImmutableCapture(() => collectDomSnapshotIncremental(root, {}, baseChild))
+      expect(isIncrementalSnapshot(noMulti)).toBe(false)
+    } finally {
+      env.restore()
+      root.remove()
+    }
+  })
+
+  it('Contract B & C: propagates withImmutableCapture across async Pretext/browser captures and refreshes snapEpoch', async () => {
+    const env = installNativeEnv()
+    const origGetCtxDesc = Object.getOwnPropertyDescriptor(
+      HTMLCanvasElement.prototype,
+      'getContext',
+    )
+    Object.defineProperty(HTMLCanvasElement.prototype, 'getContext', {
+      configurable: true,
+      value: () => env.ctx,
+    })
+    const root = document.body.appendChild(document.createElement('div'))
+    root.setAttribute('data-text-block', '')
+    root.style.cssText =
+      'font: 16px PretextContractFont; line-height: 20px; color: #fff; width: 300px;'
+    root.innerHTML = '<span>Hello </span><span>world</span>'
+    setBox(root, { left: 0, top: 0, width: 300, height: 40 })
+    const createRange = document.createRange.bind(document)
+    vi.spyOn(document, 'createRange').mockImplementation(() => {
+      const range = createRange()
+      Object.defineProperty(range, 'getClientRects', {
+        configurable: true,
+        value: () => [
+          domRect({
+            left: 0,
+            top: 0,
+            width: ((range.startContainer as Text).data.length || 1) * 10,
+            height: 20,
+          }),
+        ],
+      })
+      Object.defineProperty(range, 'getBoundingClientRect', {
+        configurable: true,
+        value: () => domRect({ left: 0, top: 0, width: 60, height: 20 }),
+      })
+      return range
+    })
+    try {
+      const p1 = await withImmutableCapture(() =>
+        collectDomSnapshot(root, { layoutEngine: 'pretext', includeRootBackground: false }),
+      )
+      const p2 = await withImmutableCapture(() =>
+        collectDomSnapshot(root, { layoutEngine: 'pretext', includeRootBackground: false }),
+      )
+      expect(p1.requests.length).toBeGreaterThan(0)
+      expect(p2.requests.length).toBe(p1.requests.length)
+      expect(snapshotsEqual(p1, p2)).toBe(true)
+
+      const b = await withImmutableCapture(() =>
+        collectDomSnapshot(root, { textShaping: 'browser', includeRootBackground: false }),
+      )
+      expect(b.textShaping).toBe('browser')
+      expect(b.glyphs.length).toBeGreaterThan(0)
+      expect(snapshotsEqual(b, b)).toBe(true)
+    } finally {
+      if (origGetCtxDesc) {
+        Object.defineProperty(HTMLCanvasElement.prototype, 'getContext', origGetCtxDesc)
+      } else {
+        Reflect.deleteProperty(HTMLCanvasElement.prototype, 'getContext')
+      }
+      env.restore()
+      root.remove()
+    }
+  })
+
+  it('hasOnlyStaticRules allows static nested rules while blocking colon/dynamic selectors and inherits closed <details> state', () => {
+    const style = document.head.appendChild(document.createElement('style'))
+    style.textContent = '@media all { p.c { color: rgb(250, 250, 250); } }'
+    const root = document.body.appendChild(document.createElement('div'))
+    root.innerHTML =
+      '<p class="c" data-text-block>One</p><p class="c" data-text-block>One</p>' +
+      '<details data-text-block><summary>Open</summary><p>Secret</p></details>' +
+      '<details data-text-block><summary>Open</summary><p>Secret</p></details>'
+    setBox(root, { left: 0, top: 0, width: 300, height: 120 })
+    for (const el of Array.from(root.querySelectorAll('[data-text-block], summary, p'))) {
+      setBox(el, { left: 0, top: 0, width: 100, height: 20 })
+    }
+    const textBoxes = new Map<Text, Box>()
+    for (const el of Array.from(root.querySelectorAll('p, summary'))) {
+      if (el.firstChild instanceof Text) {
+        textBoxes.set(el.firstChild, { left: 0, top: 0, width: 40, height: 20 })
+      }
+    }
+    installRangeLayout(textBoxes)
+    const realGetCs = window.getComputedStyle.bind(window)
+    const origGetCsDesc = Object.getOwnPropertyDescriptor(window, 'getComputedStyle')
+    try {
+      const csTargets: Element[] = []
+      Object.defineProperty(window, 'getComputedStyle', {
+        configurable: true,
+        value: function (el: Element, pseudo?: string | null) {
+          csTargets.push(el)
+          return realGetCs(el, pseudo)
+        },
+      })
+      const snapStatic = collectDomSnapshot(root, { includeRootBackground: false })
+      const pCallsStatic = csTargets.filter((el) => el.classList.contains('c')).length
+      expect(pCallsStatic).toBe(1)
+      expect(snapStatic.requests.map((r) => r.character).join('')).not.toContain('S')
+
+      for (const badRule of [
+        '.c:hover { color: red; }',
+        '.c::first-line { color: red; }',
+        '.c::first-letter { color: red; }',
+      ]) {
+        style.textContent = badRule
+        csTargets.length = 0
+        collectDomSnapshot(root, { includeRootBackground: false })
+        const pCallsBad = csTargets.filter((el) => el.classList.contains('c')).length
+        expect(pCallsBad).toBe(2)
+      }
+    } finally {
+      if (origGetCsDesc) Object.defineProperty(window, 'getComputedStyle', origGetCsDesc)
+      else Reflect.deleteProperty(window, 'getComputedStyle')
+      style.remove()
+      root.remove()
+    }
+  })
+
+  it('kernFastWords uses pairWidths cache without calling measureWordWidth on hits and skips single-line unkerned words', () => {
+    // 1. Pair-cache-first skips pairCb and measureWordWidth when all adjacent pairs hit pairWidths.
+    const widths = new Map<string, number>()
+    const asciiWidths = new Float64Array(128).fill(-1)
+    const pw = new Map<number, number>([[(65 << 7) | 86, 15]])
+    const pairCb = vi.fn(() => 99)
+    const wordCb = vi.fn(() => 99)
+    asciiWidths[65] = 10
+    asciiWidths[86] = 10
+    const wc = scanFastWords('AV', '16px sans-serif', 0, widths, asciiWidths, () => 10)
+    kernFastWords(
+      wc,
+      fastWStart,
+      fastWEnd,
+      fastWWidth,
+      fastXs,
+      fastCharW,
+      '16px sans-serif',
+      0,
+      widths,
+      pw,
+      'AV',
+      pairCb,
+      wordCb,
+    )
+    expect(fastXs[1]).toBe(5)
+    expect(fastWWidth[0]).toBe(15)
+    expect(pairCb).not.toHaveBeenCalled()
+    expect(wordCb).not.toHaveBeenCalled()
+
+    // 2. Single-line fast text node skips kernFastWords when line matches unkerned width within 0.04.
+    const measured: string[] = []
+    const env = installNativeEnv((text) => {
+      measured.push(text)
+      return { width: Array.from(text).length * 10 }
+    })
+    const root = document.body.appendChild(document.createElement('div'))
+    root.setAttribute('data-text-block', '')
+    root.style.cssText = 'font: 16px SingleLineUnkernFont; color: #fff; width: 120px;'
+    root.textContent = 'one two'
+    setBox(root, { left: 0, top: 0, width: 120, height: 24 })
+    let slowReads = 0
+    const createRange = document.createRange.bind(document)
+    vi.spyOn(document, 'createRange').mockImplementation(() => {
+      const range = createRange()
+      Object.defineProperty(range, 'getBoundingClientRect', {
+        configurable: true,
+        value: () => {
+          slowReads++
+          return domRect({ left: 0, top: 0, width: 10, height: 24 })
+        },
+      })
+      Object.defineProperty(range, 'getClientRects', {
+        configurable: true,
+        value: () => [domRect({ left: 0, top: 0, width: 70, height: 24 })],
+      })
+      return range
+    })
+    try {
+      const snap = collectDomSnapshot(root, { includeRootBackground: false })
+      expect(slowReads).toBe(0)
+      expect(snap.glyphs).toHaveLength(6)
+      expect(measured.some((m) => m.length === 2 && m !== 'Mg')).toBe(false)
+    } finally {
+      env.restore()
+      root.remove()
+    }
+  })
+
+  it('unlocks wordSpacing and fontKerning none fast path, falls back on expanding text-transform, and preserves visibility:visible inside hidden', () => {
+    const measured: string[] = []
+    const env = installNativeEnv((text) => {
+      measured.push(text)
+      return { width: Array.from(text).length * 10 }
+    })
+    let slowReads = 0
+    let useClientRects = true
+    const root = document.body.appendChild(document.createElement('div'))
+    setBox(root, { left: 0, top: 0, width: 400, height: 200 })
+    const createRange = document.createRange.bind(document)
+    vi.spyOn(document, 'createRange').mockImplementation(() => {
+      const range = createRange()
+      Object.defineProperty(range, 'getBoundingClientRect', {
+        configurable: true,
+        value: () => {
+          slowReads++
+          const text = (range.startContainer as Text).data
+          const ws =
+            (range.startContainer as Text).parentElement?.style.wordSpacing === '4px' ? 4 : 0
+          const spacesBefore = (text.slice(0, range.startOffset).match(/ /g) ?? []).length
+          return domRect({
+            left: range.startOffset * 10 + spacesBefore * ws,
+            top: 0.25,
+            width: Math.max(0, range.endOffset - range.startOffset) * 10,
+            height: 20,
+          })
+        },
+      })
+      Object.defineProperty(range, 'getClientRects', {
+        configurable: true,
+        get() {
+          if (!useClientRects) return undefined
+          return () => {
+            const container = range.startContainer as Text
+            const ws = container.parentElement?.style.wordSpacing === '4px' ? 4 : 0
+            const data = container.data
+            const spaces = (data.match(/ /g) ?? []).length
+            return [
+              domRect({
+                left: 0,
+                top: 0.25,
+                width: Array.from(data).length * 10 + spaces * ws,
+                height: 20,
+              }),
+            ]
+          }
+        },
+      })
+      return range
+    })
+
+    try {
+      // wordSpacing and kerning: none unlock fast path
+      const blk = root.appendChild(document.createElement('p'))
+      blk.setAttribute('data-text-block', '')
+      blk.style.cssText =
+        'font: 16px UnlockFastFont; font-kerning: none; word-spacing: 4px; color: rgb(255, 255, 255);'
+      blk.textContent = 'ab'
+      setBox(blk, { left: 0, top: 0, width: 200, height: 20 })
+      const fastSnap = collectDomSnapshot(root, { includeRootBackground: false })
+      expect(slowReads).toBe(0)
+      expect(fastSnap.glyphs.map((g) => g.glyphKey.split('\u0000')[1])).toEqual(['a', 'b'])
+      expect(measured.some((m) => m === 'ab')).toBe(false)
+
+      // wordSpacing parity with slow path (clone into a fresh block to bypass cachedBlockTemplates)
+      blk.textContent = 'hi there'
+      const fastWs = collectDomSnapshot(root, { includeRootBackground: false })
+      expect(slowReads).toBe(0)
+      useClientRects = false
+      const slowBlk = blk.cloneNode(true) as HTMLElement
+      blk.replaceWith(slowBlk)
+      setBox(slowBlk, { left: 0, top: 0, width: 200, height: 20 })
+      const slowWs = collectDomSnapshot(root, { includeRootBackground: false })
+      expect(slowReads).toBeGreaterThan(0)
+      expect(fastWs.glyphs.map((g) => g.originX)).toEqual(slowWs.glyphs.map((g) => g.originX))
+
+      // ß -> SS expands length, so it falls back to slow path cleanly
+      useClientRects = true
+      slowReads = 0
+      slowBlk.style.textTransform = 'uppercase'
+      slowBlk.textContent = 'straße'
+      const eszett = collectDomSnapshot(root, { includeRootBackground: false })
+      expect(slowReads).toBeGreaterThan(0)
+      expect(eszett.glyphs.map((g) => g.glyphKey.split('\u0000')[1]).join('')).toBe('STRASSE')
+
+      // Hidden subtrees are skipped while visibility:hidden -> visibility:visible descendants still capture
+      slowBlk.style.textTransform = 'none'
+      slowBlk.innerHTML =
+        '<script>s</script><style>.x{}</style>' +
+        '<div style="display:none"><span class="skip-disp">d</span></div>' +
+        '<div data-text-ignore><span class="skip-ig">i</span></div>' +
+        '<div style="visibility:hidden"><span class="keep-vis" style="visibility:visible">v</span></div>'
+      const pruned = collectDomSnapshot(root, { includeRootBackground: false })
+      expect(pruned.glyphs.map((g) => g.glyphKey.split('\u0000')[1])).toEqual(['v'])
+
+      // clusters.ts nonAscii / shaping range & snapshotsEqual custom key fallback
+      expect(Array.from(glyphClusters('\u00e9\u0105\u0259'))).toEqual([
+        '\u00e9',
+        '\u0105',
+        '\u0259',
+      ])
+      expect(isEmojiCandidate('©')).toBe(true)
+      expect(isEmojiGrapheme('©')).toBe(false)
+      expect(isEmojiCandidate('\u00e9')).toBe(false)
+      expect(isEmojiCandidate('A')).toBe(false)
+      expect(isEmojiGrapheme('A')).toBe(false)
+      expect(isEmojiGrapheme('🚀')).toBe(true)
+      expect(snapshotsEqual(pruned, pruned)).toBe(true)
+      expect(snapshotsEqual({ ...pruned, customTag: 1 } as DomLayoutSnapshot, pruned)).toBe(false)
+    } finally {
+      env.restore()
+      root.remove()
+    }
+  })
+
+  it('captures plain HTML roots without data-text-block unless custom textSelector or ignoreSelector matches', () => {
+    const root = document.body.appendChild(document.createElement('section'))
+    root.style.cssText =
+      'font: 10px/12px Arial; color: rgb(1, 2, 3); background-color: rgb(10, 20, 30)'
+    root.innerHTML =
+      '<h1>Hi</h1>' +
+      '<p data-text-ignore>Skip</p>' +
+      '<div data-text-rect style="background-color: rgb(40, 50, 60)"></div>'
+    const h1 = root.querySelector('h1')!
+    const rectEl = root.querySelector('[data-text-rect]')!
+    setBox(root, { left: 0, top: 0, width: 120, height: 60 })
+    setBox(h1, { left: 0, top: 0, width: 20, height: 12 })
+    setBox(rectEl, { left: 0, top: 20, width: 40, height: 10 })
+    const rangeBoxes = new Map<Text, Box>([
+      [h1.firstChild as Text, { left: 0, top: 0, width: 20, height: 12 }],
+    ])
+    installRangeLayout(rangeBoxes)
+
+    try {
+      const plain = collectDomSnapshot(root)
+      expect(plain.blocks).toHaveLength(1)
+      expect(plain.glyphs.map((g) => g.glyphKey.split('\u0000')[1])).toEqual(['H', 'i'])
+      expect(plain.rects).toHaveLength(2)
+
+      // includeRootBackground: false keeps only explicit data-text-rect.
+      const noRootBg = collectDomSnapshot(root, { includeRootBackground: false })
+      expect(noRootBg.rects).toHaveLength(1)
+
+      // Custom textSelector matching nothing does NOT fall back to root.
+      const customNone = collectDomSnapshot(root, { textSelector: '[data-custom-block]' })
+      expect(customNone.blocks).toEqual([])
+      expect(customNone.glyphs).toEqual([])
+
+      // Adding an explicit data-text-block disables implicit root fallback.
+      const explicitP = document.createElement('p')
+      explicitP.setAttribute('data-text-block', '')
+      explicitP.textContent = 'Go'
+      root.appendChild(explicitP)
+      setBox(explicitP, { left: 0, top: 32, width: 20, height: 12 })
+      rangeBoxes.set(explicitP.firstChild as Text, { left: 0, top: 32, width: 20, height: 12 })
+      const explicitOnly = collectDomSnapshot(root, { includeRootBackground: false })
+      expect(explicitOnly.blocks).toHaveLength(1)
+      expect(explicitOnly.glyphs.map((g) => g.glyphKey.split('\u0000')[1])).toEqual(['G', 'o'])
+      explicitP.remove()
+
+      // Ignored root and whitespace-only root yield 0 glyphs.
+      root.setAttribute('data-text-ignore', '')
+      const ignoredRoot = collectDomSnapshot(root, { includeRootBackground: false })
+      expect(ignoredRoot.blocks).toEqual([])
+      expect(ignoredRoot.glyphs).toEqual([])
+      root.removeAttribute('data-text-ignore')
+
+      const wsRoot = document.body.appendChild(document.createElement('div'))
+      wsRoot.textContent = '   \n\t  '
+      setBox(wsRoot, { left: 0, top: 0, width: 80, height: 20 })
+      const wsSnap = collectDomSnapshot(wsRoot, { includeRootBackground: false })
+      expect(wsSnap.glyphs).toEqual([])
+      wsRoot.remove()
+    } finally {
+      root.remove()
+    }
+  })
+
+  it('supports incremental updates on plain HTML fallback roots and invalidates when data-text-block is added', () => {
+    const env = installNativeEnv((text) => ({ width: Array.from(text).length * 10 }))
+    const root = document.body.appendChild(document.createElement('div'))
+    root.style.cssText = 'font: 16px IncPlainFont; color: rgb(255, 255, 255); width: 200px;'
+    root.innerHTML = '<p>Alpha</p>'
+    const p = root.firstElementChild as HTMLElement
+    const t = p.firstChild as Text
+    setBox(root, { left: 0, top: 0, width: 200, height: 24 })
+    setBox(p, { left: 0, top: 0, width: 200, height: 24 })
+    const createRange = document.createRange.bind(document)
+    vi.spyOn(document, 'createRange').mockImplementation(() => {
+      const range = createRange()
+      Object.defineProperty(range, 'getBoundingClientRect', {
+        configurable: true,
+        value: () => domRect({ left: 0, top: 0, width: 10, height: 24 }),
+      })
+      Object.defineProperty(range, 'getClientRects', {
+        configurable: true,
+        value: () => {
+          const n = range.startContainer
+          const len = n instanceof Text ? n.data.length : 0
+          return [domRect({ left: 0, top: 0, width: len * 10, height: 24 })]
+        },
+      })
+      return range
+    })
+    try {
+      const first = withImmutableCapture(() =>
+        collectDomSnapshotIncremental(root, { includeRootBackground: false }, null),
+      )
+      expect(first.blocks).toHaveLength(1)
+      expect(hasIncrementalCache(first)).toBe(true)
+
+      t.data = 'Bravo'
+      const inc = withImmutableCapture(() =>
+        collectDomSnapshotIncremental(root, { includeRootBackground: false }, first, new Set([t])),
+      )
+      expect(inc).not.toBeNull()
+      expect(isIncrementalSnapshot(inc)).toBe(true)
+      expect(inc.glyphs.map((g) => g.glyphKey.split('\u0000')[1]).join('')).toBe('Bravo')
+
+      // Adding an explicit data-text-block attribute invalidates incremental cache to full capture.
+      p.setAttribute('data-text-block', '')
+      const full = withImmutableCapture(() =>
+        collectDomSnapshotIncremental(root, { includeRootBackground: false }, inc, new Set([p])),
+      )
+      expect(isIncrementalSnapshot(full)).toBe(false)
+      expect(full.blocks).toHaveLength(1)
+    } finally {
+      env.restore()
+      root.remove()
+    }
+  })
+
+  it('keeps collapsed space after inline closing tag across newline+indent in both fast and slow Range paths (</span>\\n  up)', () => {
+    const env = installNativeEnv((text) => ({ width: Array.from(text).length * 10 }))
+    let slowReads = 0
+    const root = document.body.appendChild(document.createElement('div'))
+    root.style.cssText = 'font: 16px CollapseNlFont; color: rgb(255, 255, 255); width: 600px;'
+    root.innerHTML = '<p>plus <span>free cancellation</span>\n    up to 48 hours</p>'
+    const p = root.firstElementChild as HTMLElement
+    const firstNode = p.childNodes[0] as Text // "plus "
+    const spanNode = p.querySelector('span')!.firstChild as Text // "free cancellation"
+    const afterNode = p.childNodes[2] as Text // "\n    up to 48 hours"
+    const afterOffset = firstNode.data.length * 10 + spanNode.data.length * 10 // 50 + 170 = 220
+
+    setBox(root, { left: 0, top: 0, width: 600, height: 24 })
+    setBox(p, { left: 0, top: 0, width: 600, height: 24 })
+    const createRange = document.createRange.bind(document)
+    vi.spyOn(document, 'createRange').mockImplementation(() => {
+      const range = createRange()
+      Object.defineProperty(range, 'getBoundingClientRect', {
+        configurable: true,
+        value: () => {
+          slowReads++
+          const n = range.startContainer
+          if (n === firstNode) {
+            return domRect({ left: range.startOffset * 10, top: 0, width: 10, height: 24 })
+          }
+          if (n === spanNode) {
+            return domRect({ left: 50 + range.startOffset * 10, top: 0, width: 10, height: 24 })
+          }
+          if (n === afterNode) {
+            // In Chrome, "\n    up to 48 hours" after <span> starts after the 10px collapsed space.
+            return domRect({
+              left: afterOffset + 10 + (range.startOffset - 5) * 10,
+              top: 0,
+              width: 10,
+              height: 24,
+            })
+          }
+          return domRect({ left: 0, top: 0, width: 0, height: 0 })
+        },
+      })
+      Object.defineProperty(range, 'getClientRects', {
+        configurable: true,
+        value: () => {
+          const n = range.startContainer
+          if (n === firstNode) return [domRect({ left: 0, top: 0, width: 50, height: 24 })]
+          if (n === spanNode) return [domRect({ left: 50, top: 0, width: 170, height: 24 })]
+          if (n === afterNode) {
+            // Collapsed leading space (10px) + "up to 48 hours" (14 chars = 140px) = 150px.
+            return [domRect({ left: afterOffset, top: 0, width: 150, height: 24 })]
+          }
+          return []
+        },
+      })
+      return range
+    })
+
+    try {
+      const snap = withImmutableCapture(() =>
+        collectDomSnapshotIncremental(
+          root,
+          { includeRootBackground: false, textShaping: 'none' },
+          null,
+        ),
+      )
+      expect(slowReads).toBe(0)
+      const chars = snap.glyphs.map((g) => g.glyphKey.split('\u0000')[1])
+      const uIndex = chars.indexOf('u') // 'p','l','u','s' has 'u' earlier, find last 'u' in "hours" vs 'up':
+      expect(chars.slice(0, 4).join('')).toBe('plus')
+      const nGlyph = snap.glyphs[chars.lastIndexOf('n')]! // trailing 'n' of "cancellation"
+      const uGlyph = snap.glyphs[chars.lastIndexOf('n') + 1]! // leading 'u' of "up"
+      expect(uGlyph.glyphKey.split('\u0000')[1]).toBe('u')
+      expect(uGlyph.originX - nGlyph.originX).toBe(20)
+      expect(nGlyph.advance).toBe(20)
+      expect(uGlyph.breakBefore).toBe('soft')
+      expect(uIndex).toBe(2)
+
+      // Reflow across a narrow container and back retains the collapsed word space.
+      const narrow = reflowSnapshot(snap, 260)
+      const wide = reflowSnapshot(narrow, 600)
+      expect(wide.glyphs[chars.lastIndexOf('n') + 1]!.originX).toBe(uGlyph.originX)
+
+      // Cached fast glyph path + incremental suffix fast path keep the exact same gap.
+      firstNode.data = 'only '
+      const inc = withImmutableCapture(() =>
+        collectDomSnapshotIncremental(
+          root,
+          { includeRootBackground: false, textShaping: 'none' },
+          snap,
+          new Set([firstNode]),
+        ),
+      )
+      expect(isIncrementalSnapshot(inc)).toBe(true)
+      const incN = inc.glyphs[chars.lastIndexOf('n')]!
+      const incU = inc.glyphs[chars.lastIndexOf('n') + 1]!
+      expect(incU.originX - incN.originX).toBe(20)
+      expect(incN.advance).toBe(20)
+      expect(incU.breakBefore).toBe('soft')
+
+      // Slow Range fallback path (forced via font-kerning: none with custom-font non-fast characters / text-transform fallback):
+      p.style.textTransform = 'uppercase'
+      const slowSnap = collectDomSnapshot(root, {
+        includeRootBackground: false,
+        textShaping: 'none',
+      })
+      expect(slowReads).toBeGreaterThan(0)
+      const slowChars = slowSnap.glyphs.map((g) => g.glyphKey.split('\u0000')[1])
+      const slowN = slowSnap.glyphs[slowChars.lastIndexOf('N')]!
+      const slowU = slowSnap.glyphs[slowChars.lastIndexOf('N') + 1]!
+      expect(slowU.glyphKey.split('\u0000')[1]).toBe('U')
+      expect(slowU.originX - slowN.originX).toBe(20)
+      expect(slowN.advance).toBe(20)
+      expect(slowU.breakBefore).toBe('soft')
+    } finally {
+      env.restore()
+      root.remove()
     }
   })
 })

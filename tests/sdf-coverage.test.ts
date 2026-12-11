@@ -6,6 +6,7 @@ import {
   UnsignedByteType,
   Vector2,
   Vector3,
+  Vector4,
   type Node,
   type WebGPURenderer,
 } from 'three/webgpu'
@@ -92,7 +93,8 @@ function evaluator(material: SdfTextMaterial, atlas: Texture, probe: Probe) {
       outline = true
       return [uvPerLocal, uvPerLocal]
     }
-    if (node.isPropertyNode && node.name === 'vUltraColorGlyph') return probe.inBand ?? 0
+    if ((node.isPropertyNode || node.isVaryingNode) && node.name === 'vUltraColorGlyph')
+      return probe.inBand ?? 0
     if (node.isVaryingNode && node.name === 'vUltraShapeGlyph') return probe.inShapes ?? 0
     if (node.isVaryingNode && node.name === 'vUltraTextTone') {
       if (!probe.terms) throw new TypeError('the probe has no tone terms')
@@ -102,6 +104,7 @@ function evaluator(material: SdfTextMaterial, atlas: Texture, probe: Probe) {
       return [0, 0, 0, probe.opacity ?? 1]
     if (node.isPropertyNode && node.name === 'vUltraTextMotionAlpha') return probe.motion ?? 1
     if (node.isVarNode) return evaluate(node.node)
+    if (node.isBypassNode) return evaluate(node.outputNode)
     // What a beauty pass shows; a shadow pass takes the node's other side.
     if (node.type === 'UltraTextPassNode') return evaluate(node.beautyNode)
     if (node.type === 'ConditionalNode') {
@@ -124,6 +127,7 @@ function evaluator(material: SdfTextMaterial, atlas: Texture, probe: Probe) {
       if (typeof value === 'number') return value
       if (value instanceof Vector2) return [value.x, value.y]
       if (value instanceof Vector3) return [value.x, value.y, value.z]
+      if (value instanceof Vector4) return [value.x, value.y, value.z, value.w]
       throw new TypeError(`unsupported constant ${String(value)}`)
     }
     // vec2(a, b): effects read each tap once for the fill and the outline's silhouette.
@@ -590,7 +594,10 @@ describe('SDF tone', () => {
     ['white ink over black', { model: 'outline', backdrop: '#000' }],
     ['the Windows table over grey', { model: 'windows', backdrop: '#777' }],
   ] as const)('converts the mask times the alpha of translucent ink: %s', (_, option) => {
-    const { atlas, material } = create(option ? { tone: option } : {})
+    const { atlas, material } = create({
+      ...(option ? { tone: option } : {}),
+      motion: { mode: 'slide-up' },
+    })
     const resolved = resolveTextTone(option)!
     const [fill] = coverageRamps(material, atlas, [material.colorNode!])
     const [toned] = tonedNodes(material, 'min')
@@ -661,13 +668,19 @@ describe('SDF tone', () => {
       })
       return found
     }
-    const toned = create({ fill })
+    const toned = create({ fill, motion: { mode: 'slide-up' } })
     expect(opacities(toned.material, toned.atlas, 'beauty').length).toBeGreaterThan(0)
     expect(opacities(toned.material, toned.atlas, 'shadow')).toEqual([])
-    // An outline or a drop shadow is composed with the fill first: opaque-ink conversion.
-    const effects = create({ fill, outline: { width: OUTLINE_WIDTH } })
-    expect(opacities(effects.material, effects.atlas, 'beauty')).toEqual([])
-    const exact = create({ fill, tone: false })
+    // Whole SDF effects also fold ink and fill alpha into the fill's beauty conversion
+    // (matching analytic text over an underlay), and never in a shadow map.
+    const effects = create({
+      fill,
+      outline: { width: OUTLINE_WIDTH },
+      motion: { mode: 'slide-up' },
+    })
+    expect(opacities(effects.material, effects.atlas, 'beauty').length).toBeGreaterThan(0)
+    expect(opacities(effects.material, effects.atlas, 'shadow')).toEqual([])
+    const exact = create({ fill, tone: false, motion: { mode: 'slide-up' } })
     expect(opacities(exact.material, exact.atlas, 'beauty')).toEqual([])
   })
 
@@ -705,13 +718,18 @@ describe('SDF tone', () => {
       dropShadow: {},
     })
     const resolved = resolveTextTone(option)!
-    // One conversion in the graph: the fill's. The fill and the outline's silhouette are two
-    // contours of the same taps, read once into one vector; the drop shadow feeds nothing.
-    const toned = tonedNodes(material, 'min')
-    expect(toned).toHaveLength(1)
+    // Two min nodes read the tone uniform: the unfolded fill conversion used for ring and
+    // shadow separation, and the outer folded alpha clamp in applyCoverage. The fill and
+    // outline's silhouette are two contours of the same taps; the drop shadow feeds neither.
+    const mins = tonedNodes(material, 'min')
+    expect(mins).toHaveLength(2)
+    const unfolded = mins.filter(
+      (node) => !mins.some((other) => other !== node && reaches(node, (inner) => inner === other)),
+    )
+    expect(unfolded).toHaveLength(1)
     const beauty = coverageRamps(material, atlas, [material.colorNode!])
     expect(beauty).toHaveLength(3)
-    const feeding = beauty.filter((ramp) => reaches(toned[0]!, (node) => node === ramp))
+    const feeding = beauty.filter((ramp) => reaches(unfolded[0]!, (node) => node === ramp))
     expect(feeding).toHaveLength(2)
     const terms = inkTerms(resolved, 0)
     const at = (expansion: number) =>
@@ -720,7 +738,7 @@ describe('SDF tone', () => {
     expect(feeding.map((ramp) => at(0.25)(ramp).outline).sort()).toEqual([false, true])
     // The conversion reads the fill's contour alone: no outline width moves it.
     for (const expansion of [0, 0.25, 0.45])
-      expect(at(expansion)(toned[0]!).coverage).toBeCloseTo(toneCoverage(resolved, 0, 0.5), 12)
+      expect(at(expansion)(unfolded[0]!).coverage).toBeCloseTo(toneCoverage(resolved, 0, 0.5), 12)
   })
 
   it('reads each tap once for the fill and the outline, and sums both as filtered apart', () => {

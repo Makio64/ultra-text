@@ -317,24 +317,36 @@ describe('SDF no-colour shader compatibility with the pre-emoji baseline', () =>
       // Beauty passes now fold `insideClip` into `colorNode.a` without `discard;`, while
       // `depthWrite` retains the pre-emoji `maskNode` discard path recorded in the fixture.
       const shader = generate(
-        { ...configurations[recorded.index]!, tone: false },
+        { motion: { mode: 'slide-up' }, ...configurations[recorded.index]!, tone: false },
         { ...recorded, untrimmed: true, depthWrite: !recorded.shadow },
       )
       const changedForEffectsHoist = recorded.index === 1 && (!recorded.webgl || !recorded.shadow)
+      const changedForReadFillUv = recorded.index === 2
       const changedForHighTapScale = recorded.index === 3 && !recorded.shadow
-      if (recorded.vertex && !changedForEffectsHoist && !changedForHighTapScale)
+      if (
+        recorded.vertex &&
+        !changedForEffectsHoist &&
+        !changedForReadFillUv &&
+        !changedForHighTapScale
+      )
         expect(hash(shader.vertex)).toBe(recorded.vertex)
+      if (changedForReadFillUv) expect(shader.vertex).toContain('vUltraFillUv')
       // The original effects hashes contain an invalid same-scope WGSL let
-      // redeclaration, Wave 1 hoisted shared derivatives in effects beauty, and
-      // Wave 2 doubles the per-tap ramp scale in high-quality beauty to cancel rook blur.
-      // Preserve every other baseline hash (standard beauty, all shadow maps,
-      // fills, browser shaping).
-      if (recorded.fragment && !changedForEffectsHoist && !changedForHighTapScale)
+      // redeclaration, Wave 1 hoisted shared derivatives in effects beauty,
+      // Wave 2 doubles the per-tap ramp scale in high-quality beauty to cancel rook blur,
+      // and ReadVaryingWriteNode emits vUltraFillUv after extendVertex (avoiding dead writes).
+      // Preserve every other baseline hash (standard beauty, all shadow maps, browser shaping).
+      if (
+        recorded.fragment &&
+        !changedForEffectsHoist &&
+        !changedForReadFillUv &&
+        !changedForHighTapScale
+      )
         expect(hash(asRecorded(shader.fragment))).toBe(recorded.fragment)
       if (!recorded.webgl) expect(redeclared(shader.fragment)).toEqual([])
       if (!recorded.shadow) {
         const beauty = generate(
-          { ...configurations[recorded.index]!, tone: false },
+          { motion: { mode: 'slide-up' }, ...configurations[recorded.index]!, tone: false },
           { ...recorded, untrimmed: true },
         )
         expect(beauty.fragment).not.toContain('discard')
@@ -1515,8 +1527,24 @@ describe('SDF beauty discard-free, saturate, and varying reduction', () => {
       }[]
       uniforms: Record<
         'vertex' | 'fragment',
-        { node: { value?: { isVector4?: boolean; x: number; y: number; z: number; w: number } } }[]
+        {
+          node: {
+            value?: {
+              isVector4?: boolean
+              isMatrix4?: boolean
+              elements?: Float32Array
+              x: number
+              y: number
+              z: number
+              w: number
+            }
+          }
+        }[]
       >
+      observer: {
+        refreshUniforms: readonly string[]
+        needsRefresh(ro: unknown, frame: unknown): number | boolean
+      }
     }
     builder.scene = scene
     builder.camera = new OrthographicCamera(0, 64, 64, 0, 0.1, 100)
@@ -1556,7 +1584,18 @@ describe('SDF beauty discard-free, saturate, and varying reduction', () => {
     const params = packed('fragment', (v) => v.w === 0.5)
     const trim = packed('vertex', (v) => v.x === 64)
     const frameRenderer = { alpha: false, getClearAlpha: () => 1, getRenderTarget: () => null }
-    feed.update({ material: other, object: mesh, renderer: frameRenderer, scene })
+    builder.camera.position.set(10, 20, 50)
+    builder.camera.updateMatrixWorld()
+    builder.camera.updateProjectionMatrix()
+    mesh.position.set(3, -5, 2)
+    mesh.updateMatrixWorld()
+    feed.update({
+      material: other,
+      object: mesh,
+      camera: builder.camera,
+      renderer: frameRenderer,
+      scene,
+    })
     expect(feed.value).toBe(otherAtlas)
     expect(params.w).toBe(0.4)
     expect([params.x, params.y]).toEqual([
@@ -1564,10 +1603,70 @@ describe('SDF beauty discard-free, saturate, and varying reduction', () => {
       other.unitRange.value.y * 0.5,
     ])
     expect([trim.x, trim.y]).toEqual([128, 32])
-    feed.update({ material: mat, object: mesh, renderer: frameRenderer, scene })
+    const mvpNode = builder.uniforms.vertex.map((u) => u.node.value).find((v) => v?.isMatrix4)!
+    const expectedMvp = builder.camera.projectionMatrix
+      .clone()
+      .multiply(builder.camera.matrixWorldInverse)
+      .multiply(mesh.matrixWorld)
+    expect(Array.from(mvpNode.elements!)).toEqual(Array.from(expectedMvp.elements))
+
+    // Streamlined observer restricts material diffing and forces refresh on camera matrix changes.
+    expect(builder.observer.refreshUniforms).toEqual(['shininess', 'opacity'])
+    const fakeTarget = {}
+    const fakeRo = {
+      object: mesh,
+      material: mat,
+      geometry,
+      camera: builder.camera,
+      scene,
+      bundle: null,
+      context: { width: 64, height: 64 },
+      lightsNode: { getBuiltinLights: () => [] },
+      _geometries: { attributes: { disposeVersion: 0, has: () => true } },
+      getVertexBuffers: () => [],
+      getIndex: () => null,
+      renderer: {
+        getRenderTarget: () => null,
+        getOutputRenderTarget: () => fakeTarget,
+        getCanvasTarget: () => fakeTarget,
+        getMRT: () => null,
+      },
+    }
+    expect(
+      builder.observer.needsRefresh(fakeRo, {
+        renderId: 1,
+        camera: builder.camera,
+        renderer: fakeRo.renderer,
+      }),
+    ).toBe(2)
+    feed.update({
+      material: mat,
+      object: mesh,
+      camera: builder.camera,
+      renderer: frameRenderer,
+      scene,
+    })
     expect(feed.value).toBe(atlasTex)
     expect(params.w).toBe(0.5)
     expect([trim.x, trim.y]).toEqual([64, 64])
+    // Second frame with no changes stays at SHARED (no spurious FULL from first attach).
+    expect(
+      builder.observer.needsRefresh(fakeRo, {
+        renderId: 2,
+        camera: builder.camera,
+        renderer: fakeRo.renderer,
+      }),
+    ).toBe(1)
+    // Moving the camera forces a FULL refresh so CPU-precomputed MVP uploads.
+    builder.camera.position.set(12, 20, 50)
+    builder.camera.updateMatrixWorld()
+    expect(
+      builder.observer.needsRefresh(fakeRo, {
+        renderId: 3,
+        camera: builder.camera,
+        renderer: fakeRo.renderer,
+      }),
+    ).toBe(2)
 
     // Without graph nodes three writes an object's uniforms only when it sees a change: the
     // material's revision, read as a property three watches, moves with every value it feeds.
@@ -1575,6 +1674,9 @@ describe('SDF beauty discard-free, saturate, and varying reduction', () => {
       (m as unknown as { shininess: number }).shininess
     let seen = revision(mat)
     expect(revision(mat)).toBe(seen)
+    atlasTex.needsUpdate = true
+    expect(revision(mat)).toBeGreaterThan(seen)
+    seen = revision(mat)
     mat.threshold.value = 0.55
     expect(revision(mat)).toBeGreaterThan(seen)
     seen = revision(mat)
@@ -1674,13 +1776,14 @@ describe('SDF beauty discard-free, saturate, and varying reduction', () => {
       expect(shader.fragment).toContain('let pr=max(dot(')
       expect(shader.fragment).not.toContain('discard')
       expect(shader.vertex).toContain('let pu=sin(')
+      expect(shader.vertex).not.toContain('vUltraTextLocal')
+      expect(shader.vertex).not.toContain('vUltraTextClip')
+      expect(shader.fragment).not.toContain('vUltraTextLocal')
+      expect(shader.fragment).not.toContain('inClip')
       if (variant.unclipped) {
-        expect(shader.vertex).not.toContain('vUltraTextLocal')
-        expect(shader.fragment).not.toContain('vUltraTextLocal')
+        expect(shader.vertex).not.toContain('sdfClip')
       } else {
-        expect(shader.vertex).toContain('vUltraTextLocal')
-        expect(shader.vertex).toContain('vUltraTextClip')
-        expect(shader.fragment).toContain('inClip')
+        expect(shader.vertex).toContain('let cb=(sdfClip-p0.xyxy)')
       }
       if (opts.textShaping === 'browser') {
         expect(shader.vertex).toContain('sdfRunMotion')
@@ -1796,7 +1899,7 @@ describe('SDF beauty discard-free, saturate, and varying reduction', () => {
     feed.update({ material: mat, object: mesh, renderer: frameRenderer, scene })
     const vm0 = builder.uniforms.vertex
       .map((u) => u.node.value)
-      .find((v) => v?.isVector4 && v.y === 2 && v.z === 24 && v.w === 2)
+      .find((v) => v?.isVector4 && v.x === 2 && v.y === 24 && v.z === 2 && v.w === 0.1)
     expect(vm0).toBeDefined()
 
     geometry.dispose()
@@ -1804,5 +1907,66 @@ describe('SDF beauty discard-free, saturate, and varying reduction', () => {
     atlasTex.dispose()
     vi.spyOn(renderer, 'setAnimationLoop').mockResolvedValue(undefined)
     void renderer.dispose()
+  })
+
+  it('omits vUltraFillUv via ReadVaryingWriteNode when a custom fill never reads uv', () => {
+    for (const webgl of [false, true]) {
+      const noUv = generate(
+        { fill: ({ color }) => vec4(color.mul(0.5), 1), tone: false },
+        { webgl, shadow: false, untrimmed: true },
+      )
+      expect(noUv.vertex).not.toContain('vUltraFillUv')
+      expect(noUv.fragment).not.toContain('vUltraFillUv')
+
+      const noUvShadow = generate(
+        { fill: ({ color }) => vec4(color.mul(0.5), 1), tone: false },
+        { webgl, shadow: true, untrimmed: true },
+      )
+      expect(noUvShadow.vertex).not.toContain('vUltraFillUv')
+      expect(noUvShadow.fragment).not.toContain('vUltraFillUv')
+
+      const withUvBeauty = generate(
+        { fill: ({ uv, color }) => vec4(color.mul(uv.x), 1), tone: false },
+        { webgl, shadow: false, untrimmed: true },
+      )
+      expect(withUvBeauty.vertex).toContain('vUltraFillUv')
+      expect(withUvBeauty.fragment).toContain('vUltraFillUv')
+    }
+  })
+
+  it('folds ink alpha into toned whole-SDF effects to match analytic text over an underlay', () => {
+    const tone = { model: 'windows' as const, backdrop: 1 }
+    const whole = generate(
+      { outline: { width: 1 }, dropShadow: { offsetX: 2, offsetY: -2 }, tone, motion: false },
+      { webgl: false, shadow: false, untrimmed: true },
+    )
+    const underlay = generate(
+      {
+        outline: { width: 1 },
+        dropShadow: { offsetX: 2, offsetY: -2 },
+        tone,
+        motion: false,
+        underlay: true,
+      },
+      { webgl: false, shadow: false, untrimmed: true },
+    )
+    const untoned = generate(
+      {
+        outline: { width: 1 },
+        dropShadow: { offsetX: 2, offsetY: -2 },
+        tone: false,
+        motion: false,
+      },
+      { webgl: false, shadow: false, untrimmed: true },
+    )
+    // Folded whole-SDF effects evaluate the tone polynomial with ink alpha (`vUltraTextColor.w`)
+    // and clamp `min(1, alpha * vUltraTextColor.w)` just like plain toned SDF / Slug + underlay.
+    expect(whole.fragment).toContain('vUltraTextTone')
+    expect(whole.fragment).toMatch(/vUltraTextTone\.x \* \( \w+ \* vUltraTextColor\.w \)/)
+    expect(whole.fragment).toMatch(/min\( 1\.0, \( \w+\.w \* vUltraTextColor\.w \) \)/)
+    expect(underlay.fragment).toMatch(/vUltraTextTone\.x \* \( \w+ \* vUltraTextColor\.w \)/)
+    expect(untoned.fragment).not.toContain('vUltraTextTone')
+    expect(untoned.fragment).not.toMatch(/min\( 1\.0, \( \w+\.w \* vUltraTextColor\.w \) \)/)
+    expect(redeclared(whole.fragment)).toEqual([])
   })
 })

@@ -288,7 +288,7 @@ function splitOutline(quadratics: ArrayLike<number>, signal: AbortSignal | undef
   const output = scratchPieces
   let outLen = 0
   for (let offset = 0; offset < quadLen; offset += 6) {
-    if ((offset & 1023) === 0 && offset % 1536 === 0) throwIfAborted(signal)
+    if (signal && (offset & 1023) === 0 && offset % 1536 === 0) throwIfAborted(signal)
     const x0 = quadratics[offset]!,
       y0 = quadratics[offset + 1]!,
       controlX = quadratics[offset + 2]!,
@@ -368,6 +368,10 @@ function monotoneRoot(
 ): number {
   if (rising ? start >= value : start <= value) return 0
   if (rising ? end <= value : end >= value) return 1
+  if (a === 0) {
+    const root = (value - start) / (end - start)
+    return root <= 0 ? 0 : root >= 1 ? 1 : root
+  }
   const c = start - value
   const disc = hy * hy - a * c
   const rootD = disc > 0 ? Math.sqrt(disc) : 0
@@ -493,6 +497,88 @@ let scratchBandClipped = new Float64Array(256)
 let scratchBandSource = new Int32Array(256)
 let scratchBandXMin = new Float64Array(256)
 let scratchBandXMax = new Float64Array(256)
+let scratchRawXMin = new Float64Array(0)
+let scratchRawXMax = new Float64Array(0)
+let scratchSortTmp = new Int32Array(0)
+
+const SORT_RUN = 24
+
+function sortBand(
+  arr: Int32Array,
+  keys: Float64Array,
+  tmp: Int32Array,
+  len: number,
+  desc: boolean,
+): void {
+  for (let start = 0; start < len; start += SORT_RUN) {
+    const end = start + SORT_RUN < len ? start + SORT_RUN : len
+    for (let i = start + 1; i < end; i++) {
+      const idx = arr[i]!
+      const val = keys[idx]!
+      let j = i - 1
+      if (desc) {
+        while (j >= start && keys[arr[j]!]! < val) {
+          arr[j + 1] = arr[j]!
+          j--
+        }
+      } else {
+        while (j >= start && keys[arr[j]!]! > val) {
+          arr[j + 1] = arr[j]!
+          j--
+        }
+      }
+      arr[j + 1] = idx
+    }
+  }
+  let src = arr
+  let dst = tmp
+  for (let width = SORT_RUN; width < len; width <<= 1) {
+    for (let lo = 0; lo < len; lo += width << 1) {
+      const mid = lo + width
+      if (mid >= len) {
+        for (let k = lo; k < len; k++) dst[k] = src[k]!
+        break
+      }
+      const hi = lo + (width << 1) < len ? lo + (width << 1) : len
+      let i = lo
+      let j = mid
+      let out = lo
+      if (desc) {
+        while (i < mid && j < hi) {
+          const ai = src[i]!
+          const bj = src[j]!
+          if (keys[ai]! >= keys[bj]!) {
+            dst[out++] = ai
+            i++
+          } else {
+            dst[out++] = bj
+            j++
+          }
+        }
+      } else {
+        while (i < mid && j < hi) {
+          const ai = src[i]!
+          const bj = src[j]!
+          if (keys[ai]! <= keys[bj]!) {
+            dst[out++] = ai
+            i++
+          } else {
+            dst[out++] = bj
+            j++
+          }
+        }
+      }
+      while (i < mid) dst[out++] = src[i++]!
+      while (j < hi) dst[out++] = src[j++]!
+    }
+    const swap = src
+    src = dst
+    dst = swap
+  }
+  if (src !== arr) {
+    arr.set(src.subarray(0, len))
+  }
+}
 
 interface PackedBuffers {
   curveLen: number
@@ -552,7 +638,7 @@ function fileBands(
   let xRight = Number.NEGATIVE_INFINITY
 
   for (let pieceIndex = 0; pieceIndex < pieceCount; pieceIndex++) {
-    if ((pieceIndex & 255) === 0) throwIfAborted(signal)
+    if (signal && (pieceIndex & 255) === 0) throwIfAborted(signal)
     const offset = pieceIndex * 6
     const py0 = pieces[offset + 1]!
     const py1 = pieces[offset + 3]!
@@ -616,6 +702,9 @@ function fileBands(
   const bandSource = scratchBandSource
   const bandXMin = scratchBandXMin
   const bandXMax = scratchBandXMax
+  let rawXMin = scratchRawXMin
+  let rawXMax = scratchRawXMax
+  let sortTmp = scratchSortTmp
   const rows = ensureRowCapacity(packed.rowLen + bandCount * WINDFOIL_ROW_STRIDE, packed.rowLen)
   const fY0 = Math.fround(y0)
   const clipEps = Math.max(exactBandH, bandH) * 2e-3 + clipScale * 6.103515625e-5
@@ -626,10 +715,18 @@ function fileBands(
     throwIfAborted(signal)
     const bucketOffset = scratchBucketOffsets[band]!
     const bucketLen = scratchBucketOffsets[band + 1]! - bucketOffset
+    const useHybridSort = bucketLen > SORT_RUN
+    if (useHybridSort && bucketLen > sortTmp.length) {
+      const cap = Math.max(pieceCount, bucketLen)
+      scratchRawXMin = rawXMin = new Float64Array(cap)
+      scratchRawXMax = rawXMax = new Float64Array(cap)
+      scratchSortTmp = sortTmp = new Int32Array(cap)
+    }
     let gatherLen = 0
     let clippedFloats = 0
     let xMin = FLOAT32_FAR
     let xMax = -FLOAT32_FAR
+    let allLinear = true
     const clipLo =
       !clipBands || band === 0
         ? -Infinity
@@ -714,52 +811,65 @@ function fileBands(
           }
         }
       }
+      if (allLinear) {
+        const src = sourceOff < 0 ? scratchBandClipped : pieces
+        const off = sourceOff < 0 ? ~sourceOff : sourceOff
+        if (
+          Math.abs(src[off]! - 2 * src[off + 2]! + src[off + 4]!) > WINDFOIL_LINEAR_EPS ||
+          Math.abs(src[off + 1]! - 2 * src[off + 3]! + src[off + 5]!) > WINDFOIL_LINEAR_EPS
+        ) {
+          allLinear = false
+        }
+      }
       if (pMin < xMin) xMin = pMin
       if (pMax > xMax) xMax = pMax
       bandSource[gatherLen] = sourceOff
-      // Maintain both stable traversal orders alongside their bounds.
-      let j = gatherLen
-      while (j > 0 && bandXMin[j - 1]! > pMin) {
-        bandXMin[j] = bandXMin[j - 1]!
-        byXMin[j] = byXMin[j - 1]!
-        j--
+      if (useHybridSort) {
+        rawXMin[gatherLen] = pMin
+        rawXMax[gatherLen] = pMax
+        byXMin[gatherLen] = gatherLen
+        gather[gatherLen] = gatherLen
+      } else {
+        // Maintain both stable traversal orders alongside their bounds for small bands.
+        let j = gatherLen
+        while (j > 0 && bandXMin[j - 1]! > pMin) {
+          bandXMin[j] = bandXMin[j - 1]!
+          byXMin[j] = byXMin[j - 1]!
+          j--
+        }
+        bandXMin[j] = pMin
+        byXMin[j] = gatherLen
+        j = gatherLen
+        while (j > 0 && bandXMax[j - 1]! < pMax) {
+          bandXMax[j] = bandXMax[j - 1]!
+          gather[j] = gather[j - 1]!
+          j--
+        }
+        bandXMax[j] = pMax
+        gather[j] = gatherLen
       }
-      bandXMin[j] = pMin
-      byXMin[j] = gatherLen
-      j = gatherLen
-      while (j > 0 && bandXMax[j - 1]! < pMax) {
-        bandXMax[j] = bandXMax[j - 1]!
-        gather[j] = gather[j - 1]!
-        j--
-      }
-      bandXMax[j] = pMax
-      gather[j] = gatherLen
       gatherLen++
+    }
+
+    if (useHybridSort) {
+      if (gatherLen > 1) {
+        sortBand(byXMin, rawXMin, sortTmp, gatherLen, false)
+        sortBand(gather, rawXMax, sortTmp, gatherLen, true)
+        for (let i = 0; i < gatherLen; i++) {
+          bandXMin[i] = rawXMin[byXMin[i]!]!
+          bandXMax[i] = rawXMax[gather[i]!]!
+        }
+      } else if (gatherLen === 1) {
+        bandXMin[0] = rawXMin[0]!
+        bandXMax[0] = rawXMax[0]!
+      }
     }
 
     const curveStart = (packed.curveLen >>> 2) + packed.curveStartOffset
     assertUint32(curveStart, 'curveStart')
     assertUint32(gatherLen, 'curveCount')
     const bandClipped = scratchBandClipped
-    let allLinear = gatherLen > 0
-    for (let i = 0; i < gatherLen; i++) {
-      const srcOff = bandSource[i]!
-      const src = srcOff < 0 ? bandClipped : pieces
-      const off = srcOff < 0 ? ~srcOff : srcOff
-      const x0 = src[off]!,
-        y0 = src[off + 1]!,
-        cx = src[off + 2]!,
-        cy = src[off + 3]!,
-        x1 = src[off + 4]!,
-        y1 = src[off + 5]!
-      if (
-        Math.abs(x0 - 2 * cx + x1) > WINDFOIL_LINEAR_EPS ||
-        Math.abs(y0 - 2 * cy + y1) > WINDFOIL_LINEAR_EPS
-      ) {
-        allLinear = false
-        break
-      }
-    }
+    allLinear = gatherLen > 0 && allLinear
     const q2Vec4Floats = allLinear ? 0 : ((gatherLen + 1) >>> 1) * 4
     const curves = ensureCurveCapacity(
       packed.curveLen + 2 * (gatherLen * 4 + q2Vec4Floats),
@@ -796,7 +906,7 @@ function fileBands(
     }
     packed.curveLen = curveWrite
     const split = balancedSplit(gatherLen, bandXMin, bandXMax)
-    const area = pieceCount
+    const area = gatherLen
       ? bandWindingArea(
           pieces,
           bucketData,
@@ -891,8 +1001,12 @@ export function preprocessWindfoilGlyphsBatch(
     throw new RangeError('targetPiecesPerBand must be a positive integer')
   }
 
-  const unique = new Map<string, NormalizedOutline>()
-  const uniqueRaw = new Map<string, unknown>()
+  const keyToIndex = new Map<string, number>()
+  const uniqueKeys: string[] = []
+  const uniqueOutlines: NormalizedOutline[] = []
+  const uniqueRaws: unknown[] = []
+  let estimatedQuadFloats = 0
+  let estimatedLayers = 0
   for (let index = 0; index < sources.length; index++) {
     throwIfAborted(options.signal)
     const entry = sources[index] as
@@ -900,21 +1014,44 @@ export function preprocessWindfoilGlyphsBatch(
       | null
       | undefined
     const rawKey = entry?.request?.key
-    if (
-      typeof rawKey === 'string' &&
-      rawKey.length > 0 &&
-      entry?.outline !== undefined &&
-      uniqueRaw.get(rawKey) === entry.outline
-    ) {
-      continue
+    let checkedRawKey: string | undefined
+    if (typeof rawKey === 'string' && rawKey.length > 0) {
+      checkedRawKey = rawKey
+      const existingIdx = keyToIndex.get(rawKey)
+      if (existingIdx !== undefined) {
+        if (entry?.outline !== undefined && uniqueRaws[existingIdx] === entry.outline) {
+          continue
+        }
+        const source = normalizeSource(sources[index], index, options.normalizeLayers)
+        if (!outlinesEqual(uniqueOutlines[existingIdx]!, source.outline)) {
+          throw new Error(`GlyphRequest key ${JSON.stringify(source.key)} has conflicting outlines`)
+        }
+        continue
+      }
     }
     const source = normalizeSource(sources[index], index, options.normalizeLayers)
-    const previous = unique.get(source.key)
-    if (previous === undefined) {
-      unique.set(source.key, source.outline)
-      uniqueRaw.set(source.key, sources[index]!.outline)
-    } else if (!outlinesEqual(previous, source.outline)) {
-      throw new Error(`GlyphRequest key ${JSON.stringify(source.key)} has conflicting outlines`)
+    if (source.key !== checkedRawKey) {
+      const existingIdx = keyToIndex.get(source.key)
+      if (existingIdx !== undefined) {
+        if (!outlinesEqual(uniqueOutlines[existingIdx]!, source.outline)) {
+          throw new Error(`GlyphRequest key ${JSON.stringify(source.key)} has conflicting outlines`)
+        }
+        continue
+      }
+    }
+    keyToIndex.set(source.key, uniqueKeys.length)
+    uniqueKeys.push(source.key)
+    uniqueOutlines.push(source.outline)
+    uniqueRaws.push(sources[index]!.outline)
+    if (source.outline.layers !== undefined) {
+      const srcLayers = source.outline.layers
+      estimatedLayers += srcLayers.length
+      for (let li = 0, ll = srcLayers.length; li < ll; li++) {
+        estimatedQuadFloats += srcLayers[li]!.quadratics.length
+      }
+    } else {
+      estimatedLayers++
+      estimatedQuadFloats += source.outline.quadratics.length
     }
   }
 
@@ -932,11 +1069,36 @@ export function preprocessWindfoilGlyphsBatch(
   let paintLayers = 0
   let layered = false
   try {
-    const sortedGlyphs = [...unique.entries()].sort((a, b) =>
-      a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0,
-    )
-    for (const [key, outline] of sortedGlyphs) {
+    const order = new Int32Array(uniqueKeys.length)
+    for (let i = 0; i < order.length; i++) order[i] = i
+    if (order.length > 1) {
+      if (order.length <= 24) {
+        for (let i = 1; i < order.length; i++) {
+          const idx = order[i]!
+          const key = uniqueKeys[idx]!
+          let j = i
+          while (j > 0 && uniqueKeys[order[j - 1]!]! > key) {
+            order[j] = order[j - 1]!
+            j--
+          }
+          order[j] = idx
+        }
+      } else {
+        order.sort((a, b) =>
+          uniqueKeys[a]! < uniqueKeys[b]! ? -1 : uniqueKeys[a]! > uniqueKeys[b]! ? 1 : 0,
+        )
+      }
+    }
+    if (estimatedQuadFloats > 0) {
+      ensureCurveCapacity(Math.max(1024, estimatedQuadFloats * 4), 0)
+    }
+    if (estimatedLayers > 0) {
+      ensureRowCapacity(Math.max(256, estimatedLayers * 20), 0)
+    }
+    for (const entryIdx of order) {
       throwIfAborted(options.signal)
+      const key = uniqueKeys[entryIdx]!
+      const outline = uniqueOutlines[entryIdx]!
       let rowBase = 0
       let bandCount = 0
       let bandH = 0
@@ -1102,6 +1264,11 @@ export function preprocessWindfoilGlyphsBatch(
       scratchBandSource = new Int32Array(256)
       scratchBandXMin = new Float64Array(256)
       scratchBandXMax = new Float64Array(256)
+    }
+    if (scratchSortTmp.length > 16384) {
+      scratchRawXMin = new Float64Array(0)
+      scratchRawXMax = new Float64Array(0)
+      scratchSortTmp = new Int32Array(0)
     }
   }
 }

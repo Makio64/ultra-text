@@ -1,22 +1,27 @@
-import type { WebGPURenderer } from 'three/webgpu'
-
 import type { SdfAtlasMode } from '../types.js'
 
 /** GPU work requested by a caller may already be compiling when DOM capture begins. */
 export const gpuAtlasDevices = new WeakSet<object>()
 
-export function prefersColdCpu(
-  renderer: WebGPURenderer,
+export interface ColdAtlasDevice {
+  readonly adapterInfo?: {
+    readonly vendor?: string
+    readonly architecture?: string
+    readonly device?: string | number
+    readonly description?: string
+    readonly isFallbackAdapter?: boolean
+  }
+}
+
+export function prefersColdCpuDevice(
+  device: ColdAtlasDevice | null | undefined,
   mode: SdfAtlasMode | undefined,
   mipmaps: boolean,
   padding: number,
 ): boolean {
   if ((mode && mode !== 'auto') || mipmaps || padding > 12) return false
-  const backend = renderer.backend as { isWebGPUBackend?: boolean; device?: GPUDevice } | undefined
-  const device = backend?.device
   const info = device?.adapterInfo
   if (
-    !backend?.isWebGPUBackend ||
     !device ||
     !info ||
     info.isFallbackAdapter ||
@@ -31,4 +36,16 @@ export function prefersColdCpu(
   if (info.description) return info.description.includes(nvidia ? 'RTX 5060 Laptop' : '780M')
   // Ordinary Chrome exposes the architecture, while masking the model and PCI ID.
   return info.architecture === (nvidia ? 'blackwell' : 'rdna-3')
+}
+
+export function prefersColdCpu(
+  renderer: { readonly backend?: unknown },
+  mode: SdfAtlasMode | undefined,
+  mipmaps: boolean,
+  padding: number,
+): boolean {
+  const backend = renderer.backend as
+    { isWebGPUBackend?: boolean; device?: ColdAtlasDevice } | undefined
+  if (!backend?.isWebGPUBackend) return false
+  return prefersColdCpuDevice(backend.device, mode, mipmaps, padding)
 }

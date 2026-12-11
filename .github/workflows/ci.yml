@@ -41,3 +41,38 @@ jobs:
         env:
           # Type-aware linting exceeds Node's default heap across the library and tests.
           NODE_OPTIONS: --max-old-space-size=4096
+
+  three-compat:
+    name: Three.js compat (${{ matrix.three-version }})
+    if: ${{ github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        three-version: ['0.187.0', 'latest']
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v6
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Stage Three.js ${{ matrix.three-version }}
+        run: |
+          compat_root="$(mktemp -d)"
+          npm install --prefix "$compat_root" --no-save --no-package-lock "three@${{ matrix.three-version }}"
+          echo "THREE_COMPAT_DIR=$compat_root/node_modules/three" >> "$GITHUB_ENV"
+
+      - name: Run Three.js compatibility check
+        run: pnpm run compat:three

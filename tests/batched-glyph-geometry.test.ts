@@ -513,11 +513,32 @@ describe('batched glyph geometry', () => {
     const indices = clippedBatch.getAttribute('sdfGroupIndex')
     expect(indices.array).toBeInstanceOf(Uint32Array)
 
+    // Empty leading snapshot followed by constant non-zero z keeps UNIFORM_DEPTH; cross-snapshot mixed z restores sdfMeta.
+    const emptySnap = snapshot([], 0, 0)
+    const zFiveSnap = snapshot([{ ...glyph(10, 0), z: 5 }], 200, 100)
+    const emptyPlusConst = createBatchedGlyphGeometry([emptySnap, zFiveSnap], atlas, [
+      {},
+      {},
+    ]).geometry
+    expect(emptyPlusConst.getAttribute('sdfMeta')).toBeUndefined()
+    expect((emptyPlusConst as unknown as { [UNIFORM_DEPTH]?: number })[UNIFORM_DEPTH]).toBe(5)
+    expect(emptyPlusConst.instanceCount).toBe(1)
+
+    const crossMixed = createBatchedGlyphGeometry([unclippedSnap, zFiveSnap], atlas, [
+      {},
+      {},
+    ]).geometry
+    expect(crossMixed.getAttribute('sdfMeta')).toBeDefined()
+    expect([...crossMixed.getAttribute('sdfMeta').array]).toEqual([0, 2, 1, 2, 0, 5])
+    expect((crossMixed as unknown as { [UNIFORM_DEPTH]?: number })[UNIFORM_DEPTH]).toBeUndefined()
+
     geometry.dispose()
     mixedBatch.dispose()
     explicitMeta.dispose()
     paddedBatch.dispose()
     clippedBatch.dispose()
+    emptyPlusConst.dispose()
+    crossMixed.dispose()
   })
 
   it('keeps boundingSphere accurate across burst translation-only placement updates', () => {
@@ -741,6 +762,570 @@ describe('batched glyph geometry', () => {
     expect(geometry.boundingBox!.max.x).toBe(250)
 
     geometry.dispose()
+  })
+
+  it('merges dirty ranges <= 1024 B, preserves disjoint ranges > 1024 B up to 8, and coalesces > 8', async () => {
+    const { BufferAttribute } = await import('three/webgpu')
+    const { flushAttributeUpdate } = await import('../src/text/geometryUtils.js')
+
+    const attr = new BufferAttribute(new Float32Array(4096 * 4), 4) // 16 B per vec4, gap limit = 256 floats
+    // Gap = 200 floats = 800 B <= 1024 B -> merges to 1 range
+    flushAttributeUpdate(attr, 0, 16)
+    flushAttributeUpdate(attr, 216, 232)
+    expect(attr.updateRanges).toEqual([{ start: 0, count: 232 }])
+
+    // Gap = 300 floats = 1200 B > 1024 B -> stays 2 disjoint ranges
+    attr.clearUpdateRanges()
+    flushAttributeUpdate(attr, 0, 16)
+    flushAttributeUpdate(attr, 316, 332)
+    expect(attr.updateRanges).toEqual([
+      { start: 0, count: 16 },
+      { start: 316, count: 16 },
+    ])
+
+    // > 8 disjoint islands (> 1024 B apart): 8 islands stay separate, 9th coalesces existing 8+1 -> 1 span!
+    attr.clearUpdateRanges()
+    for (let i = 0; i < 8; i++) {
+      flushAttributeUpdate(attr, i * 320, i * 320 + 8)
+    }
+    expect(attr.updateRanges).toHaveLength(8)
+    flushAttributeUpdate(attr, 8 * 320, 8 * 320 + 8)
+    expect(attr.updateRanges).toEqual([{ start: 0, count: 8 * 320 + 8 }])
+
+    // StorageBufferAttribute gap-aware multi-range upload via updateBatchedGlyphPlacement (> 1024 B apart)
+    const count = 40
+    const texts = Array.from({ length: count }, () => first)
+    const placements = Array.from({ length: count }, (_, i) => ({
+      position: [i * 100, 0, 0] as const,
+    }))
+    const { geometry } = createBatchedGlyphGeometry(texts, atlas, placements)
+    const transforms = geometry.getAttribute('sdfGroupTransforms') as StorageBufferAttribute
+    transforms.clearUpdateRanges()
+    // Index 0 (floats 0..8) and index 39 (floats 312..320) have gap 304 floats = 1216 B > 1024 B -> 2 ranges!
+    expect(updateBatchedGlyphPlacement(geometry, 0, { position: [5, 0, 0] })).toBe(true)
+    expect(updateBatchedGlyphPlacement(geometry, 39, { position: [3905, 0, 0] })).toBe(true)
+    expect(transforms.updateRanges).toEqual([
+      { start: 0, count: 3 },
+      { start: 39 * 8, count: 3 },
+    ])
+    geometry.dispose()
+  })
+
+  it('updates sdfColor exclusively on colorOnly and ref-skips untouched delta=0 spans in updateIncrementalGlyphContent', async () => {
+    const { createGlyphGeometry, updateIncrementalGlyphContent } =
+      await import('../src/text/glyphGeometry.js')
+
+    const baseGlyphs = Array.from({ length: 120 }, (_, i) => ({
+      ...glyph(i * 12, i),
+      color: [0.2, 0.4, 0.6, 1] as const,
+      clip: [0, 0, 2000, 100] as const,
+      z: 0,
+    }))
+    const initial = snapshot(baseGlyphs, 2000, 100)
+    const { geometry } = createGlyphGeometry(initial, atlas, 18)
+
+    const rectAttr = geometry.getAttribute('sdfRect') as {
+      clearUpdateRanges: () => void
+      updateRanges: { start: number; count: number }[]
+    }
+    const colorAttr = geometry.getAttribute('sdfColor') as {
+      clearUpdateRanges: () => void
+      updateRanges: { start: number; count: number }[]
+      array: Uint8Array
+    }
+    const uvAttr = geometry.getAttribute('sdfUvRect') as {
+      clearUpdateRanges: () => void
+      updateRanges: { start: number; count: number }[]
+    }
+    const metaAttr = geometry.getAttribute('sdfMeta') as {
+      clearUpdateRanges: () => void
+      updateRanges: { start: number; count: number }[]
+    }
+    const clearAll = () => {
+      rectAttr.clearUpdateRanges()
+      colorAttr.clearUpdateRanges()
+      uvAttr.clearUpdateRanges()
+      metaAttr.clearUpdateRanges()
+    }
+
+    // 1) Color-only upload writes ONLY sdfColor in [10..15)
+    const recolored = snapshot(
+      baseGlyphs.map((g, i) => (i >= 10 && i < 15 ? { ...g, color: [1, 0, 0.5, 1] as const } : g)),
+      2000,
+      100,
+    )
+    const boxBefore = geometry.boundingBox!.clone()
+    clearAll()
+    expect(
+      updateIncrementalGlyphContent(geometry, {
+        snapshot: recolored,
+        atlas,
+        motionPadding: 18,
+        dirtyStart: 10,
+        dirtyOldEnd: 15,
+        dirtyNewEnd: 15,
+        prevCount: 120,
+        newCount: 120,
+        colorOnly: true,
+      }),
+    ).not.toBeNull()
+    expect(colorAttr.updateRanges).toEqual([{ start: 10 * 4, count: 5 * 4 }])
+    expect(rectAttr.updateRanges).toHaveLength(0)
+    expect(uvAttr.updateRanges).toHaveLength(0)
+    expect(metaAttr.updateRanges).toHaveLength(0)
+    expect(geometry.boundingBox).toEqual(boxBefore)
+    expect(colorAttr.array[10 * 4]).toBe(255)
+    expect(colorAttr.array[10 * 4 + 1]).toBe(0)
+
+    // 2) delta === 0 prevGlyphs ref-skipping on disjoint dirty blocks separated by > 1024 B
+    const disjointGlyphs = recolored.glyphs.map((g, i) =>
+      i < 2 || (i >= 110 && i < 112) ? { ...g, originX: g.originX + 3 } : g,
+    )
+    const disjointSnap = snapshot(disjointGlyphs, 2000, 100)
+    clearAll()
+    const seq = updateIncrementalGlyphContent(geometry, {
+      snapshot: disjointSnap,
+      atlas,
+      motionPadding: 18,
+      dirtyStart: 0,
+      dirtyOldEnd: 112,
+      dirtyNewEnd: 112,
+      prevCount: 120,
+      newCount: 120,
+      constZ: 0,
+    })
+    expect(seq).not.toBeNull()
+    expect(rectAttr.updateRanges).toEqual([
+      { start: 0, count: 2 * 4 },
+      { start: 110 * 4, count: 2 * 4 },
+    ])
+
+    geometry.dispose()
+  })
+
+  it('restricts SPD mipmaps on dirtyRect and skips DataTexture staging when targetGpu is absent', async () => {
+    const { encodeSpdMipmapChain } = await import('../src/atlas/gpuMipmaps.js')
+    const { encodeGpuColorBleedPatch } = await import('../src/atlas/gpuColorBleed.js')
+    const { applyDataTextureRuns } = await import('../src/atlas/appendAtlas.js')
+    const { DataTexture, RGBAFormat, UnsignedByteType } = await import('three/webgpu')
+
+    const dispatches: { x: number; y: number }[] = []
+    const uploadTexSpy = vi.fn(() => ({
+      createView: () => ({}),
+      destroy: vi.fn(),
+    }))
+    const createTexSpy = vi.fn()
+    const device = {
+      queue: {
+        writeBuffer: vi.fn(),
+        writeTexture: vi.fn(),
+      },
+      createShaderModule: () => ({}),
+      createBindGroupLayout: () => ({}),
+      createPipelineLayout: () => ({}),
+      createComputePipeline: () => ({ getBindGroupLayout: () => ({}) }),
+      createRenderPipeline: () => ({ getBindGroupLayout: () => ({}) }),
+      createBindGroup: () => ({}),
+      createTexture: createTexSpy,
+    } as unknown as GPUDevice
+    const spd = {
+      pipeline: {},
+      layout: {},
+      sampler: {},
+      dummyViews: [{}, {}, {}, {}],
+    }
+    const pool = {
+      ringAlloc: () => ({ buffer: { destroy: vi.fn() }, offset: 0 }),
+      uploadTexture: uploadTexSpy,
+      buffer: () => ({ destroy: vi.fn() }),
+    }
+    const passMock = {
+      setPipeline: vi.fn(),
+      setBindGroup: vi.fn(),
+      dispatchWorkgroups: (x: number, y: number) => {
+        dispatches.push({ x, y })
+      },
+      draw: vi.fn(),
+      end: vi.fn(),
+    }
+    const encoder = {
+      beginComputePass: () => passMock,
+      beginRenderPass: () => passMock,
+      copyTextureToTexture: vi.fn(),
+    } as unknown as GPUCommandEncoder
+    const tex = {
+      createView: () => ({}),
+    } as unknown as GPUTexture
+    encodeSpdMipmapChain(
+      device as unknown as Parameters<typeof encodeSpdMipmapChain>[0],
+      encoder as unknown as Parameters<typeof encodeSpdMipmapChain>[1],
+      tex,
+      512,
+      512,
+      10,
+      spd as never,
+      pool,
+      {
+        x0: 0,
+        y0: 0,
+        x1: 64,
+        y1: 64,
+      },
+    )
+    // Full 512x512 needs 16x16=256 workgroups on k=1 (32 texels/wg); dirtyRect 0..64 needs 2x2=4!
+    expect(dispatches[0]!.x).toBe(2)
+    expect(dispatches[0]!.y).toBe(2)
+    expect(dispatches.length).toBeGreaterThan(1)
+
+    // encodeGpuColorBleedPatch pools patchTex via pool.uploadTexture instead of device.createTexture
+    const transient: { destroy(): void }[] = []
+    encodeGpuColorBleedPatch(
+      device as never,
+      encoder as never,
+      {
+        white: new Uint8ClampedArray(64 * 16 * 4),
+        black: new Uint8ClampedArray(64 * 16 * 4),
+        width: 64,
+        height: 16,
+        pxRange: 4,
+      },
+      pool as never,
+      transient,
+      tex,
+      0,
+      0,
+      [{ x: 0, y: 0, top: 0, width: 16, height: 16 }],
+      undefined,
+    )
+    expect(createTexSpy).not.toHaveBeenCalled()
+    expect(uploadTexSpy).toHaveBeenCalledTimes(3) // patchTex, wTex, bTex
+    expect(transient).toHaveLength(5)
+
+    // applyDataTextureRuns skips new DataTexture + copyTextureToTexture when backend has no targetGpu yet
+    const target = new DataTexture(
+      new Uint8Array(64 * 64 * 4),
+      64,
+      64,
+      RGBAFormat,
+      UnsignedByteType,
+    )
+    const vBefore = target.version
+    const copySpy = vi.fn()
+    const webgpuRenderer = {
+      backend: {
+        get: () => undefined,
+      },
+      copyTextureToTexture: copySpy,
+    } as unknown as WebGPURenderer
+    const updated = applyDataTextureRuns(
+      webgpuRenderer,
+      target,
+      new Uint8Array(16 * 16 * 4),
+      16,
+      16,
+      [{ x: 0, y: 0, top: 0, width: 16, height: 16, glyphs: [] }],
+      4,
+      0,
+      64,
+      64,
+      0,
+    )
+    expect(updated).toBe(true)
+    expect(target.version).toBe(vBefore + 1)
+    expect(copySpy).not.toHaveBeenCalled()
+    target.dispose()
+  })
+
+  it('exercises live incremental DomSdf: reflowable hydration, parent-Element #dh, #nextDh concurrency, style colorOnly, and O(dirty) colorLayer stats', async () => {
+    vi.useFakeTimers()
+    const prevGetClientRects = Object.getOwnPropertyDescriptor(Range.prototype, 'getClientRects')
+    const prevRangeBcr = Object.getOwnPropertyDescriptor(Range.prototype, 'getBoundingClientRect')
+    const prevGetContext = Object.getOwnPropertyDescriptor(
+      HTMLCanvasElement.prototype,
+      'getContext',
+    )
+    const prevCanvas2d = Object.getOwnPropertyDescriptor(window, 'CanvasRenderingContext2D')
+    const prevOffscreen = Object.getOwnPropertyDescriptor(window, 'OffscreenCanvas')
+    const prevFonts = Object.getOwnPropertyDescriptor(document, 'fonts')
+    try {
+      const { DomSdf } = await import('../src/dom/DomSdf.js')
+      const { collectDomSnapshot } = await import('../src/dom/snapshot.js')
+      const snapIncMod = await import('../src/dom/snapshotIncremental.js')
+      const { hasIncrementalCache } = snapIncMod
+      const appendMod = await import('../src/atlas/appendAtlas.js')
+      const rasterizeMod = await import('../src/atlas/rasterize.js')
+      const buildAtlasMod = await import('../src/atlas/buildAtlas.js')
+      const { DataTexture, RGBAFormat, UnsignedByteType } = await import('three/webgpu')
+
+      const measureCtx = {
+        font: '',
+        letterSpacing: '0px',
+        wordSpacing: '0px',
+        measureText: (t: string) => ({ width: t.length * 10 }),
+      } as unknown as CanvasRenderingContext2D
+      const boundGetContext = (() => measureCtx).bind(null)
+      Object.defineProperty(HTMLCanvasElement.prototype, 'getContext', {
+        configurable: true,
+        writable: true,
+        value: boundGetContext,
+      })
+      Object.defineProperty(window, 'CanvasRenderingContext2D', {
+        configurable: true,
+        writable: true,
+        value: vi.fn(),
+      })
+      Object.defineProperty(window, 'OffscreenCanvas', {
+        configurable: true,
+        writable: true,
+        value: function () {
+          return { getContext: boundGetContext }
+        }.bind(null),
+      })
+      Object.defineProperty(document, 'fonts', {
+        configurable: true,
+        value: {
+          status: 'loaded',
+          size: 0,
+          addEventListener: vi.fn(),
+          removeEventListener: vi.fn(),
+          [Symbol.iterator]: () => [].values(),
+        },
+      })
+
+      const root = document.body.appendChild(document.createElement('div'))
+      root.style.width = '400px'
+      root.style.fontFamily = 'sans-serif'
+      root.style.fontSize = '16px'
+      root.style.lineHeight = '20px'
+      root.style.color = 'rgb(255, 255, 255)'
+      const p1 = root.appendChild(document.createElement('p'))
+      p1.setAttribute('data-text-block', '')
+      p1.textContent = 'hello'
+
+      // Minimal DOM measurement stubs so real collectDomSnapshot + collectDomSnapshotIncremental work in jsdom.
+      const box = (left: number, top: number, width: number, height: number) =>
+        ({
+          left,
+          top,
+          right: left + width,
+          bottom: top + height,
+          width,
+          height,
+          x: left,
+          y: top,
+          toJSON() {
+            return {}
+          },
+        }) as DOMRect
+      vi.spyOn(Element.prototype, 'getBoundingClientRect').mockImplementation(() =>
+        box(0, 0, 400, 20),
+      )
+      Object.defineProperty(Range.prototype, 'getClientRects', {
+        configurable: true,
+        writable: true,
+        value: function (this: Range) {
+          const len = Math.max(1, this.endOffset - this.startOffset)
+          return [box(this.startOffset * 10, 0, len * 10, 20)] as unknown as DOMRectList
+        },
+      })
+      Object.defineProperty(Range.prototype, 'getBoundingClientRect', {
+        configurable: true,
+        writable: true,
+        value: function (this: Range) {
+          const len = Math.max(1, this.endOffset - this.startOffset)
+          return box(this.startOffset * 10, 0, len * 10, 20)
+        },
+      })
+
+      // Shared atlas covering all characters used AND having a colorLayer so countSpanStats is exercised!
+      const colorLayer = new DataTexture(new Uint8Array(64), 4, 4, RGBAFormat, UnsignedByteType)
+      const sharedGlyphs = new Map(atlas.glyphs)
+      const templateSlot = atlas.glyphs.values().next().value!
+      const preview = collectDomSnapshot(root)
+      const fontKey = preview.requests[0]!.font.key
+      for (const ch of 'helowrdabcxyzv ') {
+        sharedGlyphs.set(`${fontKey}\u0000${ch}`, {
+          ...templateSlot,
+          character: ch,
+          fontKey,
+          advance: 10,
+        })
+      }
+      const sharedAtlas = {
+        ...atlas,
+        colorLayer,
+        glyphs: sharedGlyphs,
+      } as unknown as Parameters<typeof createBatchedGlyphGeometry>[1]
+
+      const roCallbacks: ResizeObserverCallback[] = []
+      vi.stubGlobal(
+        'ResizeObserver',
+        class {
+          constructor(cb: ResizeObserverCallback) {
+            roCallbacks.push(cb)
+          }
+          observe = vi.fn()
+          disconnect = vi.fn()
+        },
+      )
+
+      const rafQueue: FrameRequestCallback[] = []
+      vi.spyOn(window, 'requestAnimationFrame').mockImplementation((cb) => {
+        rafQueue.push(cb)
+        return rafQueue.length
+      })
+      vi.spyOn(rasterizeMod, 'rasterizeGlyphAtlas').mockResolvedValue({
+        glyphs: new Map(),
+        canvas: { width: 0, height: 0 } as HTMLCanvasElement,
+        width: 256,
+        height: 256,
+        bakeSize: 32,
+        pxRange: 4,
+      })
+      vi.spyOn(buildAtlasMod, 'buildSdfAtlas').mockResolvedValueOnce({
+        ...sharedAtlas,
+        dispose: vi.fn(),
+      })
+      const gpu = {
+        initialized: true,
+        backend: { isWebGPUBackend: false },
+      } as unknown as WebGPURenderer
+
+      const domSdf = await DomSdf.create(gpu, root, {
+        reflowable: true,
+        motion: { mode: 'none' },
+      })
+      const snap1 = (domSdf as unknown as { snapshot: DomLayoutSnapshot }).snapshot
+      expect(snap1).not.toBeNull()
+      expect(snap1.blocks).toHaveLength(1)
+      expect(snap1.glyphs).toHaveLength(5)
+
+      // Advance 100ms timer so #hy(false) hydrates reflowable snapshot.
+      await vi.advanceTimersByTimeAsync(100)
+      await vi.dynamicImportSettled()
+      expect(hasIncrementalCache(snap1)).toBe(true)
+
+      // Edit p1 text via characterData (MutationObserver delivers record, runs #rr() in rAF).
+      const incSpy = vi.spyOn(snapIncMod, 'collectDomSnapshotIncremental')
+      p1.firstChild!.nodeValue = 'abcde'
+      await Promise.resolve()
+      expect(rafQueue.length).toBe(1)
+      rafQueue.shift()!(16)
+      await Promise.resolve()
+      await Promise.resolve()
+
+      const snap2 = (domSdf as unknown as { snapshot: DomLayoutSnapshot }).snapshot
+      expect(snap2).not.toBe(snap1)
+      expect(snapIncMod.isIncrementalSnapshot(snap2)).toBe(true)
+      expect(domSdf.stats.glyphs).toBe(5)
+      // Re-hydration for reflowable edit finished via queueMicrotask off the #rr() edit turn!
+      expect(hasIncrementalCache(snap2)).toBe(true)
+
+      // Concurrent mutation during in-flight rebuild is buffered into #nextDh (not dropped/poisoned):
+      // Trigger an async appendGlyphs suspension mid-rebuild after DOM capture (via unseen 'q'),
+      // mutate p1 -> 'vwxyz' while suspended, resolve append, and verify next rAF uses incremental #dh!
+      let resolveAppend!: (patched: typeof sharedAtlas | null) => void
+      const qKey = `${fontKey}\u0000q`
+      const appendSpy = vi.spyOn(appendMod, 'appendGlyphs').mockImplementation(
+        () =>
+          new Promise((resolve) => {
+            sharedGlyphs.set(qKey, { ...templateSlot, character: 'q', fontKey, advance: 10 })
+            resolveAppend = resolve
+          }),
+      )
+      p1.firstChild!.nodeValue = 'qbcde'
+      await Promise.resolve()
+      expect(rafQueue).toHaveLength(1)
+      rafQueue.shift()!(20) // runs #rb up to `await appendGlyphs` with #inFlightGen active!
+      await vi.waitFor(() => expect(appendSpy).toHaveBeenCalledOnce())
+
+      // Concurrent mutation while #inFlightGen !== 0 buffers into #nextDh and queues rafQueue[0]:
+      p1.firstChild!.nodeValue = 'vwxyz'
+      await Promise.resolve()
+      expect(rafQueue).toHaveLength(1)
+
+      // Finish the in-flight append build; #nextDh -> #dh is promoted in finally:
+      resolveAppend({ ...sharedAtlas, glyphs: new Map(sharedGlyphs) })
+      await vi.waitFor(() =>
+        expect(
+          (domSdf as unknown as { snapshot: DomLayoutSnapshot }).snapshot.glyphs
+            .map((g) => g.glyphKey.slice(-1))
+            .join(''),
+        ).toBe('qbcde'),
+      )
+
+      incSpy.mockClear()
+      rafQueue.shift()!(24)
+      await Promise.resolve()
+      await Promise.resolve()
+      const snap3 = (domSdf as unknown as { snapshot: DomLayoutSnapshot }).snapshot
+      expect(snap3.glyphs.map((g) => g.glyphKey.slice(-1)).join('')).toBe('vwxyz')
+      expect(incSpy).toHaveBeenCalledOnce()
+      // #nextDh preserved Set([p1]) cleanly across the concurrent in-flight append without #dhInvalid poisoning!
+      expect(Array.from(incSpy.mock.calls[0]![3] ?? [])).toEqual([p1])
+      expect(hasIncrementalCache(snap3)).toBe(true)
+
+      // Next mutation on hydrated snap3 runs purely incrementally:
+      p1.firstChild!.nodeValue = 'abczz'
+      await Promise.resolve()
+      rafQueue.shift()!(28)
+      await Promise.resolve()
+      await Promise.resolve()
+      const snap4 = (domSdf as unknown as { snapshot: DomLayoutSnapshot }).snapshot
+      expect(snapIncMod.isIncrementalSnapshot(snap4)).toBe(true)
+
+      // Style color attribute mutation uses 80ms debounce and triggers colorOnly path!
+      const mesh = domSdf.children[0] as Mesh
+      const rectAttr = mesh.geometry.getAttribute('sdfRect') as {
+        clearUpdateRanges: () => void
+        updateRanges: unknown[]
+      }
+      const colorAttr = mesh.geometry.getAttribute('sdfColor') as {
+        clearUpdateRanges: () => void
+        updateRanges: { start: number; count: number }[]
+      }
+      rectAttr.clearUpdateRanges()
+      colorAttr.clearUpdateRanges()
+      p1.style.color = 'rgb(0, 128, 255)'
+      await Promise.resolve()
+      // 80ms debounce calls #rr() directly on timeout (must NOT update before 80ms).
+      await vi.advanceTimersByTimeAsync(79)
+      expect(colorAttr.updateRanges).toHaveLength(0)
+      await vi.advanceTimersByTimeAsync(1)
+      await Promise.resolve()
+      await Promise.resolve()
+
+      expect(colorAttr.updateRanges.length).toBeGreaterThan(0)
+      expect(rectAttr.updateRanges).toHaveLength(0)
+
+      // Direct rebuild supersede still works (retains await Promise.resolve() on direct rebuild).
+      const r1 = domSdf.rebuild()
+      const r2 = domSdf.rebuild()
+      await expect(r1).rejects.toMatchObject({ name: 'AbortError' })
+      await r2
+
+      expect(roCallbacks.length).toBe(1)
+      domSdf.dispose()
+      colorLayer.dispose()
+    } finally {
+      if (prevGetClientRects)
+        Object.defineProperty(Range.prototype, 'getClientRects', prevGetClientRects)
+      else delete (Range.prototype as { getClientRects?: unknown }).getClientRects
+      if (prevRangeBcr)
+        Object.defineProperty(Range.prototype, 'getBoundingClientRect', prevRangeBcr)
+      else delete (Range.prototype as { getBoundingClientRect?: unknown }).getBoundingClientRect
+      if (prevGetContext)
+        Object.defineProperty(HTMLCanvasElement.prototype, 'getContext', prevGetContext)
+      if (prevCanvas2d) Object.defineProperty(window, 'CanvasRenderingContext2D', prevCanvas2d)
+      else delete (window as { CanvasRenderingContext2D?: unknown }).CanvasRenderingContext2D
+      if (prevOffscreen) Object.defineProperty(window, 'OffscreenCanvas', prevOffscreen)
+      else delete (window as { OffscreenCanvas?: unknown }).OffscreenCanvas
+      if (prevFonts) Object.defineProperty(document, 'fonts', prevFonts)
+      else delete (document as { fonts?: unknown }).fonts
+      vi.unstubAllGlobals()
+      vi.restoreAllMocks()
+      vi.useRealTimers()
+    }
   })
 
   it('bulk-updates unit-identity positions and merges pending uploads', () => {

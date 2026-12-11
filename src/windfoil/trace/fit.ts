@@ -389,6 +389,8 @@ function fitSpline(
     ratio[k] = after / (before + after || 1)
   }
 
+  const addM = (r: number, c: number, v: number): void =>
+    addBandMat(mat, st, n, uCol, vCol, bOff, r, c, v)
   for (let p = 0, i = 0; p < m; p++) {
     const k0 = knots[p]!,
       k1 = knots[p + 1]!,
@@ -445,21 +447,21 @@ function fitSpline(
     if (i === start) continue
     rhs[p]! += rxC
     rhs[st + p]! += ryC
-    addBandMat(mat, st, n, uCol, vCol, bOff, p, p, mCC)
+    addM(p, p, mCC)
     const prev = p > 0 ? p - 1 : m - 1
     const next = p + 1 < m ? p + 1 : 0
     if (hasP) {
       rhs[prev]! += rxP
       rhs[st + prev]! += ryP
-      addBandMat(mat, st, n, uCol, vCol, bOff, prev, prev, mPP)
-      addBandMat(mat, st, n, uCol, vCol, bOff, prev, p, mPC)
-      if (hasN) addBandMat(mat, st, n, uCol, vCol, bOff, prev, next, mPN)
+      addM(prev, prev, mPP)
+      addM(prev, p, mPC)
+      if (hasN) addM(prev, next, mPN)
     }
     if (hasN) {
       rhs[next]! += rxN
       rhs[st + next]! += ryN
-      addBandMat(mat, st, n, uCol, vCol, bOff, next, next, mNN)
-      addBandMat(mat, st, n, uCol, vCol, bOff, p, next, mCN)
+      addM(next, next, mNN)
+      addM(p, next, mCN)
     }
   }
 
@@ -468,12 +470,12 @@ function fitSpline(
     for (let k = closed ? 0 : 1, kEnd = closed ? m : m - 1; k < kEnd; k++) {
       const i0 = k > 0 ? k - 1 : m - 1
       const i2 = k + 1 < m ? k + 1 : 0
-      addBandMat(mat, st, n, uCol, vCol, bOff, i0, i0, s)
-      addBandMat(mat, st, n, uCol, vCol, bOff, k, k, 4 * s)
-      addBandMat(mat, st, n, uCol, vCol, bOff, i2, i2, s)
-      addBandMat(mat, st, n, uCol, vCol, bOff, i0, k, -2 * s)
-      addBandMat(mat, st, n, uCol, vCol, bOff, k, i2, -2 * s)
-      addBandMat(mat, st, n, uCol, vCol, bOff, i0, i2, s)
+      addM(i0, i0, s)
+      addM(k, k, 4 * s)
+      addM(i2, i2, s)
+      addM(i0, k, -2 * s)
+      addM(k, i2, -2 * s)
+      addM(i0, i2, s)
     }
   } else if (m === 1 && !closed && !(mat[0]! > 1e-12)) {
     rhs[0] = 0.5 * (fxEnd + lxEnd)

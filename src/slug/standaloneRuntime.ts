@@ -62,6 +62,7 @@ export interface StandaloneSlugBackend {
     geometry: InstancedBufferGeometry,
     snapshot: DomLayoutSnapshot,
     padding: number,
+    trustedSameGlyphs?: boolean,
   ): number | null
   contentFits(
     geometry: InstancedBufferGeometry,
@@ -74,6 +75,7 @@ export interface StandaloneSlugBackend {
     motionPadding: number,
     omitUnclipped?: boolean,
     omitZeroMeta?: boolean,
+    capacity?: number,
   ): { geometry: InstancedBufferGeometry; maxSequence: number }
   updateGeometry(
     geometry: InstancedBufferGeometry,
@@ -100,6 +102,8 @@ export interface StandaloneSlugBackend {
 const slugErr = (msg: string): never => {
   throw new Error(`DomSlug: ${msg}`)
 }
+
+const SLUG_HEADROOM = { maxCurveFloats: 1 << 19 } as const
 
 /** @internal Sync-when-possible append hook for `DomSlug` incremental updates. */
 export const APPEND_FAST = Symbol.for('ultraTextSlugAppendFast')
@@ -129,16 +133,16 @@ export async function buildStandaloneSlugBackend(
     ext: typeof extensions,
   ) => {
     registerSlugPrecompute?.(reqSignal, slugTarget)
+    let asyncWait = false
     try {
       const res = resolveOutlineRequestsFast(reqs, options, reqSignal, ext)
       if (res instanceof Promise) {
+        asyncWait = true
         return res.finally(() => registerSlugPrecompute?.(reqSignal, null))
       }
-      registerSlugPrecompute?.(reqSignal, null)
       return res
-    } catch (error) {
-      registerSlugPrecompute?.(reqSignal, null)
-      throw error
+    } finally {
+      if (!asyncWait) registerSlugPrecompute?.(reqSignal, null)
     }
   }
 
@@ -233,10 +237,7 @@ export async function buildStandaloneSlugBackend(
   try {
     const colorModule = colorPromise ? await abortable(colorPromise, signal) : null
     throwIfAborted(signal)
-    const storageHeadroom = headroom
-      ? { minCurveFloats: 4096, minRowUints: 512, rowAlign: 1, maxCurveFloats: 1 << 19 }
-      : false
-    coverage = createRetainedWindfoilStorage(renderer, prepared, storageHeadroom)
+    coverage = createRetainedWindfoilStorage(renderer, prepared, headroom ? SLUG_HEADROOM : false)
     colorResources =
       colorModule?.buildWindfoilColorResources(
         renderer,
@@ -258,16 +259,14 @@ export async function buildStandaloneSlugBackend(
 
     let geometryLayered = layered
     let disposed = false
+    const covers = (key: string): boolean => glyphs.has(key) || skippedKeys.has(key)
     const retained = coverage
     const appendSync = (
       nextRequests: readonly GlyphRequest[],
       appendSignal: AbortSignal,
     ): boolean | Promise<boolean> => {
       if (disposed) return false
-      const missingReqs = collectMissingRequests(
-        nextRequests,
-        (key) => glyphs.has(key) || skippedKeys.has(key),
-      )
+      const missingReqs = collectMissingRequests(nextRequests, covers)
       if (missingReqs.length === 0) return true
       const finishResolved = (
         deltaResolved: Awaited<ReturnType<typeof resolveBatch>>,
@@ -303,8 +302,13 @@ export async function buildStandaloneSlugBackend(
             }
           }
           if (
-            usedCurves + delta.curves.length > retained.curveCapacityFloats ||
-            usedRows + delta.rows.length > retained.rowCapacityUints
+            !retained.grow?.(
+              usedCurves + delta.curves.length,
+              usedRows + delta.rows.length,
+              usedCurves,
+              usedRows,
+              SLUG_HEADROOM,
+            )
           ) {
             return false
           }
@@ -349,26 +353,33 @@ export async function buildStandaloneSlugBackend(
       layered,
       glyphs,
       skippedKeys,
-      storageBytes: coverage.storageBytes + (colorResources?.storageBytes ?? 0),
+      get storageBytes() {
+        return retained.storageBytes + (colorResources?.storageBytes ?? 0)
+      },
       get preprocessStats() {
         return stats
       },
-      covers(key) {
-        return glyphs.has(key) || skippedKeys.has(key)
-      },
+      covers,
       analyticCovers(key) {
         return !!plainGlyphs.get(key)?.monotonePieceCount
       },
-      contentFits(geometry, snapshot, omitUnclipped = false, omitZeroMeta = false) {
+      contentFits(geometry, snapshot, omitUnclipped, omitZeroMeta) {
         return analyticGeometryFits(geometry, snapshot, plainGlyphs, glyphEm, {
           omitUnclipped,
           omitZeroMeta,
         })
       },
-      reflowGeometry(this: StandaloneSlugBackend, geometry, snapshot, padding) {
-        return reflowWindfoilGlyphGeometry(geometry, snapshot, this, padding, glyphEm)
+      reflowGeometry(this: StandaloneSlugBackend, geometry, snapshot, padding, trustedSameGlyphs) {
+        return reflowWindfoilGlyphGeometry(
+          geometry,
+          snapshot,
+          this,
+          padding,
+          glyphEm,
+          trustedSameGlyphs,
+        )
       },
-      createGeometry(snapshot, padding, omitUnclipped = false, omitZeroMeta = false) {
+      createGeometry(snapshot, padding, omitUnclipped, omitZeroMeta, capacity) {
         geometryLayered = layered || needsRunMotion(snapshot)
         checkLayered(geometryLayered)
         return createAnalyticGeometry(
@@ -378,24 +389,17 @@ export async function buildStandaloneSlugBackend(
           geometryLayered,
           undefined,
           glyphEm,
-          { omitUnclipped, omitZeroMeta },
+          { omitUnclipped, omitZeroMeta, capacity },
         )
       },
-      updateGeometry(
-        geometry,
-        snapshot,
-        padding,
-        checked = false,
-        omitUnclipped = false,
-        omitZeroMeta = false,
-      ) {
+      updateGeometry(geometry, snapshot, padding, checked, omitUnclipped, omitZeroMeta) {
         return updateAnalyticGeometry(
           geometry,
           snapshot,
           plainGlyphs,
           padding,
           undefined,
-          checked,
+          Boolean(checked),
           glyphEm,
           { omitUnclipped, omitZeroMeta },
         )

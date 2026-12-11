@@ -143,7 +143,12 @@ describe('mixed Windfoil content transactions', () => {
     const layout = snapshot(),
       { backend } = await setup(layout)
     const primary = backend.createGeometry(layout, 0).geometry
-    const extras = createExtraTextParts(layout, backend, { castShadow: false }, { enabled: false })
+    const extras = createExtraTextParts(
+      layout,
+      backend,
+      { castShadow: false },
+      { enabled: false, mode: 'slide-up' },
+    )
     expect(extras.meshes.map((mesh) => mesh.renderOrder)).toEqual([2.25, 2.5])
     expect(extras.meshes.every((mesh) => !mesh.castShadow && !mesh.frustumCulled)).toBe(true)
     expect(Array.from(backend.motionOrdinals(layout))).toEqual([0, -1, 1, 2, 3])
@@ -188,7 +193,7 @@ describe('mixed Windfoil content transactions', () => {
   it('builds static colour and companion parts for motion: false, padded by the given strength', async () => {
     const layout = snapshot(),
       { backend } = await setup(layout)
-    const animated = createExtraTextParts(layout, backend, {}, { strength: 30 })
+    const animated = createExtraTextParts(layout, backend, {}, { mode: 'slide-up', strength: 30 })
     const still = createExtraTextParts(layout, backend, {}, false, 30)
     expect(animated.meshes.map((mesh) => mesh.material.animated)).toEqual([true, true])
     expect(still.meshes.map((mesh) => mesh.material.animated)).toEqual([false, false])
@@ -666,5 +671,30 @@ describe('outlines and drop shadows on analytic text', () => {
     alloc.mockRestore()
     primary.dispose()
     backend.dispose()
+  })
+
+  it('forwards omitUnclipped, allowTrimWithRunMotion, and backend.switchedLayout on size-switched SDF companions', async () => {
+    const baseLayout = snapshot(['a', 'sdf'])
+    const unclipped: DomLayoutSnapshot = {
+      ...baseLayout,
+      glyphs: baseLayout.glyphs.map((g) => ({ ...g, clip: [-100, -100, 400, 400] })),
+    }
+    const backend = await effectBackend('slug', unclipped, { sdfBelowPx: 96 }, bakingBuilder())
+    const switchedSpy = vi.fn((s: DomLayoutSnapshot) => backend.sizeSwitch!.layout(s))
+    ;(backend as unknown as { switchedLayout?: typeof switchedSpy }).switchedLayout = switchedSpy
+
+    const extras = createExtraTextParts(unclipped, backend, {}, false, 0, true)
+    expect(switchedSpy).toHaveBeenCalled()
+    expect(extras.meshes).toHaveLength(1)
+    const companion = extras.meshes[0]!
+    expect(companion.geometry.getAttribute('sdfTrim')).toBeDefined()
+    expect(companion.geometry.getAttribute('sdfRunMotion')).toBeDefined()
+    expect(companion.geometry.getAttribute('sdfClip')).toBeUndefined()
+    const staged = extras.prepare(unclipped, 0)
+    expect(staged).toEqual([null])
+    extras.commit(staged, unclipped, 0)
+    expect(companion.geometry.getAttribute('sdfTrim')).toBeDefined()
+
+    release(extras, backend)
   })
 })

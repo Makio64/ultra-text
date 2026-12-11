@@ -9,6 +9,7 @@ import type {
   WindfoilOutlineProvider,
 } from '../src/types.js'
 import type { WindfoilBackend } from '../src/windfoil/runtime.js'
+import type * as TracedOutlinesModule from '../src/windfoil/tracedOutlines.js'
 
 const mocks = vi.hoisted(() => ({
   snapshot: vi.fn<() => Promise<DomLayoutSnapshot>>(),
@@ -313,5 +314,175 @@ describe('DomSdf without an outline provider', () => {
     expect(mocks.tracers[0]!.clear).not.toHaveBeenCalled()
     domSdf.dispose()
     expect(mocks.tracers[0]!.clear).toHaveBeenCalledOnce()
+  })
+
+  it('terminates unclaimed prewarmed trace workers after idle timeout and compacts pinned sheet buffers on retain()', async () => {
+    const actualTraced = await vi.importActual<typeof TracedOutlinesModule>(
+      '../src/windfoil/tracedOutlines.js',
+    )
+    const { disposeTraceWorkerPool } = await import('../src/windfoil/trace/traceWorker.js')
+    const terminated: number[] = []
+    class IdleStubWorker {
+      static count = 0
+      readonly id = ++IdleStubWorker.count
+      onmessage: ((event: MessageEvent<unknown>) => void) | null = null
+      onerror: ((event: ErrorEvent) => void) | null = null
+      onmessageerror: (() => void) | null = null
+      postMessage = vi.fn(
+        (req: { tiles: readonly unknown[]; slugTargetPiecesPerBand?: number }) => {
+          const n = req.tiles.length
+          const perGlyph = 600 // 2400 bytes per glyph -> >= 4096 bytes for 4 glyphs
+          const pq = new Float32Array(n * perGlyph)
+          const pb = new Float32Array(n * 4)
+          const pc = new Int32Array(n)
+          const slugC = new Float32Array(n * perGlyph)
+          const slugR = new Uint32Array(n * 256)
+          const slugM = new Int32Array(n * 6)
+          const slugS = new Float64Array(n * 2)
+          for (let i = 0; i < n; i++) {
+            pc[i] = perGlyph
+            pb[i * 4 + 2] = 10
+            pb[i * 4 + 3] = 10
+            slugM[i * 6] = perGlyph
+            slugM[i * 6 + 1] = 256
+            slugM[i * 6 + 2] = 1
+            slugM[i * 6 + 3] = 1
+            slugM[i * 6 + 4] = 1
+            slugM[i * 6 + 5] = 1
+          }
+          queueMicrotask(() => {
+            this.onmessage?.(
+              new MessageEvent('message', {
+                data: {
+                  quadratics: pq,
+                  bboxes: pb,
+                  counts: pc,
+                  ...(req.slugTargetPiecesPerBand
+                    ? { slug: { c: slugC, r: slugR, m: slugM, s: slugS } }
+                    : {}),
+                },
+              }),
+            )
+          })
+        },
+      )
+      terminate = vi.fn(() => {
+        terminated.push(this.id)
+      })
+    }
+
+    const originalGetContext = Object.getOwnPropertyDescriptor(
+      HTMLCanvasElement.prototype,
+      'getContext',
+    )
+    const fakeCtx = {
+      font: '64px Test',
+      fillStyle: '#606060',
+      textRendering: 'geometricPrecision',
+      measureText: () => ({
+        actualBoundingBoxLeft: 0,
+        actualBoundingBoxRight: 20,
+        actualBoundingBoxAscent: 20,
+        actualBoundingBoxDescent: 4,
+        fontBoundingBoxAscent: 24,
+        fontBoundingBoxDescent: 6,
+        width: 20,
+      }),
+      clearRect: () => undefined,
+      fillText: () => undefined,
+      getImageData: (_x: number, _y: number, w: number, h: number) => ({
+        data: new Uint8ClampedArray(w * h * 4),
+      }),
+      save: () => undefined,
+      translate: () => undefined,
+      rotate: () => undefined,
+      restore: () => undefined,
+    }
+    // Non-mocked descriptor so canUseWorkers(document) returns true.
+    Object.defineProperty(HTMLCanvasElement.prototype, 'getContext', {
+      configurable: true,
+      value() {
+        return fakeCtx
+      },
+    })
+    vi.stubGlobal('Worker', IdleStubWorker)
+    vi.useFakeTimers()
+    try {
+      // 1. Unclaimed prewarmed workers terminate automatically after 10s idle timeout.
+      const handle = actualTraced.prewarmTraceWorkers(document, 2)
+      expect(IdleStubWorker.count).toBe(2)
+      expect(terminated).toEqual([])
+      vi.advanceTimersByTime(10_000)
+      expect(terminated).toHaveLength(2)
+      handle.dispose()
+      expect(terminated).toHaveLength(2)
+
+      // 2. retain() compacts surviving views via .slice() when evicting most of a shared sheet buffer.
+      const tracer = actualTraced.createTracedOutlineProvider(document, { size: 64 })
+      const slugPrecompute = (tracer.provider as unknown as Record<symbol, unknown>)[
+        Symbol.for('ultraTextSlugPrecompute')
+      ] as (s: AbortSignal, t: number | null) => void
+      const earlyMissing = (tracer.provider as unknown as Record<symbol, unknown>)[
+        Symbol.for('ultraTextEarlyMissing')
+      ] as (
+        s: AbortSignal,
+        cb:
+          | ((
+              missing: readonly { key: string }[],
+              plain?: readonly { key: string }[],
+              batchSize?: number,
+            ) => void)
+          | null,
+      ) => void
+      const ac = new AbortController()
+      slugPrecompute(ac.signal, 4)
+      let observedPlainCount = 0
+      let observedBatchSize = 0
+      earlyMissing(ac.signal, (_m, plain, batchSize) => {
+        observedPlainCount = plain?.length ?? 0
+        observedBatchSize = batchSize ?? 0
+      })
+      const reqs = ['A', 'B', 'C', 'D'].map((ch) => ({
+        key: `face\u0000${ch}`,
+        character: ch,
+        font,
+      }))
+      const outlines = await Promise.all(
+        reqs.map((r) => Promise.resolve(tracer.provider(r, ac.signal))),
+      )
+      expect(observedPlainCount).toBe(4)
+      expect(observedBatchSize).toBe(4)
+
+      const firstBefore = outlines[0]!
+      const sharedQBuf = (firstBefore.quadratics as Float32Array).buffer
+      expect(sharedQBuf.byteLength).toBe(4 * 600 * 4)
+      const slugMap = (
+        globalThis as Record<
+          symbol,
+          WeakMap<object, readonly [number, Float32Array, Uint32Array, ...unknown[]]> | undefined
+        >
+      )[Symbol.for('ultraTextPrecomputedSlugMap')]!
+      const bandsBefore = slugMap.get(firstBefore)!
+      expect(bandsBefore[1].buffer.byteLength).toBe(4 * 600 * 4)
+      expect(bandsBefore[2].buffer.byteLength).toBe(4 * 256 * 4)
+
+      // Retain only 1 of 4 glyphs (< 50% of >= 4096 B buffers) -> compacted onto detached slices.
+      tracer.retain([reqs[0]!.key])
+      const firstAfter = tracer.provider(reqs[0]!, ac.signal) as typeof firstBefore
+      expect((firstAfter.quadratics as Float32Array).buffer).not.toBe(sharedQBuf)
+      expect((firstAfter.quadratics as Float32Array).buffer.byteLength).toBe(600 * 4)
+      const bandsAfter = slugMap.get(firstAfter)!
+      expect(bandsAfter[1].buffer).not.toBe(bandsBefore[1].buffer)
+      expect(bandsAfter[1].buffer.byteLength).toBe(600 * 4)
+      expect(bandsAfter[2].buffer).not.toBe(bandsBefore[2].buffer)
+      expect(bandsAfter[2].buffer.byteLength).toBe(256 * 4)
+      tracer.clear()
+    } finally {
+      disposeTraceWorkerPool()
+      vi.useRealTimers()
+      if (originalGetContext) {
+        Object.defineProperty(HTMLCanvasElement.prototype, 'getContext', originalGetContext)
+      }
+    }
   })
 })

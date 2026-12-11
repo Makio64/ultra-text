@@ -52,18 +52,14 @@ function watchReady(worker: Worker): void {
 }
 
 function clearHandlers(worker: Worker): void {
-  worker.onerror = null
-  worker.onmessage = null
-  worker.onmessageerror = null
+  worker.onerror = worker.onmessage = worker.onmessageerror = null
 }
 
 function removeEntry(entry: PooledWorker, terminate: boolean): void {
   const index = warmPool.indexOf(entry)
   if (index >= 0) warmPool.splice(index, 1)
-  if (entry[2] !== null) {
-    clearTimeout(entry[2])
-    entry[2] = null
-  }
+  if (entry[2] !== null) clearTimeout(entry[2])
+  entry[2] = null
   clearHandlers(entry[0])
   if (terminate) entry[0].terminate()
 }
@@ -98,17 +94,13 @@ function takeWarm(): Worker | null {
 }
 
 function releaseWarm(worker: Worker, ctor: typeof Worker): void {
-  worker.onmessage = null
-  worker.onmessageerror = null
+  clearHandlers(worker)
   if (warmPool.length >= MAX_POOL || typeof Worker === 'undefined' || ctor !== Worker) {
-    worker.onerror = null
     worker.terminate()
     return
   }
   const entry: PooledWorker = [worker, ctor, null]
-  const timer = setTimeout(() => {
-    removeEntry(entry, true)
-  }, IDLE_TIMEOUT_MS)
+  const timer = setTimeout(() => removeEntry(entry, true), IDLE_TIMEOUT_MS)
   ;(timer as { unref?: () => void }).unref?.()
   entry[2] = timer
   worker.onerror = (event) => {
@@ -142,7 +134,7 @@ function spawnWorker(): Worker {
 }
 
 /** @internal Starts or claims a warm trace worker early so load/compile overlaps canvas drawing. */
-export function prepareTraceWorker(): PreparedTraceWorker | null {
+export function prepareTraceWorker(onIdle?: () => void): PreparedTraceWorker | null {
   if (typeof Worker === 'undefined') return null
   const pooled = takeWarm()
   try {
@@ -150,8 +142,29 @@ export function prepareTraceWorker(): PreparedTraceWorker | null {
     let closed = false
     let taken = false
     let earlyError: unknown
+    let idleTimer: ReturnType<typeof setTimeout> | null = null
+    const clearIdle = (): void => {
+      if (idleTimer !== null) {
+        clearTimeout(idleTimer)
+        idleTimer = null
+      }
+    }
+    const dispose = (): void => {
+      if (closed || taken) return
+      closed = true
+      clearIdle()
+      clearHandlers(worker)
+      worker.terminate()
+    }
+    idleTimer = setTimeout(() => {
+      idleTimer = null
+      dispose()
+      onIdle?.()
+    }, IDLE_TIMEOUT_MS)
+    ;(idleTimer as { unref?: () => void }).unref?.()
     worker.onerror = (event) => {
       event.preventDefault()
+      clearIdle()
       earlyError = new Error(event.message || WORKER_FAILED)
     }
     return {
@@ -161,14 +174,10 @@ export function prepareTraceWorker(): PreparedTraceWorker | null {
       take() {
         if (closed || taken || earlyError !== undefined) return null
         taken = true
+        clearIdle()
         return worker
       },
-      dispose() {
-        if (closed || taken) return
-        closed = true
-        clearHandlers(worker)
-        worker.terminate()
-      },
+      dispose,
     }
   } catch {
     return null
@@ -286,9 +295,7 @@ export function traceSheetInWorker(
   if (prepared?.error !== undefined) {
     const earlyError = prepared.error
     prepared.dispose()
-    return Promise.reject(
-      earlyError instanceof Error ? earlyError : new Error('Outline trace worker failed'),
-    )
+    return Promise.reject(earlyError instanceof Error ? earlyError : new Error(WORKER_FAILED))
   }
   const owned = prepared?.take() ?? null
   const ctor = typeof Worker !== 'undefined' ? Worker : null

@@ -201,4 +201,33 @@ describe('SVG emoji provider', () => {
       ).not.toThrow()
     }
   })
+
+  it('caches font em metrics per font key, reuses converter import, and outputs typed quadratics', async () => {
+    canvas()
+    const text = vi.fn(() => glyph)
+    const resolve = vi.fn(() => Promise.resolve(svg))
+    const provider = createSvgEmojiOutlineProvider({ text, resolve })
+
+    const [a, b, c] = await Promise.all([
+      provider(request('😀'), signal()),
+      provider(request('🔥'), signal()),
+      provider(request('🌈'), signal()),
+    ])
+    expect(text).toHaveBeenCalledTimes(1)
+    expect(resolve).toHaveBeenCalledTimes(3)
+    for (const outline of [a, b, c]) {
+      expect(outline).not.toBeNull()
+      expect(outline!.layers![0]!.quadratics).toBeInstanceOf(Float64Array)
+    }
+
+    const otherFont = { ...request('😀'), font: { ...request('😀').font, key: 'other-font' } }
+    expect(await provider(otherFont, signal())).not.toBeNull()
+    expect(text).toHaveBeenCalledTimes(2)
+
+    const aborted = new AbortController()
+    aborted.abort()
+    await expect(provider(request('🚀'), aborted.signal)).rejects.toMatchObject({
+      name: 'AbortError',
+    })
+  })
 })

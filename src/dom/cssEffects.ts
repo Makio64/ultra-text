@@ -8,14 +8,15 @@ export type CssColorParser = (
 const LENGTH_TOKEN_RE = /^-?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?(?:px|em|rem|%)?$/i
 
 function parsePx(value: string | null | undefined, ref = 0): number {
-  const parsed = Number.parseFloat(value!)
-  return !Number.isFinite(parsed)
-    ? 0
-    : ref && value!.endsWith('%')
-      ? (parsed * ref) / 100
-      : ref && (value!.endsWith('em') || !/[a-z]/i.test(value!))
-        ? parsed * ref
-        : parsed
+  if (!value || value === '0px' || value === '0') return 0
+  const parsed = Number.parseFloat(value)
+  if (!Number.isFinite(parsed)) return 0
+  if (value.endsWith('px')) return parsed
+  return ref && value.endsWith('%')
+    ? (parsed * ref) / 100
+    : ref && (value.endsWith('em') || !/[a-z]/i.test(value))
+      ? parsed * ref
+      : parsed
 }
 
 function parseEffectColor(
@@ -77,7 +78,9 @@ export function parseCssTextShadow(
   invScale: number,
   opacity: number,
 ): SdfDropShadowOptions | undefined {
-  const raw = style.textShadow.trim()
+  const rawProp = style.textShadow
+  if (!rawProp || rawProp === 'none') return undefined
+  const raw = rawProp.trim()
   if (!raw || raw === 'none') return undefined
   const [lengths, colorStr] = parseLengthsAndColor(raw, fontSize, invScale, true)
   if (lengths.length < 2) return undefined
@@ -106,28 +109,23 @@ export function parseCssTextStroke(
   invScale: number,
   opacity: number,
 ): SdfOutlineOptions | undefined {
-  let width =
-    parsePx(
-      style.webkitTextStrokeWidth || style.getPropertyValue('-webkit-text-stroke-width'),
-      fontSize,
-    ) * invScale
-  let rawColor = style.webkitTextStrokeColor || style.getPropertyValue('-webkit-text-stroke-color')
-  if (!(width > 0) && style.webkitTextStroke) {
-    const [lengths, colorStr] = parseLengthsAndColor(
-      style.webkitTextStroke.trim(),
-      fontSize,
-      invScale,
-      false,
-    )
+  const rawWidth =
+    style.webkitTextStrokeWidth || style.getPropertyValue('-webkit-text-stroke-width')
+  let width = rawWidth ? parsePx(rawWidth, fontSize) * invScale : 0
+  let rawColor = ''
+  if (!(width > 0)) {
+    const shorthand = style.webkitTextStroke
+    if (!shorthand) return undefined
+    const [lengths, colorStr] = parseLengthsAndColor(shorthand.trim(), fontSize, invScale, false)
     width = lengths[0] ?? 0
-    if (colorStr) rawColor = colorStr
+    if (!(width > 0)) return undefined
+    rawColor = colorStr
   }
-  if (!(width > 0)) return undefined
-  const parsedColor = parseEffectColor(
-    document,
-    parseColor,
-    rawColor || style.color || '#000',
-    opacity,
-  )
+  rawColor ||=
+    style.webkitTextStrokeColor ||
+    style.getPropertyValue('-webkit-text-stroke-color') ||
+    style.color ||
+    '#000'
+  const parsedColor = parseEffectColor(document, parseColor, rawColor, opacity)
   return parsedColor ? { width, color: parsedColor[0], opacity: parsedColor[1] } : undefined
 }

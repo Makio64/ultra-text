@@ -133,8 +133,9 @@ export async function buildWindfoilShapes(
   options: WindfoilShapesOptions = {},
 ): Promise<WindfoilShapes> {
   throwIfAborted(options.signal)
-  const shader = options.compositing === 'shader'
-  if (![undefined, 'layers', 'shader'].includes(options.compositing))
+  const compositing: unknown = options.compositing
+  const shader = compositing === 'shader'
+  if (compositing !== undefined && compositing !== 'layers' && compositing !== 'shader')
     throw new TypeError("compositing must be 'layers' or 'shader'")
   const entries: [string, WindfoilGlyphOutline][] =
     outlines instanceof Map
@@ -150,8 +151,10 @@ export async function buildWindfoilShapes(
     validateWindfoilGlyphOutline(outline)
   }
   validateShapeInstances(instances, map)
-  await abortable(renderer.init(), options.signal)
-  throwIfAborted(options.signal)
+  if (!(renderer as { initialized?: boolean }).initialized) {
+    await abortable(renderer.init(), options.signal)
+    throwIfAborted(options.signal)
+  }
   if (!(renderer.backend instanceof WebGPUBackend))
     throw new Error(
       'createWindfoilShapes requires the WebGPU backend; render SVGs with SVGLoader + ShapeGeometry on WebGL2',

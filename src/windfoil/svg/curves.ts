@@ -41,7 +41,11 @@ export function affineNorm(m: WindfoilAffine): number {
 }
 const CUBIC_BOUND_SCALE = Math.sqrt(3) / 36
 
-function subdivideCubic(
+export interface QuadraticTarget {
+  quad(cx: number, cy: number, x: number, y: number): void
+}
+
+export function subdivideCubicTo(
   r0: number,
   r1: number,
   r2: number,
@@ -51,16 +55,16 @@ function subdivideCubic(
   r6: number,
   r7: number,
   tolerance: number,
-  emit: (cx: number, cy: number, x: number, y: number, index: number) => void,
-): { count: number; capped: boolean } {
+  target: QuadraticTarget,
+): boolean {
   const jx = r6 - 3 * r4 + 3 * r2 - r0
   const jy = r7 - 3 * r5 + 3 * r3 - r1
   const bound = CUBIC_BOUND_SCALE * Math.sqrt(jx * jx + jy * jy)
   const needed = Math.max(1, Math.ceil(Math.cbrt(bound / tolerance)))
   const n = Math.min(64, needed)
   if (n === 1) {
-    emit((3 * (r2 + r4) - r0 - r6) * 0.25, (3 * (r3 + r5) - r1 - r7) * 0.25, r6, r7, 0)
-    return { count: 1, capped: false }
+    target.quad((3 * (r2 + r4) - r0 - r6) * 0.25, (3 * (r3 + r5) - r1 - r7) * 0.25, r6, r7)
+    return false
   }
   for (let i = 0; i < n; i++) {
     const t = 1 / (n - i)
@@ -76,7 +80,7 @@ function subdivideCubic(
       ey = by + (cy - by) * t,
       fx = dx + (ex - dx) * t,
       fy = dy + (ey - dy) * t
-    emit((3 * (ax + dx) - r0 - fx) * 0.25, (3 * (ay + dy) - r1 - fy) * 0.25, fx, fy, i)
+    target.quad((3 * (ax + dx) - r0 - fx) * 0.25, (3 * (ay + dy) - r1 - fy) * 0.25, fx, fy)
     r0 = fx
     r1 = fy
     r2 = ex
@@ -84,7 +88,7 @@ function subdivideCubic(
     r4 = cx
     r5 = cy
   }
-  return { count: n, capped: needed > 64 }
+  return needed > 64
 }
 
 export function cubicToQuadratics(
@@ -93,25 +97,15 @@ export function cubicToQuadratics(
 ): { quads: WindfoilQuadratic[]; capped: boolean } {
   let prevX = p[0],
     prevY = p[1]
-  let quads: WindfoilQuadratic[] | undefined
-  const { count, capped } = subdivideCubic(
-    p[0],
-    p[1],
-    p[2],
-    p[3],
-    p[4],
-    p[5],
-    p[6],
-    p[7],
-    tolerance,
-    (cx, cy, x, y, index) => {
-      if (!quads) quads = index === 0 ? [[prevX, prevY, cx, cy, x, y]] : []
-      else quads.push([prevX, prevY, cx, cy, x, y])
+  const quads: WindfoilQuadratic[] = []
+  const capped = subdivideCubicTo(p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], tolerance, {
+    quad(cx, cy, x, y) {
+      quads.push([prevX, prevY, cx, cy, x, y])
       prevX = x
       prevY = y
     },
-  )
-  return { quads: quads ?? new Array<WindfoilQuadratic>(count), capped }
+  })
+  return { quads, capped }
 }
 export function emitArcCubics(
   sx: number,
@@ -222,7 +216,7 @@ export function arcToCubics(
   )
   return result
 }
-export class ContourBuilder {
+export class ContourBuilder implements QuadraticTarget {
   readonly contours: WindfoilQuadratic[][] = []
   private current: WindfoilQuadratic[] = []
   private startX = 0
@@ -249,14 +243,7 @@ export class ContourBuilder {
       fcy = Math.fround(cy),
       fx = Math.fround(x),
       fy = Math.fround(y)
-    if (
-      !Number.isFinite(x0) ||
-      !Number.isFinite(y0) ||
-      !Number.isFinite(fcx) ||
-      !Number.isFinite(fcy) ||
-      !Number.isFinite(fx) ||
-      !Number.isFinite(fy)
-    )
+    if (!Number.isFinite(x0 + y0 + fcx + fcy + fx + fy))
       throw new RangeError('SVG coordinates must be finite float32 values')
     if (x0 !== fcx || y0 !== fcy || x0 !== fx || y0 !== fy)
       this.current.push([x0, y0, fcx, fcy, fx, fy])
@@ -274,9 +261,7 @@ export class ContourBuilder {
     r7: number,
     tolerance: number,
   ): boolean {
-    return subdivideCubic(r0, r1, r2, r3, r4, r5, r6, r7, tolerance, (cx, cy, x, y) => {
-      this.quad(cx, cy, x, y)
-    }).capped
+    return subdivideCubicTo(r0, r1, r2, r3, r4, r5, r6, r7, tolerance, this)
   }
   close(): void {
     if (this.current.length) {
@@ -289,7 +274,105 @@ export class ContourBuilder {
   }
 }
 
-export class ContourBoundsBuilder {
+export class FlatContourBuilder implements QuadraticTarget {
+  data = new Float32Array(256 * 6)
+  starts = new Int32Array(16)
+  ends = new Int32Array(16)
+  contourCount = 0
+  quadCount = 0
+  private currentStart = 0
+  private startX = 0
+  private startY = 0
+  private pointX = 0
+  private pointY = 0
+  reset(): void {
+    this.contourCount = 0
+    this.quadCount = 0
+    this.currentStart = 0
+    this.startX = 0
+    this.startY = 0
+    this.pointX = 0
+    this.pointY = 0
+  }
+  move(x: number, y: number): void {
+    this.close()
+    const fx = Math.fround(x),
+      fy = Math.fround(y)
+    this.startX = this.pointX = fx
+    this.startY = this.pointY = fy
+  }
+  line(x: number, y: number): void {
+    x = Math.fround(x)
+    y = Math.fround(y)
+    if (x === this.pointX && y === this.pointY) return
+    this.quad((this.pointX + x) * 0.5, (this.pointY + y) * 0.5, x, y)
+  }
+  quad(cx: number, cy: number, x: number, y: number): void {
+    const x0 = this.pointX,
+      y0 = this.pointY,
+      fcx = Math.fround(cx),
+      fcy = Math.fround(cy),
+      fx = Math.fround(x),
+      fy = Math.fround(y)
+    if (!Number.isFinite(x0 + y0 + fcx + fcy + fx + fy))
+      throw new RangeError('SVG coordinates must be finite float32 values')
+    if (x0 !== fcx || y0 !== fcy || x0 !== fx || y0 !== fy) {
+      const idx = this.quadCount
+      let data = this.data
+      const offset = idx * 6
+      if (offset + 6 > data.length) {
+        const next = new Float32Array(data.length * 2)
+        next.set(data)
+        data = this.data = next
+      }
+      data[offset] = x0
+      data[offset + 1] = y0
+      data[offset + 2] = fcx
+      data[offset + 3] = fcy
+      data[offset + 4] = fx
+      data[offset + 5] = fy
+      this.quadCount = idx + 1
+    }
+    this.pointX = fx
+    this.pointY = fy
+  }
+  cubic(
+    r0: number,
+    r1: number,
+    r2: number,
+    r3: number,
+    r4: number,
+    r5: number,
+    r6: number,
+    r7: number,
+    tolerance: number,
+  ): boolean {
+    return subdivideCubicTo(r0, r1, r2, r3, r4, r5, r6, r7, tolerance, this)
+  }
+  close(): void {
+    if (this.quadCount > this.currentStart) {
+      this.line(this.startX, this.startY)
+      const cIdx = this.contourCount
+      if (cIdx >= this.starts.length) {
+        const cap = this.starts.length * 2
+        const nextStarts = new Int32Array(cap)
+        const nextEnds = new Int32Array(cap)
+        nextStarts.set(this.starts)
+        nextEnds.set(this.ends)
+        this.starts = nextStarts
+        this.ends = nextEnds
+      }
+      this.starts[cIdx] = this.currentStart
+      this.ends[cIdx] = this.quadCount
+      this.contourCount = cIdx + 1
+      this.currentStart = this.quadCount
+    }
+    this.pointX = this.startX
+    this.pointY = this.startY
+  }
+}
+
+export class ContourBoundsBuilder implements QuadraticTarget {
   minX = Infinity
   minY = Infinity
   maxX = -Infinity
@@ -300,6 +383,18 @@ export class ContourBoundsBuilder {
   private pointX = 0
   private pointY = 0
   private open = false
+  reset(): void {
+    this.minX = Infinity
+    this.minY = Infinity
+    this.maxX = -Infinity
+    this.maxY = -Infinity
+    this.hasCurve = false
+    this.startX = 0
+    this.startY = 0
+    this.pointX = 0
+    this.pointY = 0
+    this.open = false
+  }
   move(x: number, y: number): void {
     this.close()
     const fx = Math.fround(x),
@@ -321,14 +416,7 @@ export class ContourBoundsBuilder {
       by = Math.fround(cy),
       dx = Math.fround(x),
       dy = Math.fround(y)
-    if (
-      !Number.isFinite(ax) ||
-      !Number.isFinite(ay) ||
-      !Number.isFinite(bx) ||
-      !Number.isFinite(by) ||
-      !Number.isFinite(dx) ||
-      !Number.isFinite(dy)
-    )
+    if (!Number.isFinite(ax + ay + bx + by + dx + dy))
       throw new RangeError('SVG coordinates must be finite float32 values')
     if (ax !== bx || ay !== by || ax !== dx || ay !== dy) {
       this.hasCurve = true
@@ -374,9 +462,7 @@ export class ContourBoundsBuilder {
     r7: number,
     tolerance: number,
   ): boolean {
-    return subdivideCubic(r0, r1, r2, r3, r4, r5, r6, r7, tolerance, (cx, cy, x, y) => {
-      this.quad(cx, cy, x, y)
-    }).capped
+    return subdivideCubicTo(r0, r1, r2, r3, r4, r5, r6, r7, tolerance, this)
   }
   close(): void {
     if (this.open) {
@@ -406,6 +492,125 @@ function outward(value: number, up: boolean): number {
   OUTWARD_FLOAT[0] = rounded
   OUTWARD_UINT[0] = (OUTWARD_UINT[0] ?? 0) + (rounded >= 0 === up ? 1 : -1)
   return OUTWARD_FLOAT[0]
+}
+export function transformedFlatBounds(
+  data: Float32Array,
+  quadCount: number,
+  m: WindfoilAffine,
+): WindfoilBoundingBox {
+  if (quadCount === 0) return [0, 0, 0, 0]
+  const m0 = m[0],
+    m1 = m[1],
+    m2 = m[2],
+    m3 = m[3],
+    m4 = m[4],
+    m5 = m[5]
+  let minX = Infinity,
+    minY = Infinity,
+    maxX = -Infinity,
+    maxY = -Infinity
+  const len = quadCount * 6
+  for (let offset = 0; offset < len; offset += 6) {
+    const q0 = data[offset]!,
+      q1 = data[offset + 1]!,
+      q2 = data[offset + 2]!,
+      q3 = data[offset + 3]!,
+      q4 = data[offset + 4]!,
+      q5 = data[offset + 5]!
+    const ax = m0 * q0 + m2 * q1 + m4,
+      ay = m1 * q0 + m3 * q1 + m5,
+      bx = m0 * q2 + m2 * q3 + m4,
+      by = m1 * q2 + m3 * q3 + m5,
+      cx = m0 * q4 + m2 * q5 + m4,
+      cy = m1 * q4 + m3 * q5 + m5
+    if (ax < minX) minX = ax
+    if (cx < minX) minX = cx
+    if (ax > maxX) maxX = ax
+    if (cx > maxX) maxX = cx
+    if (ay < minY) minY = ay
+    if (cy < minY) minY = cy
+    if (ay > maxY) maxY = ay
+    if (cy > maxY) maxY = cy
+    if (bx < minX || bx > maxX) {
+      const t = (ax - bx) / (ax - 2 * bx + cx)
+      if (t > 0 && t < 1) {
+        const u = 1 - t
+        const x = u * u * ax + 2 * u * t * bx + t * t * cx
+        if (x < minX) minX = x
+        if (x > maxX) maxX = x
+      }
+    }
+    if (by < minY || by > maxY) {
+      const t = (ay - by) / (ay - 2 * by + cy)
+      if (t > 0 && t < 1) {
+        const u = 1 - t
+        const y = u * u * ay + 2 * u * t * by + t * t * cy
+        if (y < minY) minY = y
+        if (y > maxY) maxY = y
+      }
+    }
+  }
+  return [outward(minX, false), outward(minY, false), outward(maxX, true), outward(maxY, true)]
+}
+export function flatBoundsAndMonotone(
+  data: Float32Array,
+  quadCount: number,
+): { bbox: WindfoilBoundingBox; monotone: number } {
+  if (quadCount === 0) return { bbox: [0, 0, 0, 0], monotone: 0 }
+  let minX = Infinity,
+    minY = Infinity,
+    maxX = -Infinity,
+    maxY = -Infinity,
+    monotone = 0
+  const len = quadCount * 6
+  for (let offset = 0; offset < len; offset += 6) {
+    const ax = data[offset]!,
+      ay = data[offset + 1]!,
+      bx = data[offset + 2]!,
+      by = data[offset + 3]!,
+      cx = data[offset + 4]!,
+      cy = data[offset + 5]!
+    if (ax < minX) minX = ax
+    if (cx < minX) minX = cx
+    if (ax > maxX) maxX = ax
+    if (cx > maxX) maxX = cx
+    if (ay < minY) minY = ay
+    if (cy < minY) minY = cy
+    if (ay > maxY) maxY = ay
+    if (cy > maxY) maxY = cy
+    let hasTx = false,
+      tx = 0
+    if ((ax < bx && cx < bx) || (ax > bx && cx > bx)) {
+      tx = (ax - bx) / (ax - 2 * bx + cx)
+      if (tx > 0 && tx < 1) {
+        hasTx = true
+        if (bx < minX || bx > maxX) {
+          const u = 1 - tx
+          const x = u * u * ax + 2 * u * tx * bx + tx * tx * cx
+          if (x < minX) minX = x
+          if (x > maxX) maxX = x
+        }
+      }
+    }
+    let hasTy = false
+    if ((ay < by && cy < by) || (ay > by && cy > by)) {
+      const ty = (ay - by) / (ay - 2 * by + cy)
+      if (ty > 0 && ty < 1) {
+        hasTy = !hasTx || ty !== tx
+        if (by < minY || by > maxY) {
+          const u = 1 - ty
+          const y = u * u * ay + 2 * u * ty * by + ty * ty * cy
+          if (y < minY) minY = y
+          if (y > maxY) maxY = y
+        }
+      }
+    }
+    monotone += 1 + (hasTx ? 1 : 0) + (hasTy ? 1 : 0)
+  }
+  return {
+    bbox: [outward(minX, false), outward(minY, false), outward(maxX, true), outward(maxY, true)],
+    monotone,
+  }
 }
 export function transformedQuadraticBounds(
   quadratics: readonly WindfoilQuadratic[],

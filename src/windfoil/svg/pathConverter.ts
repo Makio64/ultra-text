@@ -3,7 +3,6 @@ import type {
   WindfoilAffine,
   WindfoilBoundingBox,
   WindfoilGlyphOutline,
-  WindfoilQuadratic,
   WindfoilSvgLayer,
   WindfoilSvgPaint,
   WindfoilSvgPath,
@@ -13,19 +12,19 @@ import type {
 import {
   affineNorm,
   ContourBoundsBuilder,
-  ContourBuilder,
   emitArcCubics,
+  flatBoundsAndMonotone,
+  FlatContourBuilder,
   identity,
   invert,
   multiply,
-  quadraticBounds,
-  transformedQuadraticBounds,
+  transformedFlatBounds,
 } from './curves.js'
-import type { PathRecord, Warn } from './document.js'
+import type { PathRecord, SvgViewport, Warn } from './document.js'
 import { viewportTransform } from './viewport.js'
 import { streamPathData, type PathSegmentVisitor } from './pathData.js'
 import { colorPaint } from './colors.js'
-import { canonicalizeWinding } from './winding.js'
+import { canonicalizeFlatContours } from './winding.js'
 
 interface ContourTarget {
   move(x: number, y: number): void
@@ -45,12 +44,129 @@ interface ContourTarget {
   close(): void
 }
 
-function streamTransformedPath(
+type InputPathRecord = WindfoilSvgPath & {
+  readonly source?: string
+  readonly alpha?: number
+  readonly element?: Element
+  readonly viewport?: readonly [number, number]
+  readonly viewports?: readonly SvgViewport[]
+}
+
+let stM0 = 1,
+  stM1 = 0,
+  stM2 = 0,
+  stM3 = 1,
+  stM4 = 0,
+  stM5 = 0,
+  stHalfTol = 0.125,
+  stX = 0,
+  stY = 0,
+  stSx = 0,
+  stSy = 0,
+  stCubics = 0,
+  stArcs = 0,
+  stSigmaMax = -1,
+  stError: number | undefined,
+  stMatrix: WindfoilAffine = identity,
+  stTarget: ContourTarget | null = null,
+  stWarn: Warn | null = null,
+  stSource = '',
+  stActive = false
+
+function sharedPushCubic(
+  p0: number,
+  p1: number,
+  p2: number,
+  p3: number,
+  p4: number,
+  p5: number,
+  p6: number,
+  p7: number,
+): void {
+  const capped = stTarget!.cubic(
+    stM0 * p0 + stM2 * p1 + stM4,
+    stM1 * p0 + stM3 * p1 + stM5,
+    stM0 * p2 + stM2 * p3 + stM4,
+    stM1 * p2 + stM3 * p3 + stM5,
+    stM0 * p4 + stM2 * p5 + stM4,
+    stM1 * p4 + stM3 * p5 + stM5,
+    stM0 * p6 + stM2 * p7 + stM4,
+    stM1 * p6 + stM3 * p7 + stM5,
+    stHalfTol,
+  )
+  if (capped && stWarn)
+    stWarn('tolerance-capped', 'Cubic conversion reached the 64-piece tolerance cap', stSource)
+}
+
+const sharedVisitor: PathSegmentVisitor = {
+  move(segX, segY) {
+    stTarget!.move(stM0 * segX + stM2 * segY + stM4, stM1 * segX + stM3 * segY + stM5)
+    stX = stSx = segX
+    stY = stSy = segY
+  },
+  line(segX, segY) {
+    stTarget!.line(stM0 * segX + stM2 * segY + stM4, stM1 * segX + stM3 * segY + stM5)
+    stX = segX
+    stY = segY
+  },
+  quad(cx, cy, segX, segY) {
+    stTarget!.quad(
+      stM0 * cx + stM2 * cy + stM4,
+      stM1 * cx + stM3 * cy + stM5,
+      stM0 * segX + stM2 * segY + stM4,
+      stM1 * segX + stM3 * segY + stM5,
+    )
+    stX = segX
+    stY = segY
+  },
+  cubic(x1, y1, x2, y2, segX, segY) {
+    stCubics++
+    sharedPushCubic(stX, stY, x1, y1, x2, y2, segX, segY)
+    stX = segX
+    stY = segY
+  },
+  arc(rx, ry, rotation, large, sweep, segX, segY) {
+    stArcs++
+    if (!rx || !ry) {
+      stTarget!.line(stM0 * segX + stM2 * segY + stM4, stM1 * segX + stM3 * segY + stM5)
+    } else {
+      if (stSigmaMax < 0) stSigmaMax = affineNorm(stMatrix)
+      emitArcCubics(
+        stX,
+        stY,
+        rx,
+        ry,
+        rotation,
+        large,
+        sweep,
+        segX,
+        segY,
+        stSigmaMax,
+        stHalfTol,
+        sharedPushCubic,
+      )
+    }
+    stX = segX
+    stY = segY
+  },
+  close() {
+    stTarget!.close()
+    stX = stSx
+    stY = stSy
+  },
+}
+
+const sharedContours = new FlatContourBuilder()
+const sharedBoundsBuilder = new ContourBoundsBuilder()
+const sharedUserBoundsBuilder = new ContourBoundsBuilder()
+
+function runStreamLocal(
   d: string,
   matrix: WindfoilAffine,
   tolerance: number,
   target: ContourTarget,
-  onCapped?: () => void,
+  warn: Warn | null,
+  source: string,
 ): { cubics: number; arcs: number; error: number | undefined } {
   const m0 = matrix[0],
     m1 = matrix[1],
@@ -87,9 +203,10 @@ function streamTransformedPath(
       m1 * p6 + m3 * p7 + m5,
       halfTol,
     )
-    if (capped && onCapped) onCapped()
+    if (capped && warn)
+      warn('tolerance-capped', 'Cubic conversion reached the 64-piece tolerance cap', source)
   }
-  const visitor: PathSegmentVisitor = {
+  const error = streamPathData(d, {
     move(segX, segY) {
       target.move(m0 * segX + m2 * segY + m4, m1 * segX + m3 * segY + m5)
       x = sx = segX
@@ -145,43 +262,98 @@ function streamTransformedPath(
       x = sx
       y = sy
     },
-  }
-  const error = streamPathData(d, visitor)
+  })
   target.close()
   return { cubics, arcs, error }
 }
 
-function contoursFromPath(
+function streamTransformedPath(
   d: string,
   matrix: WindfoilAffine,
   tolerance: number,
-  warn: Warn,
+  target: ContourTarget,
+  warn: Warn | null,
   source: string,
-  warnPathError: boolean,
-): { contours: WindfoilQuadratic[][]; cubics: number; arcs: number } {
-  const builder = new ContourBuilder()
-  const res = streamTransformedPath(d, matrix, tolerance, builder, () => {
-    warn('tolerance-capped', 'Cubic conversion reached the 64-piece tolerance cap', source)
-  })
-  if (warnPathError && res.error !== undefined) {
-    warn('path-data-error', `Invalid path data at character ${res.error}`, source)
+): boolean {
+  if (stActive) {
+    const res = runStreamLocal(d, matrix, tolerance, target, warn, source)
+    stCubics = res.cubics
+    stArcs = res.arcs
+    stError = res.error
+    return false
   }
-  return { contours: builder.contours, cubics: res.cubics, arcs: res.arcs }
-}
-function monotoneCount(quads: readonly WindfoilQuadratic[]): number {
-  let count = 0
-  for (const q of quads) {
-    const tx = (q[0] - q[2]) / (q[0] - 2 * q[2] + q[4])
-    const ty = (q[1] - q[3]) / (q[1] - 2 * q[3] + q[5])
-    const hasTx = tx > 0 && tx < 1
-    const hasTy = ty > 0 && ty < 1 && ty !== tx
-    count += 1 + (hasTx ? 1 : 0) + (hasTy ? 1 : 0)
+  stActive = true
+  try {
+    stM0 = matrix[0]
+    stM1 = matrix[1]
+    stM2 = matrix[2]
+    stM3 = matrix[3]
+    stM4 = matrix[4]
+    stM5 = matrix[5]
+    stHalfTol = tolerance * 0.5
+    stX = 0
+    stY = 0
+    stSx = 0
+    stSy = 0
+    stCubics = 0
+    stArcs = 0
+    stSigmaMax = -1
+    stMatrix = matrix
+    stTarget = target
+    stWarn = warn
+    stSource = source
+    stError = streamPathData(d, sharedVisitor)
+    target.close()
+  } finally {
+    stTarget = null
+    stWarn = null
+    stActive = false
   }
-  return count
+  return true
 }
+
+function buildCanonicalFloat32(
+  srcData: Float32Array,
+  starts: Int32Array,
+  ends: Int32Array,
+  contourCount: number,
+  keep: Int8Array,
+  outContourCount: number,
+  outQuadCount: number,
+): Float32Array {
+  if (outContourCount === 1 && contourCount === 1 && keep[0]! > 0) {
+    return srcData.slice(starts[0]! * 6, ends[0]! * 6)
+  }
+  const flat = new Float32Array(outQuadCount * 6)
+  let writeOff = 0
+  for (let i = 0; i < contourCount; i++) {
+    const k = keep[i]!
+    if (!k) continue
+    const sOff = starts[i]! * 6,
+      eOff = ends[i]! * 6
+    if (k > 0) {
+      flat.set(srcData.subarray(sOff, eOff), writeOff)
+      writeOff += eOff - sOff
+    } else {
+      for (let rOff = eOff - 6; rOff >= sOff; rOff -= 6) {
+        flat[writeOff] = srcData[rOff + 4]!
+        flat[writeOff + 1] = srcData[rOff + 5]!
+        flat[writeOff + 2] = srcData[rOff + 2]!
+        flat[writeOff + 3] = srcData[rOff + 3]!
+        flat[writeOff + 4] = srcData[rOff]!
+        flat[writeOff + 5] = srcData[rOff + 1]!
+        writeOff += 6
+      }
+    }
+  }
+  return flat
+}
+
+const emptyBounds: WindfoilBoundingBox = [0, 0, 0, 0]
+
 /** Convert filled SVG geometry to closed, float32-exact, Y-up Windfoil outlines. */
 export function convertSvgPaths(
-  paths: readonly PathRecord[],
+  paths: readonly InputPathRecord[],
   options: SvgToWindfoilOptions = {},
   paintResolver?: (
     record: PathRecord,
@@ -200,63 +372,86 @@ export function convertSvgPaths(
   const em = options.em ?? { unitsPerEm: 1000, ascent: 1000, descent: 0 },
     tolerance = options.tolerance ?? em.unitsPerEm / 4000
   if (
-    ![em.unitsPerEm, em.ascent, em.descent, tolerance, em.advance ?? 1].every(Number.isFinite) ||
+    !Number.isFinite(em.unitsPerEm) ||
+    !Number.isFinite(em.ascent) ||
+    !Number.isFinite(em.descent) ||
+    !Number.isFinite(tolerance) ||
+    (em.advance !== undefined && !Number.isFinite(em.advance)) ||
     em.unitsPerEm <= 0 ||
     em.ascent <= em.descent ||
     tolerance <= 0 ||
     (em.advance !== undefined && em.advance <= 0)
   )
     throw new RangeError('SVG em dimensions and tolerance must be finite and positive')
-  for (const limit of [options.maxElements, options.maxPathData])
-    if (limit !== undefined && (!Number.isSafeInteger(limit) || limit < 1))
-      throw new RangeError('SVG limits must be positive safe integers')
+  if (
+    (options.maxElements !== undefined &&
+      (!Number.isSafeInteger(options.maxElements) || options.maxElements < 1)) ||
+    (options.maxPathData !== undefined &&
+      (!Number.isSafeInteger(options.maxPathData) || options.maxPathData < 1))
+  )
+    throw new RangeError('SVG limits must be positive safe integers')
+  const maxElements = options.maxElements ?? 10000
+  const maxPathData = options.maxPathData ?? 1000000
   let characters = 0
-  const parsed: PathRecord[] = []
-  for (const record of paths) {
-    if (
-      parsed.length >= (options.maxElements ?? 10000) ||
-      (characters += record.d.length) > (options.maxPathData ?? 1000000)
-    ) {
-      warn('limit-exceeded', 'SVG path expansion limit exceeded', record.source)
+  const parsed: InputPathRecord[] = []
+  const parsedSources: string[] = []
+  for (let i = 0; i < paths.length; i++) {
+    const record = paths[i]!
+    const source = record.source ?? `path[${i}]`
+    if (parsed.length >= maxElements || (characters += record.d.length) > maxPathData) {
+      warn('limit-exceeded', 'SVG path expansion limit exceeded', source)
       break
     }
     if (record.fill === 'none' || record.alpha === 0) continue
-    if (
-      record.transform &&
-      (Array.from(record.transform).length !== 6 || !record.transform.every(Number.isFinite))
-    )
-      throw new TypeError('SVG transforms require six finite values')
-    if (
-      record.transform &&
-      record.transform[0] * record.transform[3] - record.transform[1] * record.transform[2] === 0
-    ) {
-      warn('degenerate-transform', 'Singular SVG transform', record.source)
-      continue
+    const t = record.transform
+    if (t) {
+      if (
+        (t as readonly number[]).length !== 6 ||
+        !Number.isFinite(t[0]) ||
+        !Number.isFinite(t[1]) ||
+        !Number.isFinite(t[2]) ||
+        !Number.isFinite(t[3]) ||
+        !Number.isFinite(t[4]) ||
+        !Number.isFinite(t[5])
+      )
+        throw new TypeError('SVG transforms require six finite values')
+      if (t[0] * t[3] - t[1] * t[2] === 0) {
+        warn('degenerate-transform', 'Singular SVG transform', source)
+        continue
+      }
     }
     parsed.push(record)
+    parsedSources.push(source)
   }
   let viewBox = options.viewBox
   let warnedErrorsInPass1 = false
   if (!viewBox) {
     warnedErrorsInPass1 = true
-    const boundsBuilder = new ContourBoundsBuilder()
-    for (const record of parsed) {
-      const res = streamTransformedPath(
+    const boundsBuilder = stActive ? new ContourBoundsBuilder() : sharedBoundsBuilder
+    boundsBuilder.reset()
+    for (let i = 0; i < parsed.length; i++) {
+      const record = parsed[i]!
+      streamTransformedPath(
         record.d,
         record.transform ?? identity,
         tolerance,
         boundsBuilder,
+        null,
+        parsedSources[i]!,
       )
-      if (res.error !== undefined) {
-        warn('path-data-error', `Invalid path data at character ${res.error}`, record.source)
+      if (stError !== undefined) {
+        warn('path-data-error', `Invalid path data at character ${stError}`, parsedSources[i])
       }
     }
     const bounds = boundsBuilder.bounds()
     viewBox = [bounds[0], bounds[1], bounds[2] - bounds[0] || 1, bounds[3] - bounds[1] || 1]
   }
   if (
-    Array.from(viewBox).length !== 4 ||
-    !viewBox.every(Number.isFinite) ||
+    (viewBox as readonly number[]).length !== 4 ||
+    !Number.isFinite(viewBox[0]) ||
+    !Number.isFinite(viewBox[1]) ||
+    !Number.isFinite(viewBox[2]) ||
+    !Number.isFinite(viewBox[3]) ||
     viewBox[2] <= 0 ||
     viewBox[3] <= 0
   )
@@ -283,128 +478,127 @@ export function convertSvgPaths(
     mergedMinY = Infinity,
     mergedMaxX = -Infinity,
     mergedMaxY = -Infinity
-  const outline = (quads: readonly WindfoilQuadratic[]): WindfoilGlyphOutline => {
-    const flat = new Float32Array(quads.length * 6)
-    for (let i = 0; i < quads.length; i++) {
-      const q = quads[i]!
-      const offset = i * 6
-      flat[offset] = q[0]
-      flat[offset + 1] = q[1]
-      flat[offset + 2] = q[2]
-      flat[offset + 3] = q[3]
-      flat[offset + 4] = q[4]
-      flat[offset + 5] = q[5]
+  const checkOverlaps = options.checkOverlaps !== false
+  const contourBuilder = stActive ? new FlatContourBuilder() : sharedContours
+  const userBoundsBuilder = stActive ? new ContourBoundsBuilder() : sharedUserBoundsBuilder
+  for (let i = 0; i < parsed.length; i++) {
+    const record = parsed[i]!,
+      source = parsedSources[i]!
+    const transform = record.transform ? multiply(mapping, record.transform) : mapping
+    contourBuilder.reset()
+    streamTransformedPath(record.d, transform, tolerance, contourBuilder, warn, source)
+    const pathCubics = stCubics,
+      pathArcs = stArcs
+    if (!warnedErrorsInPass1 && stError !== undefined) {
+      warn('path-data-error', `Invalid path data at character ${stError}`, source)
     }
-    return {
-      unitsPerEm: em.unitsPerEm,
-      ascent: em.ascent,
-      descent: em.descent,
-      bbox: quadraticBounds(quads),
-      quadratics: flat,
-    }
-  }
-  const emptyBounds: WindfoilBoundingBox = [0, 0, 0, 0]
-  const noopWarn: Warn = () => undefined
-  for (const record of parsed) {
-    const transform = record.transform ? multiply(mapping, record.transform) : mapping,
-      converted = contoursFromPath(
-        record.d,
-        transform,
-        tolerance,
-        warn,
-        record.source,
-        !warnedErrorsInPass1,
-      )
-    const canonical = canonicalizeWinding(
-      converted.contours,
+    const canonical = canonicalizeFlatContours(
+      contourBuilder.data,
+      contourBuilder.starts,
+      contourBuilder.ends,
+      contourBuilder.contourCount,
       record.fillRule ?? 'nonzero',
       tolerance,
-      options.checkOverlaps !== false,
+      checkOverlaps,
     )
     if (canonical.intersects)
       warn(
         record.fillRule === 'evenodd' ? 'evenodd-ambiguous' : 'self-intersection',
         'Intersecting contours use nonzero winding; normalize with picosvg for exact fill',
-        record.source,
+        source,
       )
-    const canonContours = canonical.contours
-    const quads =
-      canonContours.length === 1
-        ? canonContours[0]!
-        : canonContours.length === 0
-          ? []
-          : canonContours.flat()
-    if (!quads.length) continue
+    if (!canonical.outQuadCount) continue
+    const flat = buildCanonicalFloat32(
+      contourBuilder.data,
+      contourBuilder.starts,
+      contourBuilder.ends,
+      contourBuilder.contourCount,
+      canonical.keep,
+      canonical.outContourCount,
+      canonical.outQuadCount,
+    )
+    const { bbox: rBox, monotone } = flatBoundsAndMonotone(flat, canonical.outQuadCount)
+    const result: WindfoilGlyphOutline = {
+      unitsPerEm: em.unitsPerEm,
+      ascent: em.ascent,
+      descent: em.descent,
+      bbox: rBox,
+      quadratics: flat,
+    }
     const fill = record.fill ?? ''
     const needsUserBounds =
       paintResolver !== undefined &&
       record.element !== undefined &&
       (fill.charCodeAt(0) | 32) === 117 &&
       /^url\(/i.test(fill)
-    const userBounds = needsUserBounds
-      ? quadraticBounds(
-          contoursFromPath(
-            record.d,
-            identity,
-            tolerance,
-            noopWarn,
-            record.source,
-            false,
-          ).contours.flat(),
+    let userBounds = emptyBounds
+    if (needsUserBounds) {
+      userBoundsBuilder.reset()
+      streamTransformedPath(record.d, identity, tolerance, userBoundsBuilder, null, source)
+      userBounds = userBoundsBuilder.bounds()
+    }
+    const paint = paintResolver
+      ? paintResolver(
+          record.source ? (record as PathRecord) : { ...record, source },
+          transform,
+          userBounds,
         )
-      : emptyBounds
-    const result = outline(quads),
-      paint = paintResolver
-        ? paintResolver(record, transform, userBounds)
-        : colorPaint(record.fill ?? 'black', record.alpha ?? 1)
+      : colorPaint(record.fill ?? 'black', record.alpha ?? 1)
     if (paint.type === 'unsupported')
-      warn('unsupported-paint', `Unsupported SVG paint ${paint.value}`, record.source)
+      warn('unsupported-paint', `Unsupported SVG paint ${paint.value}`, source)
     if (
-      options.checkOverlaps !== false &&
-      layers.some((layer) => {
-        const a = layer.outline.bbox,
-          b = result.bbox
-        return a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3]
-      })
-    )
-      warn(
-        'overlap',
-        'Merged SVG elements overlap; use separate layers for independent coverage',
-        record.source,
-      )
-    if (
-      result.bbox[0] < 0 ||
-      result.bbox[1] < em.descent ||
-      result.bbox[2] > advance ||
-      result.bbox[3] > em.ascent ||
-      record.viewports?.some((viewport) => {
+      checkOverlaps &&
+      layers.length > 0 &&
+      rBox[0] < mergedMaxX &&
+      mergedMinX < rBox[2] &&
+      rBox[1] < mergedMaxY &&
+      mergedMinY < rBox[3]
+    ) {
+      for (const layer of layers) {
+        const a = layer.outline.bbox
+        if (a[0] < rBox[2] && rBox[0] < a[2] && a[1] < rBox[3] && rBox[1] < a[3]) {
+          warn(
+            'overlap',
+            'Merged SVG elements overlap; use separate layers for independent coverage',
+            source,
+          )
+          break
+        }
+      }
+    }
+    let overflow = rBox[0] < 0 || rBox[1] < em.descent || rBox[2] > advance || rBox[3] > em.ascent
+    if (!overflow && record.viewports) {
+      for (const viewport of record.viewports) {
         const toViewport = multiply(viewport.inverse, invMapping),
-          bounds = transformedQuadraticBounds(quads, toViewport),
+          bounds = transformedFlatBounds(flat, canonical.outQuadCount, toViewport),
           epsilon = Math.max(viewport.width, viewport.height) * 1e-6
-        return (
+        if (
           bounds[0] < -epsilon ||
           bounds[1] < -epsilon ||
           bounds[2] > viewport.width + epsilon ||
           bounds[3] > viewport.height + epsilon
-        )
-      })
-    )
+        ) {
+          overflow = true
+          break
+        }
+      }
+    }
+    if (overflow)
       warn(
         'viewport-overflow',
         'SVG ink extends outside its viewport; clipping is not applied',
-        record.source,
+        source,
       )
-    layers.push({ outline: result, paint, source: record.source })
-    const rBox = result.bbox
+    layers.push({ outline: result, paint, source })
     if (rBox[0] < mergedMinX) mergedMinX = rBox[0]
     if (rBox[1] < mergedMinY) mergedMinY = rBox[1]
     if (rBox[2] > mergedMaxX) mergedMaxX = rBox[2]
     if (rBox[3] > mergedMaxY) mergedMaxY = rBox[3]
-    totalQuads += quads.length
-    monotonePieces += monotoneCount(quads)
-    contours += canonContours.length
-    cubics += converted.cubics
-    arcs += converted.arcs
+    totalQuads += canonical.outQuadCount
+    monotonePieces += monotone
+    contours += canonical.outContourCount
+    cubics += pathCubics
+    arcs += pathArcs
     droppedContours += canonical.dropped
   }
   if (monotonePieces > 640)
@@ -450,8 +644,5 @@ export function windfoilOutlineFromSvgPaths(
   const paths: readonly WindfoilSvgPath[] = Array.isArray(source)
     ? (source as readonly WindfoilSvgPath[])
     : [source as WindfoilSvgPath]
-  return convertSvgPaths(
-    paths.map((record, index) => ({ ...record, source: `path[${index}]` })),
-    options,
-  )
+  return convertSvgPaths(paths, options)
 }

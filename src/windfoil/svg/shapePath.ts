@@ -34,19 +34,19 @@ export function shapePaths(
   const paths = source.paths.map((path, index): PathRecord => {
     let d = ''
     for (const sub of path.subPaths) {
+      const curves = sub.curves
       let first = true
-      for (const object of sub.curves) {
-        const curve = object as Curve,
-          point = (v: Vector): string => `${v.x} ${v.y}`
+      for (const object of curves) {
+        const curve = object as Curve
         if (curve.isLineCurve && curve.v1 && curve.v2) {
-          if (first) d += `M${point(curve.v1)}`
-          d += `L${point(curve.v2)}`
+          if (first) d += `M${curve.v1.x} ${curve.v1.y}`
+          d += `L${curve.v2.x} ${curve.v2.y}`
         } else if (curve.isQuadraticBezierCurve && curve.v0 && curve.v1 && curve.v2) {
-          if (first) d += `M${point(curve.v0)}`
-          d += `Q${point(curve.v1)} ${point(curve.v2)}`
+          if (first) d += `M${curve.v0.x} ${curve.v0.y}`
+          d += `Q${curve.v1.x} ${curve.v1.y} ${curve.v2.x} ${curve.v2.y}`
         } else if (curve.isCubicBezierCurve && curve.v0 && curve.v1 && curve.v2 && curve.v3) {
-          if (first) d += `M${point(curve.v0)}`
-          d += `C${point(curve.v1)} ${point(curve.v2)} ${point(curve.v3)}`
+          if (first) d += `M${curve.v0.x} ${curve.v0.y}`
+          d += `C${curve.v1.x} ${curve.v1.y} ${curve.v2.x} ${curve.v2.y} ${curve.v3.x} ${curve.v3.y}`
         } else if (curve.isEllipseCurve) {
           const {
             aX = 0,
@@ -62,35 +62,37 @@ export function shapePaths(
           while (delta < 0) delta += Math.PI * 2
           while (delta > Math.PI * 2) delta -= Math.PI * 2
           if (aClockwise) delta = delta === Math.PI * 2 ? -Math.PI * 2 : delta - Math.PI * 2
-          const p = (a: number): Vector => ({
-            x:
-              aX +
-              xRadius * Math.cos(a) * Math.cos(aRotation) -
-              yRadius * Math.sin(a) * Math.sin(aRotation),
-            y:
-              aY +
-              xRadius * Math.cos(a) * Math.sin(aRotation) +
-              yRadius * Math.sin(a) * Math.cos(aRotation),
-          })
-          if (first) d += `M${point(p(aStartAngle))}`
-          const count = Math.max(1, Math.ceil(Math.abs(delta) / (Math.PI / 2)))
-          for (let i = 1; i <= count; i++)
-            d += `A${xRadius} ${yRadius} ${(aRotation * 180) / Math.PI} 0 ${aClockwise ? 0 : 1} ${point(p(aStartAngle + (delta * i) / count))}`
+          const cosR = Math.cos(aRotation),
+            sinR = Math.sin(aRotation)
+          if (first) {
+            const c0 = Math.cos(aStartAngle),
+              s0 = Math.sin(aStartAngle)
+            d += `M${aX + xRadius * c0 * cosR - yRadius * s0 * sinR} ${aY + xRadius * c0 * sinR + yRadius * s0 * cosR}`
+          }
+          const count = Math.max(1, Math.ceil(Math.abs(delta) / (Math.PI / 2))),
+            rotDeg = (aRotation * 180) / Math.PI,
+            sweepFlag = aClockwise ? 0 : 1
+          for (let i = 1; i <= count; i++) {
+            const a = aStartAngle + (delta * i) / count,
+              ca = Math.cos(a),
+              sa = Math.sin(a)
+            d += `A${xRadius} ${yRadius} ${rotDeg} 0 ${sweepFlag} ${aX + xRadius * ca * cosR - yRadius * sa * sinR} ${aY + xRadius * ca * sinR + yRadius * sa * cosR}`
+          }
         } else warn('unsupported-element', 'Unsupported SVGLoader curve', `path[${index}]`)
         first = false
       }
       d += 'Z'
     }
     const raw = path.userData?.['style'],
-      style = typeof raw === 'object' && raw !== null ? (raw as Record<string, unknown>) : {}
-    if (style['stroke'] && style['stroke'] !== 'none' && Number(style['strokeWidth'] ?? 1) > 0)
+      style = typeof raw === 'object' && raw !== null ? (raw as Record<string, unknown>) : null
+    if (style?.['stroke'] && style['stroke'] !== 'none' && Number(style['strokeWidth'] ?? 1) > 0)
       warn('stroke-ignored', 'SVGLoader strokes are ignored', `path[${index}]`)
     return {
       d,
       source: `path[${index}]`,
-      fill: typeof style['fill'] === 'string' ? style['fill'] : 'black',
-      fillRule: style['fillRule'] === 'evenodd' ? 'evenodd' : 'nonzero',
-      alpha: Number(style['opacity'] ?? 1) * Number(style['fillOpacity'] ?? 1),
+      fill: typeof style?.['fill'] === 'string' ? style['fill'] : 'black',
+      fillRule: style?.['fillRule'] === 'evenodd' ? 'evenodd' : 'nonzero',
+      alpha: style ? Number(style['opacity'] ?? 1) * Number(style['fillOpacity'] ?? 1) : 1,
     }
   })
   return {

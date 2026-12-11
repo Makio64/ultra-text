@@ -63,7 +63,7 @@ export function packWindfoilLayers(prepared: WindfoilPreprocessResult, signal?: 
     if (!header.layers) continue
     throwIfAborted(signal)
     const first = all.length
-    all.push(...header.layers)
+    for (const layer of header.layers) all.push(layer)
     glyphs.set(key, { ...header, layerStart: first, layerCount: all.length - first })
   }
   const normalized = new Array<ReturnType<typeof normalizeWindfoilPaint>>(all.length)
@@ -77,11 +77,12 @@ export function packWindfoilLayers(prepared: WindfoilPreprocessResult, signal?: 
   }
   const packed = packWindfoilPaints(normalized)
   const table = new Uint32Array(all.length * 12),
-    opaque: number[] = []
+    opaque = new Uint8Array(all.length)
   let tableWords = 0
+  let rowIndex = 0
   const liveGlyphs = new Map<string, WindfoilCompositeHeader>()
   for (const [key, header] of glyphs) {
-    const first = tableWords / 12
+    const first = rowIndex
     const clip = header.clipBox,
       box = header.bbox
     const clippedOut =
@@ -98,7 +99,7 @@ export function packWindfoilLayers(prepared: WindfoilPreprocessResult, signal?: 
       layer.paintIndex = paintIndex
       live.push(layer)
       monotonePieceCount += layer.monotonePieceCount
-      opaque.push(windfoilPaintOpaque(paint) ? 1 : 0)
+      opaque[rowIndex++] = windfoilPaintOpaque(paint) ? 1 : 0
       const layerBox = layer.bbox
       table[tableWords] = layer.rowBase
       table[tableWords + 1] = layer.bandCount
@@ -117,7 +118,7 @@ export function packWindfoilLayers(prepared: WindfoilPreprocessResult, signal?: 
       ...header,
       layers: live,
       layerStart: first,
-      layerCount: tableWords / 12 - first,
+      layerCount: rowIndex - first,
       monotonePieceCount,
     }
     liveGlyphs.set(key, amended)

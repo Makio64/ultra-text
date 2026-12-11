@@ -1,6 +1,11 @@
 import { describe, expect, it, vi } from 'vitest'
 import { LinearFilter, LinearMipmapLinearFilter, RGBAFormat, SRGBColorSpace } from 'three/webgpu'
-import { encodeColorBand, prewarmColorGlyphsWasm, slotHasColor } from '../src/atlas/colorGlyphs.js'
+import {
+  classifyColorBandSlots,
+  encodeColorBand,
+  prewarmColorGlyphsWasm,
+  slotHasColor,
+} from '../src/atlas/colorGlyphs.js'
 import { createColorLayer } from '../src/atlas/colorTexture.js'
 import { encodeColorBand as referenceColorBand } from './helpers/color-band-reference.js'
 
@@ -324,5 +329,126 @@ describe('createColorLayer', () => {
     expect(layer.texture.minFilter).toBe(LinearMipmapLinearFilter)
     expect(layer.texture.anisotropy).toBe(4)
     expect(createColorLayer(band, 4, {}, 4).texture.minFilter).toBe(LinearFilter)
+  })
+})
+
+describe('classifyColorBandSlots and center-outward slotHasColor', () => {
+  it('detects color ink at top edge, bottom edge, vertical center, and unaligned views', () => {
+    const w = 15
+    const h = 15
+    for (const py of [0, h >> 1, h - 1]) {
+      const white = new Uint8ClampedArray(w * h * 4)
+      const black = new Uint8ClampedArray(w * h * 4)
+      // Fill white/black background
+      for (let i = 0; i < w * h; i++) {
+        white[i * 4] = 255
+        white[i * 4 + 1] = 255
+        white[i * 4 + 2] = 255
+        white[i * 4 + 3] = 255
+        black[i * 4 + 3] = 255
+      }
+      // Put one colored pixel inside an inset slot { x: 2, y: 2, width: 11, height: 11 }
+      const ix = py === 0 ? 2 : py === h - 1 ? 12 : 7
+      const iy = Math.min(12, Math.max(2, py))
+      const idx = (iy * w + ix) * 4
+      white[idx] = 230
+      white[idx + 1] = 110
+      white[idx + 2] = 40
+      black[idx] = 230
+      black[idx + 1] = 110
+      black[idx + 2] = 40
+
+      const slot = { x: 2, y: 2, width: 11, height: 11 }
+      expect(slotHasColor(white, black, w, slot)).toBe(true)
+
+      // Unaligned byteOffset (+2 bytes) fallback path
+      const wRaw = new Uint8Array(white.byteLength + 6)
+      const bRaw = new Uint8Array(black.byteLength + 6)
+      wRaw.set(white, 2)
+      bRaw.set(black, 2)
+      const wUnaligned = new Uint8ClampedArray(wRaw.buffer, 2, white.length)
+      const bUnaligned = new Uint8ClampedArray(bRaw.buffer, 2, black.length)
+      expect(slotHasColor(wUnaligned, bUnaligned, w, slot)).toBe(true)
+    }
+
+    // Pure monochrome stroke on white vs black produces false
+    const monoW = new Uint8ClampedArray(w * h * 4)
+    const monoB = new Uint8ClampedArray(w * h * 4)
+    for (let i = 0; i < w * h; i++) {
+      const p = i * 4
+      monoW[p] = monoW[p + 1] = monoW[p + 2] = monoW[p + 3] = 255
+      monoB[p + 3] = 255
+    }
+    const center = (7 * w + 7) * 4
+    monoW[center] = 220
+    monoW[center + 1] = 220
+    monoW[center + 2] = 220
+    monoB[center] = 0
+    monoB[center + 1] = 0
+    monoB[center + 2] = 0
+    expect(slotHasColor(monoW, monoB, w, { x: 0, y: 0, width: w, height: h })).toBe(false)
+  })
+
+  it('matches encodeColorBand().colored across 30 seeded multi-slot random bands', () => {
+    let seed = 0x51a7c0de
+    const nextU32 = () => {
+      seed = (seed * 1664525 + 1013904223) >>> 0
+      return seed
+    }
+    for (let trial = 0; trial < 30; trial++) {
+      const w = 13 + (nextU32() % 45)
+      const h = 11 + (nextU32() % 41)
+      const white = new Uint8ClampedArray(w * h * 4)
+      const black = new Uint8ClampedArray(w * h * 4)
+      const slots = [
+        { x: 0, y: 0, width: 0, height: 5 },
+        { x: 1, y: 1, width: 5, height: 0 },
+      ]
+      const count = 4 + (nextU32() % 6)
+      for (let s = 0; s < count; s++) {
+        const sw = 1 + (nextU32() % Math.max(1, Math.min(14, w - 1)))
+        const sh = 1 + (nextU32() % Math.max(1, Math.min(14, h - 1)))
+        const sx = nextU32() % Math.max(1, w - sw)
+        const sy = nextU32() % Math.max(1, h - sh)
+        slots.push({ x: sx, y: sy, width: sw, height: sh })
+        const mode = nextU32() % 4
+        if (mode === 0) continue // empty slot
+        const hits = mode === 1 ? 1 : 3
+        for (let k = 0; k < hits; k++) {
+          const px = sx + (nextU32() % sw)
+          const py = sy + (nextU32() % sh)
+          const i = (py * w + px) * 4
+          if (mode === 3) {
+            // Color ink
+            const r = 40 + (nextU32() % 200)
+            const g = 40 + (nextU32() % 200)
+            const b = 40 + (nextU32() % 200)
+            const a = 128 + (nextU32() % 128)
+            white[i] = r
+            white[i + 1] = g
+            white[i + 2] = b
+            white[i + 3] = a
+            black[i] = r
+            black[i + 1] = g
+            black[i + 2] = b
+            black[i + 3] = a
+          } else {
+            // Monochrome barrier ink (white background passes through, black blocks)
+            const a = 128 + (nextU32() % 128)
+            white[i] = 255
+            white[i + 1] = 255
+            white[i + 2] = 255
+            white[i + 3] = a
+            black[i] = 0
+            black[i + 1] = 0
+            black[i + 2] = 0
+            black[i + 3] = a
+          }
+        }
+      }
+      const fast = classifyColorBandSlots(white, black, w, slots)
+      const encoded = encodeColorBand(white, black, w, h, 0, slots)
+      expect(fast).toEqual(encoded.colored)
+    }
   })
 })

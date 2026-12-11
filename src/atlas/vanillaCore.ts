@@ -13,10 +13,11 @@ import type {
   TextClass,
   TextCss,
 } from '../types.js'
-import { layoutSignatureOf } from '../dom/layoutSignature.js'
-import { isUnclippedSnapshot } from '../dom/markup.js'
+import { isUnclippedSnapshot, withImmutableCapture } from '../dom/markup.js'
 import { collectDomSnapshot } from '../dom/snapshot.js'
+import { snapshotsEqual } from '../dom/snapshotsEqual.js'
 import { resolveDomTextTone, type ResolvedTextTone } from '../dom/tone.js'
+import { gpuAtlasDevices, prefersColdCpuDevice, type ColdAtlasDevice } from './coldAtlas.js'
 import type { PreparedCpuWorker } from './cpuWorker.js'
 import { shouldUseCpuWorker } from './cpuWorkerPolicy.js'
 import {
@@ -40,6 +41,7 @@ import {
   supportsAsyncAtlasPipelines,
   supportsDirectStore as hasDirectStoreFeature,
   takeDeferredColorBleed,
+  TILED_MAX_TEXELS,
 } from './gpuCommon.js'
 import { isColorCandidate, rasterizeGlyphAtlas, type ShapeRows } from './rasterize.js'
 import type * as VanillaExtrasMod from './vanillaExtras.js'
@@ -92,6 +94,7 @@ function prepareAtlasPasses(
   element?: HTMLElement,
   bakeSize = 96,
 ): void {
+  gpuAtlasDevices.add(device)
   const directStore = hasDirectStoreFeature(device.features)
   const workgroupDim = selectWorkgroupDimension(device.limits)
   if (mipmaps) {
@@ -127,6 +130,7 @@ export async function buildVanillaGpuSdfAtlas(
   options: Omit<BuildSdfAtlasOptions, 'mode'> = {},
 ): Promise<VanillaSdfAtlas> {
   options.signal?.throwIfAborted()
+  gpuAtlasDevices.add(device)
   const { width, height } = raster
   const radius = edtRadius(raster.pxRange)
   const directStore = hasDirectStoreFeature(device.features)
@@ -312,8 +316,9 @@ let warnedVanillaGpuFallback = false
 /**
  * Engine-agnostic SDF atlas builder. Accepts a `GPUDevice`, an object holding `{ device }`
  * (such as an engine's renderer), or `null`/`undefined` for CPU generation.
- * In `'auto'` mode (default), tries the WebGPU JFA path when a device is provided and falls
- * back to the exact CPU EDT encoder if the device is absent or rejects the passes.
+ * In `'auto'` mode (default), can choose CPU for small, cold monochrome atlases on Windows,
+ * and otherwise tries the WebGPU JFA path when a device is provided, falling back to the
+ * exact CPU EDT encoder if the device is absent or rejects the passes.
  */
 export async function buildVanillaSdfAtlas(
   deviceOrRenderer: VanillaGpuDeviceSource,
@@ -328,14 +333,14 @@ export async function buildVanillaSdfAtlas(
   const mode = options.mode ?? 'auto'
   const device = resolveGpuDevice(deviceOrRenderer)
 
-  const fallbackCpu = async (withDevice: boolean) => {
+  const fallbackCpu = async (withDevice: boolean, useWorkerPolicy = controllerPolicy) => {
     if (raster.colorBand) flushDeferredColorBleed(raster.colorBand.data)
     const { buildVanillaCpuSdfAtlas } = await import('./vanillaCpuAtlas.js')
     return buildVanillaCpuSdfAtlas(
       raster,
       withDevice ? { ...options, device } : options,
       preparedWorker,
-      controllerPolicy,
+      useWorkerPolicy,
     )
   }
   if (mode === 'cpu') return fallbackCpu(true)
@@ -352,6 +357,21 @@ export async function buildVanillaSdfAtlas(
   if (mode === 'gpu') {
     preparedWorker?.dispose()
     return buildVanillaGpuSdfAtlas(device, raster, options)
+  }
+
+  if (
+    !raster.colorBand &&
+    !('shapeTop' in raster) &&
+    raster.width * raster.height <= TILED_MAX_TEXELS &&
+    prefersColdCpuDevice(device as ColdAtlasDevice, mode, options.mipmaps === true, raster.pxRange)
+  ) {
+    try {
+      return await fallbackCpu(true, true)
+    } catch {
+      options.signal?.throwIfAborted()
+      preparedWorker?.dispose()
+      return buildVanillaGpuSdfAtlas(device, raster, options)
+    }
   }
 
   try {
@@ -391,6 +411,119 @@ export interface VanillaPackOptions {
   readonly omitUnclipped?: boolean
   /** Omit `metadata` when `!sizeSwitched` and every drawn glyph shares a constant `z`. Defaults to `false`. */
   readonly omitZeroMeta?: boolean
+  /** Optional instance capacity headroom for in-place growth in `updateGlyphContentInstances`. */
+  readonly capacity?: number
+}
+
+export interface VanillaGlyphDirtyRanges {
+  readonly rects: readonly [number, number]
+  readonly uvRects: readonly [number, number]
+  readonly trims: readonly [number, number]
+  readonly clips: readonly [number, number]
+  readonly colors: readonly [number, number]
+  readonly metadata: readonly [number, number]
+  readonly runMotion: readonly [number, number]
+}
+
+interface VanillaGlyphBacking {
+  readonly capacity: number
+  readonly hasHeadroom: boolean
+  readonly rects: Float32Array
+  readonly uvRects: Uint16Array
+  readonly trims: Uint16Array | null
+  readonly clips: Float32Array | null
+  readonly colors: Uint8Array
+  readonly metadata: Float32Array | null
+  readonly runMotion: Float32Array | null
+}
+
+const glyphBackings = new WeakMap<VanillaGlyphInstances, VanillaGlyphBacking>()
+const glyphDirtyRanges = new WeakMap<VanillaGlyphInstances, VanillaGlyphDirtyRanges>()
+const exposedSnapshots = new WeakSet<DomLayoutSnapshot>()
+
+/** @internal Returns per-attribute `[start, end)` scalar dirty ranges from the latest in-place update. */
+export function getGlyphDirtyRanges(
+  instances: VanillaGlyphInstances,
+): VanillaGlyphDirtyRanges | null {
+  return glyphDirtyRanges.get(instances) ?? null
+}
+
+const vDirtyBounds = new Int32Array(14)
+const UNCHANGED_RANGE: readonly [number, number] = [0, -1]
+
+function markVDirty(slot: number, start: number, end: number): void {
+  const b = slot * 2
+  if (vDirtyBounds[b + 1]! < 0) vDirtyBounds[b] = start
+  vDirtyBounds[b + 1] = end
+}
+
+function writeVFloat4(
+  arr: Float32Array,
+  off: number,
+  a: number,
+  b: number,
+  c: number,
+  d: number,
+  cmp: boolean,
+  track: boolean,
+  slot: number,
+): void {
+  if (cmp) {
+    const fa = Math.fround(a),
+      fb = Math.fround(b),
+      fc = Math.fround(c),
+      fd = Math.fround(d)
+    if (arr[off] === fa && arr[off + 1] === fb && arr[off + 2] === fc && arr[off + 3] === fd) {
+      return
+    }
+    arr[off] = fa
+    arr[off + 1] = fb
+    arr[off + 2] = fc
+    arr[off + 3] = fd
+    markVDirty(slot, off, off + 4)
+    return
+  }
+  arr[off] = a
+  arr[off + 1] = b
+  arr[off + 2] = c
+  arr[off + 3] = d
+  if (track) markVDirty(slot, off, off + 4)
+}
+
+function writeVU16_4(
+  arr: Uint16Array,
+  off: number,
+  a: number,
+  b: number,
+  c: number,
+  d: number,
+  cmp: boolean,
+  track: boolean,
+  slot: number,
+): void {
+  if (!cmp || arr[off] !== a || arr[off + 1] !== b || arr[off + 2] !== c || arr[off + 3] !== d) {
+    arr[off] = a
+    arr[off + 1] = b
+    arr[off + 2] = c
+    arr[off + 3] = d
+    if (track) markVDirty(slot, off, off + 4)
+  }
+}
+
+function vDirtySnapshot(): VanillaGlyphDirtyRanges {
+  const r = (slot: number): readonly [number, number] =>
+    vDirtyBounds[slot * 2 + 1]! < 0
+      ? UNCHANGED_RANGE
+      : [vDirtyBounds[slot * 2]!, vDirtyBounds[slot * 2 + 1]!]
+  return {
+    rects: r(0),
+    clips: r(1),
+    uvRects: r(2),
+    trims: r(3),
+    colors: r(4),
+    metadata: r(5),
+    runMotion: r(6),
+  }
 }
 
 function constantDepth(glyphs: readonly GlyphLayout[]): number | null {
@@ -450,12 +583,6 @@ function measureGlyphLayout(snapshot: DomLayoutSnapshot): {
   return { hasMotion, metaItemSize, constZ: sameZ ? z0 : null }
 }
 
-function writeMeta(target: Float32Array, index: number, size: number, glyph: GlyphLayout): void {
-  target[index * size] = glyph.sequence
-  target[index * size + 1] = glyph.z
-  if (size === 3) target[index * size + 2] = glyph.switchEm ?? 0
-}
-
 const unorm16Floor = (value: number): number =>
   Math.min(65535, Math.max(0, Math.floor(value * 65535)))
 
@@ -473,12 +600,35 @@ function writeVanillaRunMotion(
   glyph: GlyphLayout,
   rects: Float32Array,
   offset: number,
+  cmp = false,
+  track = false,
 ): void {
   const rOffset = index * 3
   const origin = glyph.motionOrigin
-  runMotion[rOffset] = origin ? origin[0] : (rects[offset]! + rects[offset + 2]!) * 0.5
-  runMotion[rOffset + 1] = origin ? origin[1] : (rects[offset + 1]! + rects[offset + 3]!) * 0.5
-  runMotion[rOffset + 2] = origin ? origin[2] : ordinal
+  const x = origin ? origin[0] : (rects[offset]! + rects[offset + 2]!) * 0.5
+  const y = origin ? origin[1] : (rects[offset + 1]! + rects[offset + 3]!) * 0.5
+  const z = origin ? origin[2] : ordinal
+  if (cmp) {
+    const fx = Math.fround(x),
+      fy = Math.fround(y),
+      fz = Math.fround(z)
+    if (
+      runMotion[rOffset] === fx &&
+      runMotion[rOffset + 1] === fy &&
+      runMotion[rOffset + 2] === fz
+    ) {
+      return
+    }
+    runMotion[rOffset] = fx
+    runMotion[rOffset + 1] = fy
+    runMotion[rOffset + 2] = fz
+    markVDirty(6, rOffset, rOffset + 3)
+    return
+  }
+  runMotion[rOffset] = x
+  runMotion[rOffset + 1] = y
+  runMotion[rOffset + 2] = z
+  if (track) markVDirty(6, rOffset, rOffset + 3)
 }
 
 function writeVanillaGlyphBatch(
@@ -494,7 +644,15 @@ function writeVanillaGlyphBatch(
   runMotion: Float32Array | null,
   motionOrdinals: Float32Array | undefined,
   maxCount = Infinity,
+  trackDirty = false,
+  prevCount = 0,
 ): [number, number, number, number, number] | null {
+  if (trackDirty) {
+    for (let i = 0; i < 14; i += 2) {
+      vDirtyBounds[i] = 0
+      vDirtyBounds[i + 1] = -1
+    }
+  }
   const glyphs = snapshot.glyphs
   const total = glyphs.length
   const shaped = snapshot.textShaping === 'browser'
@@ -540,6 +698,7 @@ function writeVanillaGlyphBatch(
     if (!slot) continue
     if (count >= maxCount) return null
     const index = count++
+    const cmp = trackDirty && index < prevCount
     const offset = index * 4
     const scale = glyph.fontSize * invBakeSize
     const scaleX = shaped && slot.advance > 0 ? glyph.advance / slot.advance : scale
@@ -548,16 +707,10 @@ function writeVanillaGlyphBatch(
     const r1 = baseline + slot.planeY0 * scale
     const r2 = glyph.originX + slot.planeX1 * scaleX
     const r3 = baseline + slot.planeY1 * scale
-    rects[offset] = r0
-    rects[offset + 1] = r1
-    rects[offset + 2] = r2
-    rects[offset + 3] = r3
+    writeVFloat4(rects, offset, r0, r1, r2, r3, cmp, trackDirty, 0)
     const clip = glyph.clip
     if (clips) {
-      clips[offset] = clip[0]
-      clips[offset + 1] = clip[1]
-      clips[offset + 2] = clip[2]
-      clips[offset + 3] = clip[3]
+      writeVFloat4(clips, offset, clip[0], clip[1], clip[2], clip[3], cmp, trackDirty, 1)
     } else if (!trustUnclipped && !sawClipped) {
       if (r0 < clip[0] || r1 < clip[1] || r2 > clip[2] || r3 > clip[3]) {
         sawClipped = 1
@@ -576,15 +729,9 @@ function writeVanillaGlyphBatch(
         pt2 = s ? unorm16Ceil(s.u1) : pu1
         pt3 = s ? unorm16Floor(s.v0) : pv0
       }
-      uvRects[offset] = pu0
-      uvRects[offset + 1] = pv1
-      uvRects[offset + 2] = pu1
-      uvRects[offset + 3] = pv0
+      writeVU16_4(uvRects, offset, pu0, pv1, pu1, pv0, cmp, trackDirty, 2)
       if (trims) {
-        trims[offset] = pt0
-        trims[offset + 1] = pt1
-        trims[offset + 2] = pt2
-        trims[offset + 3] = pt3
+        writeVU16_4(trims, offset, pt0, pt1, pt2, pt3, cmp, trackDirty, 3)
       }
       const color = glyph.color
       if (color !== prevColor) {
@@ -594,13 +741,44 @@ function writeVanillaGlyphBatch(
         c2 = byte(color[2])
         c3 = byte(color[3])
       }
-      colors![offset] = c0
-      colors![offset + 1] = c1
-      colors![offset + 2] = c2
-      colors![offset + 3] = c3
-      if (metadata) writeMeta(metadata, index, metaItemSize, glyph)
+      const cArr = colors!
+      if (
+        !cmp ||
+        cArr[offset] !== c0 ||
+        cArr[offset + 1] !== c1 ||
+        cArr[offset + 2] !== c2 ||
+        cArr[offset + 3] !== c3
+      ) {
+        cArr[offset] = c0
+        cArr[offset + 1] = c1
+        cArr[offset + 2] = c2
+        cArr[offset + 3] = c3
+        if (trackDirty) markVDirty(4, offset, offset + 4)
+      }
+      if (metadata) {
+        const mOff = index * metaItemSize
+        const sVal = glyph.sequence
+        const zVal = glyph.z
+        const emVal = metaItemSize === 3 ? (glyph.switchEm ?? 0) : 0
+        if (
+          !cmp ||
+          metadata[mOff] !== Math.fround(sVal) ||
+          metadata[mOff + 1] !== Math.fround(zVal) ||
+          (metaItemSize === 3 && metadata[mOff + 2] !== Math.fround(emVal))
+        ) {
+          metadata[mOff] = sVal
+          metadata[mOff + 1] = zVal
+          if (metaItemSize === 3) metadata[mOff + 2] = emVal
+          if (trackDirty) markVDirty(5, mOff, mOff + metaItemSize)
+        }
+      }
     } else if (metadata) {
-      metadata[index * metaItemSize] = glyph.sequence
+      const mOff = index * metaItemSize
+      const sVal = glyph.sequence
+      if (!cmp || metadata[mOff] !== Math.fround(sVal)) {
+        metadata[mOff] = sVal
+        if (trackDirty) markVDirty(5, mOff, mOff + 1)
+      }
     }
     if (runMotion) {
       writeVanillaRunMotion(
@@ -610,6 +788,8 @@ function writeVanillaGlyphBatch(
         glyph,
         rects,
         offset,
+        cmp,
+        trackDirty,
       )
     }
     if (glyph.sequence > maxSequence) maxSequence = glyph.sequence
@@ -659,7 +839,9 @@ export function packGlyphInstances(
   options?: VanillaPackOptions,
 ): VanillaGlyphInstances {
   const { hasMotion, metaItemSize, constZ: measuredZ } = measureGlyphLayout(snapshot)
-  const total = snapshot.glyphs.length
+  const requestedCap = options?.capacity ?? 0
+  const total = Math.max(snapshot.glyphs.length, requestedCap)
+  const hasHeadroom = requestedCap > snapshot.glyphs.length
   const constZ = options?.omitZeroMeta === true && metaItemSize === 2 ? measuredZ : null
   const omitClip = options?.omitUnclipped === true
   const rects = new Float32Array(total * 4)
@@ -683,13 +865,19 @@ export function packGlyphInstances(
     motionOrdinals,
   )!
   if (!clips && sawClipped) {
-    clips = fillVanillaClips(snapshot, atlas, count)
+    const filled = fillVanillaClips(snapshot, atlas, count)
+    if (hasHeadroom && total > count) {
+      clips = new Float32Array(total * 4)
+      clips.set(filled)
+    } else {
+      clips = filled
+    }
   }
 
   const full = count === total
   const cut = <T extends Float32Array | Uint16Array | Uint8Array>(a: T, stride: number): T =>
     full ? a : (a.subarray(0, count * stride) as T)
-  return {
+  const packed: VanillaGlyphInstances = {
     count,
     maxSequence,
     rects: cut(rects, 4),
@@ -703,6 +891,18 @@ export function packGlyphInstances(
     runMotion: runMotion ? cut(runMotion, 3) : null,
     bounds: computeInstanceBounds(snapshot.width, snapshot.height, motionPadding, minZ, maxZ),
   }
+  glyphBackings.set(packed, {
+    capacity: hasHeadroom ? total : count,
+    hasHeadroom,
+    rects,
+    uvRects,
+    trims,
+    clips,
+    colors,
+    metadata,
+    runMotion,
+  })
+  return packed
 }
 
 function finishUpdate(
@@ -762,14 +962,16 @@ export function updateGlyphInstances(
     runMotion,
     motionOrdinals,
     instanceCount,
+    true,
+    instanceCount,
   )
-  return result?.[0] === instanceCount
-    ? finishUpdate(instances, snapshot, motionPadding, result, nextZ)
-    : null
+  if (result?.[0] !== instanceCount) return null
+  glyphDirtyRanges.set(instances, vDirtySnapshot())
+  return finishUpdate(instances, snapshot, motionPadding, result, nextZ)
 }
 
 /**
- * Rewrites all glyph instance arrays in place when the drawable count and layout match.
+ * Rewrites all glyph instance arrays in place when the drawable count fits within capacity.
  * Returns `maxSequence`, or `null` without mutating when the buffers do not fit.
  */
 export function updateGlyphContentInstances(
@@ -782,8 +984,15 @@ export function updateGlyphContentInstances(
 ): number | null {
   const glyphs = snapshot.glyphs
   const total = glyphs.length
-  const expectedCount = instances.count
-  if (total < expectedCount) return null
+  const backing = glyphBackings.get(instances)
+  const capacity = backing ? backing.capacity : instances.count
+  const prevCount = instances.count
+  const minCount = backing?.hasHeadroom
+    ? capacity <= 64
+      ? 0
+      : capacity >> 1
+    : capacity - (capacity >> 2)
+  if (total < minCount) return null
   if (!instances.clips && options?.omitUnclipped === false) return null
   if (!instances.metadata && (options?.omitZeroMeta === false || instances.metaItemSize !== 2)) {
     return null
@@ -805,12 +1014,12 @@ export function updateGlyphContentInstances(
     const has = gKey === prevKey ? prevHas : ((prevKey = gKey), (prevHas = atlasGlyphs.has(gKey)))
     if (has) {
       drawable++
-      if (drawable > expectedCount) return null
-    } else if (drawable + (total - 1 - i) < expectedCount) {
+      if (drawable > capacity) return null
+    } else if (drawable + (total - 1 - i) < minCount) {
       return null
     }
   }
-  if (drawable !== expectedCount) return null
+  if (drawable < minCount || drawable > capacity) return null
   if (metaItemSize !== instances.metaItemSize) return null
   const wantsRun = hasMotion || !!motionOrdinals
   if (wantsRun !== (instances.runMotion !== null)) return null
@@ -821,25 +1030,43 @@ export function updateGlyphContentInstances(
     nextZ = z0
   }
 
-  return finishUpdate(
-    instances,
+  const rectsBuf = backing ? backing.rects : instances.rects
+  const uvBuf = backing ? backing.uvRects : instances.uvRects
+  const trimsBuf = backing ? backing.trims : instances.trims
+  const clipsBuf = backing ? backing.clips : instances.clips
+  const colorsBuf = backing ? backing.colors : instances.colors
+  const metaBuf = backing ? backing.metadata : instances.metadata
+  const runBuf = backing ? backing.runMotion : instances.runMotion
+  const result = writeVanillaGlyphBatch(
     snapshot,
-    motionPadding,
-    writeVanillaGlyphBatch(
-      snapshot,
-      atlas,
-      instances.rects,
-      instances.uvRects,
-      instances.trims,
-      instances.clips,
-      instances.colors,
-      instances.metadata,
-      instances.metaItemSize,
-      instances.runMotion,
-      motionOrdinals,
-    )!,
-    nextZ,
-  )
+    atlas,
+    rectsBuf,
+    uvBuf,
+    trimsBuf,
+    clipsBuf,
+    colorsBuf,
+    metaBuf,
+    instances.metaItemSize,
+    runBuf,
+    motionOrdinals,
+    capacity,
+    true,
+    prevCount,
+  )!
+  if (backing && drawable !== prevCount) {
+    const cut = <T extends Float32Array | Uint16Array | Uint8Array>(a: T, s: number): T =>
+      drawable === a.length / s ? a : (a.subarray(0, drawable * s) as T)
+    instances.count = drawable
+    instances.rects = cut(rectsBuf, 4)
+    instances.uvRects = cut(uvBuf, 4)
+    instances.trims = trimsBuf ? cut(trimsBuf, 4) : null
+    instances.clips = clipsBuf ? cut(clipsBuf, 4) : null
+    instances.colors = cut(colorsBuf, 4)
+    instances.metadata = metaBuf ? cut(metaBuf, instances.metaItemSize) : null
+    instances.runMotion = runBuf ? cut(runBuf, 3) : null
+  }
+  glyphDirtyRanges.set(instances, vDirtySnapshot())
+  return finishUpdate(instances, snapshot, motionPadding, result, nextZ)
 }
 
 // ============================================================================
@@ -855,7 +1082,15 @@ export type VanillaChangeReason = 'create' | 'rebuild' | 'reflow' | 'motion' | '
 /** Options for `VanillaDomText` (`DomText` / `DomSdf` in `ultra-text/vanilla`). */
 export interface VanillaDomTextOptions extends Omit<
   DomSdfOptions,
-  'fill' | 'vertex' | 'renderBundle' | 'sharedAtlas' | 'side' | 'textBackend' | 'windfoil'
+  | 'anchor'
+  | 'fill'
+  | 'onChange'
+  | 'vertex'
+  | 'renderBundle'
+  | 'sharedAtlas'
+  | 'side'
+  | 'textBackend'
+  | 'windfoil'
 > {
   /** Optional shared `VanillaSdfAtlas` across multiple `VanillaDomText` instances. */
   sharedAtlas?: VanillaSdfAtlas
@@ -978,7 +1213,7 @@ function drawCountOf(text: VanillaDomText): number {
 
 const DEFAULT_MOTION: Required<SdfMotionOptions> = {
   enabled: true,
-  mode: 'slide-up',
+  mode: 'none',
   strength: 18,
   speed: 1.35,
   stagger: 0.045,
@@ -1062,7 +1297,7 @@ export class VanillaDomText {
   #w = 0
   #h = 0
   #as = ''
-  #ls = ''
+  #gh = false
   #o = true
   #st!: DomSdfStats
   #ro: ResizeObserver | null = null
@@ -1121,7 +1356,9 @@ export class VanillaDomText {
   get snapshot(): DomLayoutSnapshot | null {
     // An observed snapshot must remain stable across later resizes.
     if (this.#rs) this.#rf = null
-    return this.#rs ?? this.#s
+    const out = this.#rs ?? this.#s
+    if (out) exposedSnapshots.add(out)
+    return out
   }
 
   get width(): number {
@@ -1190,15 +1427,39 @@ export class VanillaDomText {
           const glyphs = nextSnapshot.glyphs
           const count = g.count
           let seq = 0
+          let rS = 0,
+            rE = -1
           for (let i = 0, o = 0, j = 0; i < count; i++, o += 4, j += 5) {
             const gl = glyphs[i]!
             const lb = gl.lineBottom + offsets[j + 4]!
-            rects[o] = gl.originX + offsets[j]!
-            rects[o + 1] = lb + offsets[j + 1]!
-            rects[o + 2] = gl.originX + offsets[j + 2]!
-            rects[o + 3] = lb + offsets[j + 3]!
+            const r0 = Math.fround(gl.originX + offsets[j]!),
+              r1 = Math.fround(lb + offsets[j + 1]!),
+              r2 = Math.fround(gl.originX + offsets[j + 2]!),
+              r3 = Math.fround(lb + offsets[j + 3]!)
+            if (
+              rects[o] !== r0 ||
+              rects[o + 1] !== r1 ||
+              rects[o + 2] !== r2 ||
+              rects[o + 3] !== r3
+            ) {
+              rects[o] = r0
+              rects[o + 1] = r1
+              rects[o + 2] = r2
+              rects[o + 3] = r3
+              if (rE < 0) rS = o
+              rE = o + 4
+            }
             if (gl.sequence > seq) seq = gl.sequence
           }
+          glyphDirtyRanges.set(g, {
+            rects: rE < 0 ? UNCHANGED_RANGE : [rS, rE],
+            uvRects: UNCHANGED_RANGE,
+            trims: UNCHANGED_RANGE,
+            clips: UNCHANGED_RANGE,
+            colors: UNCHANGED_RANGE,
+            metadata: UNCHANGED_RANGE,
+            runMotion: UNCHANGED_RANGE,
+          })
           g.maxSequence = seq
           g.bounds = computeInstanceBounds(
             nextSnapshot.width,
@@ -1250,7 +1511,6 @@ export class VanillaDomText {
     this.#rs = nextSnapshot
     this.#w = nextSnapshot.width
     this.#h = nextSnapshot.height
-    this.#ls = ''
     this.#st = Object.freeze({
       ...this.#st,
       atlasBuildMs: 0,
@@ -1334,18 +1594,23 @@ export class VanillaDomText {
       const { device } = this
       const sharedAtlas = opts.sharedAtlas
       const currentAtlas = this.#a as VanillaSdfAtlas | undefined
-      const gpuUpload = opts.atlasMode !== 'cpu' && typeof device?.createShaderModule === 'function'
+      const highQuality = opts.quality === 'high'
+      const expectedTexels = estimateTexels(this.element, opts.bakeSize, opts.padding)
+      const hasGpuShader = typeof device?.createShaderModule === 'function'
+      const cpuCandidate =
+        hasGpuShader &&
+        prefersColdCpuDevice(
+          device as ColdAtlasDevice,
+          opts.atlasMode,
+          highQuality,
+          opts.padding ?? 12,
+        ) &&
+        expectedTexels <= TILED_MAX_TEXELS
+      const useCpu = opts.atlasMode === 'cpu' || cpuCandidate || !hasGpuShader
       if (!sharedAtlas && !currentAtlas) {
-        if (gpuUpload) {
-          prepareAtlasPasses(
-            device,
-            opts.padding,
-            opts.quality === 'high',
-            this.element,
-            opts.bakeSize,
-          )
+        if (!useCpu) {
+          prepareAtlasPasses(device, opts.padding, highQuality, this.element, opts.bakeSize)
         } else {
-          const expectedTexels = estimateTexels(this.element, opts.bakeSize, opts.padding)
           const useWorker = shouldUseCpuWorker(expectedTexels, opts.cpuWorker)
           void import('./vanillaCpuAtlas.js')
             .then((mod) => (useWorker ? undefined : mod.loadVanillaCpuEncoder()))
@@ -1359,10 +1624,12 @@ export class VanillaDomText {
       }
 
       const layoutStart = nowMs()
-      const snapshot = await collectDomSnapshot(this.element, {
-        ...(opts as Omit<VanillaDomTextOptions, 'sharedAtlas' | 'onChange'>),
-        signal,
-      })
+      const snapshot = await withImmutableCapture(() =>
+        collectDomSnapshot(this.element, {
+          ...(opts as Omit<VanillaDomTextOptions, 'sharedAtlas' | 'onChange'>),
+          signal,
+        }),
+      )
       const layoutReadMs = nowMs() - layoutStart
       signal.throwIfAborted()
       const hasRects = snapshot.rects.length > 0
@@ -1387,11 +1654,14 @@ export class VanillaDomText {
       )
       const reusedAtlas = reuseShared ? sharedAtlas : reusePrivate ? currentAtlas : undefined
 
-      const nextLayoutSignature = layoutSignatureOf(snapshot)
-      if (this.#ls === '' && this.#s) {
-        this.#ls = layoutSignatureOf(this.#rs ?? this.#s)
-      }
-      if (reusedAtlas && this.#ls !== '' && nextLayoutSignature === this.#ls) {
+      const previousSnapshot = this.#rs ?? this.#s
+      if (
+        reusedAtlas &&
+        previousSnapshot !== null &&
+        previousSnapshot !== snapshot &&
+        !exposedSnapshots.has(previousSnapshot) &&
+        snapshotsEqual(previousSnapshot, snapshot)
+      ) {
         if (reflowPromise) await reflowPromise
         checkActive()
         this.tone = nextTone
@@ -1411,11 +1681,21 @@ export class VanillaDomText {
       }
 
       const atlasStart = nowMs()
-      const highQuality = opts.quality === 'high'
       if (reusedAtlas) {
         nextAtlas = reusedAtlas
         nextOwnsAtlas = !reuseShared
       } else {
+        const cpuRaster =
+          useCpu &&
+          (opts.atlasMode === 'cpu' ||
+            !hasGpuShader ||
+            !snapshot.requests.some(
+              (request) => Boolean(request.shape) || isColorCandidate(request, opts.colorGlyphs),
+            ))
+        const gpuUpload = !cpuRaster && hasGpuShader
+        if (gpuUpload && useCpu) {
+          prepareAtlasPasses(device, opts.padding, highQuality, this.element, opts.bakeSize)
+        }
         const raster = await rasterizeGlyphAtlas(this.element.ownerDocument, snapshot.requests, {
           ...opts,
           trimSideBearings: !highQuality,
@@ -1424,25 +1704,30 @@ export class VanillaDomText {
           ...(gpuUpload ? { deferColorBleed: true } : {}),
           signal,
         })
-        signal.throwIfAborted()
-        const preparedWorker = preparedWorkerPromise ? await preparedWorkerPromise : undefined
-        consumedWorker = true
-        nextAtlas = await buildVanillaSdfAtlas(
-          device,
-          raster,
-          {
-            ...(opts.cpuWorker === undefined ? {} : { cpuWorker: opts.cpuWorker }),
-            mode: opts.atlasMode ?? 'auto',
-            mipmaps: highQuality,
-            anisotropy: highQuality ? 4 : 1,
-            signal,
-          },
-          preparedWorker,
-          true,
-        )
-        ;(nextAtlas as VanillaSdfAtlas & { colorGlyphs?: ColorGlyphMode }).colorGlyphs =
-          opts.colorGlyphs ?? 'emoji'
-        nextOwnsAtlas = true
+        try {
+          signal.throwIfAborted()
+          const preparedWorker = preparedWorkerPromise ? await preparedWorkerPromise : undefined
+          consumedWorker = true
+          nextAtlas = await buildVanillaSdfAtlas(
+            device,
+            raster,
+            {
+              ...(opts.cpuWorker === undefined ? {} : { cpuWorker: opts.cpuWorker }),
+              mode: opts.atlasMode ?? 'auto',
+              mipmaps: highQuality,
+              anisotropy: highQuality ? 4 : 1,
+              signal,
+            },
+            preparedWorker,
+            true,
+          )
+          ;(nextAtlas as VanillaSdfAtlas & { colorGlyphs?: ColorGlyphMode }).colorGlyphs =
+            opts.colorGlyphs ?? 'emoji'
+          nextOwnsAtlas = true
+        } finally {
+          raster.canvas.width = 0
+          raster.canvas.height = 0
+        }
       }
       const atlasBuildMs = reusedAtlas ? 0 : nowMs() - atlasStart
       if (extrasPromise) await extrasPromise
@@ -1466,13 +1751,18 @@ export class VanillaDomText {
         ) === null
       ) {
         this.#rc = null
-        this.glyphs = packGlyphInstances(
-          snapshot,
-          nextAtlas,
-          this.motion.strength,
-          undefined,
-          packOptions,
-        )
+        if (
+          currentGlyphs &&
+          snapshot.glyphs.length >
+            (glyphBackings.get(currentGlyphs)?.capacity ?? currentGlyphs.count)
+        ) {
+          this.#gh = true
+        }
+        const n = snapshot.glyphs.length
+        this.glyphs = packGlyphInstances(snapshot, nextAtlas, this.motion.strength, undefined, {
+          ...packOptions,
+          ...(this.#gh && n > 0 ? { capacity: Math.max(n + 32, Math.ceil(n * 1.25)) } : {}),
+        })
       }
       if (hasRects) {
         const extras = this.#ex!
@@ -1512,7 +1802,6 @@ export class VanillaDomText {
       if (!reusedAtlas) {
         this.#as = snapshot.atlasSignature
       }
-      this.#ls = nextLayoutSignature
       this.#av = version
 
       let textGlyphs = 0

@@ -16,6 +16,7 @@ import {
   SNAPSHOT_FLAG_UNCLIPPED,
   isImmutableCapture,
   snapshotFlags,
+  withImmutableCapture,
 } from './markup.js'
 import {
   precedingCharacter,
@@ -73,7 +74,8 @@ export type BlockBox = readonly [left: number, top: number, width: number, heigh
 const CJK_BREAKABLE = /[\u2e80-\ud7ff\uf900-\uff9f\u{20000}-\u{323af}]/u
 const canBreakCjk = (p: string, c: string): boolean =>
   !!p &&
-  CJK_BREAKABLE.test(p + c) &&
+  (p.charCodeAt(0) | c.charCodeAt(0)) >= 0x2e80 &&
+  (CJK_BREAKABLE.test(p) || CJK_BREAKABLE.test(c)) &&
   !'、。，．・！？：；ー〜…々）」』】〕〉》］｝”’\'"!?,.:;%｡､･ｰ'.includes(c) &&
   !'（「『【〔〈《［｛“‘\'"('.includes(p)
 
@@ -84,7 +86,12 @@ const ATTR_FLAGS: Record<string, number> = {
   'data-sdf-ignore': 2,
   [DEPTH_ATTRIBUTE]: 4,
   [LEGACY_DEPTH_ATTRIBUTE]: 4,
+  'data-text-rect': 8,
+  'data-sdf-rect': 8,
+  [EXTRA_GLYPHS_ATTRIBUTE]: 16,
+  [LEGACY_EXTRA_GLYPHS_ATTRIBUTE]: 16,
 }
+const RB_INSET_RE = /right|bottom|inset/i
 
 /** @internal */
 export function parsePx(value: string | null | undefined, fallback = 0, ref = 0): number {
@@ -93,11 +100,13 @@ export function parsePx(value: string | null | undefined, fallback = 0, ref = 0)
   const parsed = Number.parseFloat(value)
   return !Number.isFinite(parsed)
     ? fallback
-    : ref && value.endsWith('%')
-      ? (parsed * ref) / 100
-      : ref && (value.endsWith('em') || !/[a-z]/i.test(value))
-        ? parsed * ref
-        : parsed
+    : value.endsWith('px') || !ref
+      ? parsed
+      : value.endsWith('%')
+        ? (parsed * ref) / 100
+        : value.endsWith('em') || !/[a-z]/i.test(value)
+          ? parsed * ref
+          : parsed
 }
 
 /** @internal */
@@ -251,11 +260,9 @@ type CanvasFontMetrics = readonly [number, number]
 type SharedReqEntry = readonly [
   prefix: string,
   asciiReqs: (GlyphRequest | undefined)[],
-  extraReqs: Map<string, GlyphRequest>,
+  extraReqs: Map<string, [GlyphRequest, number]>,
   asciiKeys: (string | undefined)[],
   asciiEpoch: Int32Array,
-  extraKeys: Map<string, string>,
-  extraEpoch: Map<string, number>,
 ]
 type FontEntry = readonly [FontStyleSnapshot, string, WidthTables, number, SharedReqEntry]
 let nextSnapEpoch = 0
@@ -293,11 +300,29 @@ let lastFontSetState = -1
 let lastOffscreenCtor: unknown
 type FlatTextCache = [
   doc: Document,
-  spec: string,
+  spec: readonly [
+    deviceScale: number,
+    bakeSize: number,
+    pixelsPerUnit: number,
+    textDepth: number,
+    textBackend: string,
+    localName: string,
+    className: string,
+    blockAttr: string,
+    attrCount: number,
+    sheetSig: string,
+  ],
   getCS: unknown,
   getCtx: unknown,
   style: CSSStyleDeclaration,
-  ancestors: readonly (readonly [Element, number, string | null, string, string | null])[],
+  ancestors: readonly (readonly [
+    Element,
+    NamedNodeMap,
+    number,
+    string | null,
+    string,
+    string | null,
+  ])[],
   rawStyle: string | null,
   strippedStyle: string,
   inline: InlineStyle,
@@ -310,6 +335,8 @@ type FlatTextCache = [
   height: number,
   boMask: number,
 ]
+const SYNTH_RECT = { left: 0, top: 0, bottom: 0, width: 0, height: 0 }
+const SYNTH_RECTS = [SYNTH_RECT] as unknown as DOMRectList
 let lastFlatCache: FlatTextCache | undefined
 const nativeFnCache = new WeakMap<object, boolean>()
 const sharedRanges = new WeakMap<Document, Range>()
@@ -463,30 +490,31 @@ function cappedSet<K, V>(map: Map<K, V>, max: number, key: K, value: V): void {
   map.set(key, value)
 }
 
-function sheetSig(el: Element, rules?: CSSRuleList): string | null {
+function sheetSig(el: Element, collect = true, rules?: CSSRuleList): string | null {
   try {
     let sig = ''
     if (rules) {
       for (const r of rules) {
-        if ('selectorText' in r && /[:+~]|\[style\b/i.test((r as CSSStyleRule).selectorText)) {
+        if (
+          ('selectorText' in r && /[:+~]|\[style\b/i.test((r as CSSStyleRule).selectorText)) ||
+          ('cssRules' in r
+            ? 'start' in r ||
+              sheetSig(el, false, (r as { cssRules: CSSRuleList }).cssRules) === null
+            : 'href' in r)
+        ) {
           return null
         }
-        if ('cssRules' in r) {
-          if ('start' in r || sheetSig(el, (r as { cssRules: CSSRuleList }).cssRules) === null) {
-            return null
-          }
-        } else if ('href' in r) {
-          return null
-        }
-        sig += r.cssText
+        if (collect) sig += r.cssText
       }
       return sig
     }
-    for (const s of (el.getRootNode() as { styleSheets?: StyleSheetList }).styleSheets ?? []) {
+    const sheets = (el.getRootNode() as { styleSheets?: StyleSheetList }).styleSheets
+    if (!sheets?.length) return ''
+    for (const s of sheets) {
       if (s.disabled) continue
-      const part = sheetSig(el, s.cssRules)
+      const part = sheetSig(el, collect, s.cssRules)
       if (part === null) return null
-      sig += part
+      if (collect) sig += part
     }
     return sig
   } catch {
@@ -563,15 +591,17 @@ function canvasFont(style: CSSStyleDeclaration, bakeSize: number): string {
 /** @internal */
 export function fontsReadyState(fonts: FontFaceSet | undefined): number {
   if (!fonts) return -1
+  const size = fonts.size
   if (typeof (fonts as { [Symbol.iterator]?: unknown })[Symbol.iterator] !== 'function') {
-    return fonts.status === 'loaded' ? fonts.size : -1
+    return fonts.status === 'loaded' ? size : -1
   }
+  if (size === 0) return 0
   let loaded = 0
   for (const face of fonts as unknown as Iterable<FontFace>) {
     if (face.status === 'loading') return -1
     if (face.status === 'loaded') loaded++
   }
-  return fonts.size * 65536 + loaded
+  return size * 65536 + loaded
 }
 
 function fontMetrics(
@@ -702,6 +732,17 @@ export type InlineStyle = [
   transform: TextTransform | null,
   runKey: string,
   tk?: string,
+  bw?: {
+    readonly decorations: readonly TextDecorationLayout[]
+    readonly font: FontStyleSnapshot
+    readonly layoutFont: string
+    readonly fontSize: number
+    readonly letterSpacing: number
+    readonly wordSpacing: number
+    readonly color: readonly [number, number, number, number]
+    readonly z: number
+    readonly transform: TextTransform | null
+  },
 ]
 
 /** @internal */
@@ -751,7 +792,7 @@ export type RangeSnapCtx = [
   requests: Map<string, GlyphRequest>,
   paintLines: number[],
   lineTops: number[],
-  textRuns: (readonly [FontStyleSnapshot, number, number])[],
+  textRuns: [FontStyleSnapshot, number, number][],
   hitRuns: [FontStyleSnapshot, number, number, number | undefined][],
   boxHeights: Map<FontStyleSnapshot, number>,
   grid: LayoutGrid,
@@ -1044,26 +1085,37 @@ export function kernFastWords(
     const we = wEnd[w]!
     const wLen = we - ws
     if (wLen < 2) continue
-    if (
-      measureWordWidth &&
-      wLen > 2 &&
-      Math.abs(
-        measureWordWidth(layoutFont, textData.slice(ws, we)) - (wWidth[w]! - wLen * letterSpacing),
-      ) <= 0.01
-    ) {
-      continue
-    }
     let rawX = 0
     let prevC = textData.charCodeAt(ws)
+    let checked = !measureWordWidth || wLen <= 2
+    let skip = false
     for (let i = ws + 1; i < we; i++) {
       const c = textData.charCodeAt(i)
-      const pw =
-        (prevC < 128 && c < 128 ? pairWidths.get((prevC << 7) | c) : undefined) ??
-        canvasPairWidthAt(layoutFont, widths, pairWidths, textData, i)
+      let pw = prevC < 128 && c < 128 ? pairWidths.get((prevC << 7) | c) : undefined
+      if (pw === undefined) {
+        if (!checked) {
+          checked = true
+          const word = textData.slice(ws, we)
+          let mw = widths.get(word)
+          if (mw === undefined) {
+            mw = measureWordWidth!(layoutFont, word)
+            cappedSet(widths, MAX_WIDTHS_PER_FONT, word, mw)
+          }
+          if (Math.abs(mw - (wWidth[w]! - wLen * letterSpacing)) <= 0.01) {
+            for (let j = ws + 1, x = charW[ws]! + letterSpacing; j < i; j++) {
+              xs[j] = x
+              x += charW[j]! + letterSpacing
+            }
+            skip = true
+            break
+          }
+        }
+        pw = canvasPairWidthAt(layoutFont, widths, pairWidths, textData, i)
+      }
       prevC = c
       xs[i] = (rawX += pw - charW[i]!) + (i - ws) * letterSpacing
     }
-    wWidth[w] = rawX + charW[we - 1]! + wLen * letterSpacing
+    if (!skip) wWidth[w] = rawX + charW[we - 1]! + wLen * letterSpacing
   }
 }
 
@@ -1168,6 +1220,27 @@ function buildSnapshot(
   return snap
 }
 
+function expandBounds(s: RangeSnapCtx, l: number, r: number, t: number, b: number): void {
+  if (l < s[49]) s[49] = l
+  if (r > s[50]) s[50] = r
+  if (t < s[51]) s[51] = t
+  if (b > s[52]) s[52] = b
+}
+
+function pushTextRun(
+  s: RangeSnapCtx,
+  font: FontStyleSnapshot,
+  runStart: number,
+  boxHeight: number,
+): void {
+  s[53] = boxHeight
+  const tr = s[18]
+  const prev = tr[tr.length - 1]
+  if (prev?.[0] === font && prev[2] === runStart) prev[2] = s[14].length
+  else tr.push([font, runStart, s[14].length])
+  if (!s[20].has(font)) s[20].set(font, boxHeight)
+}
+
 /** @internal */
 export function runFastTextNode(
   s: RangeSnapCtx,
@@ -1175,6 +1248,7 @@ export function runFastTextNode(
   textNode: Text,
   textData: string,
   runStart: number,
+  useSynth = false,
 ): boolean {
   const [
     ,
@@ -1213,6 +1287,7 @@ export function runFastTextNode(
     glyphs,
     requests,
   ] = s
+  const cjk = options.cjkLineBreaking !== false
   const grid = s[21]
   const me = s[24]
   const st = s[25]
@@ -1222,7 +1297,7 @@ export function runFastTextNode(
     !s[9] ||
     typeof range.getClientRects !== 'function' ||
     options.reshape ||
-    (options.cjkLineBreaking !== false && CJK_BREAKABLE.test(s[43])) ||
+    (s[43] !== '' && cjk && s[43].charCodeAt(0) >= 0x2e80 && CJK_BREAKABLE.test(s[43])) ||
     options.pixelSnap ||
     inline[0].length > 0 ||
     s[36] ||
@@ -1230,17 +1305,16 @@ export function runFastTextNode(
     // RTL blocks take the Range path; RTL reflow, on by default, changes only them.
     s[35] ||
     s[30][14] ||
-    wordSpacing !== 0 ||
-    font.kerning === 'none' ||
     font.featureSettings !== 'normal' ||
-    /caps|unicase/i.test(font.variant) ||
+    (font.variant !== 'normal' && /caps|unicase/i.test(font.variant)) ||
     !textData.length
   ) {
     return false
   }
   const len = textData.length
-  let wordCache = canCacheWords ? cachedFastWords.get(textNode) : undefined
-  const spaceAdvanceCss = spaceAdvance(asciiWidths, layoutFont, letterSpacing, me[1])
+  const kerningNone = font.kerning === 'none'
+  let wordCache = canCacheWords && !useSynth ? cachedFastWords.get(textNode) : undefined
+  const spaceAdvanceCss = spaceAdvance(asciiWidths, layoutFont, letterSpacing, me[1]) + wordSpacing
   let wordCount: number
   let totalChars: number
   let leadKind: 0 | 1 | 2
@@ -1254,7 +1328,8 @@ export function runFastTextNode(
   if (
     wordCache?.[0] === textData &&
     wordCache[1] === layoutFont &&
-    wordCache[2] === letterSpacing
+    wordCache[2] === letterSpacing &&
+    !(kerningNone && wordCache[13])
   ) {
     ;[
       ,
@@ -1275,6 +1350,11 @@ export function runFastTextNode(
     wordCache = undefined
     wordCount = scanFastWords(textData, layoutFont, letterSpacing, widths, asciiWidths, me[2])
     if (wordCount < 0) return false
+    if (
+      useSynth &&
+      (!fastAllAscii || fastHasConsecSpace || fastHasNewline || fastLeadKind || fastTrailSpace)
+    )
+      return false
     totalChars = fastTotalChars
     leadKind = fastLeadKind
     trailSpace = fastTrailSpace
@@ -1295,14 +1375,16 @@ export function runFastTextNode(
   const preLineNl = preLine && hasNewline
   const prevGlyph = glyphs[glyphs.length - 1]
   const sameBlock = prevGlyph?.block === blockIndex
-  range.selectNodeContents(textNode)
-  const clientRects = range.getClientRects()
+  const clientRects = useSynth
+    ? SYNTH_RECTS
+    : (range.selectNodeContents(textNode), range.getClientRects())
   const lineLen = clientRects.length
   if (lineLen <= 0) return false
   const lr0 = clientRects[0]!
   const sharesLinePrev = sharesPrevLine(s, lr0.top, lr0.bottom, lr0.height, sameBlock)
-  const hasLeadGap = leadKind === 1 && !s[37] && (!s[44] || sharesLinePrev)
-  let skipWordKern = false
+  const leadSpace = leadKind === 1 || (leadKind === 2 && !preLine)
+  const hasLeadGap = leadSpace && !s[37] && (!s[44] || sharesLinePrev)
+  let skipWordKern = kerningNone
   const canCacheGlyphs = canCacheWords && !s[26]
   const it = canCacheGlyphs ? inlineStyleKey(inline) : ''
   const cachedNode = canCacheGlyphs && wordCache ? cachedFastGlyphs.get(textNode) : undefined
@@ -1344,12 +1426,7 @@ export function runFastTextNode(
           prevGlyph.shapeGroup === undefined &&
           prevGlyph.lineBottom === tGlyphs[0]!.lineBottom
         ) {
-          patchPreviousAdvance(
-            s,
-            prevGlyph,
-            tGlyphs[0]!.originX,
-            !!(s[38] || s[37] || leadKind === 1),
-          )
+          patchPreviousAdvance(s, prevGlyph, tGlyphs[0]!.originX, !!(s[38] || s[37] || leadSpace))
         }
         pushCachedSlice(cachedNode, glyphs, requests, immutableHit, s[33])
         s[27] = immutableHit
@@ -1359,18 +1436,10 @@ export function runFastTextNode(
           st[3](Math.round(lRects[j + 1]! * 4), lCounts[li])
           if (measuresBaselines && !grid[0]) s[54](lRects[j]!, lRects[j + 3]!)
         }
-        if (cachedNode[27] < s[49]) s[49] = cachedNode[27]
-        if (cachedNode[28] > s[50]) s[50] = cachedNode[28]
-        if (cachedNode[29] < s[51]) s[51] = cachedNode[29]
-        if (cachedNode[30] > s[52]) s[52] = cachedNode[30]
+        expandBounds(s, cachedNode[27], cachedNode[28], cachedNode[29], cachedNode[30])
         if (measuresBaselines && cachedNode[19] > 0) {
           s[53] = cachedNode[19]
-          const prev = s[19][s[19].length - 1]
-          if (prev?.[0] === font && prev[2] === runStart && prev[3] === cachedNode[7]) {
-            prev[2] = glyphs.length
-          } else {
-            s[19].push([font, runStart, glyphs.length, cachedNode[7]])
-          }
+          s[19].push([font, runStart, glyphs.length, cachedNode[7]])
           if (!s[20].has(font)) s[20].set(font, cachedNode[19])
         }
         s[44] = true
@@ -1384,7 +1453,7 @@ export function runFastTextNode(
         s[39] = (cachedNode[21] & 2) !== 0
         s[41] = (cachedNode[21] & 4) !== 0
         // The node's last character is what a CJK break after it is decided against.
-        if (options.cjkLineBreaking !== false) s[43] = trailSpace ? '' : textData[len - 1]!
+        if (cjk) s[43] = trailSpace ? '' : textData[len - 1]!
         return true
       }
     }
@@ -1392,6 +1461,7 @@ export function runFastTextNode(
   const singleW0 =
     lineLen === 1 && !preLineNl ? sumFastWords(wordCount, wWidthArr, spaceAdvanceCss) : 0
   if (
+    !skipWordKern &&
     singleW0 > 0 &&
     lr0.width > 0 &&
     lr0.height > 0 &&
@@ -1434,8 +1504,9 @@ export function runFastTextNode(
   let scale = 1
   for (let li = 0; li < lineLen; li++) {
     const lr = clientRects[li]!
+    const lrWidth = lr.width
     if (lr.height <= 0) return false
-    if (lr.width <= 0) {
+    if (lrWidth <= 0) {
       if (!preLineNl) return false
       fastLineEndWord[li] = wi
       continue
@@ -1458,7 +1529,7 @@ export function runFastTextNode(
           if (gap < start) break
         }
         const add = (firstOnLine ? 0 : spaceAdvanceCss) + wWidthArr[wi]!
-        if (!firstOnLine && (curW + add) * scale > lr.width + 0.25) break
+        if (!firstOnLine && (curW + add) * scale > lrWidth + 0.25) break
         curW += add
         firstOnLine = false
         wi++
@@ -1466,24 +1537,24 @@ export function runFastTextNode(
     }
     if (firstOnLine) return false
     if (
-      !matchLineW(curW * scale, lr.width, 0.25, trailSpace, spaceAdvanceCss * scale, letterSpacing)
+      !matchLineW(curW * scale, lrWidth, 0.25, trailSpace, spaceAdvanceCss * scale, letterSpacing)
     ) {
-      if (scale !== 1 || letterSpacing !== 0 || preLineNl) return false
+      if (useSynth || scale !== 1 || letterSpacing !== 0 || preLineNl) return false
       // The word that starts nearest before the middle of the line, where a width that is not one
       // common factor shows.
       let mid = wiLine
       let x = lead
-      while (mid < wi - 1 && x + wWidthArr[mid]! + spaceAdvanceCss <= lr.width / 2) {
+      while (mid < wi - 1 && x + wWidthArr[mid]! + spaceAdvanceCss <= lrWidth / 2) {
         x += wWidthArr[mid++]! + spaceAdvanceCss
       }
       // A narrower layout fits the word the strict rule left to the next line.
       for (; wi < wordCount; wi++) {
         const add = spaceAdvanceCss + wWidthArr[wi]!
-        if (curW + add > lr.width + 0.25 + spaceAdvanceCss / 2) break
+        if (curW + add > lrWidth + 0.25 + spaceAdvanceCss / 2) break
         curW += add
       }
-      scale = lr.width / curW
-      if (x >= lr.width * 0.4 && Math.abs(scale - 1) * font.size <= FAST_SIZE_STEP) {
+      scale = lrWidth / curW
+      if (x >= lrWidth * 0.4 && Math.abs(scale - 1) * font.size <= FAST_SIZE_STEP) {
         // That word's first glyph is read from the layout, once a node, and has to sit where the
         // factor puts it. Every line is then assigned again, and has to match, with the factor.
         range.setEnd(textNode, wStartArr[mid]! + 1)
@@ -1526,8 +1597,8 @@ export function runFastTextNode(
   const startPrevGlyph = glyphs[glyphs.length - 1]
   const startPrevLineBottom = startPrevGlyph && sameBlock ? startPrevGlyph.lineBottom : 0
   const startGap = s[38]
-  let curAfterSpace = s[37] || (leadKind === 1 ? true : preLineNl && leadKind === 2)
-  let curGap = startGap || (leadKind === 1 || (preLineNl && leadKind === 2) ? space : 0)
+  let curAfterSpace = s[37] || leadSpace || (preLineNl && leadKind === 2)
+  let curGap = startGap || (leadSpace || (preLineNl && leadKind === 2) ? space : 0)
   let curForced = s[39]
   let canSaveNodeCache = canCacheGlyphs && !!wordCache && activeLines === lineLen
   const firstLineSeq = canSaveNodeCache ? st[2](Math.round(lr0.top * 4)) : 0
@@ -1544,8 +1615,7 @@ export function runFastTextNode(
     measuresBaselines && (!grid[0] || (grid[1] && (!grid[2] || (s[11] !== 1 && !grid[3]))))
   const clip = s[33]
   const reqFn = s[55]
-  let gi = glyphs.length
-  glyphs.length = gi + totalChars
+  const scaleInv = scale * invScale
   for (let li = 0; li < lineLen; li++) {
     const wiEnd = fastLineEndWord[li]!
     if (wiEnd === wiStart) continue
@@ -1555,14 +1625,12 @@ export function runFastTextNode(
     const pBottom = lr.bottom
     const pHeight = lr.height
     const pLeft = lr.left
-    const pRight = pLeft + lr.width
+    const lrWidth = lr.width
+    const pRight = pLeft + lrWidth
     boxHeight ||= pHeight
-    if (pLeft < s[49]) s[49] = pLeft
-    if (pRight > s[50]) s[50] = pRight
-    if (pTop < s[51]) s[51] = pTop
-    if (pBottom > s[52]) s[52] = pBottom
-    if (needGrid) s[54](pLeft, lr.width)
-    const lineKey = Math.round(pTop * 4)
+    expandBounds(s, pLeft, pRight, pTop, pBottom)
+    if (needGrid) s[54](pLeft, lrWidth)
+    const lineKey = useSynth ? 0 : Math.round(pTop * 4)
     if (canSaveNodeCache) {
       if (li > 0 && st[2](lineKey) !== 0) canSaveNodeCache = false
       else {
@@ -1570,7 +1638,7 @@ export function runFastTextNode(
         nodeLineRects![j] = pLeft
         nodeLineRects![j + 1] = pTop
         nodeLineRects![j + 2] = pBottom
-        nodeLineRects![j + 3] = lr.width
+        nodeLineRects![j + 3] = lrWidth
         if (pLeft < nodeMinLeft) nodeMinLeft = pLeft
         if (pRight > nodeMaxRight) nodeMaxRight = pRight
         if (pTop < nodeMinTop) nodeMinTop = pTop
@@ -1579,10 +1647,10 @@ export function runFastTextNode(
     }
     const lineBottom = (rootBottom - pBottom) * invScale
     const penCss = pLeft + (wiStart === 0 && hasLeadGap ? spaceAdvanceCss * scale : 0)
-    let lineGlyphCount = 0
     const penBase = penCss - rootLeft
+    const lineGiStart = glyphs.length
     let wordOffset = 0
-    let seq = st[2](lineKey)
+    let seq = useSynth ? 0 : st[2](lineKey)
     let lastGlyph: MutableGlyph | undefined
     let prevOx = 0
     for (let w = wiStart; w < wiEnd; w++) {
@@ -1593,32 +1661,32 @@ export function runFastTextNode(
       }
       const wStart = wStartArr[w]!
       const wEnd = wEndArr[w]!
-      const wCount = wEnd - wStart
-      lineGlyphCount += wCount
-      const wordPen = penBase + wordOffset * scale
+      const wordPen = (penBase + wordOffset * scale) * invScale
       for (let ci = wStart; ci < wEnd; ci++) {
         const c = textData.charCodeAt(ci)
         const key =
           c < 128 && asciiEpoch?.[c] === snapEpoch
             ? asciiKeys[c]!
             : reqFn(font, keys, c < 128 ? SINGLE_CHAR[c]! : textData[ci]!, asciiKeys)
-        const ox = (wordPen + xsArr[ci]! * scale) * invScale
-        const adv = (charWArr[ci]! + letterSpacing) * scale * invScale
+        const ox = wordPen + xsArr[ci]! * scaleInv
+        const adv = (charWArr[ci]! + letterSpacing) * scaleInv
         if (ci > wStart) {
           lastGlyph!.advance = ox - prevOx
-          glyphs[gi++] = lastGlyph = makeRangeGlyph(
-            key,
-            fontSize,
-            ox,
-            lineBottom,
-            adv,
-            blockIndex,
-            'none',
-            clip,
-            color,
-            seq++,
-            z,
-            undefined as unknown as number,
+          glyphs.push(
+            (lastGlyph = makeRangeGlyph(
+              key,
+              fontSize,
+              ox,
+              lineBottom,
+              adv,
+              blockIndex,
+              'none',
+              clip,
+              color,
+              seq++,
+              z,
+              undefined as unknown as number,
+            )),
           )
         } else {
           pushRangeGlyph(
@@ -1633,9 +1701,8 @@ export function runFastTextNode(
             curGap,
             curForced,
             false,
-            gi,
           )
-          lastGlyph = glyphs[gi++]!
+          lastGlyph = glyphs[glyphs.length - 1]!
         }
         prevOx = ox
         curGap = 0
@@ -1643,13 +1710,13 @@ export function runFastTextNode(
         curAfterSpace = false
       }
     }
-    st[3](lineKey, lineGlyphCount)
+    const lineGlyphCount = glyphs.length - lineGiStart
+    if (!useSynth) st[3](lineKey, lineGlyphCount)
     if (canSaveNodeCache) nodeLineCounts![li] = lineGlyphCount
     wiStart = wiEnd
     curAfterSpace = true
     curGap = space
   }
-  if (glyphs.length !== gi) glyphs.length = gi
   s[44] = true
   s[45] = lastLr.top
   s[46] = lastLr.bottom
@@ -1661,11 +1728,7 @@ export function runFastTextNode(
   s[41] = !trailSpace
   if (!trailSpace) s[39] = false
   s[27] = -1
-  if (s[10] && boxHeight > 0) {
-    s[53] = boxHeight
-    s[18].push([font, runStart, glyphs.length])
-    if (!s[20].has(font)) s[20].set(font, boxHeight)
-  }
+  if (measuresBaselines && boxHeight > 0) pushTextRun(s, font, runStart, boxHeight)
   if (canSaveNodeCache && glyphs.length > runStart) {
     s[22].push([
       textNode,
@@ -1704,7 +1767,7 @@ export function runFastTextNode(
       ],
     ])
   }
-  if (options.cjkLineBreaking !== false) s[43] = trailSpace ? '' : textData[len - 1]!
+  if (cjk) s[43] = trailSpace ? '' : textData[len - 1]!
   return true
 }
 
@@ -1774,6 +1837,8 @@ export function runSlowRangeTextNode(
     color,
     z,
   ] = inline
+  const cjk = options.cjkLineBreaking !== false
+  const pixelSnap = options.pixelSnap
   let utf16Offset = 0
   let clusterIndex = 0
   let boxHeight = 0
@@ -1999,7 +2064,7 @@ export function runSlowRangeTextNode(
         if (!s[41] || !previous || blockStyle[14] || !/^\p{M}/u.test(character)) continue
         const key = s[55](font, keys, character, asciiKeys)
         const sequence = st[3](s[42])
-        if (options.pixelSnap) s[16][glyphs.length] = s[16][glyphs.length - 1]!
+        if (pixelSnap) s[16][glyphs.length] = s[16][glyphs.length - 1]!
         const g = makeRangeGlyph(
           key,
           fontSize,
@@ -2020,10 +2085,7 @@ export function runSlowRangeTextNode(
       }
 
       const pRight = pLeft + pWidth
-      if (pLeft < s[49]) s[49] = pLeft
-      if (pRight > s[50]) s[50] = pRight
-      if (pTop < s[51]) s[51] = pTop
-      if (pBottom > s[52]) s[52] = pBottom
+      expandBounds(s, pLeft, pRight, pTop, pBottom)
 
       const cachedKey =
         partAscii >= 0 && asciiEpoch?.[partAscii] === snapEpoch ? asciiKeys[partAscii] : undefined
@@ -2055,7 +2117,7 @@ export function runSlowRangeTextNode(
               : pTop + (pHeight + ascent - descent) / 2
         const lineKey = Math.round(center * 4)
         const column = glyphs[glyphs.length - 1]?.block === blockIndex && s[42] === lineKey
-        if (options.pixelSnap) s[16][glyphs.length] = s[17].push(pTop) - 1
+        if (pixelSnap) s[16][glyphs.length] = s[17].push(pTop) - 1
         glyphs.push(
           makeRangeGlyph(
             vKey,
@@ -2128,7 +2190,7 @@ export function runSlowRangeTextNode(
       }
       const originX = (pLeft - rootLeft + kernShift) * invScale
       boxHeight ||= pHeight
-      if (options.pixelSnap) {
+      if (pixelSnap) {
         const lt = s[17]
         s[16][glyphs.length] = sharesLine
           ? ((lt[lt.length - 1] = Math.min(lt[lt.length - 1]!, pTop)), lt.length - 1)
@@ -2139,7 +2201,7 @@ export function runSlowRangeTextNode(
       s[46] = pBottom
       s[47] = pHeight
       s[48] = emoji
-      const isCjkSoft = options.cjkLineBreaking !== false && canBreakCjk(s[43], character)
+      const isCjkSoft = cjk && canBreakCjk(s[43], character)
       let lone: number
       if (measuresKerning && !parts && !emoji && !shaped) {
         if (charWidth < 0) charWidth = me[2](layoutFont, widths, asciiWidths, character)
@@ -2172,7 +2234,7 @@ export function runSlowRangeTextNode(
         kernPrevCarry = kernCarry
       }
       s[37] = false
-      if (options.cjkLineBreaking !== false) s[43] = character
+      if (cjk) s[43] = character
       s[42] = lineKey
       s[41] = true
     }
@@ -2181,11 +2243,7 @@ export function runSlowRangeTextNode(
     hit[3] = relBlockRect
     hit[7] = bmp
   }
-  if (s[10] && boxHeight > 0) {
-    s[53] = boxHeight
-    s[18].push([font, runStart, glyphs.length])
-    if (!s[20].has(font)) s[20].set(font, boxHeight)
-  }
+  if (measuresBaselines && boxHeight > 0) pushTextRun(s, font, runStart, boxHeight)
 }
 
 /**
@@ -2225,17 +2283,20 @@ export function collectDomSnapshot(
   const wantSvg = !!options.svg
   const wantCss = options.outline === 'css' || options.dropShadow === 'css'
   if (wantSvg || wantShape || wantPre || wantCss) {
+    const immutable = isImmutableCapture()
     return Promise.all([
       wantPre ? import('./pretextLayout.js') : undefined,
       wantShape ? import('./browserShaping.js') : undefined,
       wantSvg ? import('./svgCapture.js') : undefined,
       wantCss ? import('./cssEffects.js') : undefined,
-    ]).then(([pretext, shaping, svg, cssEffects]) => {
-      if (svg && pretext) throw new RangeError('svg requires the Range layout engine')
-      svg?.resolveSvgOptions(options.svg!)
-      shaping?.validateBrowserShaping(options)
-      return collectDomSnapshotSync(root, options, pretext, shaping, svg, cssEffects)
-    })
+    ]).then(([pretext, shaping, svg, cssEffects]) =>
+      (immutable ? withImmutableCapture : (f: () => DomLayoutSnapshot) => f())(() => {
+        if (svg && pretext) throw new RangeError('svg requires the Range layout engine')
+        svg?.resolveSvgOptions(options.svg!)
+        shaping?.validateBrowserShaping(options)
+        return collectDomSnapshotSync(root, options, pretext, shaping, svg, cssEffects)
+      }),
+    )
   }
   return collectDomSnapshotSync(root, options)
 }
@@ -2263,9 +2324,9 @@ export function computeBlockLayout(
   blockStyle?: BlockStyle,
 ): TextBlockLayout {
   if (glyphs.length <= blockStart) return EMPTY_BLOCK
-  let first = -Infinity
+  let first = glyphs[blockStart]!.lineBottom
   let second = -Infinity
-  for (let index = blockStart; index < glyphs.length; index++) {
+  for (let index = blockStart + 1; index < glyphs.length; index++) {
     const value = glyphs[index]!.lineBottom
     if (value > first) {
       if (first - value < -1e-4) second = first
@@ -2366,7 +2427,7 @@ export function createMeasureEnv(
     const ctx = new (view as Window & { OffscreenCanvas: typeof OffscreenCanvas }).OffscreenCanvas(
       1,
       1,
-    ).getContext('2d')
+    ).getContext('2d', { willReadFrequently: true })
     if (ctx) ctx.letterSpacing = '0px'
     if (nativeBrowser) {
       sharedKerningOwner = sharedKerningContext = ctx
@@ -2514,8 +2575,6 @@ export function getSharedReqEntry(
       new Map(),
       new Array<string | undefined>(128),
       new Int32Array(128),
-      new Map(),
-      new Map(),
     ]
     cappedSet(cache, MAX_SHARED_FONT_CACHES, cacheKey, entry)
   }
@@ -2552,7 +2611,8 @@ function resolveSharedReq(
   const code = !shaped && ch.length === 1 ? ch.charCodeAt(0) : -1
   const ascii = code >= 0 && code < 128
   const mapKey = shaped ? variantId(ch, shaping, rotation) : ch
-  let req = ascii ? shared[1][code] : shared[2].get(mapKey)
+  let entry = ascii ? undefined : shared[2].get(mapKey)
+  let req = ascii ? shared[1][code] : entry?.[0]
   if (!req) {
     const key = `${shared[0]}\u0000${mapKey}`
     req = { key, character: ch, font }
@@ -2562,14 +2622,13 @@ function resolveSharedReq(
       shared[1][code] = req
       shared[3][code] = key
     } else {
-      shared[2].set(mapKey, req)
-      if (!shaped) shared[5].set(mapKey, key)
+      shared[2].set(mapKey, (entry = [req, -1]))
     }
   }
-  const hit = ascii ? shared[4][code] === snapEpoch : shared[6].get(mapKey) === snapEpoch
+  const hit = ascii ? shared[4][code] === snapEpoch : entry![1] === snapEpoch
   if (!hit) {
     if (ascii) shared[4][code] = snapEpoch
-    else shared[6].set(mapKey, snapEpoch)
+    else entry![1] = snapEpoch
     if (Array.isArray(reqOut)) reqOut.push(req)
     else if (!reqOut.has(req.key)) reqOut.set(req.key, req)
   }
@@ -2644,6 +2703,13 @@ export function collectDomSnapshotSync(
   if (!view)
     throw new Error('collectDomSnapshot: the element is not attached to a browser document')
   if (!root.isConnected) throw new Error('collectDomSnapshot: the source element must be connected')
+  const pixelSnap = !!options.pixelSnap
+  const reshape = options.reshape
+  const cjkBreak = options.cjkLineBreaking !== false
+  const rtlReflow = options.rtlReflow !== false
+  const textBackend = options.textBackend
+  const textDepth = options.textDepth ?? 1
+  const layoutEngine = options.layoutEngine ?? 'range'
   const textSelector = options.textSelector ?? DEFAULT_TEXT_SELECTOR
   const rectSelector = options.rectSelector ?? DEFAULT_RECT_SELECTOR
   const ignoreSelector = options.ignoreSelector ?? DEFAULT_IGNORE_SELECTOR
@@ -2672,10 +2738,10 @@ export function collectDomSnapshotSync(
       : -1
   const nativeBrowser = fontSetState >= 0
   if (nativeBrowser && (fontSetState !== lastFontSetState || offscreenCtor !== lastOffscreenCtor)) {
+    sharedKerningFont = ''
     if (offscreenCtor !== lastOffscreenCtor) {
       sharedKerningContext = undefined
       sharedKerningOwner = undefined
-      sharedKerningFont = ''
       sharedNativeMeasureEnv = undefined
     }
     lastFontSetState = fontSetState
@@ -2690,8 +2756,8 @@ export function collectDomSnapshotSync(
   const deviceScale = view.devicePixelRatio > 0 ? view.devicePixelRatio : 1
   const flatOk =
     options.includeRootBackground === false &&
-    !options.pixelSnap &&
-    !options.reshape &&
+    !pixelSnap &&
+    !reshape &&
     !options.cjkLineBreaking &&
     !options.rtlReflow &&
     !options.extraGlyphs &&
@@ -2699,16 +2765,15 @@ export function collectDomSnapshotSync(
     !wantCssOutline &&
     options.textShaping !== 'browser' &&
     !options.svg &&
-    (!options.layoutEngine || options.layoutEngine === 'range') &&
+    layoutEngine === 'range' &&
     !options.textSelector &&
     !options.rectSelector &&
     !options.ignoreSelector
   let rootSheetSig: string | null | undefined
   const getSheetSig = (): string | null =>
     rootSheetSig !== undefined ? rootSheetSig : (rootSheetSig = sheetSig(root))
-  const makeFlatSpec = (attrCount: number, sig: string): string =>
-    `${deviceScale}|${bakeSize}|${pixelsPerUnit}|${options.textDepth ?? 1}|${options.textBackend ?? ''}|${root.localName}|${root.className}|${root.hasAttribute('data-text-block') ? 1 : 0}|${attrCount}|${sig}`
   const fc = lastFlatCache
+  const fcSpec = fc?.[1]
   if (
     flatOk &&
     fc?.[0] === document &&
@@ -2716,11 +2781,18 @@ export function collectDomSnapshotSync(
     isSingleTextChild(root) &&
     !root.id &&
     Math.abs(rootRect.height - fc[15]) <= 0.02 &&
-    (rootSheetSig = sheetSig(root)) !== null &&
-    fc[1] === makeFlatSpec(root.attributes.length, rootSheetSig) &&
     getCSFn === fc[2] &&
     getContextFn === fc[3] &&
-    hasAttr(root, 'data-text-block', 'data-sdf-block')
+    fcSpec![0] === deviceScale &&
+    fcSpec![1] === bakeSize &&
+    fcSpec![2] === pixelsPerUnit &&
+    fcSpec![3] === textDepth &&
+    fcSpec![4] === (textBackend ?? '') &&
+    fcSpec![5] === root.localName &&
+    fcSpec![6] === root.className &&
+    root.hasAttribute(fcSpec![7]) &&
+    root.attributes.length === fcSpec![8] &&
+    (rootSheetSig = sheetSig(root)) === fcSpec![9]
   ) {
     const rawStyle = root.getAttribute('style')
     let ok =
@@ -2728,18 +2800,17 @@ export function collectDomSnapshotSync(
       (rawStyle !== null &&
         fc[6] !== null &&
         stripStyleInsets(rawStyle) === fc[7] &&
-        !root.style.right &&
-        !root.style.bottom)
+        (!RB_INSET_RE.test(rawStyle) || (!root.style.right && !root.style.bottom)))
     let anc: Element | null = root.parentElement
     let ai = 0
     for (; ok && anc && ai < fc[5].length; ai++, anc = anc.parentElement) {
-      const [el, n, stAttr, id, cls] = fc[5][ai]!
+      const [el, attrs, n, stAttr, id, cls] = fc[5][ai]!
       ok =
         anc === el &&
-        anc.attributes.length === n &&
-        anc.getAttribute('style') === stAttr &&
-        anc.id === id &&
-        anc.getAttribute('class') === cls
+        attrs.length === n &&
+        (n === 0 ||
+          (anc.getAttribute('style') === stAttr &&
+            ((n === 1 && stAttr !== null) || (anc.id === id && anc.getAttribute('class') === cls))))
     }
     const textData = (root.firstChild as Text).data
     const len = textData.length
@@ -2772,8 +2843,8 @@ export function collectDomSnapshotSync(
         z,
       ] = inl
       const me = sharedNativeMeasureEnv!
-      me[5]()
-      const spaceAdv = spaceAdvance(asciiWidths, layoutFont, letterSpacing, me[1])
+      if (!me[7]()) me[5]()
+      const spaceAdv = spaceAdvance(asciiWidths, layoutFont, letterSpacing, me[1]) + inl[11]
       let wc = scanFastWords(textData, layoutFont, letterSpacing, widths, asciiWidths, me[2])
       const rwCss = rootRect.width
       const relLeft = fc[12]
@@ -2901,7 +2972,7 @@ export function collectDomSnapshotSync(
       }
     }
   }
-  if (options.layoutEngine !== undefined && !['range', 'pretext'].includes(options.layoutEngine)) {
+  if ((layoutEngine as string) !== 'range' && (layoutEngine as string) !== 'pretext') {
     throw new RangeError("collectDomSnapshot: layoutEngine must be 'range' or 'pretext'")
   }
 
@@ -2929,6 +3000,9 @@ export function collectDomSnapshotSync(
     inline?: InlineStyle | null, // 15
     blockStyle?: BlockStyle, // 16
     bounds?: DOMRect, // 17
+    hasRb?: boolean, // 18
+    nowrap?:
+      readonly [lineRelLeft: number, lineRelTop: number, bh: number, blockH: number] | undefined, // 19
   ]
   const defaultTextAttr = textSelector === DEFAULT_TEXT_SELECTOR
   const defaultIgnoreAttr = ignoreSelector === DEFAULT_IGNORE_SELECTOR
@@ -2951,14 +3025,13 @@ export function collectDomSnapshotSync(
     const shared =
       font === lastReqFont
         ? lastSharedReq!
-        : ((lastReqFont = font),
-          (lastSharedReq = getSharedReqEntry(reqCache, font, options.textBackend)))
+        : ((lastReqFont = font), (lastSharedReq = getSharedReqEntry(reqCache, font, textBackend)))
     return resolveSharedReq(shared, font, snapEpoch, character, requests, shaping, rotation)
   }
   const measuresKerning = 'OffscreenCanvas' in view
   const measuresBaselines = 'CanvasRenderingContext2D' in view
   const me = createMeasureEnv(document, view, nativeBrowser, nativeCanvas)
-  me[5]()
+  if (!me[7]()) me[5]()
   const grid: LayoutGrid = [false, false, false, false]
   let offCssGrid = false
   let offDeviceGrid = false
@@ -2994,6 +3067,11 @@ export function collectDomSnapshotSync(
   const nodes = hasChildElements ? new Map<Element, NodeRecord>() : null
   let rootRec: NodeRecord | undefined
   let nextNodeId = 1
+  let anyRectAttr = false as boolean
+  let anyExtraAttr = false as boolean
+  let lastSib:
+    | readonly [Element | null, string, number, string, string, boolean, string, number, NodeRecord]
+    | undefined
   const nodeOf = (el: Element): NodeRecord => {
     if (el === root && rootRec) return rootRec
     let rec = nodes?.get(el)
@@ -3002,30 +3080,68 @@ export function collectDomSnapshotSync(
       const parent = parentEl ? (parentEl === root && rootRec ? rootRec : nodeOf(parentEl)) : null
       const attrs = el.attributes
       const attrCount = attrs.length
-      const hasAttrs = !attrOnly || attrCount > 0
-      const parentId = parent ? (parent[7] ? parent[7][6]! : parent[6]!) : 0
-      let styleKey =
-        share && (el === root || parent?.[5] !== undefined)
-          ? `${parentId}>${el.localName}`
-          : undefined
+      let proto: NodeRecord | undefined
+      let styleKey: string | undefined
       let attrFlags = 0
-      if (attrCount > 0) {
-        const buildKey = styleKey !== undefined && el !== root
-        for (let i = 0; i < attrCount; i++) {
-          const a = attrs[i]!
-          const name = a.name
-          attrFlags |= ATTR_FLAGS[name] ?? 0
-          if (buildKey) {
-            const value = a.value
-            styleKey = `${styleKey}\u0001${name}=${name === 'style' && value ? stripStyleInsets(value) : value}`
-          }
+      let hasRb = false
+      const ls = lastSib
+      if (
+        attrOnly &&
+        share &&
+        el !== root &&
+        ls?.[0] === parentEl &&
+        el.localName === ls[1] &&
+        attrCount === ls[2] &&
+        (!ls[3] || el.getAttribute(ls[3]) === ls[4])
+      ) {
+        const stVal = ls[5] ? el.getAttribute('style') : null
+        if ((!ls[5] || (stVal !== null && stripStyleInsets(stVal) === ls[6])) && canShare()) {
+          attrFlags = ls[7]
+          proto = ls[8]
+          styleKey = proto[5]
+          hasRb = stVal !== null && RB_INSET_RE.test(stVal)
         }
       }
-      let proto = styleKey ? pathStyles!.get(styleKey) : undefined
-      if (proto !== undefined && !canShare()) {
-        proto = undefined
-        styleKey = undefined
+      let hasStyle = false
+      let strippedStyle = ''
+      let otherName = ''
+      let otherVal = ''
+      if (!proto) {
+        const parentId = parent ? (parent[7] ? parent[7][6]! : parent[6]!) : 0
+        styleKey =
+          share && (el === root || parent?.[5] !== undefined)
+            ? `${parentId}>${el.localName}`
+            : undefined
+        if (attrCount > 0) {
+          const buildKey = styleKey !== undefined && el !== root
+          for (let i = 0; i < attrCount; i++) {
+            const { name, value } = attrs[i]!
+            attrFlags |= ATTR_FLAGS[name] ?? 0
+            if (buildKey) {
+              if (name === 'style') {
+                hasStyle = true
+                strippedStyle = value ? stripStyleInsets(value) : value
+                if (value && RB_INSET_RE.test(value)) hasRb = true
+                styleKey = `${styleKey}\u0001style=${strippedStyle}`
+              } else {
+                otherName = name
+                otherVal = value
+                styleKey = `${styleKey}\u0001${name}=${value}`
+              }
+            } else if (name === 'style' && RB_INSET_RE.test(value)) {
+              hasRb = true
+            }
+          }
+        }
+        proto = styleKey ? pathStyles!.get(styleKey) : undefined
+        if (proto !== undefined && !canShare()) {
+          proto = undefined
+          styleKey = undefined
+        }
       }
+      if (attrFlags & 8) anyRectAttr = true
+      if (attrFlags & 16) anyExtraAttr = true
+      const hasAttrs = !attrOnly || attrCount > 0
       const styleId = styleKey && !proto ? nextNodeId++ : undefined
       rec = [
         el,
@@ -3040,7 +3156,23 @@ export function collectDomSnapshotSync(
         styleId,
         proto,
       ]
-      if (styleKey && !proto) pathStyles!.set(styleKey, rec)
+      if (hasRb) rec[18] = true
+      if (styleKey && !proto) {
+        pathStyles!.set(styleKey, rec)
+        if (attrOnly && el !== root && (attrCount === 1 || (attrCount === 2 && hasStyle))) {
+          lastSib = [
+            parentEl,
+            el.localName,
+            attrCount,
+            otherName,
+            otherVal,
+            hasStyle,
+            strippedStyle,
+            attrFlags,
+            rec,
+          ]
+        }
+      }
       nodes?.set(el, rec)
       if (el === root) rootRec = rec
     }
@@ -3059,10 +3191,11 @@ export function collectDomSnapshotSync(
   // capture would draw text the page does not show.
   // Whether `parent` keeps `child` from being drawn (`null`: its own text).
   const hidesChild = (parent: NodeRecord, child: Element | null): boolean => {
-    const shown = (parent[13] ??=
-      styleOf(parent[0], parent).contentVisibility === 'hidden'
+    const p = parent[7] ?? parent
+    const shown = (p[13] ??=
+      styleOf(p[0], p).contentVisibility === 'hidden'
         ? 1
-        : parent[0].localName === 'details' && !parent[0].hasAttribute('open')
+        : p[0].localName === 'details' && !p[0].hasAttribute('open')
           ? 2
           : 0)
     if (shown !== 2) return shown === 1
@@ -3149,6 +3282,19 @@ export function collectDomSnapshotSync(
     const matchedBlocks = root.querySelectorAll<HTMLElement>(textSelector)
     for (let i = 0, len = matchedBlocks.length; i < len; i++) blocks.push(matchedBlocks[i]!)
   }
+  const rootExplicitBlock = rootMatchedBlock
+  // Plain HTML fallback: when caller didn't supply a custom textSelector and no explicit block
+  // exists, capture root as the single implicit text block unless ignored (or standalone SVG-only).
+  if (
+    blocks.length === 0 &&
+    options.textSelector === undefined &&
+    !isIgnored(root) &&
+    (!options.svg || hasTextOutsideSvg(document, root))
+  ) {
+    rootRec![2] = root
+    blocks.push(root)
+    rootMatchedBlock = true
+  }
   const blockLayouts = new Array<TextBlockLayout>(blocks.length)
   const svgRunner = svg
     ? svg.createSvgRunner(
@@ -3166,7 +3312,7 @@ export function collectDomSnapshotSync(
           invScale,
         },
         depthOf,
-        options.textDepth ?? 1,
+        textDepth,
         glyphs,
         textSelector,
         rootRect,
@@ -3189,11 +3335,9 @@ export function collectDomSnapshotSync(
       }
     : null
 
-  const layoutEngine = options.layoutEngine ?? 'range'
   // Plain templates contain per-glyph requests. Shaped runs also carry language, slices
   // and motion origins that depend on preceding blocks.
-  const cacheRangeRuns =
-    layoutEngine === 'range' && nativeBrowser && !options.reshape && !shaping && !svg
+  const cacheRangeRuns = layoutEngine === 'range' && nativeBrowser && !reshape && !shaping && !svg
   if (options.rtlReflow && layoutEngine !== 'range') {
     throw new RangeError('collectDomSnapshot: rtlReflow requires the Range layout engine')
   }
@@ -3205,7 +3349,7 @@ export function collectDomSnapshotSync(
   // font and whether any glyph edge, taken from the root's, misses the layout grid at CSS or
   // device scale. One pass after the walk turns these into the browser's own baselines; see
   // `layoutDescents`. jsdom has no 2D canvas to measure with and logs an error when asked.
-  const textRuns: (readonly [FontStyleSnapshot, number, number])[] = []
+  const textRuns: [FontStyleSnapshot, number, number][] = []
   const hitRuns: [FontStyleSnapshot, number, number, number | undefined][] = []
   const pendingTemplates: [Element, CachedBlockTemplate][] = []
   const pendingNodeCaches: [Text, CachedFastTextGlyphs][] = []
@@ -3213,8 +3357,8 @@ export function collectDomSnapshotSync(
   const boxHeights = new Map<FontStyleSnapshot, number>()
   const fontEntries = new Map<string, FontEntry>()
   const snapTmplPrefix =
-    cacheRangeRuns && !options.pixelSnap
-      ? `${rootRect.height}|${rootLeft}|${deviceScale}|${invScale}|${bakeSize}|${options.cjkLineBreaking !== false}|${options.rtlReflow !== false}|${options.textBackend ?? 'sdf'}|${shapesClusters(options)}`
+    cacheRangeRuns && !pixelSnap
+      ? `${rootRect.height}|${rootLeft}|${deviceScale}|${invScale}|${bakeSize}|${cjkBreak}|${rtlReflow}|${textBackend ?? 'sdf'}|${shapesClusters(options)}`
       : ''
   // A layout pixel can only be the device's or the CSS one where every glyph edge is whole
   // on that grid; text laid out at a device scale leaves edges between CSS grid lines.
@@ -3240,11 +3384,10 @@ export function collectDomSnapshotSync(
       const cssSize = parsePx(style.fontSize, fontSize)
       const thickness = Math.max(0, parsePx(style.textDecorationThickness, cssSize / 16, cssSize))
       const underlineOffset = parsePx(style.textUnderlineOffset, cssSize * 0.1, cssSize)
+      const tdColor = style.textDecorationColor
       const color = cssColorToSrgba(
         document,
-        !style.textDecorationColor || style.textDecorationColor === 'currentcolor'
-          ? style.color
-          : style.textDecorationColor,
+        !tdColor || tdColor === 'currentcolor' ? style.color : tdColor,
         opacity,
       )
       for (const line of ['underline', 'overline', 'line-through'] as const) {
@@ -3273,40 +3416,41 @@ export function collectDomSnapshotSync(
     const key = `${family}|${weight}|${fontStyle}|${stretch}|${variant}|${kerning}|${featureSettings}|${variationSettings}|${opticalSizing}`
     const cacheKey = `${key}\u0000${sizeRaw}\u0000${rawVariant}\u0000${bakeSize}`
     let entry = fontEntries.get(cacheKey)
-    if (entry) return entry
-    const sharedKey = nativeBrowser ? `${cacheKey}\u0000${options.textBackend ?? 'sdf'}` : ''
-    if (sharedKey) {
-      entry = sharedFontEntries.get(sharedKey)
-      if (entry) {
-        fontEntries.set(cacheKey, entry)
-        return entry
+    if (!entry) {
+      const sharedKey = nativeBrowser ? `${cacheKey}\u0000${textBackend ?? 'sdf'}` : ''
+      entry = sharedKey ? sharedFontEntries.get(sharedKey) : undefined
+      if (!entry) {
+        const size = parsePx(sizeRaw, 16)
+        const font: FontStyleSnapshot = {
+          key,
+          canvasFont: formatCanvasFont(family, weight, fontStyle, rawVariant, bakeSize),
+          family,
+          weight,
+          style: fontStyle,
+          stretch,
+          variant,
+          kerning,
+          featureSettings,
+          variationSettings,
+          opticalSizing,
+          size,
+        }
+        const layoutFont = formatCanvasFont(family, weight, fontStyle, rawVariant, size)
+        let wt = nativeBrowser ? sharedWidthTables.get(layoutFont) : undefined
+        if (!wt) {
+          wt = [
+            new Map<string, number>(),
+            new Float64Array(128).fill(-1),
+            new Map<number, number>(),
+          ]
+          if (nativeBrowser) cappedSet(sharedWidthTables, MAX_SHARED_FONT_CACHES, layoutFont, wt)
+        }
+        const space = measuresKerning ? me[2](layoutFont, wt[0], wt[1], ' ') : 0
+        entry = [font, layoutFont, wt, space, getSharedReqEntry(reqCache, font, textBackend)]
+        if (sharedKey) cappedSet(sharedFontEntries, MAX_SHARED_FONT_CACHES, sharedKey, entry)
       }
+      fontEntries.set(cacheKey, entry)
     }
-    const size = parsePx(sizeRaw, 16)
-    const font: FontStyleSnapshot = {
-      key,
-      canvasFont: formatCanvasFont(family, weight, fontStyle, rawVariant, bakeSize),
-      family,
-      weight,
-      style: fontStyle,
-      stretch,
-      variant,
-      kerning,
-      featureSettings,
-      variationSettings,
-      opticalSizing,
-      size,
-    }
-    const layoutFont = formatCanvasFont(family, weight, fontStyle, rawVariant, size)
-    let wt = nativeBrowser ? sharedWidthTables.get(layoutFont) : undefined
-    if (!wt) {
-      wt = [new Map<string, number>(), new Float64Array(128).fill(-1), new Map<number, number>()]
-      if (nativeBrowser) cappedSet(sharedWidthTables, MAX_SHARED_FONT_CACHES, layoutFont, wt)
-    }
-    const space = measuresKerning ? me[2](layoutFont, wt[0], wt[1], ' ') : 0
-    entry = [font, layoutFont, wt, space, getSharedReqEntry(reqCache, font, options.textBackend)]
-    fontEntries.set(cacheKey, entry)
-    if (sharedKey) cappedSet(sharedFontEntries, MAX_SHARED_FONT_CACHES, sharedKey, entry)
     return entry
   }
 
@@ -3316,7 +3460,7 @@ export function collectDomSnapshotSync(
     const opacity = opacityOf(parent)
     if (opacity <= 0) return null
     const [font, layoutFont, [widths, asciiWidths, pairWidths], space, shared] = resolveFont(style)
-    const [, , , asciiKeys, asciiEpoch, keys] = shared
+    const [, , , asciiKeys, asciiEpoch] = shared
     if ((wantCssShadow && !cssDropShadow) || (wantCssOutline && !cssOutline)) {
       readCssEffects(style, font.size, opacity)
     }
@@ -3328,7 +3472,7 @@ export function collectDomSnapshotSync(
     return [
       decorations,
       font,
-      keys,
+      undefined as unknown as Map<string, string>,
       asciiKeys,
       asciiEpoch,
       font.size * invScale,
@@ -3342,7 +3486,7 @@ export function collectDomSnapshotSync(
       whiteSpace !== 'normal' && /pre(?!-l)|bre/.test(whiteSpace),
       whiteSpace === 'pre-line',
       cssColorToSrgba(document, style.color, opacity),
-      depthOf(parent, options.textDepth ?? 1),
+      depthOf(parent, textDepth),
       resolveTextTransform(style.textTransform, parent),
       `${layoutFont}|${spacing}|${wordSpacing}`,
     ]
@@ -3390,20 +3534,21 @@ export function collectDomSnapshotSync(
     (box) => trackLayoutGrid(box.left, box.width),
     (context) => layoutDescents(context, boxHeights, layoutScales(), bakeSize, metricsByFont)[1],
     canBreakCjk,
+    snapEpoch,
   )
   me[6](pretextCapture?.[0])
+  if (pretextCapture?.[0] && pretextCapture[0] === sharedKerningOwner) me[5]()
   // The layout pixel in CSS pixels, once the grid or the fonts single it out.
   let layoutScale = pretextCapture?.[1]
   // For `pixelSnap`: the painted line of each Range glyph, by glyph index, and the top of the
   // highest text box of each line.
-  const paintLines: number[] = options.pixelSnap ? [] : EMPTY_NUMBERS
-  const lineTops: number[] = options.pixelSnap ? [] : EMPTY_NUMBERS
+  const paintLines: number[] = pixelSnap ? [] : EMPTY_NUMBERS
+  const lineTops: number[] = pixelSnap ? [] : EMPTY_NUMBERS
 
   const blockStyleOf = (el: Element, rec = nodeOf(el)): BlockStyle => {
     if (rec[16]) return rec[16]
     if (rec[7]) return (rec[16] = blockStyleOf(rec[7][0], rec[7]))
     const blockStyle = styleOf(el, rec)
-    const overflow = blockStyle.overflow
     const rtl = blockStyle.direction === 'rtl'
     const align = physicalAlign(
       blockStyle.textAlign || blockStyle.getPropertyValue('text-align-all'),
@@ -3415,8 +3560,8 @@ export function collectDomSnapshotSync(
       rtl,
     )
     const style: BlockStyle = [
-      blockStyle.overflowX || overflow || 'visible',
-      blockStyle.overflowY || overflow || 'visible',
+      blockStyle.overflowX || blockStyle.overflow || 'visible',
+      blockStyle.overflowY || blockStyle.overflow || 'visible',
       inset(blockStyle, 'Left'),
       inset(blockStyle, 'Right'),
       inset(blockStyle, 'Top'),
@@ -3442,11 +3587,51 @@ export function collectDomSnapshotSync(
     blocks.length > 1 &&
     cacheRangeRuns &&
     !rootMatchedBlock &&
-    !options.pixelSnap &&
+    !pixelSnap &&
     root.childElementCount === blocks.length
   const multiStarts = canMultiRoot ? new Array<number>(blocks.length) : null
   const multiEnds = canMultiRoot ? new Array<number>(blocks.length) : null
   let multiOk = canMultiRoot
+  const nowrapLineOffset = (
+    el: HTMLElement,
+    st: CSSStyleDeclaration,
+    bs: BlockStyle,
+    text: string,
+    bh: number,
+    g0: GlyphLayout,
+    gLast: GlyphLayout,
+    relLeft: number,
+    blockTop: number,
+    blockWidth: number,
+    blockHeight: number,
+  ): readonly [number, number, number, number] | undefined => {
+    const es = el.style
+    const lx = g0.originX * pixelsPerUnit - relLeft
+    return bh > 0 &&
+      !(es.right || es.bottom || es.width || es.minWidth || es.maxWidth) &&
+      text.charCodeAt(0) > 32 &&
+      text.charCodeAt(text.length - 1) > 32 &&
+      bs[7] === 'left' &&
+      bs[8] === 'left' &&
+      !bs[2] &&
+      !bs[3] &&
+      !bs[6] &&
+      !bs[9] &&
+      !bs[14] &&
+      (bs[5] === '0px' || bs[5] === '0') &&
+      st.display === 'block' &&
+      st.whiteSpace === 'nowrap' &&
+      st.transform === 'none' &&
+      st.writingMode === 'horizontal-tb' &&
+      Math.abs(lx) <= 0.5 &&
+      Math.abs((gLast.originX + gLast.advance - g0.originX) * pixelsPerUnit - blockWidth) <= 0.5
+      ? [lx, rootBottom - g0.lineBottom * pixelsPerUnit - bh - blockTop, bh, blockHeight]
+      : undefined
+  }
+  let lastTkInline: InlineStyle | undefined
+  let lastInlineTk = ''
+  let lastTkBlock: BlockStyle | undefined
+  let lastBlockTk = ''
   try {
     for (let blockIndex = 0; blockIndex < blocks.length; blockIndex++) {
       const block = blocks[blockIndex]!
@@ -3454,6 +3639,7 @@ export function collectDomSnapshotSync(
       // entry even when it contributes no text.
       blockLayouts[blockIndex] = EMPTY_BLOCK
       const blockRec = nodeOf(block)
+      if (multiOk && blockRec[1] !== rootRec) multiOk = false
       if (blockRec[3] || displayNone(block, blockRec)) {
         multiOk = false
         continue
@@ -3500,7 +3686,7 @@ export function collectDomSnapshotSync(
       let tmplBlkTk = ''
       let templateBoxHeight = 0
       grid[1] = grid[2] = grid[3] = false
-      const canTemplate = cacheRangeRuns && !options.pixelSnap && isSingleTextChild(block)
+      const canTemplate = cacheRangeRuns && !pixelSnap && isSingleTextChild(block)
       if (canTemplate) {
         const parentRec = resolveParent(block, blockRec)
         const inline = parentRec[15]
@@ -3509,8 +3695,14 @@ export function collectDomSnapshotSync(
           templateInline = inline
           templateTextNode = block.firstChild as Text
           templateText = templateTextNode.data
-          tmplInlineTk = inlineStyleKey(inline)
-          tmplBlkTk = blockStyleKey(blockStyle)
+          tmplInlineTk =
+            inline === lastTkInline
+              ? lastInlineTk
+              : ((lastTkInline = inline), (lastInlineTk = inlineStyleKey(inline)))
+          tmplBlkTk =
+            blockStyle === lastTkBlock
+              ? lastBlockTk
+              : ((lastTkBlock = blockStyle), (lastBlockTk = blockStyleKey(blockStyle)))
           tmplScrollLeft = blockClipped ? block.scrollLeft : 0
           tmplScrollTop = blockClipped ? block.scrollTop : 0
           const tmpl = cachedBlockTemplates.get(block)
@@ -3535,12 +3727,7 @@ export function collectDomSnapshotSync(
               if (tmpl[18]) offDeviceGrid = true
               if (offCssGrid && (deviceScale === 1 || offDeviceGrid)) grid[0] = true
               if (tmpl[19] > 0) {
-                const prev = hitRuns[hitRuns.length - 1]
-                if (prev?.[0] === templateFont && prev[2] === blockStart && prev[3] === tmpl[7]) {
-                  prev[2] = glyphs.length
-                } else {
-                  hitRuns.push([templateFont, blockStart, glyphs.length, tmpl[7]])
-                }
+                hitRuns.push([templateFont, blockStart, glyphs.length, tmpl[7]])
                 if (!boxHeights.has(templateFont)) boxHeights.set(templateFont, tmpl[19])
               }
             }
@@ -3573,59 +3760,77 @@ export function collectDomSnapshotSync(
       let maxRight = blockRect.right
       let minTop = blockRect.top
       let maxBottom = blockRect.bottom
-      const includeTextBox = ({ left, top, bottom, width }: GlyphBox): void => {
-        if (left < minLeft) minLeft = left
-        if (left + width > maxRight) maxRight = left + width
-        if (top < minTop) minTop = top
-        if (bottom > maxBottom) maxBottom = bottom
-      }
       let blockLeft = clip[0] + insetLeft * invScale
       let blockWidth = clip[2] - clip[0] - (insetLeft + insetRight) * invScale
 
-      if (appendBrowserRuns) {
-        lineCount += appendBrowserRuns(block, {
-          options,
-          style: styleOf,
-          inline: (parent) => {
-            const record = resolveParent(parent)
-            const i = record[2] === block && record[15]
-            return i
-              ? {
-                  decorations: i[0],
-                  font: i[1],
-                  fontSize: i[5],
-                  letterSpacing: i[10],
-                  wordSpacing: i[11],
-                  color: i[15],
-                  z: i[16],
-                  transform: i[17],
-                }
-              : null
-          },
-          signal: options.signal,
-          blockIndex,
-          rootRect,
-          invScale,
-          clip,
-          glyphs,
-          requests,
-          measuresBaselines,
-          textRuns,
-          includeTextBox,
-          trackLayoutGrid,
-          boxHeights,
-          ...(svgRunner
-            ? {
-                svg: (element: Element, sequence: number) => {
-                  svgRunner.capture(element, blockIndex, clip, sequence)
-                },
-              }
-            : {}),
-        })
-      } else if (layoutEngine === 'range') {
+      if (appendBrowserRuns || layoutEngine !== 'range') {
+        const includeTextBox = ({ left, top, bottom, width }: GlyphBox): void => {
+          if (left < minLeft) minLeft = left
+          if (left + width > maxRight) maxRight = left + width
+          if (top < minTop) minTop = top
+          if (bottom > maxBottom) maxBottom = bottom
+        }
+        if (appendBrowserRuns) {
+          if (block.firstChild !== null) {
+            lineCount += appendBrowserRuns(block, {
+              options,
+              style: styleOf,
+              inline: (parent) => {
+                const record = resolveParent(parent)
+                const i = record[2] === block && record[15]
+                return i
+                  ? (i[20] ??= {
+                      decorations: i[0],
+                      font: i[1],
+                      layoutFont: i[6],
+                      fontSize: i[5],
+                      letterSpacing: i[10],
+                      wordSpacing: i[11],
+                      color: i[15],
+                      z: i[16],
+                      transform: i[17],
+                    })
+                  : null
+              },
+              signal: options.signal,
+              blockIndex,
+              rootRect,
+              invScale,
+              clip,
+              glyphs,
+              requests,
+              measuresBaselines,
+              textRuns,
+              includeTextBox,
+              trackLayoutGrid,
+              boxHeights,
+              ...(svgRunner
+                ? {
+                    svg: (element: Element, sequence: number) => {
+                      svgRunner.capture(element, blockIndex, clip, sequence)
+                    },
+                  }
+                : {}),
+            })
+          }
+        } else {
+          const [lines, left, width] = pretextCapture![2](
+            block,
+            blockIndex,
+            styleOf(block),
+            blockRect,
+            clip,
+            includeTextBox,
+            align,
+            lastAlign,
+          )
+          lineCount += lines
+          blockLeft = left
+          blockWidth = width
+        }
+      } else if (block.firstChild !== null) {
         if (!range) [range, reusedRange] = createRangeForRead(document, nativeBrowser)
-        st[1]()
-        const hasElementChild = block.firstElementChild !== null
+        const hasElementChild = !tmplReady && block.firstElementChild !== null
         activeBlock = block
         skippedNested = false
         const walker =
@@ -3692,20 +3897,47 @@ export function collectDomSnapshotSync(
         rs[50] = maxRight
         rs[51] = minTop
         rs[52] = maxBottom
-        if (tmplReady && !svg && !options.reshape) {
-          if (!runFastTextNode(rs, templateInline!, templateTextNode!, templateText, blockStart)) {
-            runSlowRangeTextNode(
+        let synthDone = false
+        if (tmplReady && !svg && !reshape) {
+          const protoNw = blockRec[7]?.[19]
+          if (
+            protoNw &&
+            Math.abs(relHeight - protoNw[3]) <= 0.02 &&
+            (!blockRec[18] || !(block.style.right || block.style.bottom))
+          ) {
+            SYNTH_RECT.left = blockRect.left + protoNw[0]
+            SYNTH_RECT.top = blockRect.top + protoNw[1]
+            SYNTH_RECT.bottom = SYNTH_RECT.top + protoNw[2]
+            SYNTH_RECT.width = relWidth
+            SYNTH_RECT.height = protoNw[2]
+            synthDone = runFastTextNode(
               rs,
               templateInline!,
               templateTextNode!,
-              block,
-              1,
               templateText,
-              undefined,
               blockStart,
+              true,
             )
           }
+          if (!synthDone) {
+            st[1]()
+            if (
+              !runFastTextNode(rs, templateInline!, templateTextNode!, templateText, blockStart)
+            ) {
+              runSlowRangeTextNode(
+                rs,
+                templateInline!,
+                templateTextNode!,
+                block,
+                1,
+                templateText,
+                undefined,
+                blockStart,
+              )
+            }
+          }
         } else {
+          st[1]()
           let node: Node | null = walker ? walker.nextNode() : block.firstChild
           while (node) {
             if (walker && hasSkipped()) {
@@ -3744,7 +3976,7 @@ export function collectDomSnapshotSync(
                   rs[43] = sCtx.previousCharacter
                 }
                 rs[39] ||= element.tagName === 'BR' && !displayNone(element)
-                if (rs[39] || (options.cjkLineBreaking !== false && !isInlineBox(element))) {
+                if (rs[39] || (rs[43] !== '' && cjkBreak && !isInlineBox(element))) {
                   rs[43] = ''
                 }
                 if (!walker) nextNode = element.firstChild
@@ -3770,9 +4002,9 @@ export function collectDomSnapshotSync(
                         shapesClusters(options),
                       )
                     : undefined
-                  if (options.reshape) {
+                  if (reshape) {
                     const input = shown ? shown.join('') : textData
-                    const reshaped = options.reshape(input)
+                    const reshaped = reshape(input)
                     if (reshapeBoundaries(input) !== reshapeBoundaries(reshaped)) {
                       throw new RangeError(
                         'collectDomSnapshot: Range reshaping must preserve code point boundaries and whitespace',
@@ -3825,21 +4057,7 @@ export function collectDomSnapshotSync(
         minTop = rs[51]
         maxBottom = rs[52]
         templateBoxHeight = rs[53]
-        lineCount += sequences.size
-      } else {
-        const [lines, left, width] = pretextCapture![2](
-          block,
-          blockIndex,
-          styleOf(block),
-          blockRect,
-          clip,
-          includeTextBox,
-          align,
-          lastAlign,
-        )
-        lineCount += lines
-        blockLeft = left
-        blockWidth = width
+        lineCount += synthDone ? (glyphs.length > blockStart ? 1 : 0) : sequences.size
       }
       if (overflowX === 'visible') {
         clip[0] = (minLeft - rootLeft) * invScale
@@ -3873,10 +4091,34 @@ export function collectDomSnapshotSync(
         rtl,
         align,
         lastAlign,
-        options.rtlReflow !== false,
+        rtlReflow,
         blockStyle,
       )
       if (tmplReady && templateTextNode && templateInline && !svg) {
+        if (
+          block !== root &&
+          !blockRec[7] &&
+          !blockRec[19] &&
+          !blockClipped &&
+          !options.pixelSnap &&
+          lineCount - lineCountBefore === 1 &&
+          glyphs.length > blockStart &&
+          canShare()
+        ) {
+          blockRec[19] = nowrapLineOffset(
+            block,
+            styleOf(block, blockRec),
+            blockStyle,
+            templateText,
+            templateBoxHeight,
+            glyphs[blockStart]!,
+            glyphs[glyphs.length - 1]!,
+            relLeft,
+            blockRect.top,
+            relWidth,
+            relHeight,
+          )
+        }
         pendingTemplates.push([
           block,
           [
@@ -3969,7 +4211,7 @@ export function collectDomSnapshotSync(
   // `pixelSnap`: every text glyph moves from its layout position to the one the browser paints
   // it at.
   let snapGrid: readonly [number, number] | undefined
-  if (options.pixelSnap) {
+  if (pixelSnap) {
     const rowScale = layoutScale ?? deviceScale
     snapGrid = [4 * deviceScale * pixelsPerUnit, rowScale * pixelsPerUnit]
     for (let index = 0; index < glyphs.length; index++) {
@@ -4000,21 +4242,23 @@ export function collectDomSnapshotSync(
     rects.push({
       rect: toRect(bounds),
       color,
-      radius:
-        Math.max(
-          0,
-          parsePx(
-            rawRad,
+      radius: rawRad
+        ? Math.max(
             0,
-            rawRad.endsWith('%')
-              ? Math.min(bounds.width, bounds.height)
-              : parsePx(style.fontSize, 16),
-          ),
-        ) * invScale,
+            parsePx(
+              rawRad,
+              0,
+              rawRad.endsWith('%')
+                ? Math.min(bounds.width, bounds.height)
+                : parsePx(style.fontSize, 16),
+            ),
+          ) * invScale
+        : 0,
       z: depthOf(element, zDefault),
       receiveShadow: hasAttr(element, 'data-text-receive-shadow', 'data-sdf-receive-shadow'),
     })
   }
+  let rootBgOnly = false
   if (
     options.includeRootBackground !== false ||
     (defaultRectAttr
@@ -4022,8 +4266,9 @@ export function collectDomSnapshotSync(
       : root.matches(rectSelector))
   ) {
     captureRect(root)
+    rootBgOnly = rects.length === 1
   }
-  if (hasChildElements) {
+  if (hasChildElements && !(multiOk && defaultRectAttr && !anyRectAttr)) {
     for (const el of root.querySelectorAll<HTMLElement>(rectSelector)) captureRect(el)
   }
 
@@ -4036,7 +4281,7 @@ export function collectDomSnapshotSync(
       const emoji = isEmojiCandidate(character)
       for (const [font, , , , shared] of single ? [single] : fontEntries.values()) {
         if (!emoji && /\bemoji\b/i.test(font.family)) continue
-        requestKey(font, shared[5], character, shared[3])
+        requestKey(font, undefined!, character, shared[3])
       }
     }
   }
@@ -4054,7 +4299,7 @@ export function collectDomSnapshotSync(
   if (hasAttr(root, EXTRA_GLYPHS_ATTRIBUTE, LEGACY_EXTRA_GLYPHS_ATTRIBUTE)) {
     checkExtra(root)
   }
-  if (hasChildElements) {
+  if (hasChildElements && !(multiOk && !anyExtraAttr)) {
     for (const el of root.querySelectorAll(EXTRA_GLYPHS_SELECTOR)) checkExtra(el)
   }
 
@@ -4079,9 +4324,9 @@ export function collectDomSnapshotSync(
   if (snapGrid) snapshot.snapGrid = snapGrid
   if (cssDropShadow) snapshot.dropShadow = cssDropShadow
   if (cssOutline) snapshot.outline = cssOutline
-  const rs0 = root.style
   const tmpl0 = pendingTemplates[0]
   if (
+    rootExplicitBlock &&
     tmpl0?.[0] === root &&
     flatOk &&
     nativeBrowser &&
@@ -4093,45 +4338,43 @@ export function collectDomSnapshotSync(
     !anyOverflowClip &&
     rootStyle &&
     realStyles &&
-    !(rs0.right || rs0.bottom || rs0.width || rs0.minWidth || rs0.maxWidth) &&
     !root.id &&
     getSheetSig() !== null
   ) {
     const tmpl = tmpl0[1]
     const inl = tmpl[22]!
     const bs = tmpl[23]!
-    const text = tmpl[9]
-    const bh = tmpl[19]
     const g0 = glyphs[0]!
-    const gLast = glyphs[glyphs.length - 1]!
-    const lineRelLeft = g0.originX * pixelsPerUnit
     const rawStyle = root.getAttribute('style')
     const expectedAttrs = 1 + (rawStyle !== null ? 1 : 0) + (root.hasAttribute('class') ? 1 : 0)
-    if (
-      bh > 0 &&
-      root.attributes.length === expectedAttrs &&
-      text.charCodeAt(0) > 32 &&
-      text.charCodeAt(text.length - 1) > 32 &&
-      bs[7] === 'left' &&
-      bs[8] === 'left' &&
-      !bs[2] &&
-      !bs[3] &&
-      rootStyle.display === 'block' &&
-      rootStyle.whiteSpace === 'nowrap' &&
-      rootStyle.transform === 'none' &&
-      rootStyle.writingMode === 'horizontal-tb' &&
-      (bs[5] === '0px' || bs[5] === '0') &&
-      Math.abs(lineRelLeft) <= 0.5 &&
-      Math.abs((gLast.originX + gLast.advance - g0.originX) * pixelsPerUnit - rootRect.width) <= 0.5
-    ) {
-      const ancestors: [Element, number, string | null, string, string | null][] = []
+    const nw =
+      root.attributes.length === expectedAttrs
+        ? nowrapLineOffset(
+            root,
+            rootStyle,
+            bs,
+            tmpl[9],
+            tmpl[19],
+            g0,
+            glyphs[glyphs.length - 1]!,
+            0,
+            rootTop,
+            rootRect.width,
+            rootRect.height,
+          )
+        : undefined
+    if (nw) {
+      const ancestors: [Element, NamedNodeMap, number, string | null, string, string | null][] = []
       for (let anc = root.parentElement; anc; anc = anc.parentElement) {
+        const attrs = anc.attributes
+        const n = attrs.length
         ancestors.push([
           anc,
-          anc.attributes.length,
-          anc.getAttribute('style'),
-          anc.id,
-          anc.getAttribute('class'),
+          attrs,
+          n,
+          n > 0 ? anc.getAttribute('style') : null,
+          n > 0 ? anc.id : '',
+          n > 0 ? anc.getAttribute('class') : null,
         ])
       }
       const boIdx = (tmpl[17] ? 1 : 0) | (tmpl[18] ? 2 : 0)
@@ -4139,7 +4382,18 @@ export function collectDomSnapshotSync(
       bos[boIdx] = g0.baselineOffset
       lastFlatCache = [
         document,
-        makeFlatSpec(expectedAttrs, rootSheetSig!),
+        [
+          deviceScale,
+          bakeSize,
+          pixelsPerUnit,
+          textDepth,
+          textBackend ?? '',
+          root.localName,
+          root.className,
+          root.hasAttribute('data-text-block') ? 'data-text-block' : 'data-sdf-block',
+          expectedAttrs,
+          rootSheetSig!,
+        ],
         getCSFn,
         getContextFn,
         rootStyle,
@@ -4147,19 +4401,63 @@ export function collectDomSnapshotSync(
         rawStyle,
         stripStyleInsets(rawStyle ?? ''),
         inl,
-        getSharedReqEntry(reqCache, inl[1], options.textBackend),
+        getSharedReqEntry(reqCache, inl[1], textBackend),
         bos,
         tmpl[21].linePitch,
-        lineRelLeft,
-        rootRect.height - g0.lineBottom * pixelsPerUnit - bh,
-        bh,
+        nw[0],
+        nw[1],
+        nw[2],
         rootRect.height,
         1 << boIdx,
       ]
     }
   }
-  if (multiOk && rects.length === 0 && !hasAnyDecorations && !anyOverflowClip) {
+  if (
+    multiOk &&
+    (rects.length === 0 || (rootBgOnly && rects.length === 1)) &&
+    !hasAnyDecorations &&
+    !anyOverflowClip
+  ) {
     pendingMultiRoots.set(snapshot, [root, rootRect, blocks, multiStarts!, multiEnds!])
   }
   return snapshot
+}
+
+function hasTextOutsideSvg(doc: Document, root: HTMLElement): boolean {
+  const w = doc.createTreeWalker(root, SHOW_TEXT)
+  for (let n = w.nextNode(); n; n = w.nextNode()) {
+    const p = n.parentElement
+    if (p && !p.closest('svg') && /\S/.test(n.nodeValue ?? '')) return true
+  }
+  return false
+}
+
+/** @internal Resolve the single cacheable block target, including plain-HTML root fallback. */
+export function resolveSingleBlockTarget(
+  root: HTMLElement,
+  textSelector: string,
+  ignoreSelector: string,
+  customTextSelector: boolean,
+): readonly [block: HTMLElement, rootMatchedBlock: boolean] | null {
+  const isTextBlock = (el: HTMLElement): boolean =>
+    textSelector === DEFAULT_TEXT_SELECTOR
+      ? hasAttr(el, 'data-text-block', 'data-sdf-block')
+      : el.matches(textSelector)
+  if (isTextBlock(root)) {
+    return root.querySelector(textSelector) === null ? [root, true] : null
+  }
+  if (root.childElementCount === 1) {
+    const fc = root.firstElementChild as HTMLElement | null
+    if (fc && isTextBlock(fc)) {
+      return fc.querySelector(textSelector) === null ? [fc, false] : null
+    }
+  }
+  if (!customTextSelector && root.querySelector(textSelector) === null) {
+    const ignored =
+      ignoreSelector === DEFAULT_IGNORE_SELECTOR
+        ? hasAttr(root, 'data-text-ignore', 'data-sdf-ignore')
+        : root.matches(ignoreSelector)
+    if (!ignored) return [root, true]
+  }
+  return null
 }

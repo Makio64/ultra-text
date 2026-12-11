@@ -44,10 +44,10 @@ const singlePoint = (text: string): boolean =>
   text.length === 1 || (text.length === 2 && (text.charCodeAt(0) & 0xfc00) === 0xd800)
 
 // The cluster joins the one after it: a dual-joining letter, the tatweel or a trailing ZWJ.
+// Only called when `kind === 1` (`ARABIC_LETTER.test(cluster)` already holds).
 const joinsAfter = (cluster: string): boolean =>
   !cluster.includes('\u200C') &&
-  (cluster.endsWith('\u200D') ||
-    (ARABIC_LETTER.test(cluster) && !ARABIC_RIGHT.test(cluster) && !ARABIC_ALONE.test(cluster)))
+  (cluster.endsWith('\u200D') || (!ARABIC_RIGHT.test(cluster) && !ARABIC_ALONE.test(cluster)))
 
 /**
  * Shaped clusters: an Arabic word in its connected pieces (cut where a letter joins no further,
@@ -71,7 +71,14 @@ function appendShaped(result: string[], segmenter: Intl.Segmenter, text: string)
     unit = ''
   }
   for (const { segment } of segmenter.segment(text)) {
-    const next = ARABIC_LETTER.test(segment) ? 1 : OTHER_JOINING.test(segment) ? 2 : 3
+    const next =
+      segment.charCodeAt(0) < 0x0600
+        ? 3
+        : ARABIC_LETTER.test(segment)
+          ? 1
+          : OTHER_JOINING.test(segment)
+            ? 2
+            : 3
     // A virama links only a letter of its own script, which shares its 128-code-point block.
     const linker = kind === 3 ? LINKER_END.exec(last)?.[0] : undefined
     if (
@@ -98,13 +105,19 @@ function appendShaped(result: string[], segmenter: Intl.Segmenter, text: string)
   flush()
 }
 
+const HAS_SHAPING_RANGE = /[\u0300-\uffff]/
+const HAS_NON_ASCII = /[\u0080-\uffff]/
+
 /**
  * @internal Code points, except that emoji grapheme sequences stay whole. With `shape`, text a
  * per code point bake draws wrong comes in shaped clusters (see `appendShaped`).
  */
 export function glyphClusters(text: string, shape = false): Iterable<string> {
+  if (!HAS_SHAPING_RANGE.test(text) || typeof Intl.Segmenter !== 'function') {
+    return text
+  }
   const shaped = shape && NEEDS_SHAPING.test(text)
-  if ((!shaped && !EMOJI_SEQUENCE_HINT.test(text)) || typeof Intl.Segmenter !== 'function') {
+  if (!shaped && !EMOJI_SEQUENCE_HINT.test(text)) {
     return text
   }
   if (!shaped && !COMPLEX_EMOJI_CLUSTER.test(text)) return text.match(SIMPLE_EMOJI_CLUSTER)!
@@ -129,16 +142,15 @@ export function glyphClusters(text: string, shape = false): Iterable<string> {
 export const isShapedCluster = (cluster: string): boolean =>
   !singlePoint(cluster) && !EMOJI_SEQUENCE.test(cluster)
 
-const nonAscii = (text: string): boolean => text.length > 1 || text.charCodeAt(0) >= 0xa9
-
 /** @internal Matches Pretext's emoji width-correction predicate. */
 export function isEmojiGrapheme(text: string): boolean {
-  return nonAscii(text) && /\p{Emoji_Presentation}|\uFE0F/u.test(text)
+  return HAS_NON_ASCII.test(text) && /\p{Emoji_Presentation}|\uFE0F/u.test(text)
 }
 
 /** @internal Broad candidate predicate shared by capture and colour rasterization. */
 export function isEmojiCandidate(text: string): boolean {
   return (
-    nonAscii(text) && /[\p{Extended_Pictographic}\p{Regional_Indicator}\u20E3\uFE0F]/u.test(text)
+    HAS_NON_ASCII.test(text) &&
+    /[\p{Extended_Pictographic}\p{Regional_Indicator}\u20E3\uFE0F]/u.test(text)
   )
 }

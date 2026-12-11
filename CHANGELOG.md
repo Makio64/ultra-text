@@ -6,11 +6,26 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
-## [1.4.0] - 2026-12-10
+## [1.4.0] - 2026-12-11
+
+### Breaking / Default Changes
+
+- **Static text by default (`src/text/GlyphTextMaterial.ts`, `src/dom/DomSdf.ts`, `src/dom/DomSlug.ts`, `src/atlas/vanillaCore.ts`, `src/slug/vanillaCore.ts`):**
+  `motion.mode` now defaults to `'none'` instead of `'slide-up'` across `DomText`/`DomSdf`, `Text`, `DomSlug`/`SlugText`, `TextBatch`, `SdfTextMaterial`, `GlyphTextMaterial`, `ultra-text/vanilla`, and `ultra-text/slug-vanilla`. Static builds omit the motion graph from shaders until an animated mode (e.g. `motion: { mode: 'slide-up' }`) is passed or applied via `setMotion()`.
 
 ### Added
 
-- **Language support by default (`src/dom/clusters.ts`, `src/dom/snapshot.ts`, `src/dom/vertical.ts`,
+- **Batched multi-label controller (`src/dom/TextBatch.ts`, `src/index.ts`, `src/types.ts`):**
+  Added `TextBatch extends Group` (`TextBatch.create(renderer, items, options)`) for rendering many independently positioned, live-editable labels in 1 GPU draw call with per-item/batch `anchor` (default `'center'`), `castShadow: false`, synchronous zero-DOM-read transforms (`setPosition`, `setPlacement`, `setPositions`, `setVisible`, `refitBounds`, `setMotion`), and serialized async edits (`add`, `setText` with lazy `appendAtlas` glyph patching, `remove`, idempotent `dispose()`). Exposes `mesh`, `count`, `stats`, `atlasTexture`, and types `TextAnchor`, `TextBillboardMode`, `TextBatchChangeReason`, `TextBatchItem`, `TextBatchOptions`, `TextBatchStats`.
+- **GPU `billboard` and `sizeAttenuation` (`src/text/GlyphTextMaterial.ts`, `src/text/SdfTextMaterial.ts`, `src/dom/TextBatch.ts`):**
+  Added `billboard?: boolean | 'y'` (camera-facing and Y-upright modes in view space with zero per-frame CPU quaternion math) and `sizeAttenuation?: boolean` (constant CSS-pixel size when `false`), supporting Perspective and Orthographic cameras plus shadow passes while emitting zero extra shader nodes when disabled.
+- **Declarative `anchor` and `onChange` (`src/dom/DomSdf.ts`, `src/dom/DomSlug.ts`, `src/dom/markup.ts`, `src/types.ts`, `src/index.ts`, `src/slug.ts`):**
+  Added `anchor?: TextAnchor` (`'bottom-left'` default on `DomText`/`Text`/`DomSlug`/`SlugText`, `'center'` default on `TextBatch`, named presets and `[x, y]` tuples) to offset the retained content group across init, `rebuild()`, and `reflow()` while leaving `position` free, and `onChange?: (instance, reason)` (`'init' | 'rebuild' | 'reflow'`) for demand-driven rendering.
+- **Plain HTML auto-capture (`src/dom/snapshot.ts`, `src/dom/snapshotIncremental.ts`):**
+  When `textSelector` is omitted and no element matches `[data-text-block], [data-sdf-block]`, `root` itself is captured as a single implicit text block (while still respecting `data-text-ignore`, `data-text-rect`, and `includeRootBackground`).
+- **Three.js `r188+` compatibility boundary (`src/text/SdfTextMaterial.ts`, `src/dom/DomSdf.ts`, `src/atlas/gpuAtlas.ts`, `src/slug/runtime.ts`, `src/windfoil/runtime.ts`, `scripts/check-three-compat.js`, `.github/workflows/ci.yml`):**
+  Added `#cu`/`#su` NodeBuilder/observer capability guards with public-TSL fallback in `SdfTextMaterial`, safe `BundleGroup` constructibility checks in `DomSdf`, safe `renderer.backend` guards across GPU runtimes, `pnpm run compat:three`, and an optional `three-compat` CI workflow job.
+- **Language support & vertical text by default (`src/dom/clusters.ts`, `src/dom/snapshot.ts`, `src/dom/vertical.ts`,
   `src/atlas/rasterize.ts`, `src/windfoil/tracedOutlines.ts`, `src/types.ts`):**
   - `textShaping` now defaults to `'auto'`: combining marks, Indic and Southeast Asian syllables,
     conjoining Hangul jamo, and joining scripts (Arabic, Syriac, N'Ko, Mongolian…) are captured as
@@ -23,7 +38,7 @@ All notable changes to this project are documented here. The format follows
 - **Early GPU warmup & static HUD bundling (`src/dom/DomSdf.ts`, `src/atlas/coldAtlas.ts`,
   `src/atlas/buildAtlas.ts`, `src/types.ts`):**
   - Added `DomSdf.prewarmGpu(renderer)` to overlap live GPU atlas setup with font loading, and
-    `renderBundle: true` on `DomSdf` and `Text` to replay draw commands for a static WebGPU HUD.
+    `renderBundle: true` on `DomSdf`, `Text`, and `TextBatch` to replay draw commands for a static WebGPU HUD.
   - Live Three.js SDF text with `atlasMode: 'auto'` selects CPU distance-field generation for
     small cold monochrome atlases (`<= 1,048,576` texels, `padding <= 12`, no mipmaps) on profiled
     Windows WebGPU adapters (RTX 5060 Laptop / Radeon 780M, or reported Blackwell / RDNA 3
@@ -37,9 +52,10 @@ All notable changes to this project are documented here. The format follows
 - **First-frame compile hints (`vite.config.ts`, `tests/first-frame-compile-hints.test.ts`):**
   cold first-frame ESM modules in `dist/` now start with V8's `//# allFunctionsCalledOnLoad`
   compile hint.
-- **TypeGPU & skills sync (`skills/ultra-text/**`):** synced Agent Skill with `DomSdf.prewarmGpu`,
+- **TypeGPU & skills sync (`skills/ultra-text/**`):** synced Agent Skill with `TextBatch`, `billboard`,
+  `sizeAttenuation`, `anchor`, `onChange`, static `motion.mode: 'none'` default, `DomSdf.prewarmGpu`,
   `renderBundle`, Windows `atlasMode: 'auto'` policy, language-support defaults, `sdfBelowPx`,
-  scattered `updateBatchedGlyphPositions`, and TypeGPU starters (`UltraText.ts`, `hooks.ts`).
+  scattered `updateBatchedGlyphPositions`, and TypeGPU/R3F/Tres starters.
 
 ### Changed
 
@@ -65,9 +81,13 @@ All notable changes to this project are documented here. The format follows
   replaces `computedValue` with `typedValue` to skip redundant CSSOM style reads;
   `white-space: pre-line` scans only the gap between adjacent words for forced breaks; and DOM
   capture reuses a text block's measured bounds when drawing its background panel.
+- **Slug & Windfoil optimization (`src/windfoil/geometry.ts`, `src/slug/SlugMaterial.ts`, `src/slug/coverage.ts`, `src/slug/standaloneRuntime.ts`):**
+  Emitted lean TBDR-coherent WGSL (`slug_pack_bands`, right-side `skipV` guard, single-exit `slug_evaluate_face`), grew standalone Slug buffers with headroom on append, skipped unused `vUltraWindfoilPaint`/`vUltraFillUv` varyings, and reused scratch buffers cleanly.
 
 ### Fixed
 
+- **Collapsed inline boundary whitespace (`src/dom/snapshot.ts`, `src/dom/snapshotIncremental.ts`):**
+  Preserved collapsed leading newline + spaces (e.g. `</span>\n  up`) as a single space gap under `white-space: normal` (`leadKind === 2 && !preLine`) in fast and incremental DOM capture.
 - **Fills that hide their inputs get `position` on static SDF text (`src/text/GlyphTextMaterial.ts`):**
   `ReadVaryingWriteNode` writes `vUltraTextLocal` in the vertex stage when fragment analysis
   counts a read, fixing opaque fill nodes such as `@typegpu/three`'s `toTSL()`.

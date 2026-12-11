@@ -154,35 +154,32 @@ export function flushAttributeUpdate(
     }
     return
   }
-  if (callerUpdated && attribute.updateRanges.length === 0) {
-    start = 0
-    end = attribute.array.length
-  }
-  if (attribute.updateRanges.length === 1 && !callerUpdated) {
-    const existing = attribute.updateRanges[0]!
-    if (existing.count >= 0) {
-      const existingEnd = existing.start + existing.count
-      if (existing.start < start) start = existing.start
-      if (existingEnd > end) end = existingEnd
-      existing.start = start
-      existing.count = end - start
-      attribute.needsUpdate = true
-      lastRangeVersion.set(attribute, attribute.version)
-      return
+  const ranges = attribute.updateRanges
+  const gap = attribute.array instanceof Uint8Array ? 1024 : 256
+  let full = callerUpdated && ranges.length === 0
+  for (let i = ranges.length - 1; !full && i >= 0; i--) {
+    const r = ranges[i]!
+    const re = r.start + r.count
+    if (r.count < 0) full = true
+    else if (r.start <= end + gap && start <= re + gap) {
+      if (r.start < start) start = r.start
+      if (re > end) end = re
+      ranges.splice(i, 1)
     }
   }
-  for (const range of attribute.updateRanges) {
-    if (range.count < 0) {
-      start = 0
-      end = attribute.array.length
-      break
+  if (full) {
+    ranges.length = 0
+    attribute.addUpdateRange(0, attribute.array.length)
+  } else {
+    if (ranges.length >= 8) {
+      for (const r of ranges) {
+        if (r.start < start) start = r.start
+        if (r.start + r.count > end) end = r.start + r.count
+      }
+      ranges.length = 0
     }
-    if (range.start < start) start = range.start
-    const rangeEnd = range.start + range.count
-    if (rangeEnd > end) end = rangeEnd
+    ranges.push({ start, count: end - start })
   }
-  attribute.clearUpdateRanges()
-  attribute.addUpdateRange(start, end - start)
   attribute.needsUpdate = true
   lastRangeVersion.set(attribute, attribute.version)
 }

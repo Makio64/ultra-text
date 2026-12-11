@@ -75,6 +75,7 @@ export function createContentExtras(
   const materialMotion = (live: SdfMotionOptions): SdfMotionOptions | false =>
     animated() ? live : false
   let decorations: Mesh<InstancedBufferGeometry, TextDecorationMaterial> | null = null
+  let prevRects = snapshot.rects
 
   const prepareDecorations = (
     layout: DomLayoutSnapshot,
@@ -194,6 +195,10 @@ export function createContentExtras(
   if (initialDecorations[0]) commitDecorations(initialDecorations, motion, maxSequence)
   const plainRects = addRects(false, 'ultra-text DOM rectangles')
   const receivers = addRects(true, 'ultra-text shadow receivers')
+  const rectPairs: readonly (readonly [Mesh | null, boolean])[] = [
+    [plainRects, false],
+    [receivers, true],
+  ]
 
   return {
     decMesh: () => decorations,
@@ -202,20 +207,15 @@ export function createContentExtras(
     },
     updateDec,
     fitsLayout(nextSnapshot) {
-      const wantsPlain = nextSnapshot.rects.some((r) => !r.receiveShadow)
-      const wantsReceivers = nextSnapshot.rects.some((r) => r.receiveShadow)
-      return wantsPlain === (plainRects !== null) && wantsReceivers === (receivers !== null)
+      return rectPairs.every(
+        ([mesh, recv]) =>
+          nextSnapshot.rects.some((r) => r.receiveShadow === recv) === (mesh !== null),
+      )
     },
     decorationsFit(nextSnapshot, canDraw) {
       return canUpdateDecorationGeometry(decorations?.geometry ?? null, nextSnapshot, canDraw)
     },
     prepare(nextSnapshot, nextTextGeo, _isAnim, liveMotion, nextSequence, decFits, canDraw) {
-      const plainFit =
-        !plainRects ||
-        rectContentFits(plainRects.geometry as InstancedBufferGeometry, nextSnapshot, false)
-      const receiverFit =
-        !receivers ||
-        rectContentFits(receivers.geometry as InstancedBufferGeometry, nextSnapshot, true)
       let plain: InstancedBufferGeometry | null = null
       let rec: InstancedBufferGeometry | null = null
       let dec: readonly [InstancedBufferGeometry | null, TextDecorationMaterial | null] | null =
@@ -227,8 +227,14 @@ export function createContentExtras(
         dec?.[1]?.dispose()
       }
       try {
-        if (plainRects && !plainFit) plain = createRectGeometry(nextSnapshot, false)
-        if (receivers && !receiverFit) rec = createRectGeometry(nextSnapshot, true)
+        if (nextSnapshot.rects !== prevRects) {
+          const buildRect = (mesh: Mesh | null, recv: boolean): InstancedBufferGeometry | null =>
+            mesh && !rectContentFits(mesh.geometry as InstancedBufferGeometry, nextSnapshot, recv)
+              ? createRectGeometry(nextSnapshot, recv)
+              : null
+          plain = buildRect(plainRects, false)
+          rec = buildRect(receivers, true)
+        }
         if (!decFits)
           dec = prepareDecorations(nextSnapshot, liveMotion, nextTextGeo, nextSequence, canDraw)
       } catch (error) {
@@ -240,12 +246,15 @@ export function createContentExtras(
     commit(staged, nextSnapshot, nextTextGeo, isAnim, liveMotion, seqValue, canDraw, swap) {
       if (staged.decorations) commitDecorations(staged.decorations, liveMotion, seqValue)
       else updateDec(nextSnapshot, nextTextGeo, isAnim, liveMotion, seqValue, canDraw)
-      if (plainRects && staged.plain) swap(plainRects, staged.plain)
-      else if (plainRects)
-        updateRectGeometry(plainRects.geometry as InstancedBufferGeometry, nextSnapshot, false)
-      if (receivers && staged.receivers) swap(receivers, staged.receivers)
-      else if (receivers)
-        updateRectGeometry(receivers.geometry as InstancedBufferGeometry, nextSnapshot, true)
+      if (nextSnapshot.rects !== prevRects) {
+        for (const [mesh, recv] of rectPairs) {
+          const next = recv ? staged.receivers : staged.plain
+          if (mesh && next) swap(mesh, next)
+          else if (mesh)
+            updateRectGeometry(mesh.geometry as InstancedBufferGeometry, nextSnapshot, recv)
+        }
+        prevRects = nextSnapshot.rects
+      }
     },
   }
 }

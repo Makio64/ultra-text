@@ -527,4 +527,84 @@ describe("Hybrid SDF<->Slug backend (textBackend: 'auto')", () => {
     expect(domSdf.stats.textBackend).toBe('sdf')
     domSdf.dispose()
   })
+
+  it('matches toned whole-SDF effects and underlay+analytic compositing for translucent and opaque ink', () => {
+    const tone = { model: 'windows' as const, backdrop: 1 }
+    const whole = generateShader({
+      outline: { width: 1, color: 0xff0000 },
+      dropShadow: { offsetX: 2, offsetY: -2, opacity: 0.5 },
+      tone,
+      motion: false,
+    })
+    const underlay = generateShader({
+      outline: { width: 1, color: 0xff0000 },
+      dropShadow: { offsetX: 2, offsetY: -2, opacity: 0.5 },
+      tone,
+      motion: false,
+      underlay: true,
+    })
+    // Both shaders fold `vUltraTextColor.w` into the tone polynomial and clamp final alpha to 1.
+    expect(whole.fragment).toMatch(/vUltraTextTone\.x \* \( \w+ \* vUltraTextColor\.w \)/)
+    expect(whole.fragment).toMatch(/min\( 1\.0, \( \w+\.w \* vUltraTextColor\.w \) \)/)
+    expect(underlay.fragment).toMatch(/vUltraTextTone\.x \* \( \w+ \* vUltraTextColor\.w \)/)
+    expect(redeclaredLocals(whole.fragment)).toEqual([])
+    expect(redeclaredLocals(underlay.fragment)).toEqual([])
+
+    // Verify numerical luminance parity: black ink (L=0) on white backdrop (B=1) with
+    // DirectWrite cubic tone polynomial across translucent (0.25, 0.5) and opaque (1.0) ink.
+    const C1 = 0.012522878
+    const C2 = 0.682171111
+    const C3 = 0.305306011
+    const backdrop = 1
+    const delta = 0 - backdrop
+    const k1 = backdrop * 3 * C3 + C2
+    const slope = backdrop * (k1 + C2) + C1 + delta * (k1 + delta * C3)
+    const cx = backdrop * (backdrop * (3 * C3) + 2 * C2) + C1
+    const cy = backdrop * (3 * C3) + C2
+    const toned = (cov: number, op?: number): number => {
+      const y = delta * (op !== undefined ? cov * op : cov)
+      const val = cov * ((1 / slope) * (cx + y * (cy + y * C3)))
+      return op !== undefined ? val : Math.min(1, val)
+    }
+    const bg = 1
+    const fillRgb = 0
+    const outlineRgb = 0.8
+    const shadowRgb = 0.2
+    for (const inkAlpha of [0.25, 0.5, 1.0]) {
+      for (const [cov, sil, shCov] of [
+        [1, 1, 0],
+        [0.5, 1, 0.4],
+        [0, 0.7, 0.8],
+      ] as const) {
+        const inked = toned(cov)
+        const ring = Math.max(sil - inked, 0)
+        const glyphAlpha = inked + ring
+        const shadowAlpha = shCov * 0.5 * (1 - glyphAlpha)
+        // Whole SDF with folded tone:
+        const compositeFill = toned(cov, inkAlpha)
+        const wholeAlphaPre = compositeFill + ring + shadowAlpha
+        const wholeRgb =
+          wholeAlphaPre > 1e-6
+            ? (fillRgb * compositeFill + outlineRgb * ring + shadowRgb * shadowAlpha) /
+              wholeAlphaPre
+            : 0
+        const wholeFinalAlpha = Math.min(1, wholeAlphaPre * inkAlpha)
+        const wholeOut = wholeRgb * wholeFinalAlpha + bg * (1 - wholeFinalAlpha)
+
+        // Underlay + Slug analytic over:
+        const k = Math.min(1, toned(cov, inkAlpha) * inkAlpha)
+        const rest = 1 - k
+        const uAlphaPre = (rest < 1e-3 ? sil : ring) + shadowAlpha
+        const uRgb =
+          uAlphaPre > 1e-6
+            ? (outlineRgb * (rest < 1e-3 ? sil : ring) + shadowRgb * shadowAlpha) / uAlphaPre
+            : 0
+        const uFinalAlpha = Math.min(1, (uAlphaPre / (rest < 1e-3 ? 1 : rest)) * inkAlpha)
+        const afterUnderlay = uRgb * uFinalAlpha + bg * (1 - uFinalAlpha)
+        const slugOverUnderlay = fillRgb * k + afterUnderlay * (1 - k)
+
+        expect(wholeOut).toBeCloseTo(slugOverUnderlay, 6)
+      }
+    }
+  })
 })

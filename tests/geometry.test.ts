@@ -830,12 +830,31 @@ describe('instanced DOM geometry', () => {
     }).geometry
     expect(withLifted.getAttribute('sdfClip')).toBeUndefined()
     expect(withLifted.getAttribute('sdfMeta')).toBeDefined()
+    expect([...withLifted.getAttribute('sdfMeta').array]).toEqual([4, 1, 6, 0])
+
+    // Combined clipped + mixed-z snapshot restores both sdfClip and sdfMeta accurately in one fallback pass.
+    const clippedAndMixed: DomLayoutSnapshot = {
+      ...clipped,
+      glyphs: [
+        { ...clipped.glyphs[0]!, z: 3 },
+        { ...clipped.glyphs[1]!, z: 0 },
+      ],
+    }
+    const withBoth = createGlyphGeometry(clippedAndMixed, atlas, 0, undefined, {
+      omitUnclipped: true,
+      omitZeroMeta: true,
+    }).geometry
+    expect(withBoth.getAttribute('sdfClip')).toBeDefined()
+    expect(withBoth.getAttribute('sdfMeta')).toBeDefined()
+    expect([...withBoth.getAttribute('sdfMeta').array]).toEqual([4, 3, 6, 0])
+    expect((withBoth as unknown as { [UNIFORM_DEPTH]?: number })[UNIFORM_DEPTH]).toBeUndefined()
 
     geometry.dispose()
     uniformOneGeom.dispose()
     flaggedGeom.dispose()
     withClipped.dispose()
     withLifted.dispose()
+    withBoth.dispose()
   })
 
   it('updates glyph content in place across small shrinks and regrows within capacity while skipping shared prefix', () => {

@@ -316,11 +316,13 @@ describe('Windfoil layered outlines', () => {
     expect(geometry.boundingBox?.min.toArray()).toEqual([-2, -2, -5])
     expect(geometry.boundingBox?.max.toArray()).toEqual([102, 42, 6])
     for (const [name, before] of Object.entries(attributes)) {
-      expect(geometry.getAttribute(name)).toBe(before.attribute)
-      expect((geometry.getAttribute(name) as BufferAttribute).version).toBe(
-        before.version + Number(name !== 'position' && name !== 'normal'),
+      const attr = geometry.getAttribute(name) as BufferAttribute
+      expect(attr).toBe(before.attribute)
+      expect(attr.version).toBe(
+        before.version + (['position', 'normal', 'index'].includes(name) ? 0 : 1),
       )
     }
+    expect(table).toEqual(geometry.getAttribute('sdfRect').array)
     expect(
       updateWindfoilCompositeGeometry(geometry, { ...layout, glyphs: [] }, packed.glyphs, 2),
     ).toBeNull()

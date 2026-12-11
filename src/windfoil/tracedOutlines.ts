@@ -89,7 +89,14 @@ export function prewarmTraceWorkers(document?: Document, count = 2): PrewarmedTr
   const owned: PreparedTraceWorker[] = []
   const already = warmTraceWorkerCount() + pendingPrewarm.length
   for (let i = already; i < target; i++) {
-    const worker = prepareTraceWorker()
+    let worker: PreparedTraceWorker | null = null
+    worker = prepareTraceWorker(() => {
+      if (!worker) return
+      const index = pendingPrewarm.indexOf(worker)
+      if (index >= 0) pendingPrewarm.splice(index, 1)
+      const ownedIndex = owned.indexOf(worker)
+      if (ownedIndex >= 0) owned.splice(ownedIndex, 1)
+    })
     if (!worker) break
     pendingPrewarm.push(worker)
     owned.push(worker)
@@ -121,7 +128,11 @@ export interface TracedOutlines {
 }
 
 const EARLY_MISSING_HOOK = Symbol.for('ultraTextEarlyMissing')
-type EarlyMissingListener = (missing: readonly GlyphRequest[]) => void
+type EarlyMissingListener = (
+  missing: readonly GlyphRequest[],
+  plain?: readonly GlyphRequest[],
+  batchSize?: number,
+) => void
 type EarlyMissingHook = (signal: AbortSignal, listener: EarlyMissingListener | null) => void
 
 const SLUG_PRECOMPUTE_HOOK = Symbol.for('ultraTextSlugPrecompute')
@@ -920,7 +931,14 @@ export function createTracedOutlineProvider(
             if (!earlyListener) return
             earlyListeners.delete(signal)
             try {
-              earlyListener([...requests.values()].filter((req) => results.get(req.key) === null))
+              const earlyMissing: GlyphRequest[] = []
+              const earlyPlain: GlyphRequest[] = []
+              for (const req of requests.values()) {
+                const res = results.get(req.key)
+                if (res === null) earlyMissing.push(req)
+                else if (res === undefined || res.quadratics.length > 0) earlyPlain.push(req)
+              }
+              earlyListener(earlyMissing, earlyPlain, requests.size)
             } catch {
               /* Ignore listener failures so worker tracing still settles cleanly. */
             }
@@ -945,22 +963,20 @@ export function createTracedOutlineProvider(
                 for (const item of plain) {
                   let best = 0
                   let bestScore = Infinity
-                  for (let off = 0, s = cursor; off < shardCount; off++) {
+                  for (let off = 0, s = cursor; off < shardCount; off++, s = ++s % shardCount) {
                     const score = load[s]! / (1 + (shardCount - 1 - s) * 0.16)
                     if (score < bestScore) {
                       bestScore = score
                       best = s
                     }
-                    if (++s === shardCount) s = 0
                   }
-                  cursor = best + 1 === shardCount ? 0 : best + 1
+                  cursor = (best + 1) % shardCount
                   shards[best]!.push(item)
                   load[best]! += item[1][2] + item[1][3]
                 }
                 for (const shard of shards)
                   if (shard.length > 0) packedSheets.push(...packSkyline(shard))
               }
-              if (useWorker && packedSheets.length > 0) notifyEarlyMissing()
               resizeSheets(packedSheets)
               for (let sheetIndex = 0; sheetIndex < packedSheets.length; sheetIndex++) {
                 const sheet = packedSheets[sheetIndex]!
@@ -1061,7 +1077,68 @@ export function createTracedOutlineProvider(
     },
     retain(keys) {
       const live = new Set(keys)
-      for (const key of cache.keys()) if (!live.has(key)) cache.delete(key)
+      let evicted = false
+      for (const key of cache.keys()) {
+        if (!live.has(key)) {
+          cache.delete(key)
+          evicted = true
+        }
+      }
+      if (!evicted || !cache.size) return
+      const slugMap = (
+        globalThis as Record<symbol, WeakMap<object, PrecomputedSlugBands> | undefined>
+      )[PRECOMPUTED_SLUG_MAP]
+      const kept = new Map<ArrayBufferLike, number>()
+      const isSlice = (v: ArrayBufferView): boolean =>
+        v.byteLength > 0 && v.byteLength < v.buffer.byteLength
+      const tally = (v: ArrayBufferView): void => {
+        if (isSlice(v)) kept.set(v.buffer, (kept.get(v.buffer) ?? 0) + v.byteLength)
+      }
+      for (const o of cache.values()) {
+        if (!o) continue
+        if (o.quadratics instanceof Float32Array) tally(o.quadratics)
+        const b = slugMap?.get(o)
+        if (b) {
+          tally(b[1])
+          tally(b[2])
+        }
+      }
+      const pin = (v: ArrayBufferView): boolean =>
+        isSlice(v) &&
+        v.buffer.byteLength >= 4096 &&
+        (kept.get(v.buffer) ?? 0) * 2 < v.buffer.byteLength
+      for (const [key, o] of cache) {
+        if (!o) continue
+        const q = o.quadratics
+        const qc = q instanceof Float32Array && pin(q)
+        const b = slugMap?.get(o)
+        const cc = Boolean(b && pin(b[1]))
+        const rc = Boolean(b && pin(b[2]))
+        if (!qc && !cc && !rc) continue
+        const next = qc ? { ...o, quadratics: q.slice() } : o
+        if (qc) cache.set(key, next)
+        if (b) {
+          if (qc) slugMap!.delete(o)
+          let nb = b
+          if (cc || rc) {
+            const copy = [...b] as [
+              (typeof b)[0],
+              Float32Array,
+              Uint32Array,
+              (typeof b)[3],
+              (typeof b)[4],
+              (typeof b)[5],
+              (typeof b)[6],
+              (typeof b)[7],
+              (typeof b)[8],
+            ]
+            if (cc) copy[1] = b[1].slice()
+            if (rc) copy[2] = b[2].slice()
+            nb = copy
+          }
+          slugMap!.set(next, nb)
+        }
+      }
     },
     dispose,
   }

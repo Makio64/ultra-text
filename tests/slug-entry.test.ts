@@ -697,4 +697,39 @@ describe('DomSlug and SlugText lifecycle', () => {
     expect(currentMesh().geometry.instanceCount).toBe(3)
     instance.dispose()
   })
+
+  it('registers ultraTextSlugPrecompute in buildVanillaSlugAtlas and clears internal tracer cache on dispose', async () => {
+    const { buildVanillaSlugAtlas } = await import('../src/slug/vanillaCore.js')
+    const baseProvider = createTrueTypeOutlineProvider(latinBuffer)
+    const precomputeCalls: (number | null)[] = []
+    const wrappedProvider = ((req: GlyphRequest, signal: AbortSignal) =>
+      baseProvider(req, signal)) as typeof baseProvider
+    Object.defineProperty(wrappedProvider, Symbol.for('ultraTextSlugPrecompute'), {
+      value: (_signal: AbortSignal, target: number | null) => {
+        precomputeCalls.push(target)
+      },
+    })
+
+    const snap = makeSnapshot(['A', 'B'])
+    const atlas = await buildVanillaSlugAtlas(null, snap.requests, {
+      outlineProvider: wrappedProvider,
+      targetPiecesPerBand: 5,
+    })
+    expect(precomputeCalls).toEqual([5, null])
+    expect(atlas.glyphs.size).toBe(2)
+    atlas.dispose()
+
+    // Without outlineProvider, buildVanillaSlugAtlas creates a traced provider and clears it on dispose().
+    installFakeGlyphCanvas({
+      A: { boxes: [[0.08, 0, 0.56, 0.72]], advance: 0.64 },
+      B: { boxes: [[0.08, 0, 0.56, 0.72]], advance: 0.64 },
+    })
+    const tracedAtlas = await buildVanillaSlugAtlas(null, snap.requests, {
+      document,
+      traceSize: 64,
+    })
+    expect(tracedAtlas.glyphs.size).toBe(2)
+    tracedAtlas.dispose()
+    tracedAtlas.dispose()
+  })
 })

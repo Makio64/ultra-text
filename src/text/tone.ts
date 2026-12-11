@@ -77,7 +77,7 @@ export class TextTone {
 
   constructor(tone: ResolvedTextTone) {
     this.dilates = tone.dilationPx > 0
-    this.resolved = tone
+    this.resolved = null as unknown as ResolvedTextTone
     this.update(tone)
   }
 
@@ -157,6 +157,7 @@ export class TextTone {
   }
 
   update(tone: ResolvedTextTone): void {
+    if (tone === this.resolved) return
     this.resolved = tone
     this.#lastRenderer = false
     if (tone.framed === true) {

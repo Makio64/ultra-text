@@ -7,6 +7,25 @@ import type {
   Texture,
   WebGPURenderer,
 } from 'three/webgpu'
+import type { DomSdf } from './dom/DomSdf.js'
+import type { DomSlug } from './dom/DomSlug.js'
+import type { TextBatch } from './dom/TextBatch.js'
+
+/** Anchor origin inside the captured bounding box (`[0..1, 0..1]` or a named preset). */
+export type TextAnchor =
+  | 'bottom-left'
+  | 'bottom-center'
+  | 'bottom-right'
+  | 'center-left'
+  | 'center'
+  | 'center-right'
+  | 'top-left'
+  | 'top-center'
+  | 'top-right'
+  | readonly [x: number, y: number]
+
+/** Reason passed to `onChange` after the retained object tree updates. */
+export type DomTextChangeReason = 'init' | 'rebuild' | 'reflow'
 
 /** Inputs to a fill graph, evaluated by the GPU for each visible glyph fragment. */
 export interface TextFillContext {
@@ -169,11 +188,12 @@ export interface SdfMotionOptions {
   /** Enable TSL motion. Defaults to `true`. A uniform: toggling it never rebuilds a shader. */
   enabled?: boolean
   /**
-   * Animation mode. Defaults to `'slide-up'`. `'none'` draws static text: `DomText`/`DomSdf`/
-   * `Text` and `createWindfoilShapes` then build their materials without the motion graph (no
-   * clock, waves, slide timeline or motion alpha in the shaders). The first `setMotion()` that
-   * sets another mode builds animated materials once, synchronously, and swaps them in; after
-   * that, every motion change — `'none'` included — is a uniform write again.
+   * Animation mode. Defaults to `'none'`, which draws static text: `DomText`/`DomSdf`/
+   * `Text` and `createWindfoilShapes` build their materials without the motion graph (no
+   * clock, waves, slide timeline or motion alpha in the shaders). Passing an animated mode
+   * (such as `'slide-up'`), or a first `setMotion()` call that sets another mode, builds
+   * animated materials and swaps them in; after that, every motion change — `'none'` included —
+   * is a uniform write again.
    */
   mode?: SdfAnimationMode
   /** Non-negative motion distance in local units. Defaults to `18`. */
@@ -342,11 +362,16 @@ export interface WindfoilOptions {
   /**
    * Experimental size switch. Plain single-paint outline glyphs are also baked into an SDF
    * companion atlas and drawn from it while their projected em is smaller than this many
-   * render-target (device) pixels; at or above it they use analytic Windfoil coverage.
-   * Decided per glyph and per render pass on the GPU from the pass's camera and viewport (not
-   * a mip level or eye sub-viewport), so shadow maps use their own resolution. Colour and layered glyphs stay Windfoil; glyphs without
-   * an outline stay SDF. Undefined (the default) disables it. Setting it to `bakeSize` keeps
-   * the atlas at or below one texel per pixel.
+   * render-target (device) pixels; at or above it they use analytic Windfoil or Slug coverage.
+   * Decided per glyph and per render pass on the GPU from the pass's camera, viewport, and
+   * un-displaced glyph anchor before `vertex` hooks and built-in motion (not a mip level or eye
+   * sub-viewport), so shadow maps use their own resolution; if a `vertex` hook magnifies or
+   * lifts glyphs toward the camera, lower `sdfBelowPx` accordingly. Custom `fill` hooks used
+   * across the switch should key on `position` or `glyphIndex` rather than `uv`, because SDF
+   * quads include atlas padding while analytic quads bound the outline tightly. Colour and
+   * layered glyphs stay analytic; inline SVG shapes and glyphs without an outline stay on
+   * their own path. Undefined (the default) disables it. Setting it to `bakeSize` keeps the
+   * atlas at or below one texel per pixel when unmagnified.
    */
   readonly sdfBelowPx?: number
 }
@@ -699,7 +724,8 @@ export interface DomSdfOptions {
   /** Configuration used when `textBackend` is `'slug'`. */
   slug?: SlugOptions
   /**
-   * Text is collected only from these blocks. Defaults to `[data-text-block], [data-sdf-block]`.
+   * Text is collected only from these blocks. Defaults to `[data-text-block], [data-sdf-block]`,
+   * falling back to `root` itself as a single block when omitted and no matching block exists.
    */
   textSelector?: string
   /**
@@ -823,7 +849,7 @@ export interface DomSdfOptions {
   maxAtlasSize?: number
   /**
    * How the distance field is generated: `'gpu'`, `'cpu'`, or `'auto'` (default).
-   * The Three.js path can choose CPU for a small, cold monochrome atlas on Windows.
+   * Can choose CPU for a small, cold monochrome atlas on Windows.
    */
   atlasMode?: SdfAtlasMode
   /** Bake CPU distance fields in a Worker when available. Defaults to `true`. */
@@ -887,8 +913,19 @@ export interface DomSdfOptions {
    * `rebuild()` control.
    */
   observe?: boolean
+  /**
+   * Local origin inside the captured `[0..width, 0..height]` box placed at the object's origin.
+   * Defaults to `'bottom-left'` (`[0, 0]`); `'center'` (`[0.5, 0.5]`) centers the box around
+   * `(0, 0, 0)` while leaving `position` free for the caller.
+   */
+  anchor?: TextAnchor
   /** Aborts the initial build and any later rebuilds. */
   signal?: AbortSignal
+  /**
+   * Called after the retained content commits an initial build (`'init'`), a content-changing
+   * `rebuild()` (`'rebuild'`), or a `reflow()` (`'reflow'`).
+   */
+  onChange?: (instance: DomSdf, reason: DomTextChangeReason) => void
   /**
    * Receives errors from observer-scheduled rebuilds, which no caller awaits.
    * Directly awaited `create()`/`rebuild()` calls reject normally instead.
@@ -902,9 +939,9 @@ export interface BuildSdfAtlasOptions {
   /**
    * Generator selection. `'gpu'` fails without a real WebGPU backend, or on a
    * device whose limits cannot hold the passes or that reports an error for
-   * them. `'cpu'` runs the CPU encoder. The Three.js default `'auto'` can choose
-   * CPU for small, cold monochrome atlases on Windows, and otherwise tries GPU
-   * with CPU fallback when GPU generation fails.
+   * them. `'cpu'` runs the CPU encoder. `'auto'` (default) can choose CPU for
+   * small, cold monochrome atlases on Windows, and otherwise tries GPU with CPU
+   * fallback when GPU generation fails.
    */
   mode?: SdfAtlasMode
   /**
@@ -1160,6 +1197,7 @@ export interface DomSlugOptions extends Omit<
   | 'cpuWorker'
   | 'dropShadow'
   | 'maxAtlasSize'
+  | 'onChange'
   | 'outline'
   | 'padding'
   | 'quality'
@@ -1193,6 +1231,11 @@ export interface DomSlugOptions extends Omit<
   traceTolerance?: number
   /** Nested `slug` options accepted for drop-in compatibility with `DomText` from `ultra-text`. */
   slug?: Omit<SlugOptions, 'fallback' | 'sdfBelowPx' | 'compositing'>
+  /**
+   * Called after the retained content commits an initial build (`'init'`), a content-changing
+   * `rebuild()` (`'rebuild'`), or a `reflow()` (`'reflow'`).
+   */
+  onChange?: (instance: DomSlug, reason: DomTextChangeReason) => void
 }
 
 /** Options for direct string text with `SlugText` (`Text` in `ultra-text/slug`). */
@@ -1209,3 +1252,107 @@ export interface SlugTextOptions extends DomSlugOptions {
 
 /** Retained statistics reported by `DomSlug.stats` (`ultra-text/slug`). */
 export type DomSlugStats = DomSdfStats
+
+/** GPU billboarding mode for retained text materials and `TextBatch`. */
+export type TextBillboardMode = boolean | 'y'
+
+/** Reason a `TextBatch` `onChange` callback was fired. */
+export type TextBatchChangeReason = 'init' | 'setText' | 'add' | 'remove'
+
+/** One label entry inside a `TextBatch`. */
+export interface TextBatchItem extends BatchedGlyphPlacement {
+  /** Text content rendered for this item. */
+  readonly text: string
+  /** Initial placement override (`position`, `quaternion`, `scale`). */
+  readonly placement?: BatchedGlyphPlacement | undefined
+  /** Per-item pivot anchor; defaults to `TextBatchOptions.anchor` (`'center'`). */
+  readonly anchor?: TextAnchor | undefined
+  /** Per-item CSS declarations layered on top of `TextBatchOptions.css`. */
+  readonly css?: TextCss | undefined
+  /** Per-item CSS classes added alongside `TextBatchOptions.cssClass`. */
+  readonly cssClass?: TextClass | undefined
+  /** Initial visibility. Defaults to `true`. */
+  readonly visible?: boolean | undefined
+}
+
+/** Configuration for `TextBatch.create()`. */
+export interface TextBatchOptions {
+  /** Inline declarations applied to items. Numeric lengths use px; unitless properties keep plain numbers. */
+  css?: TextCss | undefined
+  /** Classes from loaded CSS applied to items alongside any per-item classes. */
+  cssClass?: TextClass | undefined
+  /** Connected container for inheritance and ancestor selectors. Defaults to `document.body`. */
+  parent?: HTMLElement | undefined
+  /** Pivot anchor applied to each item's captured bounds. Defaults to `'center'`. */
+  anchor?: TextAnchor | undefined
+  /** GPU billboarding mode (`false`, `true`, or `'y'`). Defaults to `false`. */
+  billboard?: TextBillboardMode | undefined
+  /** Perspective size attenuation. Set `false` for constant CSS-pixel size. Defaults to `true`. */
+  sizeAttenuation?: boolean | undefined
+  /** Captured X/Y pixels per local unit. Defaults to `1`. */
+  pixelsPerUnit?: number | undefined
+  /** Text sampling quality (`'standard'` or `'high'`). Defaults to `'standard'`. */
+  quality?: SdfTextQuality | undefined
+  /** Canvas font raster size in pixels; minimum `16`. Defaults to `96`. */
+  bakeSize?: number | undefined
+  /** Glyph slot padding in atlas texels; minimum `2`. Defaults to `12`. */
+  padding?: number | undefined
+  /** Maximum atlas dimension in texels; minimum `64`. Defaults to `2048`. */
+  maxAtlasSize?: number | undefined
+  /** How the distance field is generated (`'auto'`, `'gpu'`, `'cpu'`). Defaults to `'auto'`. */
+  atlasMode?: SdfAtlasMode | undefined
+  /** Bake CPU distance fields in a Worker when available. Defaults to `true`. */
+  cpuWorker?: boolean | undefined
+  /** SDF colour detection (`'emoji'`, `'all'`, `'none'`). Defaults to `'emoji'`. */
+  colorGlyphs?: ColorGlyphMode | undefined
+  /** Extra characters pre-baked into the shared atlas. */
+  extraGlyphs?: string | undefined
+  /** Browser-matched text ink tone, or `false`. Defaults to on. */
+  tone?: TextToneOptions | false | undefined
+  /** Outward SDF outline. */
+  outline?: SdfOutlineOptions | undefined
+  /** Drop shadow in the text plane. */
+  dropShadow?: SdfDropShadowOptions | undefined
+  /** Custom TSL fill inside the glyph mask. */
+  fill?: TextFill | undefined
+  /** Custom TSL vertex position in item-local coordinates. */
+  vertex?: TextVertex | undefined
+  /** TSL motion configuration. Defaults to `{ mode: 'none' }` (static text). */
+  motion?: SdfMotionOptions | false | undefined
+  /** Whether the batch mesh casts shadows. Defaults to `false`. */
+  castShadow?: boolean | undefined
+  /** Face culling side for the batch mesh. Defaults to `FrontSide`. */
+  side?: Side | undefined
+  /** Record the batch mesh inside a WebGPU render bundle. Defaults to `false`. */
+  renderBundle?: boolean | undefined
+  /** Aborts initial creation and pending async content operations. */
+  signal?: AbortSignal | undefined
+  /** Invoked after initial build and async content updates (`setText`, `add`, `remove`). */
+  onChange?: ((batch: TextBatch, reason: TextBatchChangeReason) => void) | undefined
+}
+
+/** Retained statistics reported by `TextBatch.stats`. */
+export interface TextBatchStats {
+  /** Number of active items currently in the batch. */
+  readonly items: number
+  /** Number of currently visible active items. */
+  readonly visibleItems: number
+  /** Total rendered glyph instances in the batch geometry. */
+  readonly glyphs: number
+  /** Number of retained meshes (draw calls) in the batch (`1` when non-empty, `0` when empty). */
+  readonly draws: number
+  /** Atlas texture width in texels; `0` when disposed. */
+  readonly atlasWidth: number
+  /** Atlas texture height in texels; `0` when disposed. */
+  readonly atlasHeight: number
+  /** Which generator produced the retained SDF atlas (`'gpu'`, `'cpu'`, or `null`). */
+  readonly atlasMode: 'gpu' | 'cpu' | null
+  /** Time spent building or appending the retained SDF atlas, in ms. */
+  readonly atlasBuildMs: number
+  /** Time spent reading DOM layout for items, in ms. */
+  readonly layoutReadMs: number
+  /** Time spent building the batched instanced geometry, in ms. */
+  readonly geometryBuildMs: number
+  /** Retained SDF atlas texture storage in bytes. */
+  readonly textStorageBytes: number
+}

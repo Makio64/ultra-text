@@ -209,9 +209,9 @@ function throwBandStartLimit(curveStart: number, vec4Curves: boolean): never {
 }
 
 function packEmptyRow(curveStart: number, vec4Curves: boolean): number {
-  const shift = vec4Curves ? 15 : 14
-  const limit = vec4Curves ? SLUG_CURVE_START_LIMIT : SLUG_CURVE_START_LIMIT_VEC2
-  return curveStart >= limit ? 0 : (curveStart << shift) >>> 0
+  return curveStart >= (vec4Curves ? SLUG_CURVE_START_LIMIT : SLUG_CURVE_START_LIMIT_VEC2)
+    ? 0
+    : (curveStart << (vec4Curves ? 15 : 14)) >>> 0
 }
 
 function packBandRow(
@@ -226,15 +226,20 @@ function packBandRow(
   vec4Curves: boolean,
 ): number {
   const shift = vec4Curves ? 15 : 14
-  const limit = vec4Curves ? SLUG_CURVE_START_LIMIT : SLUG_CURVE_START_LIMIT_VEC2
-  if (curveStart >= limit) throwBandStartLimit(curveStart, vec4Curves)
-  const linearBit = vec4Curves && allLinear ? SLUG_ALL_LINEAR_BIT : 0
-  if (count === 0 || uScale16 <= 0) {
-    return ((curveStart << shift) | linearBit | count) >>> 0
+  if (curveStart >= (vec4Curves ? SLUG_CURVE_START_LIMIT : SLUG_CURVE_START_LIMIT_VEC2)) {
+    throwBandStartLimit(curveStart, vec4Curves)
   }
-  const qMin = Math.max(0, Math.min(15, Math.floor((bandUMin - uMinGlyph) * uScale16 - 1e-3)))
-  const qMax = Math.max(0, Math.min(15, Math.floor((uMaxGlyph - bandUMax) * uScale16 - 1e-3)))
-  return ((curveStart << shift) | linearBit | (qMax << 10) | (qMin << 6) | count) >>> 0
+  const linearBit = vec4Curves && allLinear ? SLUG_ALL_LINEAR_BIT : 0
+  if (count === 0 || uScale16 <= 0) return ((curveStart << shift) | linearBit | count) >>> 0
+  const clamp4 = (v: number): number => Math.max(0, Math.min(15, Math.floor(v - 1e-3)))
+  return (
+    ((curveStart << shift) |
+      linearBit |
+      (clamp4((uMaxGlyph - bandUMax) * uScale16) << 10) |
+      (clamp4((bandUMin - uMinGlyph) * uScale16) << 6) |
+      count) >>>
+    0
+  )
 }
 
 function pushBuckets(
@@ -645,16 +650,10 @@ function buildSlugBands(
     vec4Curves,
   )
   // Transform into the vertical ray's frame (u, v) = (y, -x) in-place before V-band emission.
-  for (let i = 0; i < pieceLen; i += 6) {
-    const x0 = pieces[i]!
-    const xc = pieces[i + 2]!
-    const x1 = pieces[i + 4]!
+  for (let i = 0; i < pieceLen; i += 2) {
+    const x = pieces[i]!
     pieces[i] = pieces[i + 1]!
-    pieces[i + 1] = -x0
-    pieces[i + 2] = pieces[i + 3]!
-    pieces[i + 3] = -xc
-    pieces[i + 4] = pieces[i + 5]!
-    pieces[i + 5] = -x1
+    pieces[i + 1] = -x
   }
   const vBanded = emitDirectionalBands(
     vBucketData,
@@ -822,7 +821,7 @@ export function precomputeVec4SlugGlyphBands(
     view[6],
     view[7],
     view[8],
-  ]
+  ] as PrecomputedSlugBands
 }
 
 /**

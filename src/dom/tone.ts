@@ -303,6 +303,10 @@ function domBackdrop(
         null
     ) {
       const style = el === root && readRootStyle ? readRootStyle(view) : view.getComputedStyle(el)
+      const bgImg = prop(style, 'background-image')
+      const hasBgImg = !!bgImg && bgImg !== 'none'
+      const layer = above && el === root ? null : parseCssColor(doc, style.backgroundColor)
+      if (!hasBgImg && (!layer || !(layer[3] > 0))) continue
       if (prop(style, 'display') === 'contents') continue
       if (el !== docEl && el !== bodyEl) {
         const vis = prop(style, 'visibility')
@@ -315,10 +319,7 @@ function domBackdrop(
           continue
         }
       }
-      const bgImg = prop(style, 'background-image')
-      if (bgImg && bgImg !== 'none') image = true
-      if (above && el === root) continue
-      const layer = parseCssColor(doc, style.backgroundColor)
+      if (hasBgImg) image = true
       if (!layer || !(layer[3] > 0)) continue
       if (layer0 === undefined) layer0 = layer
       else (layers ??= [layer0]).push(layer)

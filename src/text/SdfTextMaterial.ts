@@ -3,6 +3,7 @@ import {
   ColorManagement,
   LinearFilter,
   LinearSRGBColorSpace,
+  Matrix4,
   NearestFilter,
   Node,
   StorageBufferAttribute,
@@ -16,7 +17,6 @@ import {
 } from 'three/webgpu'
 import {
   attribute,
-  cameraProjectionMatrix,
   clamp,
   dFdx,
   dFdy,
@@ -27,7 +27,6 @@ import {
   max,
   min,
   mix,
-  modelViewMatrix,
   positionGeometry,
   saturate,
   setCurrentStack,
@@ -126,6 +125,7 @@ const getStreamAttrs = lazy(() => ({
   trim: attribute<'vec4'>('sdfTrim', 'vec4'),
   clip: attribute<'vec4'>('sdfClip', 'vec4'),
   meta: attribute<'vec2'>('sdfMeta', 'vec2'),
+  runMotion: attribute<'vec3'>('sdfRunMotion', 'vec3'),
   groupIndex: attribute<'uint'>('sdfGroupIndex', 'uint'),
 }))
 
@@ -133,11 +133,9 @@ const VARY_SPECS = [
   [{ isGlobal: () => false }, 'vUltraSdfUv', 'vec2', false],
   [{ isGlobal: () => false }, 'vUltraTextColor', 'vec4', true],
   [{ isGlobal: () => false }, 'vUltraTextTone', 'vec3', true],
-  [{ isGlobal: () => false }, 'vUltraTextLocal', 'vec2', false],
-  [{ isGlobal: () => false }, 'vUltraTextClip', 'vec4', true],
 ] as const
 
-const vary = (b: StreamBuilder, index: 0 | 1 | 2 | 3 | 4, stage?: string): string => {
+const vary = (b: StreamBuilder, index: 0 | 1 | 2, stage?: string): string => {
   const [key, name, type, flat] = VARY_SPECS[index]
   const v = b.getVaryingFromNode(key, name, type, flat ? 'flat' : null, flat ? 'either' : null)
   v.needsInterpolation ||= b.shaderStage === 'fragment'
@@ -146,7 +144,6 @@ const vary = (b: StreamBuilder, index: 0 | 1 | 2 | 3 | 4, stage?: string): strin
 
 interface StreamNodeProps {
   a?: Node
-  b?: Node
   c?: Node
   d?: Node
   e?: Node
@@ -193,45 +190,57 @@ const LAZY_NODE_KEYS = [
   'maskShadowNode',
 ] as const
 
-const setupStreamVaryings = (b: StreamBuilder, hasTone: boolean, hasMotionClip: boolean): void => {
+const setupStreamVaryings = (b: StreamBuilder, hasTone: boolean): void => {
   vary(b, 0)
   vary(b, 1)
   if (hasTone) vary(b, 2)
-  if (hasMotionClip) {
-    vary(b, 3)
-    vary(b, 4)
-  }
+}
+
+const STREAM_REFRESH_UNIFORMS = ['shininess', 'opacity'] as const
+
+interface StreamCamLike {
+  readonly projectionMatrix?: Matrix4
+  readonly matrixWorldInverse?: Matrix4
+}
+
+interface StreamObserverLike {
+  refreshUniforms: readonly string[]
+  renderId?: unknown
+  needsRefresh(
+    ro: { readonly camera?: StreamCamLike },
+    frame?: { readonly camera?: StreamCamLike },
+  ): number | boolean
 }
 
 class SdfStreamVertexNode extends Node {
   static readonly type = 'UltraSdfStreamVertexNode'
   readonly #f: number
+  readonly #mvp: UniformNode<'mat4', Matrix4>
   readonly #d: UniformNode<'float', number> | null
   readonly #vt: UniformNode<'vec4', Vector4> | null
   readonly #tr: UniformNode<'vec4', Vector4> | null
   readonly #dl: UniformNode<'vec4', Vector4> | null
   readonly #m0: UniformNode<'vec4', Vector4> | null
-  readonly #m1: UniformNode<'vec4', Vector4> | null
   readonly #gp: StorageBufferNode<'vec4'> | null
 
   constructor(
     flags: number,
+    mvpUniform: UniformNode<'mat4', Matrix4>,
     depthUniform: UniformNode<'float', number> | null,
     vertTone: UniformNode<'vec4', Vector4> | null,
     vertTrim: UniformNode<'vec4', Vector4> | null,
-    vertDilate: UniformNode<'vec4', Vector4> | null,
+    fragDilation: UniformNode<'vec4', Vector4> | null,
     vertMotion0: UniformNode<'vec4', Vector4> | null,
-    vertMotion1: UniformNode<'vec4', Vector4> | null,
     groupNode: StorageBufferNode<'vec4'> | null,
   ) {
     super('vec4')
     this.#f = flags
+    this.#mvp = mvpUniform
     this.#d = depthUniform
     this.#vt = vertTone
     this.#tr = vertTrim
-    this.#dl = vertDilate
+    this.#dl = fragDilation
     this.#m0 = vertMotion0
-    this.#m1 = vertMotion1
     this.#gp = groupNode
   }
 
@@ -244,8 +253,7 @@ class SdfStreamVertexNode extends Node {
     const p = b.getNodeProperties(this)
     const f = this.#f
     const attrs = getStreamAttrs()
-    p.a = cameraProjectionMatrix
-    p.b = modelViewMatrix
+    p.a = this.#mvp
     p.c = positionGeometry
     p.d = attrs.rect
     p.e = attrs.uvRect
@@ -260,18 +268,17 @@ class SdfStreamVertexNode extends Node {
     if (f & 8) p.l = attrs.meta
     if (this.#d) p.m = this.#d
     if (this.#vt) p.n = this.#vt
+    if (f & 64) p.r = attrs.runMotion
     if (f & 32) {
       p.o = time
       p.p = this.#m0!
-      p.q = this.#m1!
-      if (f & 64) p.r = attribute<'vec3'>('sdfRunMotion', 'vec3')
-      else p.s = float(instanceIndex)
+      if (!(f & 64)) p.s = float(instanceIndex)
     }
     if (f & 16) {
       p.t = attrs.groupIndex
       p.u = this.#gp!
     }
-    setupStreamVaryings(b, !!(f & 1), (f & 36) === 36)
+    setupStreamVaryings(b, !!(f & 1))
     return null
   }
 
@@ -280,8 +287,7 @@ class SdfStreamVertexNode extends Node {
     const p = b.getNodeProperties(this)
     const f = this.#f
     const sn = (n: Node | undefined, o?: string) => (n ? snip(n, builder, o) : '')
-    const proj = sn(p.a, 'mat4')
-    const mv = sn(p.b, 'mat4')
+    const mvp = sn(p.a, 'mat4')
     const q = sn(p.c, 'vec3')
     const r = sn(p.d, 'vec4')
     const u = sn(p.e, 'vec4')
@@ -291,10 +297,10 @@ class SdfStreamVertexNode extends Node {
     const z = metaExpr ? `${metaExpr}.y` : p.n ? `${toneExpr}.w` : sn(p.m, 'float')
     const uvProp = vary(b, 0, 'vertex')
     const colProp = vary(b, 1, 'vertex')
-    let code = `let q=${q}.xy;let r=${r};let u=${u};let mv=${mv};let pr=${proj};`
+    let code = `let q=${q}.xy;let r=${r};let u=${u};let m=${mvp};`
     let useCols = !(f & 16)
     if (!(f & 16)) {
-      code += `let cx=pr*mv[0u];let cy=pr*mv[1u];let cz=pr*(mv[2u]*${z}+mv[3u]);`
+      code += `let cx=m[0u];let cy=m[1u];let cz=m[2u]*${z}+m[3u];`
     } else {
       const gIdx = sn(p.t, 'uint')
       const group = sn(p.u)
@@ -302,7 +308,7 @@ class SdfStreamVertexNode extends Node {
       if (f & 2) {
         useCols = true
         code +=
-          `let m0=pr*mv[0u];let m1=pr*mv[1u];let m2=pr*mv[2u];let m3=pr*mv[3u];let s=gp.w;` +
+          `let m0=m[0u];let m1=m[1u];let m2=m[2u];let m3=m[3u];let s=gp.w;` +
           `let q2=gr.xyz+gr.xyz;let xx=gr.x*q2.x;let yy=gr.y*q2.y;let zz=gr.z*q2.z;` +
           `let xy=gr.x*q2.y;let xz=gr.x*q2.z;let yz=gr.y*q2.z;` +
           `let wx=gr.w*q2.x;let wy=gr.w*q2.y;let wz=gr.w*q2.z;` +
@@ -313,62 +319,63 @@ class SdfStreamVertexNode extends Node {
       }
     }
     const clipExpr = sn(p.k, 'vec4')
-    if ((f & 36) === 36) code += `let cb=${clipExpr};`
     if (f & 32) {
       const vm0 = sn(p.p, 'vec4')
-      const vm1 = sn(p.q, 'vec4')
       const tm = sn(p.o, 'float')
-      const ctr = p.r
-        ? `let rm=${sn(p.r, 'vec3')};let ce=rm.xy;let gi=rm.z;`
-        : `let ce=(r.xy+r.zw)*0.5;let gi=${sn(p.s, 'float')};`
+      const ctr =
+        f & 64
+          ? `let rm=${sn(p.r, 'vec3')};let ce=rm.xy;let gi=rm.z;`
+          : `let ce=(r.xy+r.zw)*0.5;let gi=${sn(p.s, 'float')};`
       code +=
-        `${ctr}let vm0=${vm0};let vm1=${vm1};let mm=i32(vm0.y);` +
+        `${ctr}let vm0=${vm0};let mm=i32(vm0.x);` +
         `var es=1.0;var ad=vec2f(0.0);var ma=1.0;` +
-        `if(vm0.x>0.5&&mm!=0){let ck=${tm}*vm0.w;let pu=sin((ck-gi*vm1.x)*6.2831853)*0.5+0.5;` +
+        `if(mm!=0){let ck=${tm}*vm0.z;if(mm==3){` +
+        `ad=vec2f(sin(ck*3.1+gi*0.55)*vm0.y*0.32,cos(ck*2.7+gi*0.45)*vm0.y*0.18);` +
+        `}else{let pu=sin((ck-gi*vm0.w)*6.2831853)*0.5+0.5;` +
         `es=select(select(1.0,0.94+pu*0.08,mm==8),0.86+pu*0.22,mm==2);` +
         `ma=select(select(1.0,0.55+pu*0.45,mm==8),0.25+pu*0.75,mm==1);` +
-        `ad=vec2f(select(0.0,sin(ck*3.1+gi*0.55)*vm0.z*0.32,mm==3),` +
-        `select(select(0.0,sin(ck*2.5+gi*0.35)*vm0.z*0.16,mm==8),cos(ck*2.7+gi*0.45)*vm0.z*0.18,mm==3));}`
+        `if(mm==8){ad.y=sin(ck*2.5+gi*0.35)*vm0.y*0.16;}}}`
     }
     code += `let us=u.zw-u.xy;let rs=r.zw-r.xy;`
-    const hasLoHi = f & 2 || (f & 36) === 4
+    if (f & 32) code += `let p0=ce+(r.xy-ce)*es+ad;let ps=rs*es;`
+    const pOrigin = f & 32 ? 'p0' : 'r.xy'
+    const pSpan = f & 32 ? 'ps' : 'rs'
+    const hasLoHi = !!(f & 6)
     if (f & 2) {
       const trim = sn(p.g, 'vec4')
       const vp = sn(p.h, 'vec2')
       const vt = sn(p.i, 'vec4')
       const vdExpr = sn(p.j, 'vec4')
-      const posExpr = f & 32 ? 'ce+(r.xy+rs*q-ce)*es+ad' : 'r.xy+rs*q'
       code +=
-        `let b=(${trim}-u.xyxy)/vec4f(us,us);` +
+        `let ius=1.0/us;let b=(${trim}-u.xyxy)*vec4f(ius,ius);` +
         `let sum=abs((b.xy+b.zw)-vec2f(1.0));var lo=vec2f(0.0);var hi=vec2f(1.0);` +
         `if(max(sum.x,sum.y)<1.0){lo=saturate(b.xy);hi=saturate(b.zw);let ti=${vt};` +
-        `if(ti.z>0.0){let pos=${posExpr};let cp=cx*pos.x+cy*pos.y+cz;` +
+        `if(ti.z>0.0){let pos=${pOrigin}+${pSpan}*q;let cp=cx*pos.x+cy*pos.y+cz;` +
         `if(cp.w>1e-4){let iw=1.0/cp.w;let ihs=iw*(${vp}*0.5);let jx=(cx.xy-cp.xy*(cx.w*iw))*ihs;let jy=(cy.xy-cp.xy*(cy.w*iw))*ihs;` +
-        `let tx=max(abs(us)*ti.xy,vec2f(1e-4));let rx=rs/tx;let sc2=min(dot(jx,jx)*(rx.x*rx.x),dot(jy,jy)*(rx.y*rx.y));` +
-        `if(sc2>1e-8){let sc=sqrt(sc2);var ad=0.58+ti.w/sc;` +
-        (vdExpr ? `let di=${vdExpr};if(di.z>0.0&&sc<di.z){ad+=min(di.x,di.y/sc);}` : '') +
-        `if(ad<ti.z){let itx=1.0/tx;let ht=vec2f(0.5)*itx;` +
-        `let d=min(vec2f(ti.z-ad)*itx,max((hi-lo)*0.5-ht,vec2f(0.0)));` +
+        `let itx=1.0/max(abs(us)*ti.xy,vec2f(1e-4));let rx=${pSpan}*itx;let sc2=min(dot(jx,jx)*(rx.x*rx.x),dot(jy,jy)*(rx.y*rx.y));` +
+        `if(sc2>1e-8){let isc=inverseSqrt(sc2);var tr=fma(ti.w,isc,0.58);` +
+        (vdExpr
+          ? `let di=${vdExpr};if(di.z>0.0&&di.w<di.z*isc){tr+=2.0*min(di.x*di.w,di.y*isc);}`
+          : '') +
+        `if(tr<ti.z){let ht=0.5*itx;` +
+        `let d=min(vec2f(ti.z-tr)*itx,max((hi-lo)*0.5-ht,vec2f(0.0)));` +
         `lo=min(select(lo,lo+d,b.xy>ht),hi);hi=max(select(hi,hi-d,b.zw<vec2f(1.0)-ht),lo);}}}}}`
-      if ((f & 36) === 4) {
+      if (f & 4) {
         code +=
-          `let cb=(${clipExpr}-r.xyxy)/max(rs,vec2f(1e-6)).xyxy;` +
+          `let cb=(${clipExpr}-${pOrigin}.xyxy)/max(${pSpan},vec2f(1e-6)).xyxy;` +
           `lo=saturate(max(lo,cb.xy));hi=max(lo,saturate(min(hi,cb.zw)));`
       }
-    } else if ((f & 36) === 4) {
+    } else if (f & 4) {
       code +=
-        `let cb=(${clipExpr}-r.xyxy)/max(rs,vec2f(1e-6)).xyxy;` +
+        `let cb=(${clipExpr}-${pOrigin}.xyxy)/max(${pSpan},vec2f(1e-6)).xyxy;` +
         `let lo=saturate(cb.xy);let hi=max(lo,saturate(cb.zw));`
     }
     const qt = hasLoHi ? 'mix(lo,hi,q)' : 'q'
     code +=
-      `let qt=${qt};let qp=r.xy+rs*qt;let px=${f & 32 ? 'ce+(qp-ce)*es+ad' : 'qp'};let uv=u.xy+us*qt;` +
+      `let qt=${qt};let px=${pOrigin}+${pSpan}*qt;let uv=u.xy+us*qt;` +
       `${uvProp}=uv;let col=${c};` +
       `let lin=select(pow(col.rgb*0.9478672986+0.0521327014,vec3f(2.4)),col.rgb*0.0773993808,col.rgb<=vec3f(0.04045));` +
       `${colProp}=vec4f(lin,col.a${f & 32 ? '*ma' : ''});`
-    if ((f & 36) === 36) {
-      code += `${vary(b, 3, 'vertex')}=px;${vary(b, 4, 'vertex')}=cb;`
-    }
     if (f & 1) {
       const toneProp = vary(b, 2, 'vertex')
       code +=
@@ -383,7 +390,7 @@ class SdfStreamVertexNode extends Node {
     } else {
       code +=
         `let bp=vec3f(px,${z})*gp.w;let bt=cross(gr.xyz,bp)*2.0;` +
-        `let bpl=bp+gr.w*bt+cross(gr.xyz,bt)+gp.xyz;let clip=pr*(mv*vec4f(bpl,1.0));`
+        `let bpl=bp+gr.w*bt+cross(gr.xyz,bt)+gp.xyz;let clip=m*vec4f(bpl,1.0);`
     }
     b.addLineFlowCode(code + '\n', this)
     return 'clip'
@@ -396,21 +403,21 @@ class SdfStreamFragmentNode extends Node {
   readonly #pm: UniformNode<'vec4', Vector4>
   readonly #cv: UniformNode<'vec4', Vector4> | null
   readonly #dl: UniformNode<'vec4', Vector4> | null
-  readonly #f: number
+  readonly #t: boolean
 
   constructor(
     texNode: Node,
     params: UniformNode<'vec4', Vector4>,
     curve: UniformNode<'vec4', Vector4> | null,
     dilation: UniformNode<'vec4', Vector4> | null,
-    flags: number,
+    hasTone: boolean,
   ) {
     super('vec4')
     this.#tx = texNode
     this.#pm = params
     this.#cv = curve
     this.#dl = dilation
-    this.#f = flags
+    this.#t = hasTone
   }
 
   override getNodeType(): string {
@@ -421,55 +428,49 @@ class SdfStreamFragmentNode extends Node {
     const b = builder as unknown as StreamBuilder
     const p = b.getNodeProperties(this)
     p.a = this.#tx
-    p.b = this.#pm
-    if (this.#cv) p.c = this.#cv
-    if (this.#dl) p.d = this.#dl
-    setupStreamVaryings(b, !!(this.#f & 1), !!(this.#f & 2))
+    p.c = this.#pm
+    if (this.#cv) p.d = this.#cv
+    if (this.#dl) p.e = this.#dl
+    setupStreamVaryings(b, this.#t)
     return null
   }
 
   override generate(builder: NodeBuilder): string {
     const b = builder as unknown as StreamBuilder
     const p = b.getNodeProperties(this)
-    const f = this.#f
-    const hasTone = !!(f & 1)
-    const hasMotionClip = !!(f & 2)
+    const hasTone = this.#t
     const sn = (n: Node | undefined, o?: string) => (n ? snip(n, builder, o) : '')
     const tex = sn(p.a, 'texture')
     const samp = sn(p.a, 'sampler')
-    const pm = sn(p.b, 'vec4')
+    const pm = sn(p.c, 'vec4')
     const uv = vary(b, 0, 'fragment')
     const ink = vary(b, 1, 'fragment')
     const derivCore =
       `let st=inverseSqrt(max(fma(dx,dx,dy*dy),vec2f(1e-18)));` +
       `let pr=max(dot(${pm}.xy,st),1.0);let sb=${pm}.z*saturate(2.0-pr);`
-    const covExpr = `saturate(pr*d+min((sb+0.5)-pr*${pm}.w,0.0))`
-    const clipCond = hasMotionClip ? '&&inClip' : ''
-    let code = hasMotionClip
-      ? `let loc=${vary(b, 3, 'fragment')};let cb=${vary(b, 4, 'fragment')};let inClip=all((loc>=cb.xy)&(loc<=cb.zw));`
-      : ''
+    const covExpr = `saturate(fma(pr,d,min((sb+0.5)-pr*${pm}.w,0.0)))`
     const sampleBase = `let dx=dpdx(${uv});let dy=dpdy(${uv});`
+    let code: string
     if (!hasTone) {
-      code +=
+      code =
         `let d=textureSample(${tex},${samp},${uv}).x;${sampleBase}` +
-        `var cov=0.0;if(d>0.0${clipCond}){${derivCore}` +
-        `cov=${covExpr};}`
+        `var cov=0.0;if(d>0.0){${derivCore}cov=${covExpr};}`
     } else {
       const terms = vary(b, 2, 'fragment')
-      const crv = sn(p.c, 'vec4')
-      const di = sn(p.d, 'vec4')
-      const pre = p.d
+      const crv = sn(p.d, 'vec4')
+      const di = sn(p.e, 'vec4')
+      const pre = p.e
         ? `${sampleBase}${derivCore}let act=pr<${di}.z;let rs=select(0.0,min(pr*${di}.x,${di}.y),act);let d=textureSample(${tex},${samp},${uv}+dy*rs).x;`
         : `let d=textureSample(${tex},${samp},${uv}).x;${sampleBase}`
-      const inner = p.d
+      const inner = p.e
         ? `let ic=1.0/select(1.0,clamp(pr-rs*2.0,0.25,1.0),act);let tz=select(0.0,${terms}.z,act);` +
-          `let cov=saturate(pr*ic*d+min(ic*((sb+rs)-pr*${pm}.w)+0.5,0.0));`
+          `let cov=saturate(fma(pr*ic,d,min(ic*((sb+rs)-pr*${pm}.w)+0.5,0.0)));`
         : `${derivCore}let tz=${terms}.z;let cov=${covExpr};`
-      code +=
-        `${pre}var oa=0.0;if(d>0.0${clipCond}){${inner}` +
+      code =
+        `${pre}var oa=0.0;if(d>0.0){${inner}` +
         `if(cov>=1.0&&${ink}.a>=1.0){oa=1.0;}else if(cov>0.0){` +
-        `let mk=cov+tz*cov*(1.0-cov);let mka=mk*${ink}.a;let y=${terms}.x*mka;` +
-        `oa=min(1.0,mka*(${crv}.z+${terms}.y*(${crv}.x+y*(${crv}.y+y*0.305306011))));}}`
+        `let mk=fma(tz*cov,1.0-cov,cov);let mka=mk*${ink}.a;let y=${terms}.x*mka;` +
+        `oa=min(1.0,mka*(${crv}.z+${terms}.y*fma(y,fma(y,0.305306011,${crv}.y),${crv}.x)));}}`
     }
     code += `let out=vec4f(${ink}.rgb,${hasTone ? 'oa' : `cov*${ink}.a`});`
     b.addLineFlowCode(code + '\n', this)
@@ -486,6 +487,19 @@ const blurred = (atlas: Texture): boolean =>
   atlas.minFilter !== LinearFilter &&
   atlas.minFilter !== NearestFilter &&
   (atlas.generateMipmaps || atlas.mipmaps.length > 1)
+
+class HoistNode extends Node {
+  static readonly type = 'UltraSdfHoistNode'
+
+  constructor(readonly nodes: readonly Node[]) {
+    super('void')
+  }
+
+  override generate(builder: NodeBuilder): string {
+    for (const node of this.nodes) node.build(builder, 'void')
+    return ''
+  }
+}
 
 /**
  * The position graph, with the geometry of the build it is set up in handed over first: the
@@ -544,12 +558,11 @@ export class SdfTextMaterial extends GlyphTextMaterial {
   readonly #px: number
   readonly #bs: number
   #ld: number | null = null
+  #mv: UniformNode<'mat4', Matrix4> | null = null
   #dp: UniformNode<'float', number> | null = null
   #vt: UniformNode<'vec4', Vector4> | null = null
   #vr: UniformNode<'vec4', Vector4> | null = null
-  #vd: UniformNode<'vec4', Vector4> | null = null
   #v0: UniformNode<'vec4', Vector4> | null = null
-  #v1: UniformNode<'vec4', Vector4> | null = null
   #fp: UniformNode<'vec4', Vector4> | null = null
   #fc: UniformNode<'vec4', Vector4> | null = null
   #fd: UniformNode<'vec4', Vector4> | null = null
@@ -558,7 +571,7 @@ export class SdfTextMaterial extends GlyphTextMaterial {
   #sr = 1
   #re: ToneFrameRenderer | null = null
   #ss: ToneFrameScene | null = null
-  readonly #sk = new Float64Array(19)
+  readonly #sk = new Float64Array(20)
   #cn = false
   #bf: (() => void) | null = null
   readonly quality: SdfTextQuality
@@ -605,9 +618,7 @@ export class SdfTextMaterial extends GlyphTextMaterial {
    * other use for. Reading it compares the knobs and the tone with the values last seen, so a
    * change made any way, also in place, reaches every object the material draws.
    */
-  get shininess(): number {
-    const renderer = this.#re
-    if (!renderer) return this.#sr
+  #syncSeen(): number {
     const seen = this.#sk
     const tone = this.tone
     const range = this.#ur.value
@@ -615,9 +626,9 @@ export class SdfTextMaterial extends GlyphTextMaterial {
       see(seen, 0, this.#th.value) |
       see(seen, 1, this.#sd.value) |
       see(seen, 2, range.x) |
-      see(seen, 3, range.y)
+      see(seen, 3, range.y) |
+      see(seen, 19, this.#at.version)
     if (tone) {
-      tone.frame(renderer, this.#ss)
       changed |=
         see3(seen, 4, tone.ink.value) |
         see3(seen, 7, tone.curve.value) |
@@ -628,7 +639,14 @@ export class SdfTextMaterial extends GlyphTextMaterial {
       for (let i = 0; i < 5; i++) changed |= see(seen, 13 + i, mv[i]!.value)
       changed |= see(seen, 18, this.maxSequence.value)
     }
-    if (changed) this.#sr++
+    return changed
+  }
+
+  get shininess(): number {
+    const renderer = this.#re
+    if (!renderer) return this.#sr
+    this.tone?.frame(renderer, this.#ss)
+    if (this.#syncSeen()) this.#sr++
     return this.#sr
   }
 
@@ -638,11 +656,21 @@ export class SdfTextMaterial extends GlyphTextMaterial {
    * of the first one it built, so those nodes carry whichever material an object is refreshed
    * for: its atlas, ranges, tone and depth, written before the object's bindings update.
    */
-  #fs(material: unknown, object: unknown, renderer: unknown, scene: unknown): Texture | undefined {
+  #fs(
+    material: unknown,
+    object: unknown,
+    camera: unknown,
+    renderer: unknown,
+    scene: unknown,
+  ): Texture | undefined {
     const m = material instanceof SdfTextMaterial ? material : this
-    if (renderer) {
-      m.#re = renderer as ToneFrameRenderer
-      m.#ss = scene as ToneFrameScene | null
+    const cam = camera as {
+      readonly projectionMatrix?: Matrix4
+      readonly matrixWorldInverse?: Matrix4
+    } | null
+    const mw = (object as { readonly matrixWorld?: Matrix4 } | null)?.matrixWorld
+    if (this.#mv && cam?.projectionMatrix && cam.matrixWorldInverse && mw) {
+      this.#mv.value.multiplyMatrices(cam.projectionMatrix, cam.matrixWorldInverse).multiply(mw)
     }
     const stem = m.#sd.value
     const threshold = m.#th.value
@@ -659,8 +687,12 @@ export class SdfTextMaterial extends GlyphTextMaterial {
     if (this.#dp && this.#dp.value !== z) this.#dp.value = z
     if (m.animated) {
       const mv = m.motionNodes()
-      this.#v0?.value.set(mv[0].value, mv[1].value, mv[2].value, mv[3].value)
-      this.#v1?.value.set(mv[4].value, m.maxSequence.value, 0, 0)
+      this.#v0?.value.set(
+        mv[0].value > 0.5 ? mv[1].value : 0,
+        mv[2].value,
+        mv[3].value,
+        mv[4].value,
+      )
     }
     const tone = m.tone
     if (tone) {
@@ -672,9 +704,14 @@ export class SdfTextMaterial extends GlyphTextMaterial {
       const dilation = tone.dilation.value
       if (this.#fd) {
         const emScale = m.#bs / m.#px
-        this.#fd.value.set(dilation.x * emScale, dilation.y, dilation.z / emScale, 0)
+        this.#fd.value.set(dilation.x * emScale, dilation.y, dilation.z / emScale, m.#px)
       }
-      this.#vd?.value.set(2 * dilation.x * m.#bs, 2 * dilation.y, dilation.z / m.#bs, 0)
+    }
+    if (renderer) {
+      const firstAttach = m.#re === null
+      m.#re = renderer as ToneFrameRenderer
+      m.#ss = scene as ToneFrameScene | null
+      if (firstAttach) m.#syncSeen()
     }
     return m.#at
   }
@@ -718,7 +755,8 @@ export class SdfTextMaterial extends GlyphTextMaterial {
     if (
       this.#cn ||
       (this.animated && this.motionMode.value >= 4 && this.motionMode.value <= 7) ||
-      this.#ho()
+      this.#ho() ||
+      typeof (this as { setupObserver?: unknown }).setupObserver !== 'function'
     ) {
       this.#ef()
       return super.customProgramCacheKey()
@@ -731,6 +769,7 @@ export class SdfTextMaterial extends GlyphTextMaterial {
   #cu(builder: NodeBuilder): boolean {
     if (
       !this.#sb ||
+      !this.#bf ||
       this.#cn ||
       (this.animated && this.motionMode.value >= 4 && this.motionMode.value <= 7)
     ) {
@@ -740,8 +779,8 @@ export class SdfTextMaterial extends GlyphTextMaterial {
       readonly renderer?: {
         readonly backend?: { readonly isWebGPUBackend?: boolean }
         readonly logarithmicDepthBuffer?: boolean
-        getRenderTarget(): { readonly textures: readonly unknown[] } | null
-        getMRT(): unknown
+        getRenderTarget?(): { readonly textures?: readonly unknown[] } | null
+        getMRT?(): unknown
       }
       readonly material?: { readonly isShadowPassMaterial?: boolean }
       readonly object?: {
@@ -750,17 +789,29 @@ export class SdfTextMaterial extends GlyphTextMaterial {
         readonly isBatchedMesh?: boolean
         readonly instanceColor?: unknown
       } | null
+      readonly camera?: { readonly isArrayCamera?: boolean } | null
+      readonly context?: { readonly modelViewMatrix?: unknown } | null
+      readonly stack?: unknown
       readonly geometry?: GlyphGeometry
       readonly fogNode?: Node | null
       readonly clippingContext?: {
         readonly unionPlanes: readonly unknown[]
         readonly intersectionPlanes: readonly unknown[]
       } | null
+      readonly addStack?: unknown
+      readonly removeStack?: unknown
+      readonly addFlow?: unknown
+      readonly getNodeProperties?: unknown
+      readonly getVaryingFromNode?: unknown
+      readonly getPropertyName?: unknown
+      readonly addLineFlowCode?: unknown
     }
     const renderer = b.renderer
     const ma = b.geometry?.morphAttributes
     if (
       !renderer?.backend?.isWebGPUBackend ||
+      typeof renderer.getRenderTarget !== 'function' ||
+      typeof renderer.getMRT !== 'function' ||
       !ColorManagement.enabled ||
       ColorManagement.workingColorSpace !== LinearSRGBColorSpace ||
       b.material?.isShadowPassMaterial ||
@@ -768,6 +819,20 @@ export class SdfTextMaterial extends GlyphTextMaterial {
       this.#ho() ||
       (this.fog && b.fogNode) ||
       renderer.logarithmicDepthBuffer ||
+      b.camera?.isArrayCamera ||
+      !b.context ||
+      typeof b.context !== 'object' ||
+      b.context.modelViewMatrix ||
+      !b.stack ||
+      typeof b.stack !== 'object' ||
+      typeof b.addStack !== 'function' ||
+      typeof b.removeStack !== 'function' ||
+      typeof b.addFlow !== 'function' ||
+      typeof b.getNodeProperties !== 'function' ||
+      typeof b.getVaryingFromNode !== 'function' ||
+      typeof b.getPropertyName !== 'function' ||
+      typeof b.addLineFlowCode !== 'function' ||
+      typeof (this as { setupObserver?: unknown }).setupObserver !== 'function' ||
       b.object?.isSkinnedMesh ||
       b.object?.isInstancedMesh ||
       b.object?.isBatchedMesh ||
@@ -783,7 +848,7 @@ export class SdfTextMaterial extends GlyphTextMaterial {
       return false
     }
     const rt = renderer.getRenderTarget()
-    return !rt || (rt.textures.length <= 1 && !renderer.getMRT())
+    return !rt || (Array.isArray(rt.textures) && rt.textures.length <= 1 && !renderer.getMRT())
   }
 
   override setup(builder: NodeBuilder): void {
@@ -824,15 +889,16 @@ export class SdfTextMaterial extends GlyphTextMaterial {
       observer: unknown
     }
     const geom = b.geometry ?? null
-    const hasTrim = !geom || geom.hasAttribute('sdfTrim')
     const hasClip = !geom || geom.hasAttribute('sdfClip')
     const hasMeta = !geom || geom.hasAttribute('sdfMeta')
     const isBatched = isBatchedGlyphGeometry(geom)
     const hasMotion = this.animated
     const hasRunMotion = hasMotion && this.#rm && (!geom || geom.hasAttribute('sdfRunMotion'))
+    const hasTrim = !hasRunMotion && (!geom || geom.hasAttribute('sdfTrim'))
     const tone = this.tone
 
     // Every value below is written by `#fs` for the material an object draws with.
+    const mvpUniform = (this.#mv ??= uniform(new Matrix4()))
     let depthUniform: UniformNode<'float', number> | null = null
     const uv4 = () => uniform(new Vector4())
     let vertToneNode: UniformNode<'vec4', Vector4> | null = null
@@ -860,18 +926,8 @@ export class SdfTextMaterial extends GlyphTextMaterial {
       groupNode = this.#sg
     }
 
-    let vertTrim: UniformNode<'vec4', Vector4> | null = null
-    let vertDilate: UniformNode<'vec4', Vector4> | null = null
-    if (hasTrim) {
-      vertTrim = this.#vr ??= uv4()
-      if (tone?.dilates) vertDilate = this.#vd ??= uv4()
-    }
-    let vertMotion0: UniformNode<'vec4', Vector4> | null = null
-    let vertMotion1: UniformNode<'vec4', Vector4> | null = null
-    if (hasMotion) {
-      vertMotion0 = this.#v0 ??= uv4()
-      vertMotion1 = this.#v1 ??= uv4()
-    }
+    const vertTrim: UniformNode<'vec4', Vector4> | null = hasTrim ? (this.#vr ??= uv4()) : null
+    const vertMotion0: UniformNode<'vec4', Vector4> | null = hasMotion ? (this.#v0 ??= uv4()) : null
 
     const fragParams0 = (this.#fp ??= uv4())
     let fragCurve: UniformNode<'vec4', Vector4> | null = null
@@ -892,12 +948,12 @@ export class SdfTextMaterial extends GlyphTextMaterial {
         (isBatched ? 16 : 0) |
         (hasMotion ? 32 : 0) |
         (hasRunMotion ? 64 : 0),
+      mvpUniform,
       depthUniform,
       vertToneNode,
       vertTrim,
-      vertDilate,
+      hasTrim ? fragDilation : null,
       vertMotion0,
-      vertMotion1,
       groupNode,
     )
     b.context.clipSpace = vertNode as unknown as Node<'vec4'>
@@ -906,20 +962,44 @@ export class SdfTextMaterial extends GlyphTextMaterial {
 
     b.addStack()
     const texNode = (this.#sn ??= texture(this.#at, vec2(0)).onObjectUpdate(
-      ({ material, object, renderer, scene }) => this.#fs(material, object, renderer, scene),
+      ({ material, object, camera, renderer, scene }) =>
+        this.#fs(material, object, camera, renderer, scene),
     ) as unknown as Node)
-    this.#fs(this, null, null, null)
+    this.#fs(this, null, null, null, null)
     const fragNode = new SdfStreamFragmentNode(
       texNode,
       fragParams0,
       fragCurve,
       fragDilation,
-      (hasTone ? 1 : 0) | (hasMotion && hasClip ? 2 : 0),
+      hasTone,
     )
     const getOutput = b.context.getOutput
     b.stack.outputNode = getOutput ? getOutput(fragNode, builder) : fragNode
     b.addFlow('fragment', b.removeStack())
-    b.observer = this.setupObserver(builder)
+    const obs = this.setupObserver(builder) as unknown as StreamObserverLike | null | undefined
+    if (obs && typeof obs === 'object' && typeof obs.needsRefresh === 'function') {
+      obs.refreshUniforms = STREAM_REFRESH_UNIFORMS
+      const baseNeedsRefresh = obs.needsRefresh.bind(obs)
+      const fullRefresh = typeof obs.renderId === 'number' ? 2 : true
+      const camState = new WeakMap<object, [Matrix4, Matrix4]>()
+      obs.needsRefresh = (ro, frame) => {
+        const res = baseNeedsRefresh(ro, frame)
+        const cam = frame?.camera ?? ro.camera
+        if (!cam?.projectionMatrix || !cam.matrixWorldInverse) return res
+        const prev = camState.get(ro)
+        if (!prev) {
+          camState.set(ro, [cam.projectionMatrix.clone(), cam.matrixWorldInverse.clone()])
+          return res
+        }
+        if (!prev[0].equals(cam.projectionMatrix) || !prev[1].equals(cam.matrixWorldInverse)) {
+          prev[0].copy(cam.projectionMatrix)
+          prev[1].copy(cam.matrixWorldInverse)
+          return fullRefresh
+        }
+        return res
+      }
+    }
+    b.observer = obs
   }
 
   /** @internal Skips `vUltraTextLocal` when vertex clipping covers the clip (or `sdfClip` is absent) and fills do not read it. */
@@ -979,11 +1059,13 @@ export class SdfTextMaterial extends GlyphTextMaterial {
       !isBlurred &&
       !(options.tone !== false && shaped) &&
       !options.keepGlyph &&
+      !options.billboard &&
+      options.sizeAttenuation !== false &&
       (options.quality ?? 'standard') !== 'high'
     // Whether quads may shrink to their glyphs' support boxes (`sdfTrim`): effect quads reach
-    // past the cell, run motion's vertex buffer leaves none for the trim, and mipmaps blur the
-    // field past the box.
-    const trimmable = !effects && !hasRunMotion && !isBlurred
+    // past the cell, standalone run motion omits `sdfTrim`, and mipmaps blur the field past the
+    // box. Size-switched companions allocate `sdfTrim` alongside `sdfRunMotion` (7–8 VBs).
+    const trimmable = !effects && !isBlurred && (!hasRunMotion || Boolean(options.keepGlyph))
     const built: {
       g?: GlyphGeometry
       c?: boolean
@@ -1002,8 +1084,15 @@ export class SdfTextMaterial extends GlyphTextMaterial {
       uvVarying = varyingProperty('vec2', 'vUltraSdfUv')
       uvBounds = effects ? varyingProperty('vec4', 'vUltraSdfUvBounds') : null
       uvPerLocal = effects ? varyingProperty('vec2', 'vUltraSdfUvPerLocal') : null
-      inBand = layer ? varyingProperty('float', 'vUltraColorGlyph') : null
-      const bandTop = layer ? uniform((layer.top + 0.5) / options.atlasHeight) : null
+      inBand = layer
+        ? varying(
+            step(
+              uniform((layer.top + 0.5) / options.atlasHeight),
+              min(glyphUvRect.y, glyphUvRect.w),
+            ),
+            'vUltraColorGlyph',
+          ).setInterpolation('flat', 'either')
+        : null
       const bandMap = layer
         ? uniform(new Vector2(options.atlasHeight / layer.height, layer.top / layer.height))
         : null
@@ -1030,20 +1119,24 @@ export class SdfTextMaterial extends GlyphTextMaterial {
               ? clamp(uvVarying, uvBounds.xy.add(halfTexel), uvBounds.zw.sub(halfTexel))
               : uvVarying
             const bandUv = vec2(safeUv.x, safeUv.y.mul(bandMap!.x).sub(bandMap!.y))
-            const sample = texture(layer.texture, bandUv)
             const scale = vec2(1, bandMap!.x)
+            const dx = dFdx(uvVarying).mul(scale).toConst()
+            const dy = dFdy(uvVarying).mul(scale).toConst()
+            const sample = texture(layer.texture, bandUv).grad(dx, dy)
+            // Hoist explicit derivatives in uniform flow via `HoistNode`, then guard the
+            // colour-band fetch with a branching `ConditionalNode` so monochrome glyphs
+            // execute zero colour-band texture samples.
             const texel = (
-              uvBounds
-                ? sample.grad(dFdx(uvVarying).mul(scale), dFdy(uvVarying).mul(scale))
-                : sample
+              inBand!
+                .greaterThan(0.5)
+                .select(sample, vec4(0))
+                .bypass(new HoistNode([dx, dy])) as unknown as Node<'vec4'>
             ).toConst()
-            const glyph = step(0.5, inBand!).toConst()
-            const weight = texel.a.mul(glyph).toConst()
-            return { rgb: css.mul(weight.oneMinus()).add(texel.rgb.mul(glyph)), weight }
+            const weight = texel.a.toConst()
+            return { rgb: css.mul(weight.oneMinus()).add(texel.rgb), weight }
           }
         : undefined
       extendVertex = (quad, rect, position, _depth, motionScale, fillUv) => {
-        inBand?.assign(step(bandTop!, min(glyphUvRect.y, glyphUvRect.w)))
         const uvSpan = glyphUvRect.zw.sub(glyphUvRect.xy)
         if (uvBounds && uvPerLocal) {
           const size = rect.zw.sub(rect.xy).max(1e-6)
@@ -1062,7 +1155,11 @@ export class SdfTextMaterial extends GlyphTextMaterial {
           uvVarying.assign(glyphUvRect.xy.add(uvSpan.mul(expandedQuad)))
           return position.add(options.motion === false ? extra : extra.mul(motionScale))
         }
-        const hasTrim = !!(built.g?.hasAttribute('sdfTrim') && !isBlurred)
+        const hasTrim = !!(
+          built.g?.hasAttribute('sdfTrim') &&
+          !isBlurred &&
+          !(isBatchedGlyphGeometry(built.g) && hasRunMotion && built.g.hasAttribute('sdfClip'))
+        )
         const clipInVertex = built.v === true
         if (hasTrim || clipInVertex) {
           const span = hasTrim ? uvSpan.toConst() : uvSpan
@@ -1124,8 +1221,8 @@ export class SdfTextMaterial extends GlyphTextMaterial {
     if (!staticCleanBase) initVertexNodes()
     super(
       options,
-      (quad, rect, position, depth, motionScale, fillUv) =>
-        extendVertex(quad, rect, position, depth, motionScale, fillUv),
+      (quad, rect, position, depth, motionScale, fillUv, builder) =>
+        extendVertex(quad, rect, position, depth, motionScale, fillUv, builder),
       undefined,
       staticCleanBase ? undefined : paint!,
       staticCleanBase,
@@ -1164,6 +1261,7 @@ export class SdfTextMaterial extends GlyphTextMaterial {
       // box itself.
       if (trimmable || this.#vc) {
         const graph = this.positionNode!
+        const shadowGraph = this.castShadowPositionNode
         this.positionNode = new GeometryProbeNode(graph, (geometry, builder) => {
           built.g = geometry
           built.c = false
@@ -1172,8 +1270,8 @@ export class SdfTextMaterial extends GlyphTextMaterial {
             blendsWithoutDiscard(this, builder) &&
             (!geometry || geometry.hasAttribute('sdfClip'))
         })
-        if (castShadow) {
-          this.castShadowPositionNode = new GeometryProbeNode(graph, (geometry) => {
+        if (castShadow && shadowGraph) {
+          this.castShadowPositionNode = new GeometryProbeNode(shadowGraph, (geometry) => {
             built.g = geometry
             built.c = true
             built.v = false
@@ -1551,6 +1649,17 @@ export class SdfTextMaterial extends GlyphTextMaterial {
         // The ring is what the exact silhouette shows around the fill as it is drawn.
         let ring = outline ? max(silhouette.sub(inked), 0).mul(ringOpacity).toConst() : float(0)
         const glyphAlpha = outline ? fillAlpha.add(ring).toConst() : fillAlpha
+        // Whole SDF effects fold ink alpha into the tone polynomial just like analytic text over
+        // an underlay, eliminating luminance pops on translucent ink while keeping opaque ink
+        // bit-identical. Ring and shadow keep their unfolded geometric separation.
+        const compositeFill =
+          !options.underlay && tone ? b.ik!(coverage).mul(fillOpacity).toConst() : fillAlpha
+        const compositeGlyph =
+          !options.underlay && tone
+            ? outline
+              ? compositeFill.add(ring).toConst()
+              : compositeFill
+            : glyphAlpha
         // An underlay draws the ring and shadow alone; analytic text then fills the glyph at the
         // alpha k this coverage gives, toned and folded with the ink's alpha as that fill is, and
         // hides k of whatever lies under it. Drawn over the rest, 1 - k, the two draws blend as
@@ -1591,20 +1700,26 @@ export class SdfTextMaterial extends GlyphTextMaterial {
         } else {
           shadowAlpha = float(0).toConst()
         }
-        const alpha = (flood ? ring : glyphAlpha).add(shadowAlpha).toConst()
+        const alpha = (flood ? ring : compositeGlyph).add(shadowAlpha).toConst()
         const outlineInk = outline ? colorUniform(outline.color).mul(ring) : null
         const baseRgb = flood
           ? (outlineInk ?? fillColor.mul(0))
           : outlineInk
-            ? fillColor.mul(fillAlpha).add(outlineInk)
-            : fillColor.mul(fillAlpha)
+            ? fillColor.mul(compositeFill).add(outlineInk)
+            : fillColor.mul(compositeFill)
         const rgbSum = shadow ? baseRgb.add(colorUniform(shadow.color).mul(shadowAlpha)) : baseRgb
         const rgb = rgbSum.div(max(alpha, 1e-6))
         const effectsPaint = vec4(
           (vec3(0).bypass(effectsStack) as unknown as Node<'vec3'>).add(rgb),
           flood && rest ? alpha.div(flood.select(1, rest)) : alpha,
         )
-        this.applyCoverage(float(0), shadowCastCoverage, this.shadowCutoff, effectsPaint, isFlood)
+        this.applyCoverage(
+          float(0),
+          shadowCastCoverage,
+          this.shadowCutoff,
+          effectsPaint,
+          isFlood || !!tone,
+        )
       } else {
         const p = buildRampParams(false, true)
         const coverage = p.fc!(p.iu!)

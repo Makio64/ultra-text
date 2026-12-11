@@ -44,6 +44,8 @@ The library hands over typed arrays and the atlas; drawing them is the engine's 
 units are in the `Vanilla*Instances` declarations of `node_modules/ultra-text/dist/types.d.ts`. For a
 ready-made raw WebGPU pipeline, use `ultra-text/slug-vanilla` below.
 
+- **Defaults (`1.4.0`)**: `motion.mode` defaults to `'none'` across `ultra-text/vanilla` and `ultra-text/slug-vanilla` (pass `motion: { mode: 'slide-up' }` or call `setMotion()` to animate), and when `textSelector` is omitted and no element matches `[data-text-block], [data-sdf-block]`, `root` itself captures as a single implicit block (respecting `data-text-ignore` and `data-text-rect`).
+
 - **String helper**: `Text` (`VanillaText`) supports `await Text.create('Hello', { device: gpuDevice, css, cssClass, onChange })` as well as `setText()`, `setCss()`, and `setClass()`.
 - **Lazy mipmaps**: `MIP_WGSL` (`r8unorm` / `rgba8unorm-srgb`) mip render pipelines compile lazily (`getDeviceMipPipeline`), decoupling CPU-atlas GPU mipmaps from JFA compute compilation.
 - **Lower-level exports**: `collectDomSnapshot`, `reflowSnapshot`, `buildVanillaSdfAtlas` (`buildSdfAtlas`), `buildVanillaGpuSdfAtlas`, `buildVanillaCpuSdfAtlas`, `rasterizeGlyphAtlas`, `packGlyphInstances`, `updateGlyphInstances`, `updateGlyphContentInstances`, `packRectInstances`, `updateRectInstances`, `packDecorationInstances`, `updateDecorationInstances`, `computeInstanceBounds`, `resolveDomTextTone`, `UNIT_QUAD_POSITIONS`, `UNIT_QUAD_NORMALS`, `UNIT_QUAD_INDICES`.

@@ -23,14 +23,14 @@ export const MIP_WGSL =
  * (up to 4 consecutive even 2×2 reductions per dispatch + polyphase 3-tap box odd fallback).
  */
 export const MIP_SPD_WGSL =
-  `struct MipSpd{srcW:u32,srcH:u32,count:u32,pad:u32}\n` +
+  `struct MipSpd{srcW:u32,srcH:u32,count:u32,off:u32}\n` +
   `@group(0) @binding(0) var<uniform> S:MipSpd;@group(0) @binding(1) var srcTex:texture_2d<f32>;\n` +
   `@group(0) @binding(2) var dst0:texture_storage_2d<r8unorm,write>;@group(0) @binding(3) var dst1:texture_storage_2d<r8unorm,write>;\n` +
   `@group(0) @binding(4) var dst2:texture_storage_2d<r8unorm,write>;@group(0) @binding(5) var dst3:texture_storage_2d<r8unorm,write>;\n` +
   `var<workgroup> wg_px:array<f32,256>;var<workgroup> wg_px2:array<f32,64>;\n` +
   `fn taps(i:u32,n:u32)->vec3f{if(n==1u){return vec3f(1.0,0.0,0.0);}if((n&1u)==0u){return vec3f(0.5,0.5,0.0);}let h=f32(n>>1u);return vec3f(h-f32(i),h,f32(i)+1.0)/f32(n);}\n` +
   `@compute @workgroup_size(16,16) fn mipSpdMain(@builtin(workgroup_id) wid:vec3u,@builtin(local_invocation_id) lid:vec3u,@builtin(local_invocation_index) lidx:u32){\n` +
-  `let x1=wid.x*16u+lid.x;let y1=wid.y*16u+lid.y;\n` +
+  `let wgx=wid.x+(S.off&0xffffu);let wgy=wid.y+(S.off>>16u);let x1=wgx*16u+lid.x;let y1=wgy*16u+lid.y;\n` +
   `if(S.count==0u){let dst=max(vec2u(1u),vec2u(S.srcW>>1u,S.srcH>>1u));if(x1<dst.x&&y1<dst.y){let wx=taps(x1,S.srcW);let wy=taps(y1,S.srcH);var acc=0.0;` +
   `for(var ty=0u;ty<3u;ty++){let fy=wy[ty];if(fy==0.0){continue;}let sy=i32(min(2u*y1+ty,S.srcH-1u));` +
   `for(var tx=0u;tx<3u;tx++){let fx=wx[tx];if(fx==0.0){continue;}let sx=i32(min(2u*x1+tx,S.srcW-1u));acc+=fx*fy*textureLoad(srcTex,vec2i(sx,sy),0).r;}}` +
@@ -38,7 +38,7 @@ export const MIP_SPD_WGSL =
   `if(x1<(S.srcW>>1u)&&y1<(S.srcH>>1u)){let sx=i32(2u*x1);let sy=i32(2u*y1);` +
   `let p=0.25*(textureLoad(srcTex,vec2i(sx,sy),0).r+textureLoad(srcTex,vec2i(sx+1,sy),0).r+textureLoad(srcTex,vec2i(sx,sy+1),0).r+textureLoad(srcTex,vec2i(sx+1,sy+1),0).r);` +
   `textureStore(dst0,vec2i(i32(x1),i32(y1)),vec4f(p,0.0,0.0,1.0));if(S.count>=2u){wg_px[lidx]=p;}}\n` +
-  `for(var s=1u;s<S.count;s++){workgroupBarrier();let dim=16u>>s;if(lid.x<dim&&lid.y<dim){let gx=wid.x*dim+lid.x;let gy=wid.y*dim+lid.y;` +
+  `for(var s=1u;s<S.count;s++){workgroupBarrier();let dim=16u>>s;if(lid.x<dim&&lid.y<dim){let gx=wgx*dim+lid.x;let gy=wgy*dim+lid.y;` +
   `if(gx<(S.srcW>>(s+1u))&&gy<(S.srcH>>(s+1u))){let stride=dim<<1u;let i=(2u*lid.y)*stride+2u*lid.x;var p:f32;` +
   `if((s&1u)==1u){p=0.25*(wg_px[i]+wg_px[i+1u]+wg_px[i+stride]+wg_px[i+stride+1u]);}else{p=0.25*(wg_px2[i]+wg_px2[i+1u]+wg_px2[i+stride]+wg_px2[i+stride+1u]);}` +
   `let pos=vec2i(i32(gx),i32(gy));if(s==1u){textureStore(dst1,pos,vec4f(p,0.0,0.0,1.0));}else if(s==2u){textureStore(dst2,pos,vec4f(p,0.0,0.0,1.0));}else{textureStore(dst3,pos,vec4f(p,0.0,0.0,1.0));}` +
@@ -413,6 +413,12 @@ export function encodeSpdMipmapChain(
   pool: {
     ringAlloc(bytes: number, usage: number): { buffer: { destroy(): void }; offset: number }
   },
+  dirtyRect?: {
+    readonly x0: number
+    readonly y0: number
+    readonly x1: number
+    readonly y1: number
+  },
 ): void {
   if (mipLevelCount < 2) return
   const bufUsage = bufUsageOf()
@@ -420,6 +426,10 @@ export function encodeSpdMipmapChain(
   const pass = encoder.beginComputePass()
   pass.setPipeline(spd.pipeline)
   const uniform = spdUniform
+  const tileX0 = dirtyRect ? Math.floor(dirtyRect.x0 / 64) * 64 : 0
+  const tileY0 = dirtyRect ? Math.floor(dirtyRect.y0 / 64) * 64 : 0
+  const tileX1 = dirtyRect ? Math.min(width, Math.ceil(dirtyRect.x1 / 64) * 64) : width
+  const tileY1 = dirtyRect ? Math.min(height, Math.ceil(dirtyRect.y1 / 64) * 64) : height
 
   let srcW = width
   let srcH = height
@@ -433,13 +443,27 @@ export function encodeSpdMipmapChain(
       pw >>= 1
       ph >>= 1
     }
+    const steps = count || 1
+    const totalWgX = Math.ceil(Math.max(1, srcW >> 1) / 16)
+    const totalWgY = Math.ceil(Math.max(1, srcH >> 1) / 16)
+    let wgX0 = 0
+    let wgY0 = 0
+    let wgCountX = totalWgX
+    let wgCountY = totalWgY
+    if (dirtyRect && k <= 6) {
+      const wgSpan = 16 << k
+      const pad = count === 0 ? 1 << k : 0
+      wgX0 = Math.max(0, Math.floor((tileX0 - pad) / wgSpan))
+      wgY0 = Math.max(0, Math.floor((tileY0 - pad) / wgSpan))
+      wgCountX = Math.max(1, Math.min(totalWgX, Math.ceil(tileX1 / wgSpan)) - wgX0)
+      wgCountY = Math.max(1, Math.min(totalWgY, Math.ceil(tileY1 / wgSpan)) - wgY0)
+    }
     uniform[0] = srcW
     uniform[1] = srcH
     uniform[2] = count
-    uniform[3] = 0
+    uniform[3] = wgX0 | (wgY0 << 16)
     const slot = pool.ringAlloc(16, bufUsage.UNIFORM | bufUsage.COPY_DST)
     device.queue.writeBuffer(slot.buffer, slot.offset, uniform)
-    const steps = count || 1
     pass.setBindGroup(
       0,
       device.createBindGroup({
@@ -454,10 +478,7 @@ export function encodeSpdMipmapChain(
         ],
       }),
     )
-    pass.dispatchWorkgroups(
-      Math.ceil(Math.max(1, srcW >> 1) / 16),
-      Math.ceil(Math.max(1, srcH >> 1) / 16),
-    )
+    pass.dispatchWorkgroups(wgCountX, wgCountY)
     srcW = Math.max(1, srcW >> steps)
     srcH = Math.max(1, srcH >> steps)
     k += steps

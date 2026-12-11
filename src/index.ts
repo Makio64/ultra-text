@@ -1,5 +1,5 @@
 export { buildSdfAtlas, rasterizeGlyphAtlas } from './atlas/index.js'
-export { collectDomSnapshot, DomSdf, DomText, Text } from './dom/index.js'
+export { collectDomSnapshot, DomSdf, DomText, Text, TextBatch } from './dom/index.js'
 export {
   createBatchedGlyphGeometry,
   createGlyphGeometry,
@@ -27,6 +27,7 @@ export type {
   DomTextLayoutEngine,
   DomTextOptions,
   DomTextStats,
+  DomTextChangeReason,
   FontStyleSnapshot,
   GlyphBreak,
   GlyphLayout,
@@ -45,6 +46,12 @@ export type {
   SdfMotionOptions,
   SdfOutlineOptions,
   SdfDropShadowOptions,
+  TextAnchor,
+  TextBatchChangeReason,
+  TextBatchItem,
+  TextBatchOptions,
+  TextBatchStats,
+  TextBillboardMode,
   TextFill,
   TextFillContext,
   TextVertex,

@@ -4,7 +4,6 @@ import {
   If,
   abs,
   attribute,
-  bitcast,
   dFdy,
   float,
   max,
@@ -12,7 +11,6 @@ import {
   step,
   uint,
   uniform,
-  uvec4,
   varying,
   varyingProperty,
   vec3,
@@ -20,19 +18,21 @@ import {
 } from 'three/tsl'
 
 import {
+  flatVaryingProperty,
   GlyphTextMaterial,
-  isBatchedGlyphGeometry,
   runBeautyClipDiffuseColor,
   srgbAttributeToWorking,
+  writeReadVarying,
   type GlyphVertexExtension,
 } from '../text/GlyphTextMaterial.js'
 import { resolveTextTone } from '../text/tone.js'
-import type { SlugStorage } from '../windfoil/storage.js'
 import { UNIFORM_EM } from '../windfoil/geometry.js'
+import type { SlugStorage } from '../windfoil/storage.js'
 import type { WindfoilMaterialOptions, WindfoilStorage } from '../windfoil/WindfoilMaterial.js'
 import {
   createSlugCoverage,
   perBuilder,
+  slugPackBands,
   slugPixelMetrics,
   slugVertexExtension,
   type SlugVertexClip,
@@ -44,6 +44,12 @@ export interface SlugMaterialOptions
     Pick<SlugStorage | WindfoilStorage, 'curves' | 'rows'> {
   /** @internal Set `false` when every glyph rect lies inside its clip box and no custom fill/vertex can cross it. */
   readonly clipped?: boolean
+  /**
+   * @internal Whether `windfoilLayer.w` carries per-layer paint kinds (`true`, default when
+   * `layered: true`). Set `false` when `windfoilLayer` only supplies shared motion/size-switch
+   * anchors and ordinals, omitting `vUltraWindfoilPaint` and fragment paint-kind branching.
+   */
+  readonly paintLayers?: boolean
 }
 
 class LazyFloatNode extends Node {
@@ -60,40 +66,12 @@ class LazyFloatNode extends Node {
   }
 }
 
-class SlugClipSpaceNode extends Node {
-  static readonly type = 'UltraSlugClipSpaceNode'
-  readonly #c: { current?: SlugVertexClip }
-  readonly #f: Node
-
-  constructor(clipBox: { current?: SlugVertexClip }, fallback: Node) {
-    super('vec4')
-    this.#c = clipBox
-    this.#f = fallback
-  }
-
-  override setup(builder: NodeBuilder): Node {
-    const clip = this.#c.current
-    const mat = builder.material as { isShadowPassMaterial?: boolean; fog?: boolean }
-    const geometry = (builder as { geometry?: { hasAttribute(name: string): boolean } | null })
-      .geometry
-    if (
-      clip &&
-      !mat.isShadowPassMaterial &&
-      !((builder as { fogNode?: Node | null }).fogNode && mat.fog) &&
-      !isBatchedGlyphGeometry(geometry)
-    ) {
-      return clip.clip0.add(clip.colX.mul(clip.offset.x)).add(clip.colY.mul(clip.offset.y))
-    }
-    return this.#f
-  }
-}
-
 /** Analytic, atlas-free quadratic-outline text using the dual-ray Slug coverage evaluator. */
 export class SlugMaterial extends GlyphTextMaterial {
   readonly #s: UniformNode<'float', number> = uniform(0.5)
   readonly #k: boolean
   readonly #u: boolean
-  readonly #c: { current?: SlugVertexClip }
+  readonly #c: { current?: SlugVertexClip | undefined }
 
   /** @internal Skips `vUltraTextLocal` when every glyph is unclipped and no custom hook reads it. */
   protected override needsLocalVarying(_builder: NodeBuilder): boolean {
@@ -120,139 +98,143 @@ export class SlugMaterial extends GlyphTextMaterial {
     })
   }
 
-  /**
-   * Reuses `clip0 + colX * offset.x + colY * offset.y` from the skirt pass so
-   * Three skips the extra `modelViewMatrix * positionLocal` and projection matrix
-   * multiply when no custom `vertex`, `keepGlyph`, fog, or shadow pass overrides it.
-   */
-  override setupVertex(builder: NodeBuilder): Node {
-    const mvp = super.setupVertex(builder)
-    return this.#k ? new SlugClipSpaceNode(this.#c, mvp) : mvp
+  /** @internal */
+  protected override hasFastClip(): boolean {
+    return this.#k
+  }
+
+  /** @internal */
+  protected override supportsBatchedKeepGlyph(): boolean {
+    return false
+  }
+
+  /** @internal */
+  protected override extensionClipSpace(_builder: NodeBuilder): Node<'vec4'> | null {
+    const clip = this.#k ? this.#c.current : undefined
+    this.#c.current = undefined
+    return clip
+      ? clip.clip0.add(clip.colX.mul(clip.offset.x)).add(clip.colY.mul(clip.offset.y))
+      : null
   }
 
   constructor(options: SlugMaterialOptions) {
+    const { curves, rows } = options
     const bounds = attribute<'vec4'>('windfoilBounds', 'vec4')
     const rawBand = attribute<'vec4'>('windfoilBand', 'vec4')
-    const packedCounts = uint(rawBand.y).toConst()
-    const uintMax = max as unknown as (a: Node<'uint'>, b: Node<'uint'>) => Node<'uint'>
-    const hBandCount = uintMax(packedCounts.bitAnd(uint(255)), uint(1)).toConst()
-    const vBandCount = uintMax(packedCounts.shiftRight(uint(8)), uint(1)).toConst()
-    const hBandCountF = float(hBandCount).toConst()
-    const vBandCountF = float(vBandCount).toConst()
-    const hRowBase = uint(rawBand.x).toConst()
-    const bandTransform = varying(
-      vec4(rawBand.z, rawBand.w, bounds.y.negate().mul(rawBand.w), bounds.z.mul(rawBand.z)),
-      'vUltraSlugTransform',
-    ).setInterpolation('flat', 'either')
-    const bandData = varying(
-      uvec4(
-        hRowBase.bitOr(hBandCount.sub(1).shiftLeft(24)),
-        hRowBase.add(hBandCount).bitOr(vBandCount.sub(1).shiftLeft(24)),
-        bitcast(float(16).div(hBandCountF), 'uint') as unknown as Node<'uint'>,
-        bitcast(float(16).div(vBandCountF), 'uint') as unknown as Node<'uint'>,
-      ),
-      'vUltraSlugBands',
-    ).setInterpolation('flat', 'either')
-    const dilationEnabled = Boolean(resolveTextTone(options.tone)?.dilationPx)
-    const posVarying = varyingProperty(dilationEnabled ? 'vec3' : 'vec2', 'vUltraWindfoilPosition')
-    const glyphPosition = (dilationEnabled ? posVarying.xy : posVarying) as Node<'vec2'>
-    const dilation = dilationEnabled ? (posVarying as unknown as Node<'vec3'>).z : null
+    const makeBandTransform = (): Node<'vec4'> =>
+      vec4(rawBand.z, rawBand.w, bounds.y.negate().mul(rawBand.w), bounds.z.mul(rawBand.z))
+    const hasKeep = Boolean(options.keepGlyph)
+    const bandTransform = hasKeep
+      ? flatVaryingProperty('vec4', 'vUltraSlugTransform')
+      : varying(makeBandTransform(), 'vUltraSlugTransform').setInterpolation('flat', 'either')
+    const bandData = hasKeep
+      ? flatVaryingProperty('uvec4', 'vUltraSlugBands')
+      : varying(slugPackBands(rawBand.xy), 'vUltraSlugBands').setInterpolation('flat', 'either')
+    // Dilation rides in vUltraWindfoilPosition.z to save an inter-stage slot on Apple TBDR.
+    const dilates = Boolean(resolveTextTone(options.tone)?.dilationPx)
+    const posVarying = varyingProperty(dilates ? 'vec3' : 'vec2', 'vUltraWindfoilPosition')
+    const glyphPosition = (dilates ? posVarying.xy : posVarying) as Node<'vec2'>
+    const dilation = dilates ? (posVarying as unknown as Node<'vec3'>).z : null
     const layer = options.layered ? attribute<'vec4'>('windfoilLayer', 'vec4') : null
-    const paintVarying = layer
-      ? varying(layer.w, 'vUltraWindfoilPaint').setInterpolation('flat', 'either')
+    const hasPaintLayers = Boolean(layer && (options.paintLayers ?? true))
+    const paintVarying = hasPaintLayers
+      ? hasKeep
+        ? flatVaryingProperty('float', 'vUltraWindfoilPaint')
+        : varying(layer!.w, 'vUltraWindfoilPaint').setInterpolation('flat', 'either')
       : null
-    const clipBox: { current?: SlugVertexClip } = {}
+    const clipBox: { current?: SlugVertexClip | undefined } = {}
     const setClip = (clip: SlugVertexClip): void => {
       clipBox.current = clip
     }
-    const positionTarget = dilationEnabled
+    const positionTarget = dilates
       ? {
           assign(pos: Node<'vec2'>, amount: Node<'float'>): void {
             ;(posVarying as Node<'vec3'>).assign(vec3(pos, amount))
           },
         }
       : (posVarying as Node<'vec2'>)
-    let meta: Node<'vec3'> | null = null
+    let metaAttr: Node<'vec3'> | null = null
     let emUniform: UniformNode<'float', number> | null = null
-    const extension: GlyphVertexExtension = dilationEnabled
+    const baseExtension: GlyphVertexExtension = dilates
       ? (...vertex) => {
           const em = new LazyFloatNode((builder) => {
-            const geom = (builder as { geometry?: { hasAttribute(name: string): boolean } | null })
+            const g = (builder as { geometry?: { hasAttribute(n: string): boolean } | null })
               .geometry
             const base =
-              !geom || geom.hasAttribute('sdfMeta')
+              !g || g.hasAttribute('sdfMeta')
                 ? abs(
-                    (meta ??= (() => {
-                      const attr = attribute<'vec3'>('sdfMeta', 'vec3')
-                      attr.getHash = () => String(attr.id)
-                      return attr
+                    (metaAttr ??= (() => {
+                      const a = attribute<'vec3'>('sdfMeta', 'vec3')
+                      a.getHash = () => String(a.id)
+                      return a
                     })()).z,
                   )
                 : (emUniform ??= uniform(0).onObjectUpdate(function (
                     this: UniformNode<'float', number>,
                     frame,
                   ) {
-                    const g = (frame as { object?: { geometry?: Record<symbol, unknown> } | null })
-                      .object?.geometry
-                    this.value = Math.abs((g?.[UNIFORM_EM] as number | undefined) ?? 0)
+                    this.value = Math.abs(
+                      ((frame as { object?: { geometry?: Record<symbol, unknown> } | null }).object
+                        ?.geometry?.[UNIFORM_EM] as number | undefined) ?? 0,
+                    )
                   }))
-            return layer ? base.mul(step(layer.w, 0.25)) : base
+            return hasPaintLayers ? base.mul(step(layer!.w, 0.25)) : base
           }) as unknown as Node<'float'>
           return slugVertexExtension(
             bounds,
             positionTarget,
-            {
-              law: this.tone!.dilation,
-              em,
-              amount: dilation!,
-            },
+            { law: this.tone!.dilation, em, amount: dilation! },
             setClip,
           )(...vertex)
         }
       : slugVertexExtension(bounds, positionTarget, undefined, setClip)
+    const extension: GlyphVertexExtension = hasKeep
+      ? (...vertex) => {
+          const out = baseExtension(...vertex)
+          bandTransform.assign(makeBandTransform())
+          bandData.assign(slugPackBands(rawBand.xy))
+          if (paintVarying) writeReadVarying(paintVarying, layer!.w)
+          return out
+        }
+      : baseExtension
     super(options, extension, layer ? { index: layer.z, center: layer.xy } : undefined)
-    this.#k = !options.vertex && !options.keepGlyph
+    this.#k = !options.vertex
     const unclipped = (this.#u = options.clipped === false && !options.fill && !options.vertex)
     this.#c = clipBox
     this.name = 'ultra-text TSL Slug text'
     this.shadowCutoff.value = Math.min(1, Math.max(0, options.shadowCutoff ?? 0.5))
 
-    const { evaluateFace, evaluateShadow } = createSlugCoverage({
-      curves: options.curves,
-      rows: options.rows,
-    })
-    // Share derivative variables within one NodeBuilder build, never across passes/builders.
-    const multiCoverage = Boolean(paintVarying && options.paintFunctions)
+    const { evaluateFace, evaluateShadow } = createSlugCoverage({ curves, rows })
+    const multi = Boolean(paintVarying && options.paintFunctions)
     const getDy = perBuilder<Node<'vec2'>>(() =>
-      multiCoverage ? dFdy(glyphPosition).toVar() : dFdy(glyphPosition).toConst(),
+      multi ? dFdy(glyphPosition).toVar() : dFdy(glyphPosition).toConst(),
     )
     const getMetrics = perBuilder<Node<'vec4'>>((builder) => {
       const m = slugPixelMetrics(glyphPosition, dilation ? getDy(builder) : undefined)
-      return multiCoverage ? m.toVar() : m.toConst()
+      return multi ? m.toVar() : m.toConst()
     })
-    const evalFaceCov = (builder: NodeBuilder, grown: Node<'float'> | null): Node<'float'> => {
-      // Screen-space derivatives must run in uniform control flow outside `If(this.insideClip)`.
-      const metrics = getMetrics(builder)
-      if (!grown) {
-        return evaluateFace(bandTransform, bandData, glyphPosition, metrics)
-      }
-      const dy = getDy(builder)
+    const evalFace = (builder: NodeBuilder, grown: Node<'float'> | null): Node<'float'> => {
+      const m = getMetrics(builder)
+      if (!grown) return evaluateFace(bandTransform, bandData, glyphPosition, m)
       const amount = max(grown, 0).toConst()
-      const growth = amount.mul(2).add(1).toConst()
-      const invGrowth = float(1).div(growth).toConst()
-      const halfAndInv = vec4(metrics.xy.mul(growth), metrics.zw.mul(invGrowth)).toConst()
-      const center = glyphPosition.sub(dy.mul(amount)).toConst()
-      return evaluateFace(bandTransform, bandData, center, halfAndInv).mul(growth).saturate()
+      const g = amount.mul(2).add(1).toConst()
+      return evaluateFace(
+        bandTransform,
+        bandData,
+        glyphPosition.sub(getDy(builder).mul(amount)).toConst(),
+        vec4(m.xy.mul(g), m.zw.mul(float(1).div(g))).toConst(),
+      )
+        .mul(g)
+        .saturate()
     }
     const coverageOf = (grown: Node<'float'> | null): Node<'float'> =>
       Fn<Node<'float'>>((builder) => {
-        if (unclipped) return evalFaceCov(builder, grown)
-        // Evaluate metrics in uniform control flow before entering `If(this.insideClip)`.
+        if (unclipped) return evalFace(builder, grown)
         getMetrics(builder)
         if (grown) getDy(builder)
         const cov = float(0).toVar()
         If(this.insideClip, () => {
-          cov.assign(evalFaceCov(builder, grown))
+          cov.assign(evalFace(builder, grown))
         })
         return cov
       })().toConst()
@@ -262,9 +244,9 @@ export class SlugMaterial extends GlyphTextMaterial {
       evaluateShadow(bandTransform, bandData, glyphPosition).toConst(),
     ) as unknown as Node<'float'>
     const tone = this.tone
-    const exact = tone ? (dilation ? coverageOf(dilation) : getPlainCoverage()) : getPlainCoverage()
-    const gate = dilation ? step(0, dilation) : undefined
-    const inked = (ink?: Node<'vec3'>): Node<'float'> => this.toned(exact, ink, gate)
+    const exact = tone && dilation ? coverageOf(dilation) : getPlainCoverage()
+    const tableGate = dilation ? step(0, dilation) : undefined
+    const inked = (ink?: Node<'vec3'>): Node<'float'> => this.toned(exact, ink, tableGate)
     const foreground = (ink?: Node<'vec3'>): Node<'float'> =>
       tone && paintVarying ? mix(exact, inked(ink), step(paintVarying, 0.25)) : inked(ink)
 
@@ -339,6 +321,7 @@ export class SlugMaterial extends GlyphTextMaterial {
         !!tone,
       )
     }
+
     const clipTest = this.insideClip
     const stripClip = (node: Node): Node<'bool'> => {
       const op = node as unknown as {

@@ -28,9 +28,13 @@ const alignCodeOf = (a: DomLayoutSnapshot['blocks'][number]['textAlign']): numbe
 let dirWordBaseX: Float64Array | undefined
 let dirWordLine: Int32Array | undefined
 let dirWordSpaces: Int32Array | undefined
+let dirWordSeqStart: Int32Array | undefined
 let dirLineBaseline: Float64Array | undefined
 let dirLineShift: Float64Array | undefined
 let dirLineJustify: Uint8Array | undefined
+
+const UCLIP_MAX = Math.fround(1e9)
+const UCLIP_MIN = -UCLIP_MAX
 
 function finishDirectLineAlign(
   side: number,
@@ -54,7 +58,7 @@ function finishDirectLineAlign(
   }
 }
 
-const dirDirty = new Int32Array(2)
+const dirDirty = new Int32Array(4)
 
 function writeDirectWordSpan(
   rects: Float32Array,
@@ -64,10 +68,15 @@ function writeDirectWordSpan(
   we: number,
   baseX: number,
   baseline: number,
+  metadata: Float32Array | null,
+  metaItemSize: number,
+  seqStart: number,
   dirty: Int32Array,
 ): void {
   let rStart = dirty[0]!
   let rEnd = dirty[1]!
+  let mStart = dirty[2]!
+  let mEnd = dirty[3]!
   for (let i = ws; i < we; i++) {
     const off = i * 4
     const ox = baseX + origX[i]!
@@ -88,9 +97,20 @@ function writeDirectWordSpan(
       if (rEnd < 0) rStart = off
       rEnd = off + 4
     }
+    if (metadata) {
+      const mOff = i * metaItemSize
+      const m0 = Math.fround(seqStart + (i - ws))
+      if (metadata[mOff] !== m0) {
+        metadata[mOff] = m0
+        if (mEnd < 0) mStart = mOff
+        mEnd = mOff + 1
+      }
+    }
   }
   dirty[0] = rStart
   dirty[1] = rEnd
+  dirty[2] = mStart
+  dirty[3] = mEnd
 }
 
 function reflowDirectLeftRun(
@@ -103,6 +123,8 @@ function reflowDirectLeftRun(
   firstBaseline: number,
   linePitch: number,
   available: number,
+  metadata: Float32Array | null,
+  metaItemSize: number,
 ): LeftWrap | null {
   // Left-aligned glyphs stay put across the widths that preserve every greedy break.
   let minWidth = 0
@@ -141,12 +163,15 @@ function reflowDirectLeftRun(
   const base0 = firstBaseline + flowShift
   let rStart = 0
   let rEnd = -1
+  let mStart = 0
+  let mEnd = -1
   if (total > 0) {
     let wi = 0
     let wEnd = words[1]!
     line = 0
     penX = words[3]!
     lineSequence = wEnd
+    let seq = 0
     let baseX = blockLeft - words[5]!
     let baseline = base0
     for (let i = 0; i < total; i++) {
@@ -160,6 +185,7 @@ function reflowDirectLeftRun(
           line++
           penX = 0
           lineSequence = 0
+          seq = 0
           baseline = firstBaseline - line * linePitch + flowShift
         }
         const x = lineSequence > 0 ? penX + gapBefore : 0
@@ -186,10 +212,21 @@ function reflowDirectLeftRun(
         if (rEnd < 0) rStart = off
         rEnd = off + 4
       }
+      if (metadata) {
+        const mOff = i * metaItemSize
+        const m0 = Math.fround(seq++)
+        if (metadata[mOff] !== m0) {
+          metadata[mOff] = m0
+          if (mEnd < 0) mStart = mOff
+          mEnd = mOff + 1
+        }
+      }
     }
   }
   dirDirty[0] = rStart
   dirDirty[1] = rEnd
+  dirDirty[2] = mStart
+  dirDirty[3] = mEnd
   return { minWidth, nextWidth, flowShift, lines: line + 1, maxSequence }
 }
 
@@ -200,6 +237,8 @@ function reflowDirectGeneral(
   offsets: Float64Array,
   origX: Float64Array,
   widthDelta: number,
+  metadata: Float32Array | null,
+  metaItemSize: number,
 ): { readonly flowShift: number; readonly lines: number; readonly maxSequence: number } | null {
   let wordCap = runs.length + 1
   for (const run of runs) {
@@ -210,6 +249,7 @@ function reflowDirectGeneral(
     dirWordBaseX = new Float64Array(cap)
     dirWordLine = new Int32Array(cap)
     dirWordSpaces = new Int32Array(cap)
+    dirWordSeqStart = new Int32Array(cap)
     dirLineBaseline = new Float64Array(cap)
     dirLineShift = new Float64Array(cap)
     dirLineJustify = new Uint8Array(cap)
@@ -217,6 +257,7 @@ function reflowDirectGeneral(
   const wordBaseX = dirWordBaseX!
   const wordLine = dirWordLine
   const wordSpaces = dirWordSpaces!
+  const wordSeqStart = dirWordSeqStart!
   const lineBaseline = dirLineBaseline!
   const lineShift = dirLineShift!
   const lineJustify = dirLineJustify!
@@ -295,6 +336,7 @@ function reflowDirectGeneral(
       if (start > lineStart && (flags & 2) !== 0) lineSpaces++
       wordLine[outW] = curLine
       wordBaseX[outW] = blockLeft + x - words[wi + 5]!
+      wordSeqStart[outW] = lineSequence
       wordSpaces[outW++] = lineSpaces
       lineSequence += end - start
       penX = x + ink
@@ -308,6 +350,8 @@ function reflowDirectGeneral(
 
   dirDirty[0] = 0
   dirDirty[1] = -1
+  dirDirty[2] = 0
+  dirDirty[3] = -1
   outW = 0
   cursor = 0
   for (const run of runs) {
@@ -315,6 +359,8 @@ function reflowDirectGeneral(
     if (!run.words || !block || block.linePitch <= 0) {
       let rStart: number = dirDirty[0]
       let rEnd: number = dirDirty[1]
+      let mStart: number = dirDirty[2]
+      let mEnd: number = dirDirty[3]
       for (let i = cursor; i < run.end; i++) {
         const g = captured[i]!
         const off = i * 4
@@ -337,9 +383,20 @@ function reflowDirectGeneral(
           if (rEnd < 0) rStart = off
           rEnd = off + 4
         }
+        if (metadata) {
+          const mOff = i * metaItemSize
+          const m0 = Math.fround(g.sequence)
+          if (metadata[mOff] !== m0) {
+            metadata[mOff] = m0
+            if (mEnd < 0) mStart = mOff
+            mEnd = mOff + 1
+          }
+        }
       }
       dirDirty[0] = rStart
       dirDirty[1] = rEnd
+      dirDirty[2] = mStart
+      dirDirty[3] = mEnd
       cursor = run.end
       continue
     }
@@ -356,6 +413,9 @@ function reflowDirectGeneral(
         words[wi + 1]!,
         wordBaseX[outW]! + adj,
         lineBaseline[li]! + flowShift,
+        metadata,
+        metaItemSize,
+        wordSeqStart[outW]!,
         dirDirty,
       )
     }
@@ -385,11 +445,12 @@ export function reflowGlyphGeometryDirect(
   }
   const target = getDirectReflowTarget(geometry, snapshot, atlas)
   if (!target) return null
-  const { rectAttribute, cache } = target
+  const { rectAttribute, clipAttribute, metaAttribute, metaItemSize, cache } = target
   const { of: offsets, ox: origX, z0: minZ, z1: maxZ } = cache
-  const constZ = cache.cz!
+  const constZ = cache.cz
   let newWrap: LeftWrap | null = null
   const rects = rectAttribute.array
+  const metadata = metaAttribute ? metaAttribute.array : null
   const widthDelta = width - snapshot.width
   let res: {
     readonly flowShift: number
@@ -414,12 +475,16 @@ export function reflowGlyphGeometryDirect(
         last.rect === rectAttribute &&
         last.array === rects &&
         last.version === rectAttribute.version &&
+        last.metaVersion === (metaAttribute?.version ?? 0) &&
+        last.clipVersion === (clipAttribute?.version ?? 0) &&
         available >= last.result.minWidth &&
         available < last.result.nextWidth
       ) {
         res = last.result
         dirDirty[0] = 0
         dirDirty[1] = -1
+        dirDirty[2] = 0
+        dirDirty[3] = -1
       } else {
         newWrap = reflowDirectLeftRun(
           rects,
@@ -431,13 +496,45 @@ export function reflowGlyphGeometryDirect(
           block.firstBaseline,
           block.linePitch,
           available,
+          metadata,
+          metaItemSize,
         )
         res = newWrap
       }
     }
   }
-  res ??= reflowDirectGeneral(snapshot, runs, rects, offsets, origX, widthDelta)
+  res ??= reflowDirectGeneral(
+    snapshot,
+    runs,
+    rects,
+    offsets,
+    origX,
+    widthDelta,
+    metadata,
+    metaItemSize,
+  )
   if (!res) return null
+  let cStart = 0
+  let cEnd = -1
+  if (clipAttribute) {
+    const clips = clipAttribute.array
+    const n4 = origX.length * 4
+    for (let o = 0; o < n4; o += 4) {
+      if (
+        clips[o] !== UCLIP_MIN ||
+        clips[o + 1] !== UCLIP_MIN ||
+        clips[o + 2] !== UCLIP_MAX ||
+        clips[o + 3] !== UCLIP_MAX
+      ) {
+        clips[o] = UCLIP_MIN
+        clips[o + 1] = UCLIP_MIN
+        clips[o + 2] = UCLIP_MAX
+        clips[o + 3] = UCLIP_MAX
+        if (cEnd < 0) cStart = o
+        cEnd = o + 4
+      }
+    }
+  }
   const height = snapshot.height + res.flowShift
   finishDirectReflow(
     geometry,
@@ -450,6 +547,12 @@ export function reflowGlyphGeometryDirect(
     motionPadding,
     minZ,
     maxZ,
+    clipAttribute,
+    cStart,
+    cEnd,
+    metaAttribute,
+    dirDirty[2],
+    dirDirty[3],
   )
   if (newWrap && isDomSnapshot(snapshot)) {
     cache.lw = {
@@ -457,6 +560,8 @@ export function reflowGlyphGeometryDirect(
       rect: rectAttribute,
       array: rects,
       version: rectAttribute.version,
+      metaVersion: metaAttribute?.version ?? 0,
+      clipVersion: clipAttribute?.version ?? 0,
       result: newWrap,
     }
   }

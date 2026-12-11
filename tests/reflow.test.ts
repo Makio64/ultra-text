@@ -260,6 +260,204 @@ describe('reflowSnapshot', () => {
     expect(reflowSnapshot(captured, 60)).toEqual(narrow)
   })
 
+  it('drives directReflow on default animated geometry with sdfClip and sdfMeta and skips unchanged clip/meta uploads', async () => {
+    const { SNAPSHOT_FLAG_UNCLIPPED, markUnclippedSnapshot, snapshotFlags } =
+      await import('../src/dom/markup.js')
+    const { createGlyphGeometry, getDirectReflowTarget } =
+      await import('../src/text/glyphGeometry.js')
+    const { ensureReflowRuns, reflowGlyphGeometryDirect } =
+      await import('../src/text/directReflow.js')
+    const captured = capture(['alpha', 'beta', 'gamma', 'delta'], 200)
+    markUnclippedSnapshot(captured)
+    const glyphs = new Map(
+      captured.glyphs.map((g) => [
+        g.glyphKey,
+        {
+          character: g.glyphKey.slice(g.glyphKey.lastIndexOf('\u0000') + 1),
+          fontKey: 'f',
+          u0: 0,
+          v0: 0,
+          u1: 0.25,
+          v1: 0.25,
+          planeX0: 0,
+          planeY0: -2,
+          planeX1: 10,
+          planeY1: 14,
+          descent: 2,
+          advance: 10,
+        },
+      ]),
+    )
+    const atlas = {
+      texture: {} as never,
+      width: 256,
+      height: 256,
+      bakeSize: 32,
+      pxRange: 4,
+      shapeTop: 0,
+      mode: 'cpu' as const,
+      glyphs,
+      dispose: vi.fn(),
+    } as unknown as Parameters<typeof createGlyphGeometry>[1]
+    // Default animated DomSdf geometry includes sdfClip & sdfMeta.
+    const { geometry } = createGlyphGeometry(captured, atlas, 18)
+    expect(geometry.hasAttribute('sdfClip')).toBe(true)
+    expect(geometry.hasAttribute('sdfMeta')).toBe(true)
+    expect(geometry.instanceCount).toBe(captured.glyphs.length)
+    expect(getDirectReflowTarget(geometry, captured, atlas)).not.toBeNull()
+
+    const state = createReflowState(captured)
+    const runs = ensureReflowRuns(captured, state)
+
+    const clipAttr = geometry.getAttribute('sdfClip') as {
+      clearUpdateRanges: () => void
+      updateRanges: unknown[]
+      array: Float32Array
+    }
+    const metaAttr = geometry.getAttribute('sdfMeta') as {
+      clearUpdateRanges: () => void
+      updateRanges: unknown[]
+      array: Float32Array
+      itemSize: number
+    }
+
+    // 1st direct reflow: widens sdfClip once and updates positions + line sequences in sdfMeta.
+    clipAttr.clearUpdateRanges()
+    metaAttr.clearUpdateRanges()
+    const firstDirect = reflowGlyphGeometryDirect(geometry, captured, atlas, 80, 18, runs)
+    expect(firstDirect).not.toBeNull()
+    const expectedFirst = reflowSnapshot(captured, 80)
+    expect(firstDirect!.width).toBeCloseTo(expectedFirst.width, 4)
+    expect(firstDirect!.lines).toBe(expectedFirst.lineCount)
+    expect(clipAttr.updateRanges.length).toBeGreaterThan(0)
+    for (let i = 0; i < expectedFirst.glyphs.length; i++) {
+      expect(metaAttr.array[i * metaAttr.itemSize]).toBeCloseTo(
+        expectedFirst.glyphs[i]!.sequence,
+        5,
+      )
+    }
+
+    // 2nd direct reflow at slightly different width where no line breaks change: 0 sdfClip and 0 sdfMeta uploads!
+    clipAttr.clearUpdateRanges()
+    metaAttr.clearUpdateRanges()
+    const secondDirect = reflowGlyphGeometryDirect(geometry, captured, atlas, 79, 18, runs)
+    expect(secondDirect).not.toBeNull()
+    expect(clipAttr.updateRanges).toHaveLength(0)
+    expect(metaAttr.updateRanges).toHaveLength(0)
+
+    // 3rd direct reflow at very wide width where everything fits on 1 line: updates sdfMeta, 0 sdfClip upload.
+    clipAttr.clearUpdateRanges()
+    metaAttr.clearUpdateRanges()
+    const thirdDirect = reflowGlyphGeometryDirect(geometry, captured, atlas, 300, 18, runs)
+    expect(thirdDirect).not.toBeNull()
+    expect(clipAttr.updateRanges).toHaveLength(0)
+    expect(metaAttr.updateRanges.length).toBeGreaterThan(0)
+    const expectedThird = reflowSnapshot(captured, 300)
+    for (let i = 0; i < expectedThird.glyphs.length; i++) {
+      expect(metaAttr.array[i * metaAttr.itemSize]).toBeCloseTo(
+        expectedThird.glyphs[i]!.sequence,
+        5,
+      )
+    }
+    expect((snapshotFlags.get(captured) ?? 0) & SNAPSHOT_FLAG_UNCLIPPED).toBe(
+      SNAPSHOT_FLAG_UNCLIPPED,
+    )
+    geometry.dispose()
+  })
+
+  it('reuses ReflowGeomCache on DOM snapshots when sameGlyphMetrics holds across resizes', async () => {
+    const { SNAPSHOT_FLAG_IMMUTABLE_DOM, snapshotFlags } = await import('../src/dom/markup.js')
+    const { createGlyphGeometry, updateGlyphGeometry } =
+      await import('../src/text/glyphGeometry.js')
+    const base = capture(['alpha', 'beta', 'gamma'], 200)
+    const domBase: DomLayoutSnapshot = {
+      ...base,
+      blocks: [
+        {
+          left: 0,
+          firstBaseline: base.blocks[0]!.firstBaseline,
+          linePitch: 20,
+          width: 200,
+          clip: [0, 0, 200, 140],
+        },
+      ],
+    }
+    snapshotFlags.set(domBase, SNAPSHOT_FLAG_IMMUTABLE_DOM)
+    const glyphs = new Map(
+      domBase.glyphs.map((g) => [
+        g.glyphKey,
+        {
+          character: g.glyphKey.slice(g.glyphKey.lastIndexOf('\u0000') + 1),
+          fontKey: 'f',
+          u0: 0,
+          v0: 0,
+          u1: 0.25,
+          v1: 0.25,
+          planeX0: 0,
+          planeY0: -2,
+          planeX1: 10,
+          planeY1: 14,
+          descent: 2,
+          advance: 10,
+        },
+      ]),
+    )
+    const atlas = {
+      texture: {} as never,
+      width: 256,
+      height: 256,
+      bakeSize: 32,
+      pxRange: 4,
+      shapeTop: 0,
+      mode: 'cpu' as const,
+      glyphs,
+      dispose: vi.fn(),
+    } as unknown as Parameters<typeof createGlyphGeometry>[1]
+    const { geometry } = createGlyphGeometry(domBase, atlas, 18)
+    expect(geometry.instanceCount).toBe(domBase.glyphs.length)
+    const rectAttr = geometry.getAttribute('sdfRect') as {
+      clearUpdateRanges: () => void
+      updateRanges: { start: number; count: number }[]
+      array: Float32Array
+    }
+
+    // Simulated DOM resize: new clip tuple object, only trailing word shifts to line 2.
+    const resizedClip: readonly [number, number, number, number] = [0, 0, 120, 160]
+    const resizedSnap: DomLayoutSnapshot = {
+      ...domBase,
+      width: 120,
+      glyphs: domBase.glyphs.map((g, i) =>
+        i >= 10
+          ? {
+              ...g,
+              originX: g.originX - 100,
+              lineBottom: g.lineBottom + 20,
+              sequence: i - 10,
+              clip: resizedClip,
+            }
+          : { ...g, clip: resizedClip },
+      ),
+    }
+    snapshotFlags.set(resizedSnap, SNAPSHOT_FLAG_IMMUTABLE_DOM)
+
+    const firstSeq = updateGlyphGeometry(geometry, resizedSnap, atlas, 18, undefined, true)
+    expect(firstSeq).not.toBeNull()
+
+    // Second resize (same prefix 0..10 untouched, trailing glyphs moved): must skip prefix in sdfRect updateRanges!
+    const movedAgain: DomLayoutSnapshot = {
+      ...resizedSnap,
+      glyphs: resizedSnap.glyphs.map((g, i) => (i >= 10 ? { ...g, originX: g.originX + 12 } : g)),
+    }
+    snapshotFlags.set(movedAgain, SNAPSHOT_FLAG_IMMUTABLE_DOM)
+    rectAttr.clearUpdateRanges()
+    const secondSeq = updateGlyphGeometry(geometry, movedAgain, atlas, 18, undefined, true)
+    expect(secondSeq).not.toBeNull()
+    expect(rectAttr.updateRanges.length).toBeGreaterThan(0)
+    expect(rectAttr.updateRanges[0]!.start).toBeGreaterThanOrEqual(10 * 4)
+
+    geometry.dispose()
+  })
+
   it('shifts fallback clips independently when a preceding block grows', () => {
     const first = capture(['alpha', 'beta'], 200)
     const captured: DomLayoutSnapshot = {

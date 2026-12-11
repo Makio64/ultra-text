@@ -1,18 +1,20 @@
-import type { Node } from 'three/webgpu'
+import type { Node, NodeBuilder } from 'three/webgpu'
 import {
   Fn,
+  If,
   cameraProjectionMatrix,
   float,
   length,
   modelViewMatrix,
   uniform,
   vec2,
-  vec4,
+  vec3,
   viewportSize,
 } from 'three/tsl'
 
 import { isEmojiCandidate } from '../dom/clusters.js'
-import type { GlyphKeepHook } from '../text/GlyphTextMaterial.js'
+import { SNAPSHOT_FLAG_RUN_MOTION, snapshotFlags } from '../dom/markup.js'
+import type { GlyphKeepContext, GlyphKeepHook } from '../text/GlyphTextMaterial.js'
 import type {
   DomLayoutSnapshot,
   GlyphLayout,
@@ -20,19 +22,25 @@ import type {
   SdfAtlas,
   WindfoilGlyphOutline,
 } from '../types.js'
-import { fixedGlyphEm, windfoilGlyphRect } from './geometry.js'
+import { fillWindfoilGlyphRect, fixedGlyphEm } from './geometry.js'
 import type { WindfoilGlyphHeader } from './preprocessCore.js'
 
 /**
- * Both batches keep a glyph whose projected em lies in [T, T·OVERLAP). The two pipelines
+ * Both batches keep a glyph whose projected em lies in [T·OVERLAP, T). The two pipelines
  * evaluate the same function on bit-identical inputs, but compilers may contract or
- * reassociate differently. While their results agree within 2^-12, a glyph can be drawn twice
- * for a moment but never dropped; on an Apple M3 Max they agreed to about 1e-7 near the
- * origin and 7e-5 a million units out.
+ * reassociate differently. Keeping the 2^-12 overlap strictly below T ensures static exact-hit
+ * sizes (`em === T`, e.g. 96 px at 1x or 48 px at 2x) draw once in the analytic batch instead of
+ * double-drawing every frame, while any glyph crossing the threshold is never dropped.
  */
-const OVERLAP = 1 + 2 ** -12
+const OVERLAP = 1 - 2 ** -12
 /** Anchors on or behind the eye plane go to Windfoil; WGSL has no infinity literal. */
 const BEHIND_EYE = 3e38
+/** Below this floor, `threshold * OVERLAP` collapses into f32 subnormals. */
+const MIN_THRESHOLD = 1e-30
+
+const MVP_COLUMNS_KEY = Symbol.for('ultraTextMvpColumns')
+
+const scratchRect: [number, number, number, number] = [0, 0, 0, 0]
 
 export interface WindfoilSizeSwitch {
   /** Glyph keys drawn by the SDF companion when small and by Windfoil when large. */
@@ -41,12 +49,15 @@ export interface WindfoilSizeSwitch {
   readonly windfoil: GlyphKeepHook
   /** The layout both batches draw: shared motion anchors plus each glyph's switch em. */
   layout(snapshot: DomLayoutSnapshot, fontEm?: boolean): DomLayoutSnapshot
+  /** Registers newly appended switchable glyph keys and invalidates cached derived layouts. */
+  addKeys(keys: Iterable<string>): void
 }
 
 export function assertThreshold(value: unknown): void {
-  // Beyond the sentinel the f32 uniforms stop separating anchors behind the eye.
-  if (!(typeof value === 'number' && value > 0 && value * OVERLAP < BEHIND_EYE))
-    throw new RangeError('DomSdf: windfoil.sdfBelowPx must be a finite number of pixels above 0')
+  // Beyond the sentinel the f32 uniforms stop separating anchors behind the eye;
+  // below MIN_THRESHOLD the overlap band collapses in f32.
+  if (!(typeof value === 'number' && value >= MIN_THRESHOLD && value < BEHIND_EYE))
+    throw new RangeError('DomSdf: sdfBelowPx must be a finite number of pixels above 0')
 }
 
 /**
@@ -92,6 +103,7 @@ export function switchableRequests(
   glyphs: ReadonlyMap<string, WindfoilGlyphHeader>,
 ): GlyphRequest[] {
   return resolved.flatMap(({ request, outline }) => {
+    if (request.shape !== undefined) return []
     const header = outline ? glyphs.get(request.key) : undefined
     return header &&
       header.monotonePieceCount > 0 &&
@@ -109,6 +121,7 @@ export function createSizeSwitch(
   glyphs: ReadonlyMap<string, WindfoilGlyphHeader>,
   ordinalsOf: (snapshot: DomLayoutSnapshot) => Float32Array,
 ): WindfoilSizeSwitch {
+  const keySet: Set<string> = keys instanceof Set ? (keys as Set<string>) : new Set(keys)
   const below = uniform(threshold)
   const belowWithOverlap = uniform(threshold * OVERLAP)
   // One layout function, so both pipelines compile the same WGSL for the decision.
@@ -117,17 +130,24 @@ export function createSizeSwitch(
     Node<'float'>
   >(([clip, axisX, axisY, halfViewport, em]) => {
     const w = clip.w
-    // Pixels per local unit along each axis (scaled by w²): the quotient rule on clip.xy / clip.w,
-    // exact in orthographic and perspective views. Since w² > 0 on the taken branch, factoring
-    // 1 / w² outside length() is exact and avoids scaling both 2-vectors before their norms.
-    const jx = axisX.xy.mul(w).sub(clip.xy.mul(axisX.w)).mul(halfViewport).toConst()
-    const jy = axisY.xy.mul(w).sub(clip.xy.mul(axisY.w)).mul(halfViewport).toConst()
-    // The largest singular value of [jx jy]: independent of roll, mirroring and shear, and
-    // free of the cancellation in the eigenvalue formula.
-    const stretch = length(vec2(jx.x.add(jy.y), jx.y.sub(jy.x)))
-      .add(length(vec2(jx.x.sub(jy.y), jx.y.add(jy.x))))
-      .mul(0.5)
-    return w.greaterThan(0).select(stretch.mul(em).div(w.mul(w)), float(BEHIND_EYE))
+    const result = float(0).toVar()
+    If(w.greaterThan(0), () => {
+      // Scale by 1 / w before length() so extreme clip.w (w >= 1e17) cannot overflow w * w in f32.
+      const invW = float(1).div(w).toConst()
+      const ndc = clip.xy.mul(invW).toConst()
+      const scale = halfViewport.mul(invW).toConst()
+      const jx = axisX.xy.sub(ndc.mul(axisX.w)).mul(scale).toConst()
+      const jy = axisY.xy.sub(ndc.mul(axisY.w)).mul(scale).toConst()
+      // The largest singular value of [jx jy]: independent of roll, mirroring and shear, and
+      // free of the cancellation in the eigenvalue formula.
+      const stretch = length(vec2(jx.x.add(jy.y), jx.y.sub(jy.x)))
+        .add(length(vec2(jx.x.sub(jy.y), jx.y.add(jy.x))))
+        .mul(0.5)
+      result.assign(stretch.mul(em))
+    }).Else(() => {
+      result.assign(float(BEHIND_EYE))
+    })
+    return result
   }).setLayout({
     name: 'ultraProjectedEm',
     type: 'float',
@@ -139,53 +159,137 @@ export function createSizeSwitch(
       { name: 'em', type: 'float' },
     ],
   })
-  const emPixels = (anchor: Node<'vec2'>, meta: Node<'vec3'>): Node<'float'> => {
-    const modelViewProjection = cameraProjectionMatrix.mul(modelViewMatrix)
+  const mv = modelViewMatrix as unknown as Node<'mat4'> & { element(i: number): Node<'vec4'> }
+  const emPixels = (
+    anchor: Node<'vec2'>,
+    meta: Node<'vec3'>,
+    context?: GlyphKeepContext,
+  ): Node<'float'> => {
+    let colX: Node<'vec4'>
+    let colY: Node<'vec4'>
+    let colZW: Node<'vec4'>
+    const group = context?.groupTransform
+    if (group) {
+      const m0 = cameraProjectionMatrix.mul(mv.element(0)).toConst()
+      const m1 = cameraProjectionMatrix.mul(mv.element(1)).toConst()
+      const m2 = cameraProjectionMatrix.mul(mv.element(2)).toConst()
+      const m3 = cameraProjectionMatrix.mul(mv.element(3)).toConst()
+      const gp = group.pos
+      const gr = group.rot
+      const s = gp.w
+      const q2 = gr.xyz.add(gr.xyz).toConst()
+      const xx = gr.x.mul(q2.x).toConst()
+      const yy = gr.y.mul(q2.y).toConst()
+      const zz = gr.z.mul(q2.z).toConst()
+      const xy = gr.x.mul(q2.y).toConst()
+      const xz = gr.x.mul(q2.z).toConst()
+      const yz = gr.y.mul(q2.z).toConst()
+      const wx = gr.w.mul(q2.x).toConst()
+      const wy = gr.w.mul(q2.y).toConst()
+      const wz = gr.w.mul(q2.z).toConst()
+      colX = m0
+        .mul(float(1).sub(yy).sub(zz))
+        .add(m1.mul(xy.add(wz)))
+        .add(m2.mul(xz.sub(wy)))
+        .mul(s)
+        .toConst()
+      colY = m0
+        .mul(xy.sub(wz))
+        .add(m1.mul(float(1).sub(xx).sub(zz)))
+        .add(m2.mul(yz.add(wx)))
+        .mul(s)
+        .toConst()
+      const rz = vec3(xz.add(wy), yz.sub(wx), float(1).sub(xx).sub(yy))
+        .mul(s.mul(meta.y))
+        .add(gp.xyz)
+        .toConst()
+      colZW = m0.mul(rz.x).add(m1.mul(rz.y)).add(m2.mul(rz.z)).add(m3).toConst()
+    } else {
+      colX = cameraProjectionMatrix.mul(mv.element(0)).toConst()
+      colY = cameraProjectionMatrix.mul(mv.element(1)).toConst()
+      colZW = cameraProjectionMatrix.mul(mv.element(2).mul(meta.y).add(mv.element(3))).toConst()
+    }
+    const builder = context?.builder as (NodeBuilder & Record<symbol, unknown>) | undefined
+    if (builder) builder[MVP_COLUMNS_KEY] = { colX, colY, colZW }
     return projectedEm(
-      modelViewProjection.mul(vec4(anchor, meta.y, 1)),
-      modelViewProjection.mul(vec4(1, 0, 0, 0)),
-      modelViewProjection.mul(vec4(0, 1, 0, 0)),
+      colX.mul(anchor.x).add(colY.mul(anchor.y)).add(colZW),
+      colX,
+      colY,
       viewportSize.mul(0.5),
       meta.z,
     ).toConst()
   }
-  // A zero em marks glyphs that never switch: missing outlines, colour and layered glyphs.
+  // A zero em marks glyphs that never switch: missing outlines, colour, layered and SVG glyphs.
   const fixed = (meta: Node<'vec3'>): Node<'bool'> => meta.z.lessThanEqual(0)
-  const derived = new WeakMap<DomLayoutSnapshot, DomLayoutSnapshot>()
+  let derived = new WeakMap<DomLayoutSnapshot, DomLayoutSnapshot>()
   let withFontEm: WeakMap<DomLayoutSnapshot, DomLayoutSnapshot> | undefined
   return {
-    keys,
+    keys: keySet,
     // A NaN em compares false: the SDF batch drops it and Windfoil keeps it.
-    sdf: (anchor, meta) => fixed(meta).or(emPixels(anchor, meta).lessThan(belowWithOverlap)),
-    windfoil: (anchor, meta) => fixed(meta).or(emPixels(anchor, meta).lessThan(below).not()),
+    sdf: (anchor, meta, context) => fixed(meta).or(emPixels(anchor, meta, context).lessThan(below)),
+    windfoil: (anchor, meta, context) =>
+      fixed(meta).or(emPixels(anchor, meta, context).lessThan(belowWithOverlap).not()),
+    addKeys(added) {
+      let changed = false
+      for (const key of added) {
+        if (!keySet.has(key)) {
+          keySet.add(key)
+          changed = true
+        }
+      }
+      if (changed) {
+        derived = new WeakMap()
+        withFontEm = undefined
+      }
+    },
     layout(snapshot, fontEm = false) {
       const layouts = fontEm ? (withFontEm ??= new WeakMap()) : derived
       const cached = layouts.get(snapshot)
       if (cached) return cached
       const ordinals = ordinalsOf(snapshot)
+      const srcGlyphs = snapshot.glyphs
+      const outGlyphs = new Array<GlyphLayout>(srcGlyphs.length)
+      let hasMotionOrigin = false
+      for (let index = 0; index < srcGlyphs.length; index++) {
+        const glyph = srcGlyphs[index]!
+        const header =
+          glyph.shapeGroup === undefined && keySet.has(glyph.glyphKey)
+            ? glyphs.get(glyph.glyphKey)
+            : undefined
+        // Zero or below never switches; a dilating tone still reads the magnitude as the em
+        // for Windfoil/Slug-only glyphs (SDF-only glyphs without headers stay 0).
+        if (!header) {
+          if (glyph.motionOrigin !== undefined) hasMotionOrigin = true
+          const em = fontEm && glyphs.has(glyph.glyphKey) ? fixedGlyphEm(glyph) : glyph.switchEm
+          outGlyphs[index] = { ...glyph, switchEm: em ? -Math.abs(em) : 0 }
+          continue
+        }
+        hasMotionOrigin = true
+        let motionOrigin = glyph.motionOrigin
+        if (!motionOrigin) {
+          fillWindfoilGlyphRect(glyph, header, header.bbox, scratchRect)
+          motionOrigin = [
+            (scratchRect[0] + scratchRect[2]) / 2,
+            (scratchRect[1] + scratchRect[3]) / 2,
+            ordinals[index]!,
+          ]
+        }
+        outGlyphs[index] = {
+          ...glyph,
+          // Clamped above zero so a degenerate size still switches instead of meaning
+          // "never", which would let both batches draw it.
+          switchEm: Math.max(glyph.fontSize, 1e-30),
+          motionOrigin,
+        }
+      }
       const result: DomLayoutSnapshot = {
         ...snapshot,
         sizeSwitched: true,
-        glyphs: snapshot.glyphs.map((glyph, index): GlyphLayout => {
-          const header = keys.has(glyph.glyphKey) ? glyphs.get(glyph.glyphKey) : undefined
-          // Zero or below never switches; a dilating tone still reads the magnitude as the em.
-          if (!header) {
-            const em = fontEm ? fixedGlyphEm(glyph) : glyph.switchEm
-            return { ...glyph, switchEm: em ? -Math.abs(em) : 0 }
-          }
-          const rect = windfoilGlyphRect(glyph, header)
-          return {
-            ...glyph,
-            // Clamped above zero so a degenerate size still switches instead of meaning
-            // "never", which would let both batches draw it.
-            switchEm: Math.max(glyph.fontSize, 1e-30),
-            motionOrigin: glyph.motionOrigin ?? [
-              (rect[0] + rect[2]) / 2,
-              (rect[1] + rect[3]) / 2,
-              ordinals[index]!,
-            ],
-          }
-        }),
+        glyphs: outGlyphs,
+      }
+      const flags = snapshotFlags.get(snapshot)
+      if (flags !== undefined) {
+        snapshotFlags.set(result, hasMotionOrigin ? flags | SNAPSHOT_FLAG_RUN_MOTION : flags)
       }
       layouts.set(snapshot, result)
       return result

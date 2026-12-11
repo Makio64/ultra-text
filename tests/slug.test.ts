@@ -1998,4 +1998,267 @@ describe('Ultra-Slug preprocessing and runtime', () => {
       ),
     ).toBeNull()
   })
+
+  it('skips vUltraWindfoilPaint and fragment paint branching when layered with paintLayers: false, and omits unread vUltraFillUv', async () => {
+    vi.stubGlobal('GPUShaderStage', { VERTEX: 1, FRAGMENT: 2, COMPUTE: 4 })
+    const renderer = readyForShaderGeneration(
+      new WebGPURenderer({ canvas: document.createElement('canvas') }),
+    )
+    vi.spyOn(renderer, 'init').mockResolvedValue(renderer)
+    vi.spyOn(renderer, 'setAnimationLoop').mockResolvedValue(undefined)
+    vi.spyOn(renderer, 'hasFeature').mockReturnValue(false)
+    const req: GlyphRequest = { key: 'test-font\u0000A', character: 'A', font }
+    const storage = createSlugStorage(
+      renderer,
+      preprocessSlugGlyphs([{ request: req, outline: outline(rectangle()) }]),
+    )
+    const layout: DomLayoutSnapshot = {
+      width: 100,
+      height: 40,
+      glyphs: [
+        {
+          glyphKey: req.key,
+          fontSize: 20,
+          originX: 4,
+          lineBottom: 20,
+          advance: 12,
+          block: 0,
+          breakBefore: 'none',
+          clip: [0, 0, 100, 40],
+          color: [0, 0, 0, 1],
+          sequence: 0,
+          z: 0,
+        },
+      ],
+      rects: [],
+      blocks: [],
+      requests: [req],
+      atlasSignature: '',
+      lineCount: 1,
+    }
+    const backend = (await buildSlugBackend(
+      renderer,
+      [req],
+      { outlineProvider: () => outline(rectangle()), fallback: 'sdf-glyphs', sdfBelowPx: 96 },
+      new AbortController().signal,
+      {
+        build: () =>
+          Promise.resolve({
+            texture: new Texture(),
+            width: 64,
+            height: 64,
+            pxRange: 12,
+            bakeSize: 16,
+            mode: 'cpu',
+            glyphs: new Map(),
+            dispose: () => undefined,
+          }),
+      },
+    ))!
+    const geom = backend.createGeometry(layout, 0).geometry
+    expect(geom.hasAttribute('windfoilLayer')).toBe(true)
+    const build = (mat: SlugMaterial) => {
+      const mesh = new Mesh(geom, mat)
+      const scene = new Scene()
+      scene.add(mesh)
+      const builder = new WGSLNodeBuilder(mesh, renderer) as unknown as {
+        scene: Scene
+        camera: OrthographicCamera
+        material: Material
+        context: { material: Material }
+        build(): void
+        vertexShader: string
+        fragmentShader: string
+      }
+      builder.scene = scene
+      builder.camera = new OrthographicCamera(0, 100, 40, 0, 0.1, 10)
+      builder.material = mat
+      builder.context.material = mat
+      builder.build()
+      return { vertex: builder.vertexShader, fragment: builder.fragmentShader }
+    }
+
+    const noPaintLayers = new SlugMaterial({
+      curves: storage.curves,
+      rows: storage.rows,
+      layered: true,
+      paintLayers: false,
+      motion: false,
+      tone: { model: 'windows', backdrop: 1 },
+      fill: ({ color }) => vec4(color.mul(0.5), 1),
+    })
+    const withPaintLayers = new SlugMaterial({
+      curves: storage.curves,
+      rows: storage.rows,
+      layered: true,
+      paintLayers: true,
+      motion: false,
+      tone: { model: 'windows', backdrop: 1 },
+      fill: ({ uv, color }) => vec4(color.mul(uv.x), 1),
+    })
+    const a = build(noPaintLayers)
+    const b = build(withPaintLayers)
+
+    // `layered: true, paintLayers: false` keeps `windfoilLayer` without paint varying or branching.
+    expect(a.vertex).not.toContain('vUltraWindfoilPaint')
+    expect(a.fragment).not.toContain('vUltraWindfoilPaint')
+    expect(a.vertex).not.toContain('vUltraFillUv')
+    expect(a.fragment).not.toContain('vUltraFillUv')
+
+    // `paintLayers: true` and `uv`-reading fill emit both varyings as expected.
+    expect(b.vertex).toContain('vUltraWindfoilPaint')
+    expect(b.fragment).toContain('vUltraWindfoilPaint')
+    expect(b.vertex).toContain('vUltraFillUv')
+    expect(b.fragment).toContain('vUltraFillUv')
+
+    noPaintLayers.dispose()
+    withPaintLayers.dispose()
+    geom.dispose()
+    storage.dispose()
+    backend.dispose()
+    vi.spyOn(renderer, 'setAnimationLoop').mockResolvedValue(undefined)
+    void renderer.dispose()
+    vi.unstubAllGlobals()
+  })
+
+  it('grows tight standalone Slug storage buffers in place on append and preserves existing glyphs', async () => {
+    const reqA: GlyphRequest = { key: 'test-font\u0000A', character: 'A', font }
+    const reqB: GlyphRequest = { key: 'test-font\u0000B', character: 'B', font }
+    const reqC: GlyphRequest = { key: 'test-font\u0000C', character: 'C', font }
+    const renderer = rendererHarness(true)
+    const destroySpy = vi.spyOn(
+      renderer.backend as unknown as { destroyAttribute(a: unknown): void },
+      'destroyAttribute',
+    )
+    const provider = vi.fn((r: GlyphRequest) =>
+      outline(r.character === 'A' ? rectangle() : [0, 0, 2, 8, 10, 0, 10, 0, 5, -2, 0, 0]),
+    )
+
+    const standalone = await buildStandaloneSlugBackend(
+      renderer,
+      [reqA],
+      { outlineProvider: provider },
+      new AbortController().signal,
+      false,
+    )
+    const initialBytes = standalone.storageBytes
+    const mat = standalone.createMaterial({ motion: false, maxSequence: 0 }) as unknown as {
+      dispose(): void
+    }
+    const fastAppend = (
+      standalone as unknown as Record<symbol, (r: GlyphRequest[], s: AbortSignal) => unknown>
+    )[APPEND_FAST]!
+
+    // First append past tight initial capacity grows in place with headroom and destroys old attributes.
+    expect(fastAppend([reqA, reqB], new AbortController().signal)).toBe(true)
+    expect(standalone.covers(reqA.key)).toBe(true)
+    expect(standalone.covers(reqB.key)).toBe(true)
+    expect(standalone.storageBytes).toBeGreaterThan(initialBytes)
+    expect(destroySpy).toHaveBeenCalledTimes(2)
+
+    // Subsequent append fits inside the grown headroom without reallocating or destroying buffers.
+    const grownBytes = standalone.storageBytes
+    const addRangeSpy = vi.spyOn(StorageBufferAttribute.prototype, 'addUpdateRange')
+    expect(fastAppend([reqA, reqB, reqC], new AbortController().signal)).toBe(true)
+    expect(standalone.covers(reqC.key)).toBe(true)
+    expect(standalone.storageBytes).toBe(grownBytes)
+    expect(destroySpy).toHaveBeenCalledTimes(2)
+    expect(addRangeSpy).toHaveBeenCalledTimes(2)
+
+    addRangeSpy.mockRestore()
+    destroySpy.mockRestore()
+    mat.dispose()
+    standalone.dispose()
+
+    // Exceeding device maxStorageBufferBindingSize returns false cleanly without corrupting state.
+    const tinyLimitRenderer = rendererHarness(true)
+    Object.assign(tinyLimitRenderer.backend, {
+      device: { limits: { maxVertexBuffers: 8, maxStorageBufferBindingSize: 64 } },
+    })
+    const bounded = await buildStandaloneSlugBackend(
+      tinyLimitRenderer,
+      [reqA],
+      { outlineProvider: provider },
+      new AbortController().signal,
+      false,
+    )
+    const boundedFast = (
+      bounded as unknown as Record<symbol, (r: GlyphRequest[], s: AbortSignal) => unknown>
+    )[APPEND_FAST]!
+    expect(boundedFast([reqA, reqB], new AbortController().signal)).toBe(false)
+    expect(bounded.covers(reqA.key)).toBe(true)
+    expect(bounded.covers(reqB.key)).toBe(false)
+    bounded.dispose()
+  })
+
+  it('emits lean TBDR-coherent WGSL with slug_pack_bands, right-side skipV guard, and single-exit slug_evaluate_face', async () => {
+    vi.stubGlobal('GPUShaderStage', { VERTEX: 1, FRAGMENT: 2, COMPUTE: 4 })
+    const renderer = readyForShaderGeneration(
+      new WebGPURenderer({ canvas: document.createElement('canvas') }),
+    )
+    vi.spyOn(renderer, 'init').mockResolvedValue(renderer)
+    vi.spyOn(renderer, 'setAnimationLoop').mockResolvedValue(undefined)
+    vi.spyOn(renderer, 'hasFeature').mockReturnValue(false)
+    try {
+      const req: GlyphRequest = { key: 'test-font\u0000A', character: 'A', font }
+      const prep = preprocessSlugGlyphs([{ request: req, outline: outline(rectangle()) }])
+      const storage = createSlugStorage(renderer, prep)
+      const { geometry } = createWindfoilGlyphGeometry(snapshot(req.key), prep.glyphs, 0)
+      const mat = new SlugMaterial({
+        curves: storage.curves,
+        rows: storage.rows,
+        motion: false,
+        clipped: false,
+        tone: { model: 'macos' },
+      })
+      const mesh = new Mesh(geometry, mat)
+      const scene = new Scene()
+      scene.add(mesh)
+      const builder = new WGSLNodeBuilder(mesh, renderer) as unknown as {
+        scene: Scene
+        camera: OrthographicCamera
+        material: Material
+        context: { material: Material }
+        build(): void
+        vertexShader: string
+        fragmentShader: string
+      }
+      builder.scene = scene
+      builder.camera = new OrthographicCamera(0, 100, 40, 0, 0.1, 10)
+      builder.material = mat
+      builder.context.material = mat
+      builder.build()
+
+      // Vertex packs bandData through one WgslCallNode (slug_pack_bands) into flat vUltraSlugBands.
+      expect(builder.vertexShader).toContain('fn slug_pack_bands(')
+      expect(builder.vertexShader).toContain('vUltraSlugBands')
+      // Both gather loops check min(c1.x,c3.x)>=xh before !ht so right-of-pixel curves keep skipV & SIMD coherence.
+      const gatherH = builder.fragmentShader.slice(
+        builder.fragmentShader.indexOf('fn slug_gather_band('),
+        builder.fragmentShader.indexOf('fn slug_gather_band_v('),
+      )
+      expect(gatherH.indexOf('min(c1.x,c3.x)>=xh')).toBeGreaterThan(-1)
+      expect(gatherH.indexOf('min(c1.x,c3.x)>=xh')).toBeLessThan(gatherH.indexOf('if(!ht)'))
+      const gatherV = builder.fragmentShader.slice(
+        builder.fragmentShader.indexOf('fn slug_gather_band_v('),
+        builder.fragmentShader.indexOf('fn slug_evaluate_face('),
+      )
+      expect(gatherV.indexOf('min(c1.x,c3.x)>=xh')).toBeGreaterThan(-1)
+      expect(gatherV.indexOf('min(c1.x,c3.x)>=xh')).toBeLessThan(gatherV.indexOf('if(!ht)'))
+      // slug_evaluate_face keeps single-exit reconvergent control flow for TBDR SIMD32 efficiency.
+      const faceFn = builder.fragmentShader.slice(
+        builder.fragmentShader.indexOf('fn slug_evaluate_face('),
+        builder.fragmentShader.indexOf('@fragment'),
+      )
+      expect(faceFn).toContain('if(sv){cv=min(abs(xc.x), 1.0);}else{')
+      expect(faceFn).toContain('return cv;')
+
+      mat.dispose()
+      geometry.dispose()
+      storage.dispose()
+    } finally {
+      await renderer.dispose()
+      vi.unstubAllGlobals()
+    }
+  })
 })

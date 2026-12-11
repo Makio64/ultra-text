@@ -40,21 +40,21 @@ All copy-once starters support **both** declarative string text (`Text`) and liv
 With the starters' default `pixelsPerUnit: 100`, `1` world unit = `100` CSS px. Outline and shadow lengths are local units
 too (`width: 0.02` = 2 CSS px), never CSS px; `padding` is in atlas texels and caps how wide they can grow:
 
-| `troika` / `drei <Text>`            | `ultra-text` equivalent                                                          |
-| ----------------------------------- | -------------------------------------------------------------------------------- |
-| `fontSize={0.48}`                   | `css={{ fontSize: 48 }}`                                                         |
-| `color="#ff5500"`                   | `css={{ color: '#ff5500' }}`                                                     |
-| `maxWidth={4}`                      | `css={{ width: 400 }}` (add `options={{ reflowable: true }}` for `reflow()`)     |
-| `textAlign="center"`                | `css={{ textAlign: 'center' }}`                                                  |
-| `outlineWidth={0.02}`               | `options={{ outline: { width: 0.02 }, padding: 24 }}`                            |
-| `outlineColor="#000"`               | `options={{ outline: { color: '#000', opacity: 1 } }}`                           |
-| `outlineBlur`                       | `options={{ outline: { width: 0.02, blur: 0.01, color: '#000' }, padding: 24 }}` |
-| `anchorX="center" anchorY="middle"` | `center={true}` (default on starters) or `position.set(-w * ax, -h * ay, 0)`     |
-| `onSync={fn}`                       | `await text.ready` / `await DomText.create(...)` / `await text.rebuild()`        |
+| `troika` / `drei <Text>`            | `ultra-text` equivalent                                                                                                         |
+| ----------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
+| `fontSize={0.48}`                   | `css={{ fontSize: 48 }}`                                                                                                        |
+| `color="#ff5500"`                   | `css={{ color: '#ff5500' }}`                                                                                                    |
+| `maxWidth={4}`                      | `css={{ width: 400 }}` (add `options={{ reflowable: true }}` for `reflow()`)                                                    |
+| `textAlign="center"`                | `css={{ textAlign: 'center' }}`                                                                                                 |
+| `outlineWidth={0.02}`               | `options={{ outline: { width: 0.02 }, padding: 24 }}`                                                                           |
+| `outlineColor="#000"`               | `options={{ outline: { color: '#000', opacity: 1 } }}`                                                                          |
+| `outlineBlur`                       | `options={{ outline: { width: 0.02, blur: 0.01, color: '#000' }, padding: 24 }}`                                                |
+| `anchorX="center" anchorY="middle"` | `center={true}` (default on starters via `anchor: 'center'`), or `options={{ anchor: 'center' }}` / `anchor: [ax, ay]` directly |
+| `onSync={fn}`                       | `await text.ready` / `await DomText.create(...)` / `await text.rebuild()`                                                       |
 
 ## Lifecycle & correctness rules for frameworks
 
-1. **Keep source HTML outside the canvas**: render normal semantic HTML (`<article ref={setSource}>`) in the DOM, mark blocks with `data-text-block` (or `data-sdf-block`), and never apply `hidden` or `display: none`.
+1. **Keep source HTML outside the canvas**: render normal semantic HTML (`<article ref={setSource}>`) in the DOM, mark blocks with `data-text-block` (or `data-sdf-block`)—or omit `textSelector` on simple HTML so `root` captures as one implicit block while still honoring `data-text-ignore` and `data-text-rect`—and never apply `hidden` or `display: none`.
 2. **Await initialization + fonts inside the async effect**:
    - Wait for `await renderer.init()` (or `Promise.all([gpuRenderer.init(), document.fonts.ready])` in TresJS) before calling `DomText.create`.
    - Always pass `{ signal: controller.signal }`, check `if (controller.signal.aborted)` before and after every `await`, and call `next.dispose()` immediately if aborted before state assignment (critical for React Strict Mode double-mounting and fast prop swaps).
@@ -66,9 +66,9 @@ too (`width: 0.02` = 2 CSS px), never CSS px; `padding` is in atlas texels and c
 5. **Account for `pixelsPerUnit: 100` in 3D scenes**: the framework starters default to `100` CSS pixels per world unit so a 600 px card is `6` units wide. Scale Z depths and motion strength accordingly:
    ```ts
    const pixelsPerUnit = options?.pixelsPerUnit ?? 100
-   // e.g. panelDepth: -1 / pixelsPerUnit, motion: { enabled: false, strength: 18 / pixelsPerUnit }
+   // e.g. panelDepth: -1 / pixelsPerUnit, motion: { mode: 'slide-up', strength: 18 / pixelsPerUnit }
    ```
-6. **Continuous vs on-demand render loop**: keep `frameloop="always"` (R3F) or `render-mode="always"` (TresJS) when observing live DOM changes or TSL `motion`. If using an on-demand loop, invalidate the frame when mutations or `rebuild()` complete.
+6. **On-demand & continuous render loops (`frameloop="demand"`)**: library `motion.mode` defaults to `'none'` (`1.4.0`), and the R3F and TresJS starters wire `anchor` (`'center'` when `center={true}`) plus `onChange -> invalidate()`, eliminating any per-frame `useFrame`/`useLoop` centering loop. `<UltraTextCanvas frameloop="demand">` in R3F works out of the box (and `UltraText` also invalidates on cleanup/DOM rebuilds). Keep `frameloop="always"` / `render-mode="always"` only when using animated TSL `motion` or scene-driven animation.
 7. **SSR frameworks (Next.js, Nuxt, SvelteKit, Astro)**: DOM measurement and WebGPU require a browser. Guard capture and mount `<UltraTextCanvas>` only on the client.
 
 ## Verified baselines

@@ -330,29 +330,50 @@ function prepareBand(
     sortByLow(cArr, start, shortBase, lowScratch)
     sortByLow(cArr, shortBase, activeEnd, lowScratch)
   }
-  for (let i = start; i < activeEnd; i++) {
-    const k = cArr[i]!,
-      pair = bandFloatBase + k * 4,
-      mid = allLinear ? ~pair : q2FloatBase + (k >> 1) * 4 + (k & 1) * 2,
-      px0 = curves[pair]!,
-      py0 = curves[pair + 1]!,
-      px2 = curves[pair + 2]!,
-      py2 = curves[pair + 3]!,
-      px1 = allLinear ? (px0 + px2) * 0.5 : curves[mid]!,
-      up = py2 > py0,
-      lo = up ? py0 : py2,
-      i4 = i * 4
-    cArr[i] = up ? pair : ~pair
-    midArr[i] = mid
-    shortLow[i] = lo
-    boundsArr[i4] = lo
-    boundsArr[i4 + 1] = up ? py2 : py0
-    let xl = px0 < px1 ? px0 : px1
-    if (px2 < xl) xl = px2
-    let xh = px0 > px1 ? px0 : px1
-    if (px2 > xh) xh = px2
-    boundsArr[i4 + 2] = xl
-    boundsArr[i4 + 3] = xh
+  if (allLinear) {
+    for (let i = start; i < activeEnd; i++) {
+      const k = cArr[i]!,
+        pair = bandFloatBase + k * 4,
+        px0 = curves[pair]!,
+        py0 = curves[pair + 1]!,
+        px2 = curves[pair + 2]!,
+        py2 = curves[pair + 3]!,
+        up = py2 > py0,
+        lo = up ? py0 : py2,
+        i4 = i * 4
+      cArr[i] = up ? pair : ~pair
+      midArr[i] = ~pair
+      shortLow[i] = lo
+      boundsArr[i4] = lo
+      boundsArr[i4 + 1] = up ? py2 : py0
+      boundsArr[i4 + 2] = px0 < px2 ? px0 : px2
+      boundsArr[i4 + 3] = px0 > px2 ? px0 : px2
+    }
+  } else {
+    for (let i = start; i < activeEnd; i++) {
+      const k = cArr[i]!,
+        pair = bandFloatBase + k * 4,
+        mid = q2FloatBase + (k >> 1) * 4 + (k & 1) * 2,
+        px0 = curves[pair]!,
+        py0 = curves[pair + 1]!,
+        px2 = curves[pair + 2]!,
+        py2 = curves[pair + 3]!,
+        px1 = curves[mid]!,
+        up = py2 > py0,
+        lo = up ? py0 : py2,
+        i4 = i * 4
+      cArr[i] = up ? pair : ~pair
+      midArr[i] = mid
+      shortLow[i] = lo
+      boundsArr[i4] = lo
+      boundsArr[i4 + 1] = up ? py2 : py0
+      let xl = px0 < px1 ? px0 : px1
+      if (px2 < xl) xl = px2
+      let xh = px0 > px1 ? px0 : px1
+      if (px2 > xh) xh = px2
+      boundsArr[i4 + 2] = xl
+      boundsArr[i4 + 3] = xh
+    }
   }
   poolBandPrepared[bandRecord] = gridBandGen
   poolBandTallEnd[bandRecord] = shortBase
@@ -450,36 +471,61 @@ function classifyLayer(
           let xh = boundsArr[k4 + 3]!
           if (xh >= ex0Tol) {
             if (yl >= s0 && yh <= s1) return 1
+            if (xl >= ex0Tol && xh <= ex1Tol) return 1
             const pair = cs < 0 ? ~cs : cs,
               mid = midArr[k]!,
               px0 = curves[pair]!,
               px2 = curves[pair + 2]!,
               py0 = curves[pair + 1]!,
-              py2 = curves[pair + 3]!,
-              px1 = mid < 0 ? (px0 + px2) * 0.5 : curves[mid]!,
-              py1 = mid < 0 ? (py0 + py2) * 0.5 : curves[mid + 1]!
+              py2 = curves[pair + 3]!
             let a: number
-            if (yl >= s0) {
-              a = sign > 0 ? px0 : px2
-              if (a >= ex0Tol && a <= ex1Tol) return 1
-              const b = at(px0, px1, px2, solve(py0, py1, py2, s1))
-              xl = a < b ? a : b
-              xh = a < b ? b : a
-              if (xh >= ex0Tol && xl <= ex1Tol) return 1
-            } else if (yh <= s1) {
-              const b = sign > 0 ? px2 : px0
-              if (b >= ex0Tol && b <= ex1Tol) return 1
-              a = at(px0, px1, px2, solve(py0, py1, py2, s0))
-              xl = a < b ? a : b
-              xh = a < b ? b : a
+            if (mid < 0) {
+              const slope = (px2 - px0) / (py2 - py0)
+              if (yl >= s0) {
+                a = sign > 0 ? px0 : px2
+                if (a >= ex0Tol && a <= ex1Tol) return 1
+                const b = px0 + (s1 - py0) * slope
+                xl = a < b ? a : b
+                xh = a < b ? b : a
+              } else if (yh <= s1) {
+                const b = sign > 0 ? px2 : px0
+                if (b >= ex0Tol && b <= ex1Tol) return 1
+                a = px0 + (s0 - py0) * slope
+                xl = a < b ? a : b
+                xh = a < b ? b : a
+              } else {
+                a = px0 + (s0 - py0) * slope
+                if (a >= ex0Tol && a <= ex1Tol) return 1
+                const b = px0 + (s1 - py0) * slope
+                xl = a < b ? a : b
+                xh = a < b ? b : a
+              }
               if (xh >= ex0Tol && xl <= ex1Tol) return 1
             } else {
-              a = at(px0, px1, px2, solve(py0, py1, py2, s0))
-              if (a >= ex0Tol && a <= ex1Tol) return 1
-              const b = at(px0, px1, px2, solve(py0, py1, py2, s1))
-              xl = a < b ? a : b
-              xh = a < b ? b : a
-              if (xh >= ex0Tol && xl <= ex1Tol) return 1
+              const px1 = curves[mid]!,
+                py1 = curves[mid + 1]!
+              if (yl >= s0) {
+                a = sign > 0 ? px0 : px2
+                if (a >= ex0Tol && a <= ex1Tol) return 1
+                const b = at(px0, px1, px2, solve(py0, py1, py2, s1))
+                xl = a < b ? a : b
+                xh = a < b ? b : a
+                if (xh >= ex0Tol && xl <= ex1Tol) return 1
+              } else if (yh <= s1) {
+                const b = sign > 0 ? px2 : px0
+                if (b >= ex0Tol && b <= ex1Tol) return 1
+                a = at(px0, px1, px2, solve(py0, py1, py2, s0))
+                xl = a < b ? a : b
+                xh = a < b ? b : a
+                if (xh >= ex0Tol && xl <= ex1Tol) return 1
+              } else {
+                a = at(px0, px1, px2, solve(py0, py1, py2, s0))
+                if (a >= ex0Tol && a <= ex1Tol) return 1
+                const b = at(px0, px1, px2, solve(py0, py1, py2, s1))
+                xl = a < b ? a : b
+                xh = a < b ? b : a
+                if (xh >= ex0Tol && xl <= ex1Tol) return 1
+              }
             }
             onRight = xl > ex1 ? 1 : 0
           } else {

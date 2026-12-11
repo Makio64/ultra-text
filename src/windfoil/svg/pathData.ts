@@ -56,9 +56,117 @@ class PathDataError extends Error {
   }
 }
 
+let pIdx = 0
+let pAllowComma = false
+const pCoords = new Float64Array(6)
+
+function readFlag(d: string): number {
+  let i = pIdx
+  let ch = d.charCodeAt(i)
+  if (ch === 32 || (ch >= 9 && ch <= 13)) {
+    do {
+      ch = d.charCodeAt(++i)
+    } while (ch === 32 || (ch >= 9 && ch <= 13))
+  }
+  if (ch === 44) {
+    if (!pAllowComma) throw new PathDataError(i)
+    ch = d.charCodeAt(++i)
+    if (ch === 32 || (ch >= 9 && ch <= 13)) {
+      do {
+        ch = d.charCodeAt(++i)
+      } while (ch === 32 || (ch >= 9 && ch <= 13))
+    }
+  }
+  const start = i
+  pAllowComma = true
+  if (ch !== 48 && ch !== 49) throw new PathDataError(start)
+  pIdx = i + 1
+  return ch - 48
+}
+
+function readCoords(d: string, count: number): void {
+  let i = pIdx
+  let allowComma = pAllowComma
+  for (let n = 0; n < count; n++) {
+    let ch = d.charCodeAt(i)
+    if (ch === 32 || (ch >= 9 && ch <= 13)) {
+      do {
+        ch = d.charCodeAt(++i)
+      } while (ch === 32 || (ch >= 9 && ch <= 13))
+    }
+    if (ch === 44) {
+      if (!allowComma) throw new PathDataError(i)
+      ch = d.charCodeAt(++i)
+      if (ch === 32 || (ch >= 9 && ch <= 13)) {
+        do {
+          ch = d.charCodeAt(++i)
+        } while (ch === 32 || (ch >= 9 && ch <= 13))
+      }
+    }
+    const start = i
+    allowComma = true
+    let neg = false
+    if (ch === 43 || ch === 45) {
+      neg = ch === 45
+      ch = d.charCodeAt(++i)
+    }
+    let digits = 0
+    let intVal = 0
+    while (ch >= 48 && ch <= 57) {
+      intVal = intVal * 10 + (ch - 48)
+      digits++
+      ch = d.charCodeAt(++i)
+    }
+    let fracDigits = 0
+    let fracVal = 0
+    let hasFrac = false
+    if (ch === 46) {
+      hasFrac = true
+      ch = d.charCodeAt(++i)
+      while (ch >= 48 && ch <= 57) {
+        fracVal = fracVal * 10 + (ch - 48)
+        digits++
+        fracDigits++
+        ch = d.charCodeAt(++i)
+      }
+    }
+    if (!digits) {
+      pIdx = i
+      throw new PathDataError(start)
+    }
+    if (ch !== 101 && ch !== 69 && digits <= 15) {
+      const magnitude = hasFrac ? intVal + fracVal * POW10_INV[fracDigits]! : intVal
+      pCoords[n] = neg ? (magnitude === 0 ? 0 : -magnitude) : magnitude
+      continue
+    }
+    if (ch === 101 || ch === 69) {
+      const exponent = i++
+      ch = d.charCodeAt(i)
+      if (ch === 43 || ch === 45) ch = d.charCodeAt(++i)
+      const first = i
+      while (ch >= 48 && ch <= 57) ch = d.charCodeAt(++i)
+      if (i === first) {
+        pIdx = i
+        throw new PathDataError(exponent)
+      }
+    }
+    const value = Number(d.slice(start, i))
+    if (!Number.isFinite(value)) {
+      pIdx = i
+      throw new PathDataError(start)
+    }
+    pCoords[n] = value
+  }
+  pIdx = i
+  pAllowComma = allowComma
+}
+
 export function streamPathData(d: string, visitor: PathSegmentVisitor): number | undefined {
   const len = d.length
-  let i = 0
+  const savedIdx = pIdx
+  const savedAllowComma = pAllowComma
+  pIdx = 0
+  pAllowComma = false
   let x = 0
   let y = 0
   let sx = 0
@@ -68,98 +176,35 @@ export function streamPathData(d: string, visitor: PathSegmentVisitor): number |
   let previous = 0
   let command = 0
   let hasSegments = false
-  let allowComma = false
-
-  const skip = (): void => {
-    while (i < len) {
-      const c = d.charCodeAt(i)
-      if (c === 32 || (c >= 9 && c <= 13)) i++
-      else break
-    }
-  }
-
-  const number = (flag = false): number => {
-    skip()
-    if (d.charCodeAt(i) === 44) {
-      if (!allowComma) throw new PathDataError(i)
-      i++
-      skip()
-    }
-    const start = i
-    allowComma = true
-    if (flag) {
-      const c = d.charCodeAt(i++)
-      if (c !== 48 && c !== 49) throw new PathDataError(start)
-      return c - 48
-    }
-    let ch = d.charCodeAt(i)
-    let neg = false
-    if (ch === 43 || ch === 45) {
-      neg = ch === 45
-      i++
-      ch = d.charCodeAt(i)
-    }
-    let digits = 0
-    let intVal = 0
-    while (ch >= 48 && ch <= 57) {
-      intVal = intVal * 10 + (ch - 48)
-      i++
-      digits++
-      ch = d.charCodeAt(i)
-    }
-    let fracDigits = 0
-    let fracVal = 0
-    let hasFrac = false
-    if (ch === 46) {
-      hasFrac = true
-      i++
-      ch = d.charCodeAt(i)
-      while (ch >= 48 && ch <= 57) {
-        fracVal = fracVal * 10 + (ch - 48)
-        i++
-        digits++
-        fracDigits++
-        ch = d.charCodeAt(i)
-      }
-    }
-    if (!digits) throw new PathDataError(start)
-    let hasExp = false
-    if (ch === 101 || ch === 69) {
-      hasExp = true
-      const exponent = i++
-      ch = d.charCodeAt(i)
-      if (ch === 43 || ch === 45) i++
-      const first = i
-      while (d.charCodeAt(i) >= 48 && d.charCodeAt(i) <= 57) i++
-      if (i === first) throw new PathDataError(exponent)
-    }
-    if (!hasExp && digits <= 15) {
-      const magnitude = hasFrac ? intVal + fracVal * POW10_INV[fracDigits]! : intVal
-      return neg ? (magnitude === 0 ? 0 : -magnitude) : magnitude
-    }
-    const value = Number(d.slice(start, i))
-    if (!Number.isFinite(value)) throw new PathDataError(start)
-    return value
-  }
 
   try {
     for (;;) {
-      skip()
-      if (i === len) break
-      const code = d.charCodeAt(i)
-      const upper = code & ~32
-      if (upper >= 65 && upper <= 90) {
-        if ((PATH_CMD_MASK & (1 << (upper - 65))) === 0) throw new PathDataError(i)
-        command = code
-        allowComma = false
-        i++
-      } else if (command === 0) {
-        throw new PathDataError(i)
+      let i = pIdx
+      if (i < len) {
+        let ch = d.charCodeAt(i)
+        if (ch === 32 || (ch >= 9 && ch <= 13)) {
+          do {
+            ch = d.charCodeAt(++i)
+          } while (ch === 32 || (ch >= 9 && ch <= 13))
+          pIdx = i
+        }
+        if (i >= len) break
+        const upper = ch & ~32
+        if (upper >= 65 && upper <= 90) {
+          if ((PATH_CMD_MASK & (1 << (upper - 65))) === 0) throw new PathDataError(i)
+          command = ch
+          pAllowComma = false
+          pIdx = ++i
+        } else if (command === 0) {
+          throw new PathDataError(i)
+        }
+      } else {
+        break
       }
 
       const cmdUpper = command & ~32
       const relative = command !== cmdUpper
-      if (!hasSegments && cmdUpper !== 77) throw new PathDataError(i)
+      if (!hasSegments && cmdUpper !== 77) throw new PathDataError(pIdx)
 
       if (cmdUpper === 90) {
         visitor.close()
@@ -177,34 +222,39 @@ export function streamPathData(d: string, visitor: PathSegmentVisitor): number |
       let nextY: number
       switch (cmdUpper) {
         case 77: // M
-          nextX = number() + ox
-          nextY = number() + oy
+          readCoords(d, 2)
+          nextX = pCoords[0]! + ox
+          nextY = pCoords[1]! + oy
           visitor.move(nextX, nextY)
           sx = nextX
           sy = nextY
           command = relative ? 108 : 76 // l : L
           break
         case 76: // L
-          nextX = number() + ox
-          nextY = number() + oy
+          readCoords(d, 2)
+          nextX = pCoords[0]! + ox
+          nextY = pCoords[1]! + oy
           visitor.line(nextX, nextY)
           break
         case 72: // H
-          nextX = number() + ox
+          readCoords(d, 1)
+          nextX = pCoords[0]! + ox
           nextY = y
           visitor.line(nextX, nextY)
           break
         case 86: // V
+          readCoords(d, 1)
           nextX = x
-          nextY = number() + oy
+          nextY = pCoords[0]! + oy
           visitor.line(nextX, nextY)
           break
         case 81: {
           // Q
-          const qx1 = number() + ox
-          const qy1 = number() + oy
-          nextX = number() + ox
-          nextY = number() + oy
+          readCoords(d, 4)
+          const qx1 = pCoords[0]! + ox
+          const qy1 = pCoords[1]! + oy
+          nextX = pCoords[2]! + ox
+          nextY = pCoords[3]! + oy
           visitor.quad(qx1, qy1, nextX, nextY)
           px = qx1
           py = qy1
@@ -212,10 +262,11 @@ export function streamPathData(d: string, visitor: PathSegmentVisitor): number |
         }
         case 84: {
           // T
+          readCoords(d, 2)
           const qx1 = previous === 81 || previous === 84 ? 2 * x - px : x
           const qy1 = previous === 81 || previous === 84 ? 2 * y - py : y
-          nextX = number() + ox
-          nextY = number() + oy
+          nextX = pCoords[0]! + ox
+          nextY = pCoords[1]! + oy
           visitor.quad(qx1, qy1, nextX, nextY)
           px = qx1
           py = qy1
@@ -223,12 +274,13 @@ export function streamPathData(d: string, visitor: PathSegmentVisitor): number |
         }
         case 67: {
           // C
-          const cx1 = number() + ox
-          const cy1 = number() + oy
-          const cx2 = number() + ox
-          const cy2 = number() + oy
-          nextX = number() + ox
-          nextY = number() + oy
+          readCoords(d, 6)
+          const cx1 = pCoords[0]! + ox
+          const cy1 = pCoords[1]! + oy
+          const cx2 = pCoords[2]! + ox
+          const cy2 = pCoords[3]! + oy
+          nextX = pCoords[4]! + ox
+          nextY = pCoords[5]! + oy
           visitor.cubic(cx1, cy1, cx2, cy2, nextX, nextY)
           px = cx2
           py = cy2
@@ -236,12 +288,13 @@ export function streamPathData(d: string, visitor: PathSegmentVisitor): number |
         }
         case 83: {
           // S
+          readCoords(d, 4)
           const cx1 = previous === 67 || previous === 83 ? 2 * x - px : x
           const cy1 = previous === 67 || previous === 83 ? 2 * y - py : y
-          const cx2 = number() + ox
-          const cy2 = number() + oy
-          nextX = number() + ox
-          nextY = number() + oy
+          const cx2 = pCoords[0]! + ox
+          const cy2 = pCoords[1]! + oy
+          nextX = pCoords[2]! + ox
+          nextY = pCoords[3]! + oy
           visitor.cubic(cx1, cy1, cx2, cy2, nextX, nextY)
           px = cx2
           py = cy2
@@ -249,18 +302,20 @@ export function streamPathData(d: string, visitor: PathSegmentVisitor): number |
         }
         case 65: {
           // A
-          const rx = number()
-          const ry = number()
-          const rotation = number()
-          const large = number(true) === 1
-          const sweep = number(true) === 1
-          nextX = number() + ox
-          nextY = number() + oy
+          readCoords(d, 3)
+          const rx = pCoords[0]!
+          const ry = pCoords[1]!
+          const rotation = pCoords[2]!
+          const large = readFlag(d) === 1
+          const sweep = readFlag(d) === 1
+          readCoords(d, 2)
+          nextX = pCoords[0]! + ox
+          nextY = pCoords[1]! + oy
           visitor.arc(rx, ry, rotation, large, sweep, nextX, nextY)
           break
         }
         default:
-          throw new PathDataError(i)
+          throw new PathDataError(pIdx)
       }
       hasSegments = true
       x = nextX
@@ -269,7 +324,10 @@ export function streamPathData(d: string, visitor: PathSegmentVisitor): number |
     }
     return undefined
   } catch (error) {
-    return error instanceof PathDataError ? error.index : i
+    return error instanceof PathDataError ? error.index : pIdx
+  } finally {
+    pIdx = savedIdx
+    pAllowComma = savedAllowComma
   }
 }
 

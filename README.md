@@ -1,4 +1,4 @@
-# ultra-text
+# ultra-text: HTML & CSS text rendering for Three.js WebGPU
 
 [![CI](https://github.com/Makio64/ultra-text/actions/workflows/ci.yml/badge.svg)](https://github.com/Makio64/ultra-text/actions/workflows/ci.yml)
 [![npm](https://img.shields.io/npm/v/ultra-text)](https://www.npmjs.com/package/ultra-text)
@@ -6,8 +6,10 @@
 
 **Real HTML & CSS, rendered as live 3D WebGPU text in 1 draw call.**
 
-Keep browser typography, webfonts, CSS layout, colour emoji, and accessibility—with zero font-file
-fetching or offline baking. Built for Three.js `WebGPURenderer` + TSL (R3F, TresJS) and raw WebGPU.
+`ultra-text` turns marked HTML or a CSS-styled string into 3D text for Three.js
+`WebGPURenderer` and TSL, React Three Fiber (R3F), TresJS (Vue), and Three.js-free WebGPU engines.
+The browser lays the text out, so webfonts, CSS layout, colour emoji, right-to-left and CJK
+scripts, and accessibility keep working, with no font files to fetch and no offline baking.
 
 [Live HTML/3D Demo](https://ultra-text.makio.io/demo) ·
 [3D Gallery](https://ultra-text.makio.io/) ·
@@ -18,19 +20,30 @@ fetching or offline baking. Built for Three.js `WebGPURenderer` + TSL (R3F, Tres
 
 [![The ultra-text WebGPU gallery](https://ultra-text.makio.io/og.png)](https://ultra-text.makio.io/)
 
-`ultra-text` measures marked HTML or a CSS-styled string with the browser (`Range`, or lazy Pretext
-Canvas layout) and returns a retained `THREE.Group` (or packed typed arrays via
-`ultra-text/vanilla`).
+The browser measures the text (`Range`, or lazy Pretext Canvas layout) and `ultra-text` returns a
+retained `THREE.Group` (or packed typed arrays from `ultra-text/vanilla`).
 
-- **0.063 ms E2 GPU pass / 1 draw call** (`0.119 ms` E1 for a 1,000-glyph paragraph; `0.065 ms` E2 / `0.118 ms` E1 for 200 HUD labels) — **1.84×** faster E1 (**2.99×** E2 GPU) than `troika` `BatchedText` on 200 HUD labels and **1.28×** faster E1 than `@pmndrs/glyph` MSDF on a paragraph on Apple M3 Max / Chrome 158 ([full benchmarks](#comparison-with-other-3d-web-text-libraries)).
-- **Zero DOM reads per frame & `0.032 ms` width `reflow()`** (`1.46 ms` end-to-end): retained instanced GPU geometry with automatic DOM/resize/font observers and transactional async rebuilds.
-- **Two GPU backends, four tree-shaken entries:** `0.40 MiB` single-channel SDF atlas (exact separable 2D Gustavson AA-EDT / tier-1 direct `textureLoad` tiled pass + SPD mipmaps + GPU colour bleed + demand pool, with multi-worker narrow-LUT CPU fallback verified on WebGL2) or `0.12 MiB` analytic **Slug** / **Windfoil** quadratic curves for infinite zoom (`textBackend: 'auto'` switches between Slug and SDF on WebGPU and falls back to SDF on WebGL2) — **76.0 kB** min+gzip (**67.2 kB** brotli; **45.4 kB** brotli / **51.2 kB** min+gzip Three-free `ultra-text/vanilla`).
-- **Browser-matched ink & TSL shaders:** `tone` matches browser ink weight; compose custom TSL
-  `fill`/`vertex` hooks, `motion`, soft-blurred or CSS-captured `outline`/`dropShadow` (`blur`,
-  `'css'`), solid CSS decorations, inline SVG, and native colour emoji.
-- **Built for the AI era:** coding agents already master HTML & CSS—ship the progressive
-  [Agent Skill](https://ultra-text.makio.io/skills) (`SKILL.md` + stack references in git and npm)
-  so they get WebGPU 3D text right on the first try.
+- **1 draw call, no DOM reads per frame:** text becomes retained instanced GPU geometry.
+  Observers rebuild it when the DOM, size or fonts change, and `reflow()` re-wraps a 1,000-glyph
+  paragraph to a new width in `0.032 ms` of CPU time.
+- **Fast, light GPU text:** the whole `3200×2400` GPU pass for a 1,000-glyph paragraph takes
+  `0.062 ms`, and the text holds `0.35 MiB` of GPU memory, the least of the libraries compared.
+  Whole frames run **1.40×** faster than `troika` `BatchedText` on 200 HUD labels and **1.17×**
+  faster than `@pmndrs/glyph` MSDF on a paragraph (Apple M3 Max, Chrome 158;
+  [benchmarks](#comparison-with-other-3d-web-text-libraries)).
+- **Two text backends:** a single-channel SDF atlas generated at runtime on the GPU or CPU, or
+  analytic **Slug** curves that stay sharp at any zoom. `textBackend: 'auto'` picks between them
+  and falls back to SDF on WebGL2.
+- **Small download:** `69.4 kB` brotli (`78.4 kB` min+gzip) for `DomText` + `Text` from
+  `ultra-text`, or `47.1 kB` brotli from Three.js-free `ultra-text/vanilla` (tree-shaken, Three.js
+  excluded).
+- **Browser-matched ink, TSL shaders on top:** `tone` matches the browser's font weight. Add
+  custom TSL `fill`/`vertex` hooks, `motion`, blurred or CSS-captured `outline`/`dropShadow`, CSS
+  decorations, inline SVG, and colour emoji.
+- **Ready for coding agents:** `npx skills add Makio64/ultra-text` installs the
+  [Agent Skill](https://ultra-text.makio.io/skills) (`SKILL.md` + stack references, in git and
+  npm). Agents can also read [`llms.txt`](https://ultra-text.makio.io/llms.txt) and the
+  [integration instructions](https://ultra-text.makio.io/integrations/AGENTS.md).
 
 ## Install
 
@@ -59,11 +72,12 @@ npm install ultra-text
   `fallback: 'sdf'` is set.
 - `@chenglou/pretext` (`^1.0.0`) is the only runtime dependency, loaded dynamically (~38 kB
   min+brotli) only when `layoutEngine: 'pretext'` is requested.
-- Enforced `size-limit` IIFE budget: **77.6 kB** min+brotli (limit 79 kB, excluding Three.js and
-  lazy chunks), plus **9.17 kB** CPU fallback (limit 9.6 kB), **6.14 kB** CPU worker asset (limit
-  6.5 kB), **686 B** CSS text effects (limit 1 kB), **3.11 kB** direct reflow (limit 8 kB),
-  **14.33 kB** incremental DOM snapshot (limit 15 kB), and **22.07 kB** trace worker asset (limit
-  23.5 kB).
+- Enforced `size-limit` budget for the whole entry (every export in one IIFE, unlike the
+  tree-shaken figures above): **80.84 kB** min+brotli (limit 82 kB, excluding Three.js and
+  lazy chunks), plus **6.86 kB** optional `TextBatch` (limit 15 kB), **74.74 kB** Slug entry
+  (limit 75 kB), **8.84 kB** CPU fallback and **5.76 kB** CPU worker asset (limits 10 kB each),
+  **736 B** CSS text effects (limit 5 kB), **3.63 kB** direct reflow (limit 8 kB), **14.87 kB**
+  incremental DOM snapshot (limit 15 kB), and **22.07 kB** trace worker asset (limit 25 kB).
 
 > [!NOTE]
 > The SDF atlas is single-channel (not MSDF). Analytic backends (`slug`, experimental `windfoil`)
@@ -85,30 +99,50 @@ Mark only the DOM content that should cross into Three.js:
 </article>
 ```
 
-With an initialized `WebGPURenderer` and an existing scene:
+Then render it with Three.js `WebGPURenderer`, imported from `three/webgpu` (the classic
+`WebGLRenderer` from `three` is not supported):
 
 ```ts
+import { PerspectiveCamera, Scene, WebGPURenderer } from 'three/webgpu'
 import { DomText } from 'ultra-text'
-// Note: DomSdf is also exported as an alias.
 
-const source = document.querySelector<HTMLElement>('#profile')
-if (!source) throw new Error('Missing #profile')
+const renderer = new WebGPURenderer({ antialias: true })
+renderer.setPixelRatio(devicePixelRatio)
+renderer.setSize(innerWidth, innerHeight)
+renderer.domElement.setAttribute('aria-hidden', 'true') // the HTML stays the accessible copy
+document.body.append(renderer.domElement)
+await renderer.init()
+
+const scene = new Scene()
+const camera = new PerspectiveCamera(40, innerWidth / innerHeight, 0.1, 5000)
+camera.position.z = 900
 
 // Capture only after webfonts can affect the measured layout.
 await document.fonts.ready
+const source = document.querySelector<HTMLElement>('#profile')
+if (!source) throw new Error('Missing #profile')
 
 const domText = await DomText.create(renderer, source, {
   quality: 'high',
+  anchor: 'center',
 })
-
 scene.add(domText)
 
+renderer.setAnimationLoop(() => {
+  renderer.render(scene, camera)
+})
+
 // Later:
+renderer.setAnimationLoop(null)
 scene.remove(domText)
 domText.dispose()
 ```
 
-The source must stay connected and have a non-zero layout box while it is captured.
+`DomSdf` is the same class under its original name. As of `1.4.0`, `motion.mode` defaults to `'none'`
+(static text—pass `motion: { mode: 'slide-up' }` or call `setMotion()` when animation is wanted), and
+`anchor: 'center'` centers the box around `(0, 0, 0)` across `rebuild()` and `reflow()` while
+leaving `domText.position` free. The source must stay connected and have a non-zero layout box
+while it is captured.
 
 ## String text with CSS
 
@@ -155,6 +189,47 @@ Default observers auto-rebuild on text, inline style, or class changes. Call `di
 up GPU resources, observers, and the owned DOM node. Types `TextOptions`, `TextCss`, and
 `TextClass` are exported at the root.
 
+## Batched labels & GPU billboarding (`TextBatch`)
+
+Use `TextBatch.create(renderer, items, options)` to render 200+ independently placed, live-editable
+labels in **1 draw call** with GPU `billboard: true | 'y'`, optional `sizeAttenuation: false`
+(constant CSS-pixel size across perspective depth), and zero per-frame CPU quaternion math:
+
+```ts
+import { TextBatch } from 'ultra-text'
+
+const batch = await TextBatch.create(
+  renderer,
+  [
+    { text: 'Sensor A', position: [-200, 40, 0] },
+    { text: 'Sensor B', position: [200, 40, 0], css: { color: '#7dd3fc' } },
+  ],
+  {
+    css: { fontFamily: 'Arial, sans-serif', fontSize: 20, color: '#ffffff' },
+    anchor: 'center', // default on TextBatch
+    billboard: true, // false | true | 'y'
+    sizeAttenuation: false, // constant screen size across depth
+  },
+)
+scene.add(batch)
+
+batch.setPosition(0, -180, 50, 0) // synchronous GPU storage buffer update, 0 DOM reads
+batch.setVisible(1, false)
+await batch.setText(0, 'Sensor A · 42°C') // captures only item 0 and appends missing glyphs
+```
+
+- **Synchronous hot path (zero DOM reads)**: `setPosition(index, x, y, z)`,
+  `setPlacement(index, placement)`, `setPositions(positions, startOrIndices?, count?)`,
+  `setVisible(index, visible)`, `refitBounds()`, and `setMotion(options)`.
+- **Serialized async edits**: `await add(item)` (returns item index), `await setText(index, text)`,
+  and `await remove(index)` update only the affected item, lazily append unseen glyphs to the shared
+  `SdfAtlas` when space allows, and trigger `onChange(batch, reason)`
+  (`'init' | 'setText' | 'add' | 'remove'`).
+- **Properties & defaults**: exposes `count`, `mesh`, `stats` (`TextBatchStats`), and `atlasTexture`.
+  Defaults match `DomText` except `anchor: 'center'`, `motion: { mode: 'none' }`, and
+  `castShadow: false`. `billboard?: boolean | 'y'` and `sizeAttenuation?: boolean` are also
+  supported directly on `SdfTextMaterial`.
+
 ## TresJS, React Three Fiber, and Vanilla JS
 
 Copy a starter once, then use declarative `<UltraText css={...}>Hello WebGPU</UltraText>` or live HTML capture `<UltraText source={source} />` (React/Vue), or [import `ultra-text/vanilla` directly](#engine-agnostic-vanilla-js-ultra-textvanilla) without Three.js:
@@ -189,22 +264,22 @@ or zero Three.js with `ultra-text/vanilla`; see
 
 ### Migrating from `troika-three-text` / `@react-three/drei <Text>`
 
-| `troika` / `drei <Text>`            | `ultra-text` equivalent                                                                    |
-| ----------------------------------- | ------------------------------------------------------------------------------------------ |
-| `fontSize={0.48}`                   | `css={{ fontSize: 48 }}` (CSS px divided by `pixelsPerUnit`, `100` by default in starters) |
-| `color="#ff5500"`                   | `css={{ color: '#ff5500' }}`                                                               |
-| `maxWidth={4}`                      | `css={{ width: 400 }}` (add `reflowable: true` for fast width-only `reflow(width)`)        |
-| `textAlign="center"`                | `css={{ textAlign: 'center' }}` (`'left' \| 'center' \| 'right' \| 'justify'`)             |
-| `outlineWidth={0.02}`               | `outline: { width: 0.02 }` + `padding: 24` (local units, like `fontSize`: 2 CSS px)        |
-| `outlineColor="#000"`               | `outline: { color: '#000', opacity: 1 }`                                                   |
-| `outlineBlur`                       | `outline: { width: 0.02, blur: 0.01, color: '#000' }` + `padding: 24`                      |
-| `anchorX="center" anchorY="middle"` | `center={true}` on framework starters, or `text.position.set(-w * ax, -h * ay, 0)`         |
-| `onSync={fn}`                       | `await text.ready`, `await DomText.create(...)`, or `await text.rebuild()`                 |
-| `font="/Inter.ttf"`                 | Browser CSS `@font-face` (`document.fonts.ready`), or `slug: { outlineProvider }`          |
+| `troika` / `drei <Text>`            | `ultra-text` equivalent                                                                                       |
+| ----------------------------------- | ------------------------------------------------------------------------------------------------------------- |
+| `fontSize={0.48}`                   | `css={{ fontSize: 48 }}` (CSS px divided by `pixelsPerUnit`, `100` by default in starters)                    |
+| `color="#ff5500"`                   | `css={{ color: '#ff5500' }}`                                                                                  |
+| `maxWidth={4}`                      | `css={{ width: 400 }}` (add `reflowable: true` for fast width-only `reflow(width)`)                           |
+| `textAlign="center"`                | `css={{ textAlign: 'center' }}` (`'left' \| 'center' \| 'right' \| 'justify'`)                                |
+| `outlineWidth={0.02}`               | `outline: { width: 0.02 }` + `padding: 24` (local units, like `fontSize`: 2 CSS px)                           |
+| `outlineColor="#000"`               | `outline: { color: '#000', opacity: 1 }`                                                                      |
+| `outlineBlur`                       | `outline: { width: 0.02, blur: 0.01, color: '#000' }` + `padding: 24`                                         |
+| `anchorX="center" anchorY="middle"` | `anchor: 'center'` (`center={true}` on starters), or `anchor: [ax, ay]`                                       |
+| `onSync={fn}`                       | `onChange: (inst, reason) => ...`, `await text.ready`, `await DomText.create(...)`, or `await text.rebuild()` |
+| `font="/Inter.ttf"`                 | Browser CSS `@font-face` (`document.fonts.ready`), or `slug: { outlineProvider }`                             |
 
 ### Engine-agnostic Vanilla JS (`ultra-text/vanilla`)
 
-No Three.js dependency (**45.4 kB** brotli / **51.2 kB** min+gzip for `DomText + Text`):
+No Three.js dependency (**47.1 kB** brotli / **53.0 kB** min+gzip for `DomText + Text`):
 
 ```ts
 import { DomText, type VanillaGpuDevice } from 'ultra-text/vanilla'
@@ -229,7 +304,7 @@ Exports `DomText` (`DomSdf`, `VanillaDomText`), `Text` (`VanillaText`), `collect
 ### Slug-only entries (`ultra-text/slug` and `ultra-text/slug-vanilla`)
 
 Dedicated WebGPU curve entries with zero SDF/worker code and `0.12 MiB` paragraph VRAM (`125 KiB` TTF / `0.16 MiB` traced):
-`ultra-text/slug` (`51.3 kB` brotli / `58.0 kB` min+gzip) and Three-free `ultra-text/slug-vanilla` (`42.9 kB` brotli / `48.2 kB` min+gzip):
+`ultra-text/slug` (`52.8 kB` brotli / `59.7 kB` min+gzip) and Three-free `ultra-text/slug-vanilla` (`43.6 kB` brotli / `48.9 kB` min+gzip):
 
 ```ts
 import { DomText, Text, createFontOutlineProvider } from 'ultra-text/slug'
@@ -271,10 +346,12 @@ and `vertex` hooks as `'use gpu'` functions through `@typegpu/three`. See the
 | `data-text-depth="n"`      | Set Z depth for this element; descendants inherit the nearest declared value.             |
 | `data-text-receive-shadow` | Put this rectangle in the lit, shadow-receiving batch.                                    |
 
-Custom `textSelector`, `rectSelector`, and `ignoreSelector` values replace the defaults. The
-root background is captured by default, even when the root has no `data-text-rect`. The original
-`data-sdf-*` names (`data-sdf-block`, `data-sdf-rect`, …) are still read, so markup written for
-them keeps working.
+Custom `textSelector`, `rectSelector`, and `ignoreSelector` values replace the defaults. When
+`textSelector` is omitted and no element matches `[data-text-block], [data-sdf-block]`, the root
+element itself is captured as a single implicit text block (while still respecting `data-text-ignore`
+and `data-text-rect`). The root background is captured by default, even when the root has no
+`data-text-rect`. The original `data-sdf-*` names (`data-sdf-block`, `data-sdf-rect`, …) are still
+read, so markup written for them keeps working.
 
 The generated canvas/group is visual, not a semantic replacement. Keep the source HTML in the
 accessibility tree and mark the canvas `aria-hidden="true"`. The source must be rendered with a
@@ -283,23 +360,29 @@ build without adding `aria-hidden`. Keep a separate semantic copy for any UI tha
 
 ## Coordinates and lifecycle
 
-Local `(0, 0)` sits at the root's bottom-left corner. X/Y divide CSS px by `pixelsPerUnit`; Z is
-unscaled. `width` and `height` expose local bounds.
+Local `(0, 0)` sits at `'bottom-left'` by default on `DomText` / `DomSlug` / `Text` / `SlugText`
+(and `'center'` by default on `TextBatch`); pass `anchor: 'center'` (or `'top-right'`, `[ax, ay]`,
+etc.) to shift the captured box around `(0, 0, 0)` across `rebuild()` and `reflow()` while leaving
+`position` free. X/Y divide CSS px by `pixelsPerUnit`; Z is unscaled. `width` and `height` expose
+local bounds, and `onChange(instance, reason)` (`'init' | 'rebuild' | 'reflow'`) fires after updates
+(supporting on-demand `invalidate()` loops).
 
 ```ts
-domSdf.setMotion({ enabled: true, mode: 'slide-up', speed: 0.8 })
+domText.setMotion({ mode: 'slide-up', speed: 0.8 })
 
-await domSdf.rebuild() // Re-read DOM; reuse retained data when possible.
-await domSdf.rebuild({ atlas: true }) // Force fresh SDF/Windfoil/Slug data.
+await domText.rebuild() // Re-read DOM; reuse retained data when possible.
+await domText.rebuild({ atlas: true }) // Force fresh SDF/Windfoil/Slug data.
 
-console.table(domSdf.stats)
-console.log(domSdf.width, domSdf.height, domSdf.atlasTexture)
+console.table(domText.stats)
+console.log(domText.width, domText.height, domText.atlasTexture)
 ```
 
-- **Static-first materials**: `mode: 'none'` (and `createWindfoilShapes`) omits motion graphs from
-  shaders. The first `setMotion()` to another mode compiles animated materials once; subsequent
-  changes (`'none'` included) update uniforms only. Text and unlit rects never compile light/AO
-  graphs; shadow-receiving rects stay lit.
+- **Static-first materials (`1.4.0`)**: `motion.mode` defaults to `'none'` across all entries
+  (`DomText`, `Text`, `DomSlug`, `SlugText`, `TextBatch`, `SdfTextMaterial`, `ultra-text/vanilla`,
+  `ultra-text/slug-vanilla`), omitting motion graphs from shaders. Pass `motion: { mode: 'slide-up' }`
+  or call `setMotion()` to compile animated materials once; subsequent changes (`'none'` included)
+  update uniforms only. Text and unlit rects never compile light/AO graphs; shadow-receiving rects
+  stay lit.
 - **Observers & atomic rebuilds**: root `ResizeObserver`, `MutationObserver`, and `document.fonts`
   coalesce updates (pass `observe: false` for manual `rebuild()`). Rebuilds hash snapshots directly,
   skip identical content after DOM read, abort superseded work, stage replacements safely, and swap
@@ -310,16 +393,16 @@ console.log(domSdf.width, domSdf.height, domSdf.atlasTexture)
 ### Early GPU warmup and static HUDs
 
 Leave `atlasMode` at its default, `'auto'`, for live text. On the Windows RTX 5060 Laptop
-and Radeon 780M, a small cold atlas is faster to generate on the CPU. The Three.js entries
-select the CPU distance transform for monochrome glyph masks up to 1,048,576 texels with
-padding up to 12 and no mipmaps. Ordinary Chrome can hide the model, in which case the
-Windows policy uses the reported NVIDIA Blackwell or AMD RDNA 3 architecture. Text still
-renders on the GPU. See `text.stats.atlasMode` for the encoder used.
+and Radeon 780M, a small cold atlas is faster to generate on the CPU. Both the Three.js
+and `ultra-text/vanilla` entries select the CPU distance transform for monochrome glyph masks
+up to 1,048,576 texels with padding up to 12 and no mipmaps. Ordinary Chrome can hide the
+model, in which case the Windows policy uses the reported NVIDIA Blackwell or AMD RDNA 3
+architecture. Text still renders on the GPU. See `text.stats.atlasMode` for the encoder used.
 
 ```ts
 await renderer.init()
 await document.fonts.load('16px "HudFont"')
-const hud = await DomSdf.create(renderer, hudElement, {
+const hud = await DomText.create(renderer, hudElement, {
   textBackend: 'sdf',
   renderBundle: true,
   castShadow: false,
@@ -327,7 +410,7 @@ const hud = await DomSdf.create(renderer, hudElement, {
 hudScene.add(hud)
 ```
 
-For a workload that benefits from GPU encoding, call `DomSdf.prewarmGpu(renderer)` after
+For a workload that benefits from GPU encoding, call `DomText.prewarmGpu(renderer)` after
 `await renderer.init()` to overlap compute pipeline setup with font loading. The call returns
 synchronously and `auto` reuses GPU preparation on that device. Pass the same `padding` and
 `quality` as the text and, if known, the approximate atlas area as `expectedTexels`.
@@ -345,32 +428,32 @@ reuses retained data whenever the glyph set is a subset, or you can share one `s
 instances — each falls back to a private atlas only on a missing glyph):
 
 ```ts
-const domSdf = await DomSdf.create(renderer, source, {
+const domText = await DomText.create(renderer, source, {
   extraGlyphs: '0123456789.msKMB',
 })
 
 readout.textContent = `${ms.toFixed(1)} ms`
-await domSdf.rebuild() // stats.atlasBuildMs === 0 while glyphs match
+await domText.rebuild() // stats.atlasBuildMs === 0 while glyphs match
 ```
 
 For fast width-only re-wrapping without reading the DOM, baking, or reallocating buffers:
 
 ```ts
-const domSdf = await DomSdf.create(renderer, source, { reflowable: true })
-domSdf.reflow(560)
+const domText = await DomText.create(renderer, source, { reflowable: true })
+domText.reflow(560)
 ```
 
 `reflow()` preserves `text-align` and `text-align-last` (`left`, `center`, `right`, `justify`,
 `start`/`end`), matches Chrome within 0.04 px (`0.06 px` justify) across 200–560 px tests, and
 recomputes stagger in place (`0.032 ms` standalone CPU median at 1,000 glyphs / `0.236 ms` at
-10,000 glyphs on Apple M3 Max, `2026-11-28`). Left-aligned,
+10,000 glyphs in `node benchmarks/reflow.js`, run `2026-11-28` on Apple M3 Max). Left-aligned,
 unclipped SDF paragraphs reuse their layout across widths that preserve the same line breaks, and
 the direct reflow module loads lazily only when `reflowable: true` is set. It is a
 block-flow pass: RTL blocks reflow from their right edge and CJK lines break between ideographs,
 kana and Hangul; it skips `text-indent`, mixed line sizes, hyphenation, mixed bidi, floats,
 vertical text, and rect geometry; call `rebuild()` when CSS changes.
 
-Both SDF (`DomSdf`/`DomText`) and analytic (`slug`/`windfoil`) instances patch new unseen glyphs
+Both SDF (`DomText`) and analytic (`slug`/`windfoil`) instances patch new unseen glyphs
 in-place after their first miss:
 
 - On the first miss, SDF atlases allocate headroom (`1.5–2.6×` on small texts) and append new text
@@ -378,8 +461,8 @@ in-place after their first miss:
   Chrome 156); full rebuilds occur on new fonts, colour/SVG glyphs, overflow (`rebuild({ atlas: true })`),
   or `ultra-text/vanilla`.
 - Analytic instances allocate tight cold buffers (`0.12 MiB` TTF paragraph) and add headroom on the
-  first miss, keeping unseen-glyph Slug rebuilds at `2.28 ms` (TTF, `0.82 ms` ready) and `3.33 ms`
-  (traced, `1.93 ms` ready) in `2026-12-08` `vs-ecosystem`.
+  first miss, keeping unseen-glyph Slug rebuilds at `2.46 ms` (TTF, `0.82 ms` ready) and `3.69 ms`
+  (traced, `1.94 ms` ready) in `2026-12-10` `vs-ecosystem`.
 
 ## Layout engines
 
@@ -396,7 +479,8 @@ const fast = await collectDomSnapshot(source, { layoutEngine: 'pretext' })
 ```
 
 Both engines record browser baseline rounding (`baselineOffset` from rounded descent) and reuse
-metrics/scratch caches within a capture.
+metrics/scratch caches within a capture. Run `node benchmarks/dom-capture.js <baseline-git-ref>`
+(`ENGINES=range,pretext`, `REVERSE=1`) to A/B capture speed locally.
 
 ### Language support
 
@@ -480,11 +564,11 @@ Measured 2026-10-08 in headless Chromium 153 on macOS 15 (Apple M3 Max) vs Chrom
 
 ## Options
 
-Every option is optional. `DomSdf.options` contains the frozen values supplied by the caller,
+Every option is optional. `DomText.options` contains the frozen values supplied by the caller,
 not a copy with defaults filled in.
 
 <details>
-<summary><strong>All <code>DomSdf</code> options and defaults</strong></summary>
+<summary><strong>All <code>DomText</code> options and defaults</strong></summary>
 
 | Option                  | Default              | Description                                                                                                                                                                                                                                                                                                                               |
 | ----------------------- | -------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -494,13 +578,13 @@ not a copy with defaults filled in.
 | `svg`                   | `false`              | Capture SVG paths/layers using Range; object options select policy, budget, bitmap rendering and images.                                                                                                                                                                                                                                  |
 | `windfoil`              | —                    | Optional outline provider (without one, glyphs are traced from the browser's own rendering and `fallback` defaults to `'sdf-glyphs'`), `'error'`, `'sdf'` or `'sdf-glyphs'` fallback, band tuning and the `sdfBelowPx` size switch for Windfoil.                                                                                          |
 | `slug`                  | —                    | Optional outline provider (traced glyphs without one), fallback, band tuning and the `sdfBelowPx` size switch for Slug (or falls back to `windfoil` options when omitted).                                                                                                                                                                |
-| `textSelector`          | `[data-text-block]`  | Selector for text capture blocks; the default also matches `data-sdf-block`.                                                                                                                                                                                                                                                              |
+| `textSelector`          | `[data-text-block]`  | Selector for text capture blocks (the default also matches `data-sdf-block`); when omitted and no matching block exists, `root` itself is captured as a single implicit block.                                                                                                                                                            |
 | `rectSelector`          | `[data-text-rect]`   | Selector for captured background rectangles; the default also matches `data-sdf-rect`.                                                                                                                                                                                                                                                    |
 | `ignoreSelector`        | `[data-text-ignore]` | Selector for excluded subtrees; the default also matches `data-sdf-ignore`.                                                                                                                                                                                                                                                               |
 | `includeRootBackground` | `true`               | Capture the root's visible solid background.                                                                                                                                                                                                                                                                                              |
 | `colorGlyphs`           | `'emoji'`            | Keep browser colours for emoji; `'all'` tests every glyph for colour-font ink; `'none'` keeps monochrome silhouettes. SDF only.                                                                                                                                                                                                           |
 | `extraGlyphs`           | —                    | Characters or whole emoji sequences to reserve for every captured font style. A text glyph the atlas lacks is drawn into it in place when it fits (see [Dynamic text and reflow](#dynamic-text-and-reflow)); otherwise it forces a full atlas rebuild — a main-thread stall that can reach hundreds of milliseconds at large atlas sizes. |
-| `sharedAtlas`           | —                    | Caller-owned SDF atlas. Used as-is when it already contains every captured glyph, and not disposed by `DomSdf`. A missing glyph builds a private atlas for that instance. Ignored by Windfoil.                                                                                                                                            |
+| `sharedAtlas`           | —                    | Caller-owned SDF atlas. Used as-is when it already contains every captured glyph, and not disposed by `DomText`. A missing glyph builds a private atlas for that instance. Ignored by Windfoil.                                                                                                                                           |
 | `pixelsPerUnit`         | `1`                  | Divide captured X/Y values by this positive scale.                                                                                                                                                                                                                                                                                        |
 | `pixelSnap`             | `false`              | Put lines and glyph origins on the pixels the browser paints them on, for flat 1:1 overlays; see [Matching the browser](#matching-the-browser).                                                                                                                                                                                           |
 | `textDepth`             | `1`                  | Default text Z.                                                                                                                                                                                                                                                                                                                           |
@@ -526,10 +610,12 @@ not a copy with defaults filled in.
 | `castShadow`            | `true`               | Whether the glyph mesh casts into shadow maps; `false` skips one text draw per shadow-casting light.                                                                                                                                                                                                                                      |
 | `side`                  | `FrontSide`          | Face culling for the generated glyph planes; use Three's `DoubleSide` for flipping text.                                                                                                                                                                                                                                                  |
 | `motion.enabled`        | `true`               | Enable TSL motion.                                                                                                                                                                                                                                                                                                                        |
-| `motion.mode`           | `'slide-up'`         | `none`, `opacity`, `scale`, `offset`, four slide directions, or `all`.                                                                                                                                                                                                                                                                    |
+| `motion.mode`           | `'none'` (`1.4.0`)   | `none` (default static shader), `opacity`, `scale`, `offset`, four slide directions, or `all`.                                                                                                                                                                                                                                            |
 | `motion.strength`       | `18`                 | Non-negative motion distance.                                                                                                                                                                                                                                                                                                             |
 | `motion.speed`          | `1.35`               | Non-negative speed multiplier.                                                                                                                                                                                                                                                                                                            |
 | `motion.stagger`        | `0.045`              | Non-negative per-glyph sequence offset.                                                                                                                                                                                                                                                                                                   |
+| `anchor`                | `'bottom-left'`      | Local origin inside `[0..width, 0..height]`: `'bottom-left'`, `'center'`, `'top-right'`, or `[ax, ay]`; leaves `position` free across rebuild/reflow (`TextBatch` defaults to `'center'`).                                                                                                                                                |
+| `onChange`              | —                    | Callback `(instance, reason) => void` fired after `'init'`, content-changing `'rebuild'`, or `'reflow'`.                                                                                                                                                                                                                                  |
 | `reflowable`            | `false`              | Retain the capture so `reflow(width)` can wrap without the DOM.                                                                                                                                                                                                                                                                           |
 | `cjkLineBreaking`       | `true`               | CJK reflow breaks without artificial spaces, including across inline elements; `false` keeps only the captured breaks.                                                                                                                                                                                                                    |
 | `rtlReflow`             | `true`               | Capture CSS direction and glyph widths so RTL blocks reflow from their right edge; Range engine only.                                                                                                                                                                                                                                     |
@@ -569,11 +655,11 @@ const text = await DomText.create(renderer, source, {
 - **`fill({ uv, position, color, colorWeight, glyphIndex })`** → linear RGBA `vec4`. Coverage, DOM opacity, clipping, motion, and shadow masking remain applied. Pass `tone: false` for textured/painted fills; on SDF, mix via `colorWeight` to keep emoji colours.
 - **`vertex({ position, center, uv, glyphIndex, sequence, rect, clip })`** → displaced local `vec3`. Clipping runs pre-hook so Z waves do not get clipped; runs across beauty, shadow passes, decorations, and companions.
 - **Outlines & drop shadows**: rendered from SDF on every backend (analytic backends add an SDF companion underlay batch in 2 draws: e.g. 45,840 B in 1 draw vs 551,824 B in 2 draws on 77 glyphs in Chrome 156 / M3 Max). Pass `blur` for soft-edged outlines/shadows (clamped inside `pxRange` with zero extra texture reads), or pass `outline: 'css'` / `dropShadow: 'css'` to auto-capture CSS `-webkit-text-stroke` and `text-shadow` lazily (`src/dom/cssEffects.ts` loads only when `'css'` is requested). Outlines cap below half `padding`; empty `outline` defaults to black `1` unit; empty `dropShadow` to black `0.5` opacity at `(2, -2)`.
-- **Decorations**: solid CSS `underline`, `overline`, and `line-through` capture into an instanced batch that tracks `reflow()` and motion (wavy/dotted/double/skip-ink omitted). See the [text effects lab](https://ultra-text.makio.io/text-effects).
+- **Decorations**: solid CSS `underline`, `overline`, and `line-through` capture into an instanced batch that tracks `reflow()` and motion (wavy/dotted/double/skip-ink omitted). See `./demo/text-effects.html` (`/text-effects`).
 
 ### Analytic Slug and Windfoil backends
 
-Supply OpenType Y-up closed quadratic outlines (`outlineProvider`), or omit it to trace browser glyphs at 256 px/em (~0.006 em accuracy, sharded across up to 4 background module workers by default via `worker: true`; 64-glyph 256 px worker tracing runs in `9.475 ms` vs `13.14 ms` single-threaded `-27.9%`, keeping cold 1,000-glyph `U-slug-auto` main-thread time at `48.0 ms` / `69.4 ms` TTFF on Apple M3 Max):
+Supply OpenType Y-up closed quadratic outlines (`outlineProvider`), or omit it to trace browser glyphs at 256 px/em (~0.006 em accuracy, sharded across up to 4 background module workers by default via `worker: true`; 64-glyph 256 px worker tracing runs in `9.475 ms` vs `13.14 ms` single-threaded `-27.9%`, keeping cold 1,000-glyph `U-slug-auto` main-thread time at `37.7 ms` / `45.6 ms` preloaded C2 TTFF on Apple M3 Max):
 
 ```ts
 import { DomText, type WindfoilOutlineProvider } from 'ultra-text'
@@ -622,11 +708,11 @@ shapes.setInstances([{ shape: 'triangle', x: 40, y: 20, size: 96 }])
 // shapes.dispose()
 ```
 
-Identical outline containers share GPU buffers across calls; `compositing: 'shader'` builds an adaptive quadtree layer index (up to 1024 layers/artwork in 1 quad: 1.5–2.2× less GPU time on the 304-layer tiger from 256–16384 px than the old 16×16 grid, 2.02 vs 4.24 ms at max size on M3 Max, at the cost of +80 ms CPU index build / +80–160 ms cold shader compile vs per-layer `'layers'` quads).
+Identical outline containers share GPU buffers across calls; `compositing: 'shader'` builds an adaptive quadtree layer index (up to 1024 layers/artwork in 1 quad: 1.5–2.2× less GPU time on the 304-layer tiger from 256–16384 px than the old 16×16 grid, 2.02 vs 4.24 ms at max size on M3 Max, at the cost of +80 ms CPU index build / +80–160 ms cold shader compile vs per-layer `'layers'` quads). See [geometry results](benchmarks/WINDFOIL-GEOMETRY-RESULTS.md).
 
 ### Inline SVG
 
-`svg: true` (or `{ render: 'bitmap', images: true, unsupported: 'error', maxPathData }`) captures inline SVGs alongside text (requires Range layout; SVG text/filters/masks/arbitrary clips are omitted).
+`svg: true` (or `{ render: 'bitmap', images: true, unsupported: 'error', maxPathData }`) captures inline SVGs alongside text (requires Range layout; SVG text/filters/masks/arbitrary clips are omitted; see [SVG/emoji timings](benchmarks/SVG-EMOJI-OPTIMIZATION.md)).
 
 ### Colour layers and SVG emoji
 
@@ -635,8 +721,8 @@ Identical outline containers share GPU buffers across calls; `compositing: 'shad
 ## Text backends and atlas modes
 
 - **SDF (`textBackend: 'sdf'`, default)**: `DOM → layout snapshot → Canvas glyph mask → SDF atlas → instanced geometry + TSL materials`.
-  - GPU bake (`atlasMode: 'gpu'` / `'auto'`): uploads the mask once as a single-channel (`r8unorm`) copy, runs exact separable 2D Gustavson AA-EDT (`sepHorizPx12` / `sepVertPx12` for atlases `> 450k` texels; `16×16` shared-memory `sepVertStoreMain` up to `padding = 32`; tier-1 direct `textureLoad` single-pass `tiledStoreMain` for `<= 450k` texels at `padding <= 12`, saving `4–8 MiB` temp storage), generates single-pass `16×16` SPD compute mipmaps (`mipSpdMain`), applies GPU `rgba8unorm-srgb` color-band bleed (`COLOR_BLEED_WGSL`, `3.27 → 2.36 ms`), retains GPU pools on demand after the first reuse, and applies tight vertical ink-metric trimming. On Apple M3 Max / Chrome 158: **8.21 ms** GPU bake (`atlasBuildMs` in the `26.0 ms` preloaded `C2` / `30.2 ms` cold `C1` `U-sdf` run; `0.164 ms` `1024×1024 px12` kernel in `final-abba.json`), **`0.73 MiB`** (`753 KiB`) peak VRAM (**`0.40 MiB`** / `410 KiB` resident, `1996×192` atlas), `-6.8%..-22.2%` analytic contour RMSE at `px12` (`noto_latin` max byte delta vs CPU EDT `40 → 29`), and `quality: 'high'` cuts GPU cost `-37%..-44%` with `-5%..-35%` 8×8 RMSE vs Slug TTF. `sdfTrim` trims empty quad padding (~60% fewer fragments).
-  - CPU bake (`atlasMode: 'cpu'` or selected by `'auto'`): exact row-striped EDT across up to 6 warm background workers (`cpuWorker: true`), reusing active row-band scratch space and exact narrow-LUT encoding for `padding <= 2` (**2.97×** Latin / **4.80×** CJK), uploading the identical R8 `DataTexture` (`21.09 ms` `atlasBuildMs` / `40.0 ms` preloaded `C2` TTFF in `2026-12-08` `vs-ecosystem`).
+  - GPU bake (`atlasMode: 'gpu'` / `'auto'`): uploads the mask once as a single-channel (`r8unorm`) copy, runs exact separable 2D Gustavson AA-EDT (`sepHorizPx12` / `sepVertPx12` for atlases `> 450k` texels; `16×16` shared-memory `sepVertStoreMain` up to `padding = 32`; tier-1 direct `textureLoad` single-pass `tiledStoreMain` for `<= 450k` texels at `padding <= 12`, saving `4–8 MiB` temp storage), generates single-pass `16×16` SPD compute mipmaps (`mipSpdMain`), applies GPU `rgba8unorm-srgb` color-band bleed (`COLOR_BLEED_WGSL`, `3.27 → 2.36 ms`), retains GPU pools on demand after the first reuse, and applies tight vertical ink-metric trimming. On Apple M3 Max / Chrome 158: **4.54 ms** GPU bake (`atlasBuildMs` in the `20.8 ms` preloaded `C2` / `24.1 ms` cold `C1` `U-sdf` run; `0.164 ms` `1024×1024 px12` kernel in `final-abba.json`), **`0.63 MiB`** (`646 KiB`) peak VRAM (**`0.35 MiB`** / `356 KiB` resident, `1712×192` atlas), `-6.8%..-22.2%` analytic contour RMSE at `px12` (`noto_latin` max byte delta vs CPU EDT `40 → 29`), and `quality: 'high'` cuts GPU cost `-37%..-44%` with `-5%..-35%` 8×8 RMSE vs Slug TTF. `sdfTrim` trims empty quad padding (~60% fewer fragments).
+  - CPU bake (`atlasMode: 'cpu'` or selected by `'auto'`): exact row-striped EDT across up to 6 warm background workers (`cpuWorker: true`), reusing active row-band scratch space and exact narrow-LUT encoding for `padding <= 2` (**2.97×** Latin / **4.80×** CJK), uploading the identical R8 `DataTexture` (`17.48 ms` `atlasBuildMs` / `34.7 ms` preloaded `C2` TTFF in `2026-12-10` `vs-ecosystem`).
   - Colour glyphs (`colorGlyphs: 'emoji'` / `'all'`) share an optional sRGB RGBA band (~80 KB/emoji at `bakeSize: 96`; Apple Color Emoji max strike is 160 px on macOS).
 - **Analytic (`'slug'` / `'windfoil'`)**: monotone-split curve buffers (`0.12 MiB` TTF / `0.16 MiB` traced for 1,000 glyphs); no atlas texture unless `outline`, `dropShadow`, or `sdf-glyphs` creates an SDF companion.
 
@@ -654,10 +740,11 @@ defines public contracts.
 | ----------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
 | `DomText`, `DomSdf`           | Retained capture, atlas, geometry, observers, motion, rebuilds, and disposal.                                               |
 | `Text`                        | String text with CSS: owns a clipped source element, creates retained 3D text via `Text.create()` or `new Text(...).ready`. |
+| `TextBatch`                   | High-level retained controller for many live-editable labels in 1 draw call with GPU `billboard` and `sizeAttenuation`.     |
 | `collectDomSnapshot`          | Capture typed DOM layout data; sync for plain Range; async for Pretext, browser shaping or SVG.                             |
 | `rasterizeGlyphAtlas`         | Wait for fonts and create the packed transient Canvas 2D glyph mask.                                                        |
 | `buildSdfAtlas`               | Build a GPU or CPU SDF atlas from the raster mask.                                                                          |
-| `SdfTextMaterial`             | Standalone TSL SDF text material; `motion: false` builds it static.                                                         |
+| `SdfTextMaterial`             | Standalone TSL SDF text material; defaults to static (`motion.mode: 'none'`), supports `billboard` and `sizeAttenuation`.   |
 | `createGlyphGeometry`         | Build static instanced glyph geometry.                                                                                      |
 | `createBatchedGlyphGeometry`  | Build one instanced glyph geometry for many texts that share an atlas and a material, each with its own placement.          |
 | `updateBatchedGlyphPlacement` | Move one text of such a batch and upload only its glyph instances. A translation alone writes three floats.                 |
@@ -667,9 +754,9 @@ defines public contracts.
 | `createRectMaterial`          | Build the lit or unlit TSL rounded-rectangle material; `DoubleSide` draws in one pass.                                      |
 | `reflowSnapshot`              | Re-wrap a retained snapshot without reading the DOM.                                                                        |
 
-`DomText` (`DomSdf`) extends `THREE.Group` and exposes `width`, `height`, `stats`, `atlasTexture`, `setMotion()`, `reflow()`, `rebuild()`, `dispose()`, and static `DomSdf.prewarmGpu()`. Under pure Windfoil/Slug, `atlasTexture` and `atlasMode` are `null` (`textStorageBytes` reports curve/row storage). Callers own resources returned by lower-level helpers and types exported alongside `svgToWindfoilOutlines`, `windfoilOutlineFromSvgPaths`, `createWindfoilShapes`, and `createSvgEmojiOutlineProvider`.
+`DomText` (`DomSdf`) extends `THREE.Group` and exposes `width`, `height`, `stats`, `atlasTexture`, `setMotion()`, `reflow()`, `rebuild()`, `dispose()`, and static `DomText.prewarmGpu()`. Under pure Windfoil/Slug, `atlasTexture` and `atlasMode` are `null` (`textStorageBytes` reports curve/row storage). Callers own resources returned by lower-level helpers and types exported alongside `svgToWindfoilOutlines`, `windfoilOutlineFromSvgPaths`, `createWindfoilShapes`, and `createSvgEmojiOutlineProvider`.
 
-`createBatchedGlyphGeometry(snapshots, atlas, placements, motionPadding?)` merges texts that share an atlas and a material into one instanced geometry, so the batch draws in a single call: pass one `BatchedGlyphPlacement` per snapshot, move texts later with `updateBatchedGlyphPlacement(geometry, index, placement)`, or bulk-update XYZ triples with `updateBatchedGlyphPositions(geometry, positions, startIndexOrIndices?, count?)` (the bulk update resets each affected label to unit scale and identity rotation; e.g. `updateBatchedGlyphPositions(geometry, [1, 2, 3, 4, 5, 6], [9, 2])` moves label 9 to (1, 2, 3) and label 2 to (4, 5, 6), with repeated indices taking the last position), and tighten the bounds with `refitBatchedGlyphBounds(geometry)`. Each text's placement lives in a per-text storage buffer (`sdfGroupTransforms`) indexed by a per-instance `sdfGroupIndex` attribute that every text material applies where a geometry carries it and ignores otherwise. Text content changes need a new batch.
+`createBatchedGlyphGeometry(snapshots, atlas, placements, motionPadding?)` merges texts that share an atlas and a material into one instanced geometry, so the batch draws in a single call: pass one `BatchedGlyphPlacement` per snapshot, move texts later with `updateBatchedGlyphPlacement(geometry, index, placement)`, or bulk-update XYZ triples with `updateBatchedGlyphPositions(geometry, positions, startIndexOrIndices?, count?)` (the bulk update resets each affected label to unit scale and identity rotation; e.g. `updateBatchedGlyphPositions(geometry, [1, 2, 3, 4, 5, 6], [9, 2])` moves label 9 to (1, 2, 3) and label 2 to (4, 5, 6), with repeated indices taking the last position), and tighten the bounds with `refitBatchedGlyphBounds(geometry)`. Each text's placement lives in a per-text storage buffer (`sdfGroupTransforms`) indexed by a per-instance `sdfGroupIndex` attribute that every text material applies where a geometry carries it and ignores otherwise. Lower-level `createBatchedGlyphGeometry` batches need a new geometry for text content changes; use high-level `TextBatch` for live `setText`, `add`, and `remove`.
 
 ### Exported types
 
@@ -683,6 +770,7 @@ defines public contracts.
 | `DomTextRebuildOptions`, `DomSdfRebuildOptions` | Options for `rebuild()`; `atlas: true` forces a fresh atlas.                                                                                                                        |
 | `DomTextStats`, `DomSdfStats`                   | Timings and counts from the most recent build, exposed as `stats`.                                                                                                                  |
 | `DomTextBackend`                                | Retained coverage name: `'sdf'`, `'windfoil'`, `'slug'`, or `'auto'`.                                                                                                               |
+| `DomTextChangeReason`                           | Reason passed to `onChange`: `'init' \| 'rebuild' \| 'reflow'`.                                                                                                                     |
 | `DomTextLayoutEngine`                           | Layout engine name: `'range'` or `'pretext'`.                                                                                                                                       |
 | `FontStyleSnapshot`                             | One captured font style, keyed for atlas sharing across identical styles.                                                                                                           |
 | `GlyphBreak`                                    | Where a line may break before a glyph: `'none'`, `'soft'`, or `'hard'`.                                                                                                             |
@@ -703,6 +791,12 @@ defines public contracts.
 | `SdfTextMaterialOptions`                        | Constructor options for the standalone `SdfTextMaterial`.                                                                                                                           |
 | `SdfTextQuality`                                | Sampling quality: `'standard'` or `'high'`.                                                                                                                                         |
 | `SlugOptions`                                   | Analytic Slug backend options (outline provider, fallback, SDF size switch, row-band tuning).                                                                                       |
+| `TextAnchor`                                    | Anchor origin inside the captured box (`'bottom-left'`, `'center'`, `'top-right'`, …, or `[x, y]`).                                                                                 |
+| `TextBatchChangeReason`                         | Reason passed to `TextBatch` `onChange`: `'init' \| 'setText' \| 'add' \| 'remove'`.                                                                                                |
+| `TextBatchItem`                                 | Item descriptor for `TextBatch` (`text`, placement, `anchor`, `css`, `cssClass`, `visible`).                                                                                        |
+| `TextBatchOptions`                              | Configuration object for `TextBatch.create()` (`billboard`, `sizeAttenuation`, `anchor`, `onChange`, etc.).                                                                         |
+| `TextBatchStats`                                | Retained statistics exposed as `TextBatch.stats`.                                                                                                                                   |
+| `TextBillboardMode`                             | GPU billboarding mode (`boolean \| 'y'`).                                                                                                                                           |
 | `TextBlockLayout`                               | Per-block wrap metrics that `reflowSnapshot` re-wraps from, including `direction` and `vertical` flags.                                                                             |
 | `TextClass`                                     | Class names accepted by `Text` / `DomText` string helpers (`string \| readonly string[]`).                                                                                          |
 | `TextCss`                                       | Inline CSS properties accepted by `Text` / `DomText` string helpers.                                                                                                                |
@@ -749,78 +843,60 @@ Selective visual reconstruction, not a general DOM renderer:
 | Browser             | Status       | Notes                                                                                                                                                                                                                          |
 | ------------------- | ------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | Chrome / Edge 128+  | Tested       | Chromium WebGPU end-to-end suite (local and manual CI).                                                                                                                                                                        |
-| Firefox 141+        | Tested       | Verified on Firefox 160 WebGPU (headed Playwright `firefox-webgpu`: SDF GPU atlas, Slug, Windfoil, `auto`, color emoji, reflow, disposal, and live DOM/3D rendering).                                                          |
-| Safari 26+          | Tested       | Verified on Safari 27 / iOS 26.6 WebGPU (live SDF/Slug DOM capture and rendering); WebGL2 + CPU SDF fallback verified on Safari 27.3 (`safaridriver`) and Playwright WebKit 26.6 on macOS 15.                                  |
+| Firefox 141+        | Tested       | Verified on Firefox 160 WebGPU (headed Playwright `firefox-webgpu`: SDF GPU atlas, Slug, Windfoil, `auto`, color emoji, reflow, disposal, plus demo/docs/gallery).                                                             |
+| Safari 26+          | Tested       | Verified on Safari 27 / iOS 26.6 WebGPU (demo, gallery, docs 3D switch); WebGL2 + CPU SDF fallback verified on Safari 27.3 (`safaridriver`) and Playwright WebKit 26.6 on macOS 15.                                            |
 | Non-WebGPU browsers | SDF verified | Playwright `chromium-webgl2-fallback` and `webkit-webgpu` (macOS 15) verify `WebGPURenderer` WebGL2 fallback with `atlasMode: 'auto'` CPU EDT and `textBackend: 'auto'` / `slug.fallback: 'sdf'` / `windfoil.fallback: 'sdf'`. |
 
-Serve over HTTPS in production, await `renderer.init()`, guard SSR (`DomSdf.create()` is browser-only), and inspect the active backend.
+Serve over HTTPS in production, await `renderer.init()`, guard SSR (`DomText.create()` is browser-only), and inspect the active backend.
 
 ## Comparison with other 3D web text libraries
 
-The RTX 5060 Laptop and Radeon 780M ran the same four workloads from the raw Noto Sans font on one Windows laptop (`2026-12-09`, AMD Ryzen 7 250, Chrome `158.0.8127.108`). Ultra-text automatically generated each atlas on the CPU and rendered through WebGPU. For 200 static HUD labels, the first completed frame took 113.8 ms on the RTX and 107.7 ms on the Radeon. Steady frame completion took 62.4 µs on the RTX and 612.5 µs on the Radeon. The HUD used 491.8 KiB of tracked resident GPU memory on either device. The [side-by-side comparison](https://ultra-text.makio.io/docs#comparison) includes three-blocks, Troika, glyph, and forced CPU and GPU atlas controls.
+The RTX 5060 Laptop and Radeon 780M ran the same four workloads from the raw Noto Sans font on one Windows laptop (`2026-12-09`, AMD Ryzen 7 250, Chrome `158.0.8127.108`). Ultra-text automatically generated each atlas on the CPU and rendered through WebGPU. For 200 static HUD labels, the first completed frame took 113.8 ms on the RTX and 107.7 ms on the Radeon. Steady frame completion took 62.4 µs on the RTX and 612.5 µs on the Radeon. The HUD used 491.8 KiB of tracked resident GPU memory on either device. The [side-by-side benchmark](./benchmarks/vs-ecosystem/README.md#live-atlas-selection-on-the-rtx-5060-laptop-and-radeon-780m) includes three-blocks, Troika, glyph, and forced CPU and GPU atlas controls.
 
-For a live map, the moving-label benchmark replays one vehicle, a contiguous group, a scattered group and the entire fleet. It checks every vehicle’s position after every tick and reports CPU time and requested upload bytes. For a resizable log viewer, the split-pane benchmark checks every glyph against browser layout while dragging the divider or jumping between widths. [Dynamic text benchmarks](benchmarks/dynamic-text/README.md)
+`ultra-text` renders browser HTML/CSS and loaded fonts directly—zero offline bake or font-file fetch—in 1 draw call per subtree. Compared head-to-head on [`benchmarks/vs-ecosystem`](./benchmarks/vs-ecosystem/README.md) (`2026-12-10`, headless Chrome `158.0.8127.108`, Apple M3 Max / macOS `27.2.1`, `three` `0.188.0-dev.29c99f4`, Noto Sans Regular, `1,000`-glyph & `10,000`-glyph paragraphs, `200` HUD & `200` 3D moving labels, `3200×2400` RGBA8 sRGB, frozen `dist/` `.js` sha256 `d145626f6ba4dbab`): W1 cold (`C1` HTTP-cached font & `C2` preloaded, `n=10`), W2 updates (`n=30`), W3 relayout (`n=32`), W4 steady (`n=8` rounds; shared machine flagged on `E1`/`E3` for the host IDE's desktop compositor baseline while `E2` measures isolated GPU pass timestamps), W5 GPU memory, and W6 zoom come from `reports/bench-final-1210/vs-eco-full/`, scaling (`P-10k`, `L-3d`) from `reports/bench-final-1210/vs-eco-scale/`, and bundles from `payload.js` (`2026-12-10`). `three-mesh-ui` and drei `<Html>` were not measured.
 
-For first-visit size, compare the character set the application actually ships. The payload benchmark measures a ten-digit counter, fixed English text, printable ASCII and bilingual input, using the same font subset for both renderers and two MSDF atlas resolutions. [First-visit benchmark](benchmarks/first-visit/README.md)
-
-On an Apple M3 Max with Chrome 158.0.8127.108 and Three r187, the comparison suite measured these resident GPU allocations after rendering to a 3200 × 2400 target. Ultra Text generated an atlas for the characters in each scene. Three-blocks used the suite’s pre-baked 434 × 477 atlas covering 95 printable ASCII characters. Both Ultra Text builds produced the same line counts and ink bounds for the two paragraphs.
-
-| Scene                     | Ultra Text 1.3.0 | Ultra Text (optimized) | three-blocks 1.0.0 |
-| ------------------------- | ---------------: | ---------------------: | -----------------: |
-| 1,000-glyph paragraph     |        418,812 B |              365,052 B |          894,148 B |
-| 10,000-glyph paragraph    |        742,812 B |              689,052 B |        1,352,900 B |
-| 200 batched moving labels |        517,324 B |              517,324 B |          991,892 B |
-
-The tighter standard-quality atlas slightly changes texture filtering at glyph edges. Compared with 1.3.0, the zoom specimen's largest red-channel difference was 1/255 at 1× and 10/255 at 10×. At 100×, 203 of 307,200 pixels differed by more than 16/255, with a maximum of 75/255. All six high-quality mipmapped comparisons, across CPU and GPU atlas generation, were pixel-identical.
-
-With the renderer initialized, modules imported and font assets in the HTTP cache, the 1,000-glyph paragraph reached its first completed GPU frame in **18.8 ms**, down from **19.7 ms** on the preceding local build. Three-blocks took **14.4 ms** with its pre-baked atlas. These are medians of 12 rounds on the M3 Max above, with all six run orders used twice. The two Ultra Text builds rendered identical pixels. On the separate 200-label HUD workload, two paired runs showed no consistent first-frame improvement.
-
-In the same paragraph, replacing a character with a new Cyrillic letter took 3.70 ms through GPU completion for Ultra Text, 3.83 ms for Ultra Text 1.3.0, and 2.05 ms for three-blocks. Each of six rounds introduced 16 distinct letters. Ultra Text generated the glyphs on demand. The three-blocks atlas already contained them. The last two edits in every round were checked against freshly built paragraphs with the expected text.
-
-`ultra-text` renders browser HTML/CSS and loaded fonts directly—zero offline bake or font-file fetch—in 1 draw call per subtree. Compared head-to-head on identical scenes (`2026-12-08`, headless Chrome `158.0.8127.108`, Apple M3 Max / macOS `27.2.1`, Three r187, Noto Sans Regular, `1,000`-glyph & `10,000`-glyph paragraphs, `200` HUD & `200` 3D moving labels, `3200×2400` RGBA8 sRGB; see [Docs Comparison](https://ultra-text.makio.io/docs#comparison)): W1 cold (`C1` HTTP-cached font & `C2` preloaded, `n=10`), W2 updates (`n=30`), W3 relayout (`n=32`), W4 steady (`n=8` rounds; `E2` measures isolated GPU pass timestamps), W5 GPU memory, and W6 zoom, plus bundles measured `2026-12-08`. `three-mesh-ui` and drei `<Html>` were not measured.
-
-Against the wider ecosystem (`2026-12-08` Apple M3 Max runs, plus `2026-12-03` runs for `three-msdf-text-utils`, `@foxglove/three-text`, and `three-text`): `ultra-text` holds the least GPU memory across every scene. With SDF that is `0.40 MiB` (`410 KiB`) for a 1,000-glyph paragraph (`0.73 MiB` / `753 KiB` W1 peak), under every SDF and MSDF library (next: three-blocks `0.85 MiB`, lettra `0.88 MiB`, glyph `1.44 MiB`, troika `2.04 MiB`), and `726 KiB` (`0.71 MiB`) for 10,000 glyphs (next: three-blocks `1,321 KiB`); with Slug it is `0.12 MiB` (`125 KiB`) at 1k and `582 KiB` (`0.57 MiB`) at 10k, under glyph's Slug (`0.24` / `1.97 MiB`) and three-text (`0.46 MiB` at 1k). It downloads `67.2 kB` br (`DomText + Text`, `45.4 kB` br `ultra-text/vanilla`) with no font file, against `163–170 kB` for the pre-baked MSDF libraries, `258 kB` for troika and `767 kB` for glyph. On 200 flat labels it ties three-blocks' `BatchedMSDFText` for lowest CPU per frame (`0.014 ms` vs `0.014 ms`; troika `BatchedText`: `0.133`–`0.147 ms`). Its first frame, `30.2 ms` `C1` / `26.0 ms` `C2`, comes well before every library that shapes or builds text at run time (@foxglove/three-text `50.3 ms`, three-text `51.6 ms`, troika `76.4 ms` `C1` / `27.1 ms` `C2`), glyph (`89.8 ms` `C1` / `50.4 ms` `C2`) and three.js text shapes (`99.8 ms`), and its `-baked` / `-resume` prepared arms (`18.2` / `14.0 ms` `C2`, `23.8` / `19.5 ms` `C1`) beat pre-baked MSDF (`three-blocks` `24.1 ms` `C2` / `27.1 ms` `C1`); same-session runs later that day put the live arm ahead too (`21.5` vs `22.1 ms` `C2`, note 1 under the table). On `P-10k` `C2`, live `U-sdf` leads the entire field (`29.7 ms` vs `three-blocks` `30.7 ms`, `troika` `41.5 ms`, `glyph` `69.8 ms`). With 200 moving 3D labels (`L-3d`) drawn as one batched mesh (`createBatchedGlyphGeometry`), `ultra-text` leads steady CPU (`0.025 ms` vs three-blocks `0.027 ms`, troika `BatchedText` `0.146 ms`, glyph `0.238 ms` and 200-object routes `0.388–0.442 ms`), steady `E2` GPU (`0.063 ms` vs `0.066 ms`), and VRAM (`505 KiB` vs `969 KiB`); its `C2` first frame (`38.1 ms` live, `27.4 ms` `-baked`, `15.4 ms` `-resume`) trails `three-blocks` (`24.3 ms`) live and leads with `-resume`. Head-to-head stress & fidelity scenarios vs `three-blocks` (`B1–B10`) cover unseen Unicode (`42/42` vs `9/42`), 500-label overflow (`4,606/4,606` vs `615/4,606`), multi-span CSS & overflow clipping (`U-sdf` 5/5 features in 2 draws vs 1/5 in 14 draws), 50k-glyph scale (`U-sdf` `47.66` vs `49.13 ms` TTFF, `0.158` vs `0.201 ms` E2, `2,132` vs `2,857 KiB`), 10k edits/relayouts (`1.46×`–`2.29×` faster), GPU motion (`4.3×` less CPU), and 80× zoom accuracy.
+Against the wider ecosystem (`2026-12-10` `vs-eco-full` / `vs-eco-scale`, `docs-7lib-hud` / `docs-7lib-l3d`, `break`, plus the `2026-12-03` 26-arm run for `MU-msdf`, `FG-sdf`, `TX-slug`): `ultra-text` holds the least GPU memory across every scene. With SDF that is `0.35 MiB` (`356 KiB`) for a 1,000-glyph paragraph (`0.63 MiB` / `646 KiB` W1 peak), under every SDF and MSDF library (next: three-blocks `0.85 MiB`, lettra `0.88 MiB`, glyph `1.44 MiB`, troika `2.04 MiB`), and `673 KiB` (`0.66 MiB`) for 10,000 glyphs (next: three-blocks `1,321 KiB`); with Slug it is `0.12 MiB` (`125 KiB`) at 1k and `582 KiB` (`0.57 MiB`) at 10k, under glyph's Slug (`0.24` / `1.97 MiB`) and three-text (`0.46 MiB` at 1k). It downloads `69.4 kB` br (`DomText + Text`, `47.1 kB` br `ultra-text/vanilla`) with no font file, against `163–170 kB` for the pre-baked MSDF libraries, `258 kB` for troika and `767 kB` for glyph. On 200 flat labels it ties three-blocks' `BatchedMSDFText` for lowest CPU per frame (`0.013 ms` vs `0.013 ms` in 7-library M3 Max, `0.012` vs `0.013 ms` in `--full`; troika `BatchedText`: `0.134`–`0.143 ms`). Its first frame, `24.1 ms` `C1` / `20.8 ms` `C2`, comes ahead of every library tested on `P-flat`, beating @foxglove/three-text (`50.3 ms`), three-text (`51.6 ms`), troika (`53.4 ms` `C1` / `24.8 ms` `C2`), glyph (`73.6 ms` `C1` / `49.6 ms` `C2`), three.js text shapes (`99.8 ms`), and even pre-baked `three-blocks` (`22.6 ms` `C2` / `24.5 ms` `C1`; same-session `n=9` `19.9` vs `22.6 ms` `C2`, note 1 under the table), while `-baked` / `-resume` drop further to `16.3` / `12.8 ms` `C2` (`20.9` / `16.9 ms` `C1`). On `P-10k` `C2`, live `U-sdf` leads the entire field (`26.0 ms` vs `three-blocks` `29.0 ms`, `troika` `37.6 ms`, `glyph` `67.5 ms`). With 200 moving 3D labels (`L-3d`) drawn as one batched mesh (`createBatchedGlyphGeometry`), `ultra-text` leads steady CPU (`0.025 ms` vs three-blocks `0.028 ms` in 7-lib M3 Max and `0.025` vs `0.027 ms` in `--full`, troika `BatchedText` `0.145–0.150 ms`, glyph `0.244–0.245 ms` and 200-object routes `0.382–0.415 ms`), steady `E2` GPU (`0.062 ms` vs `0.065 ms`), and VRAM (`503 KiB` vs `969 KiB`); its `C2` first frame (`27.9 ms` live, `19.9 ms` `-baked`, `13.5 ms` `-resume`) trails `three-blocks` (`22.2 ms`) live and leads with `-baked` and `-resume`. Head-to-head stress & fidelity scenarios vs `three-blocks` (`B1–B10` in [`benchmarks/vs-ecosystem/README.md`](./benchmarks/vs-ecosystem/README.md#break-suite-b1b10)) cover unseen Unicode (`42/42` vs `9/42`), 500-label overflow (`4,606/4,606` vs `615/4,606`), multi-span CSS & overflow clipping (`U-sdf` 5/5 features in 2 draws vs 1/5 in 14 draws), 50k-glyph scale (`U-sdf` `38.75` vs `48.68 ms` TTFF, `0.152` vs `0.199 ms` E2, `2,079` vs `2,857 KiB`), 10k edits/relayouts (`1.92×`–`3.56×` faster), GPU motion (`4.7×` less CPU), and 80× zoom accuracy.
 
 ```text
 GPU frame time · 1,000 glyphs (3200×2400, E2 GPU pass — lower is faster)
-  ultra-text SDF               ██████████ 0.063 ms · 1 draw  (0.057 ms clear + 0.007 ms text; 0.119 ms E1)
-  @pmndrs/glyph MSDF           ████████████ 0.076 ms · 2 draws (0.057 ms clear, 0.019 ms net; 0.152 ms E1)
-  ultra-text Slug (vector)     ███████████████████ 0.125 ms · 1 draw  (0.057 ms clear + 0.068 ms net; 0.208 ms E1)
-  @pmndrs/glyph Slug (vector)  ██████████████████████ 0.145 ms · 2 draws (0.057 ms clear + 0.089 ms net; 0.248 ms E1)
-  troika Text (WebGL2)         █████████████████████████ 0.162 ms · 1 draw  (0.149 ms clear, 0.011 ms net; 0.198 ms E1)
+  ultra-text SDF               ██████████ 0.062 ms · 1 draw  (0.057 ms clear + 0.005 ms text; 0.086 ms E1)
+  @pmndrs/glyph MSDF           ████████████ 0.074 ms · 2 draws (0.057 ms clear, 0.017 ms net; 0.101 ms E1)
+  ultra-text Slug (vector)     ████████████████████ 0.127 ms · 1 draw  (0.057 ms clear + 0.070 ms net; 0.157 ms E1)
+  troika Text (WebGL2)         ██████████████████████ 0.135 ms · 1 draw  (0.126 ms clear, 0.010 ms net; 0.123 ms E1)
+  @pmndrs/glyph Slug (vector)  ███████████████████████ 0.143 ms · 2 draws (0.057 ms clear + 0.086 ms net; 0.176 ms E1)
 
 200 HUD labels · CPU per frame (lower is faster)
-  ultra-text SDF (1 capture)   █ 0.014 ms · 1 draw  (0.118 ms E1, 0.065 ms E2 GPU)
-  troika BatchedText           ██████████ 0.147 ms (10.8×) · 1 draw  (0.217 ms E1, 0.195 ms E2 GPU)
-  @pmndrs/glyph MSDF ×200      ██████████████ 0.213 ms (15.8×) · 2 draws (0.216 ms E1, 0.080 ms E2 GPU)
-  troika 200 Text (unbatched)  1.892 ms (140×) · 200 draws (1.895 ms E1, 0.162 ms E2 GPU)
+  ultra-text SDF (1 capture)   █ 0.012 ms · 1 draw  (0.100 ms E1, 0.064 ms E2 GPU)
+  troika BatchedText           ███████████ 0.134 ms (11.1×) · 1 draw  (0.139 ms E1, 0.173 ms E2 GPU)
+  @pmndrs/glyph MSDF ×200      ████████████████ 0.218 ms (17.9×) · 2 draws (0.221 ms E1, 0.079 ms E2 GPU)
+  troika 200 Text (unbatched)  1.689 ms (139×) · 200 draws (1.692 ms E1, 0.143 ms E2 GPU)
 
 First frame · 1,000 glyphs, cold load (C1, HTTP-cached font + init — lower is faster)
-  ultra-text SDF               ████████ 30.2 ms  (26.0 ms C2 preloaded; 18.2 / 14.0 ms -baked / -resume)
-  ultra-text Slug (TTF)        █████████ 36.1 ms  (29.6 ms C2 preloaded)
-  troika Text                  ███████████████████ 76.4 ms  (27.1 ms C2 preloaded)
-  @pmndrs/glyph MSDF           ██████████████████████ 89.8 ms  (50.4 ms C2 preloaded)
-  @pmndrs/glyph Slug           ████████████████████████ 97.7 ms  (58.4 ms C2 preloaded)
+  ultra-text SDF               ███████ 24.1 ms  (20.8 ms C2 preloaded; 16.3 / 12.8 ms -baked / -resume)
+  ultra-text Slug (TTF)        █████████ 32.1 ms  (26.4 ms C2 preloaded)
+  troika Text                  ████████████████ 53.4 ms  (24.8 ms C2 preloaded)
+  @pmndrs/glyph MSDF           ██████████████████████ 73.6 ms  (49.6 ms C2 preloaded)
+  @pmndrs/glyph Slug           ████████████████████████ 81.6 ms  (56.4 ms C2 preloaded)
 
 Resize / re-wrap · 1,000 glyphs (480–720 px cycle — lower is faster)
-  ultra-text reflow()          ██████████████ 1.46 ms  (0.14 ms ready; approx. greedy wrap)
-  ultra-text CSS + rebuild()   ████████████████████ 2.03 ms  (0.75 ms ready)
-  @pmndrs/glyph MSDF           ████████████████████ 2.06 ms  (0.67 ms ready)
-  @pmndrs/glyph Slug           █████████████████████ 2.16 ms  (0.65 ms ready)
-  troika Text                  ████████████████████████ 2.48 ms  (1.31 ms ready)
+  ultra-text reflow()          █████████████ 1.37 ms  (0.06 ms ready; approx. greedy wrap)
+  ultra-text CSS + rebuild()   ███████████████ 1.64 ms  (0.44 ms ready)
+  @pmndrs/glyph MSDF           ████████████████████ 2.11 ms  (0.62 ms ready)
+  @pmndrs/glyph Slug           ███████████████████████ 2.39 ms  (0.59 ms ready)
+  troika Text                  ████████████████████████ 2.54 ms  (1.26 ms ready)
 
 Resident GPU memory · 1,000 glyphs (lower is leaner)
   ultra-text Slug (TTF)        ██ 0.12 MiB  (125 KiB)
   @pmndrs/glyph Slug (ASCII)   ███ 0.24 MiB  (247 KiB)
-  ultra-text SDF (96 px R8)    █████ 0.40 MiB  (410 KiB; 753 KiB / 0.73 MiB W1 GPU peak)
+  ultra-text SDF (96 px R8)    ████ 0.35 MiB  (356 KiB; 646 KiB / 0.63 MiB W1 GPU peak)
   @pmndrs/glyph MSDF (ASCII)   █████████████████ 1.44 MiB  (1,473 KiB)
   troika Text (slab + canvas)  ████████████████████████ 2.04 MiB  (2,084 KiB)
 
 Bundle size · JS + Wasm, min + gzip (lower is smaller)
-  troika Text                  ██ 42.1 kB  (36.6 kB br; +221.2 kB br latin.ttf)
-  ultra-text/vanilla           ██ 51.2 kB  (45.4 kB br; +0 B font on WOFF2 pages)
-  ultra-text/slug              ██ 58.0 kB  (51.3 kB br)
-  ultra-text (DomText + Text)  ███ 76.0 kB  (67.2 kB br; +0 B font on WOFF2 pages)
+  troika Text                  ██ 42.1 kB  (36.7 kB br; +221.2 kB br latin.ttf)
+  ultra-text/vanilla           ██ 53.0 kB  (47.1 kB br; +0 B font on WOFF2 pages)
+  ultra-text/slug              ██ 59.7 kB  (52.8 kB br)
+  ultra-text (DomText + Text)  ███ 78.4 kB  (69.4 kB br; +0 B font on WOFF2 pages)
   @pmndrs/glyph                ████████████████████████ 623.1 kB (102.6 kB br JS + 391.8 kB br Wasm; +.font.glb)
 ```
 
@@ -829,61 +905,63 @@ Bundle size · JS + Wasm, min + gzip (lower is smaller)
 | three.js renderer                    | `WebGPURenderer`; raw WebGPU through `ultra-text/vanilla`                                                            | `WebGPURenderer`; raw WebGPU through `ultra-text/slug-vanilla`                                            | `WebGPURenderer` (classic `WebGLRenderer` unsupported)                                                                                       | classic `WebGLRenderer` only (GLSL through `onBeforeCompile`)                                      |
 | Fonts                                | whatever the page loaded (WOFF2, variable, system fonts, colour emoji); no bake step                                 | runtime font outlines or zero-file Canvas 2D glyph trace; no offline bake step                            | a `.font.glb` from its CLI (Noto Sans ASCII, 132 glyphs: 3.1 s, 1.55 MB, 294.5 kB br dual / 272.8 kB br MSDF) or runtime bake; no WOFF/WOFF2 | a `.ttf`/`.otf`/`.woff` URL (`.woff2` throws); missing characters load from a CDN                  |
 | Layout                               | the browser's own CSS layout (Range) or Pretext                                                                      | the browser's own CSS layout (Range) or Pretext                                                           | its own shaping and layout (HarfRust in Wasm)                                                                                                | its own layout in a worker                                                                         |
-| First frame, 1k glyphs (C1 / C2) [1] | **30.2 ms** C1 / **26.0 ms** C2 GPU (`40.0 ms` C2 CPU; `18.2 / 14.0 ms` C2 `-baked` / `-resume`)                     | 36.1 ms C1 / 29.6 ms C2 TTF (`56.1 ms` C2 traced)                                                         | 89.8 ms C1 / 50.4 ms C2 MSDF; 97.7 ms C1 / 58.4 ms C2 Slug                                                                                   | 76.4 ms C1 / 27.1 ms C2                                                                            |
-| First frame, 10k glyphs (C2) [1]     | **29.7 ms** GPU (`43.2 ms` CPU)                                                                                      | 36.6 ms TTF (`58.2 ms` traced)                                                                            | 69.8 ms MSDF, 80.5 ms Slug                                                                                                                   | 41.5 ms                                                                                            |
-| First frame, 200 HUD / 3D labels [1] | **35.4 ms** C1 / **30.0 ms** C2 HUD (`22.6 / 14.5 ms` `-baked` / `-resume`); **38.1 ms** C2 3D batched (`80.5` ×200) | 1 capture over all 200 (HUD)                                                                              | 114.1 ms C1 / 79.6 ms C2 HUD; 78.3 ms C2 3D                                                                                                  | 93.1 ms C1 / 35.0 ms C2 `BatchedText` (**29.1 ms** 3D); 98.3 ms C1 / 45.9 ms C2 200 `Text`         |
-| Edit 10 letters already drawn [2]    | **1.96 ms** GPU (`0.53 ms` ready), **1.82 ms** CPU                                                                   | 2.44 ms TTF (`0.78 ms` ready), 2.73 ms traced                                                             | 3.00 ms MSDF, 3.20 ms Slug                                                                                                                   | 2.67 ms                                                                                            |
-| Edit adding a never-drawn letter [2] | 2.44 ms GPU (`0.95 ms` ready), 2.09 ms CPU, **1.95 ms** with `extraGlyphs` (**1.78 ms** `-baked`)                    | 2.28 ms TTF (`0.82 ms` ready), 3.33 ms traced                                                             | 2.80 ms MSDF, 2.92 ms Slug (baked ahead)                                                                                                     | 3.21 ms                                                                                            |
-| Edit 1 of 200 HUD labels [2]         | **1.87 ms** (`0.42 ms` ready)                                                                                        | 1 capture per subtree                                                                                     | 3.02 ms                                                                                                                                      | 2.80 ms (`BatchedText`), 3.82 ms (200 `Text`)                                                      |
-| Width change, 1,000 glyphs [2]       | **1.46 ms** with `reflow()` (`0.14 ms` ready; 0.032 ms CPU only); **2.03 ms** CSS + `rebuild()`                      | 2.36 ms TTF, 2.90 ms traced with CSS + `rebuild()`                                                        | 2.06 ms (MSDF), 2.16 ms (Slug)                                                                                                               | 2.48 ms                                                                                            |
-| Frame, 1,000 glyphs / 160 px [3]     | **0.063 ms** / **0.062 ms** E2 GPU (`0.119` / `0.118 ms` E1; `0.013 ms` CPU)                                         | 0.125 ms / 0.104 ms E2 GPU (`0.208` / `0.179 ms` E1; `0.013 ms` CPU)                                      | 0.076 / 0.085 ms E2 GPU (`0.152` / `0.153 ms` E1 MSDF); 0.145 / 0.147 ms E2 (`0.248` / `0.239 ms` E1 Slug)                                   | 0.162 ms / 0.153 ms E2 (`0.198` / `0.196 ms` E1; `0.003 ms` CPU)                                   |
-| Frame, 10,000 glyphs [3]             | **0.094 ms** E2 GPU (`0.146 ms` E1; `0.014 ms` CPU)                                                                  | 0.424 ms E2 GPU (`0.551 ms` E1; `0.015 ms` CPU)                                                           | 0.158 ms E2 (`1.013 ms` E1, `1.009 ms` CPU MSDF); 0.493 ms E2 (`1.395 ms` E1, `1.391 ms` CPU Slug)                                           | 0.176 ms E2 (`0.212 ms` E1; `0.003 ms` CPU)                                                        |
-| Frame, 200 HUD / 3D labels [3]       | **0.065 ms** E2 (`0.118 ms` E1, **0.014 ms** CPU HUD); **0.063 ms** E2 (`0.133 ms` E1, **0.025 ms** CPU 3D batched)  | 1 draw per subtree                                                                                        | 0.080 ms E2 (`0.216 ms` E1, `0.213 ms` CPU HUD; `0.241 ms` E1, `0.238 ms` CPU 3D; 2 draws)                                                   | 0.162 ms E2 (`1.895 ms` E1, `1.892 ms` CPU, 200 `Text`); 0.195 ms E2 (`0.217 ms` E1 `BatchedText`) |
+| First frame, 1k glyphs (C1 / C2) [1] | **24.1 ms** C1 / **20.8 ms** C2 GPU (`34.7 ms` C2 CPU; `16.3 / 12.8 ms` C2 `-baked` / `-resume`)                     | 32.1 ms C1 / 26.4 ms C2 TTF (`45.6 ms` C2 traced)                                                         | 73.6 ms C1 / 49.6 ms C2 MSDF; 81.6 ms C1 / 56.4 ms C2 Slug                                                                                   | 53.4 ms C1 / 24.8 ms C2                                                                            |
+| First frame, 10k glyphs (C2) [1]     | **26.0 ms** GPU                                                                                                      | 33.7 ms TTF                                                                                               | 67.5 ms MSDF, 76.2 ms Slug                                                                                                                   | 37.6 ms                                                                                            |
+| First frame, 200 HUD / 3D labels [1] | **30.5 ms** C1 / **25.9 ms** C2 HUD (`20.4 / 13.1 ms` `-baked` / `-resume`); **27.9 ms** C2 3D batched (`67.7` ×200) | 1 capture over all 200 (HUD)                                                                              | 100.4 ms C1 / 74.1 ms C2 HUD; 73.8 ms C2 3D                                                                                                  | 57.3 ms C1 / 26.3 ms C2 `BatchedText` (**25.5 ms** 3D); 70.0 ms C1 / 40.2 ms C2 200 `Text`         |
+| Edit 10 letters already drawn [2]    | **1.80 ms** GPU (`0.50 ms` ready), **1.68 ms** CPU                                                                   | 2.36 ms TTF (`0.77 ms` ready), 2.38 ms traced                                                             | 2.69 ms MSDF, 2.96 ms Slug                                                                                                                   | 2.58 ms                                                                                            |
+| Edit adding a never-drawn letter [2] | 1.88 ms GPU (`0.87 ms` ready), 1.87 ms CPU, **1.79 ms** with `extraGlyphs` (**1.78 ms** `-baked`)                    | 2.46 ms TTF (`0.82 ms` ready), 3.69 ms traced                                                             | 2.49 ms MSDF, 2.92 ms Slug (baked ahead)                                                                                                     | 3.15 ms                                                                                            |
+| Edit 1 of 200 HUD labels [2]         | **1.71 ms** (`0.31 ms` ready)                                                                                        | 1 capture per subtree                                                                                     | 3.03 ms                                                                                                                                      | 2.27 ms (`BatchedText`), 4.01 ms (200 `Text`)                                                      |
+| Width change, 1,000 glyphs [2]       | **1.37 ms** with `reflow()` (`0.06 ms` ready; 0.032 ms CPU only); **1.64 ms** CSS + `rebuild()`                      | 2.13 ms TTF, 2.14 ms traced with CSS + `rebuild()`                                                        | 2.11 ms (MSDF), 2.39 ms (Slug)                                                                                                               | 2.54 ms                                                                                            |
+| Frame, 1,000 glyphs / 160 px [3]     | **0.062 ms** / **0.062 ms** E2 GPU (`0.086` / `0.092 ms` E1; `0.013 ms` CPU)                                         | 0.127 ms / 0.104 ms E2 GPU (`0.157` / `0.143 ms` E1; `0.014 ms` CPU)                                      | 0.074 / 0.084 ms E2 GPU (`0.101` / `0.111 ms` E1 MSDF); 0.143 / 0.147 ms E2 (`0.176` / `0.190 ms` E1 Slug)                                   | 0.135 ms / 0.130 ms E2 (`0.123` / `0.118 ms` E1; `0.003 ms` CPU)                                   |
+| Frame, 10,000 glyphs [3]             | **0.090 ms** E2 GPU (`0.117 ms` E1; `0.012 ms` CPU)                                                                  | 0.446 ms E2 GPU (`0.475 ms` E1; `0.014 ms` CPU)                                                           | 0.157 ms E2 (`0.999 ms` E1, `0.996 ms` CPU MSDF); 0.493 ms E2 (`1.360 ms` E1, `1.357 ms` CPU Slug)                                           | 0.170 ms E2 (`0.160 ms` E1; `0.003 ms` CPU)                                                        |
+| Frame, 200 HUD / 3D labels [3]       | **0.064 ms** E2 (`0.100 ms` E1, **0.012 ms** CPU HUD); **0.062 ms** E2 (`0.102 ms` E1, **0.025 ms** CPU 3D batched)  | 1 draw per subtree                                                                                        | 0.079 ms E2 (`0.221 ms` E1, `0.218 ms` CPU HUD; `0.249 ms` E1, `0.244 ms` CPU 3D; 2 draws)                                                   | 0.143 ms E2 (`1.692 ms` E1, `1.689 ms` CPU, 200 `Text`); 0.173 ms E2 (`0.139 ms` E1 `BatchedText`) |
 | Draw calls, paragraph / 200 HUD      | **1 / 1**                                                                                                            | **1 / 1**                                                                                                 | 2 / 2 (double-sided text in two passes)                                                                                                      | 1 / 200 (1 with `BatchedText`)                                                                     |
-| GPU memory, 1k / 10k glyphs [4]      | **0.40 MiB** / 0.71 MiB (`0.73 MiB` GPU peak; `0.40 MiB` CPU peak)                                                   | **0.12 MiB** / **0.57 MiB** TTF (`0.16 MiB` traced at 1k)                                                 | 1.44 / 2.87 MiB MSDF, 0.24 / 1.97 MiB Slug (ASCII bake)                                                                                      | 2.04 / 2.19 MiB (1.04 MiB 256-glyph RGBA slab & buffers + 1.00 MiB generator canvas at 1k)         |
+| GPU memory, 1k / 10k glyphs [4]      | **0.35 MiB** / 0.66 MiB (`0.63 MiB` GPU peak; `0.35 MiB` CPU peak)                                                   | **0.12 MiB** / **0.57 MiB** TTF (`0.16 MiB` traced at 1k)                                                 | 1.44 / 2.87 MiB MSDF, 0.24 / 1.97 MiB Slug (ASCII bake)                                                                                      | 2.04 / 2.19 MiB (1.04 MiB 256-glyph RGBA slab & buffers + 1.00 MiB generator canvas at 1k)         |
 | Zoom 10× / 100× [5]                  | sharp / soft SDF stems (`textBackend: 'windfoil'` also analytic)                                                     | **exact quadratic curves** at 100×                                                                        | MSDF keeps corners; Slug exact                                                                                                               | sharp / corners round                                                                              |
 | Outline and drop shadow              | on every backend                                                                                                     | on every backend (SDF underlay)                                                                           | MSDF only                                                                                                                                    | outline with blur and offset, inner stroke                                                         |
 | Colour emoji                         | **yes**, the browser's own                                                                                           | **yes**, SDF colour companion                                                                             | not yet (roadmap)                                                                                                                            | monochrome                                                                                         |
-| JS + Wasm + font, min+gzip           | 76.0 kB `DomText + Text` (67.2 kB br; 95.9 kB full root; **51.2 kB** vanilla) + **0 B** font on WOFF2                | +18.3 kB lazy (+16.6 kB br; `ultra-text/slug`: 58.0 kB, 51.3 kB br; vanilla: **48.2 kB**, **42.9 kB** br) | 623.1 kB (102.6 kB br JS + 391.8 kB br Wasm; 1,224.6 kB `runtime-bake`) + `.font.glb` (272.8 kB br `--msdf` / 294.5 kB br dual)              | 42.1 kB `Text` (36.6 kB br; 44.3 kB `BatchedText` + `preloadFont`) + 221.2 kB br `latin.ttf`       |
+| JS + Wasm + font, min+gzip           | 78.4 kB `DomText + Text` (69.4 kB br; 102.3 kB full root; **53.0 kB** vanilla) + **0 B** font on WOFF2               | +19.1 kB lazy (+17.5 kB br; `ultra-text/slug`: 59.7 kB, 52.8 kB br; vanilla: **48.9 kB**, **43.6 kB** br) | 623.1 kB (102.6 kB br JS + 391.8 kB br Wasm; 1,224.6 kB `runtime-bake`) + `.font.glb` (272.8 kB br `--msdf` / 294.5 kB br dual)              | 42.1 kB `Text` (36.7 kB br; 44.3 kB `BatchedText` + `preloadFont`) + 221.2 kB br `latin.ttf`       |
 
-1. Cold authoring call → first frame GPU completion (`n = 10`). `C1` times the HTTP-cached font load + init + first frame (`U-sdf` `30.2 ms` vs `TB-msdf` `27.1 ms`, `T-text` `76.4 ms`, `G-msdf` `89.8 ms`; prepared `U-sdf-baked` `23.8 ms`, `U-sdf-resume` `19.5 ms`); `C2` preloads fonts beforehand (`U-sdf` `26.0 ms`: `4.22 ms` layout + `8.21 ms` GPU atlas + `7.7 ms` submit; `U-slug` `29.6 ms`: `4.30 / 3.63 / 13.0 ms`). Later the same day, after the copy warm-up, one-channel upload, Android capture and Safari changes, `C2` runs with the arms alternating gave `U-sdf` `21.5 ms` vs `TB-msdf` `22.1 ms` on `P-flat`, `28.9` vs `30.0 ms` on `P-10k` and `26.9` vs `TB-batch` `23.0 ms` on `L-hud` (Apple M3 Max, `n = 9`); `24.4` vs `26.7`, `29.2` vs `34.2` and `29.9` vs `26.0 ms` on a Samsung SM-S942Z (Chrome 158, `n = 6–8`); and `40.1` vs `29.9 ms` on `P-flat` on an iPhone 12 Pro Max (Mobile Safari 26.6.2, first visit in a new web process, `n = 6`).
-2. Mutation → GPU completion (`n = 30` edits, `n = 32` width changes). `U1` (`1.96 ms` `U-sdf`, `0.53 ms` ready; `1.82 ms` `U-sdf-cpu`) leads all engines; `U2` unseen Cyrillic (`U-sdf` `2.44 ms` e2e / `0.95 ms` ready, `U-extra` `1.95 ms`, `U-slug` `2.28 ms`, `U-sdf-baked` `1.78 ms`). `reflow()` avoids DOM reads (`0.032 ms` standalone CPU median; `1.46 ms` end-to-end / `0.14 ms` ready vs `2.03 ms` CSS + `rebuild()`).
-3. Whole `3200×2400` frame batches (`E1`, `n = 8`), `E2` GPU timestamps (`0.063 / 0.062 / 0.065 ms` on `P-flat` / `D-160` / `L-hud`), `E3` `ioreg`. Net text cost (`E2` net) over empty clear (`0.057 ms` WebGPU, `0.149 ms` WebGL2) on `P-flat`: `0.007 ms` (`ultra-text` SDF) vs `0.011 ms` (`troika`) and `0.019 ms` (`glyph` MSDF); on tilted `P-tilt` (`0.071 vs 0.154 ms` E2), `U-sdf` (`0.016 ms` net) and `troika` (`0.011 ms` net) both sit below the `0.020 ms` clear-noise floor while WebGPU clear keeps `ultra-text` whole frames faster. On `P-10k`, `U-sdf` (`0.146 ms` E1 / `0.014 ms` CPU / `0.094 ms` E2) is `6.96×` faster E1 and `74.3×` lower CPU than `G-msdf` (`1.013 / 1.009 ms`), and ahead of `TB-msdf` (`0.100 ms` E2). On `L-hud`, `troika` 200 `Text` is CPU-bound (`1.892 ms` CPU/frame, 200 draws) vs `0.014 ms` `U-lab-A`.
-4. Post-renderer GPU allocations: `U-slug` `125 KiB` (`0.12 MiB`); `U-sdf` `410 KiB` (`0.40 MiB` resident, `753 KiB` / `0.73 MiB` W1 GPU peak, `410 KiB` CPU peak); `glyph` ASCII bake `1,473 KiB` (`1.44 MiB` MSDF) / `247 KiB` (`0.24 MiB` Slug); `troika` `2,084 KiB` (`2.04 MiB`: `2048×128` 256-glyph RGBA slab + buffers `1.04 MiB` + generator canvas `1.00 MiB`).
+1. Cold authoring call → first frame GPU completion (`n = 10`). `C1` times the HTTP-cached font load + init + first frame (`U-sdf` `24.1 ms` vs `TB-msdf` `24.5 ms`, `T-text` `53.4 ms`, `G-msdf` `73.6 ms`; prepared `U-sdf-baked` `20.9 ms`, `U-sdf-resume` `16.9 ms`); `C2` preloads fonts beforehand (`U-sdf` `20.8 ms`: `4.05 ms` layout + `4.54 ms` GPU atlas + `6.5 ms` submit; `U-slug` `26.4 ms`: `3.92 / 3.58 / 11.6 ms`). Paired alternating `C2` runs (`n=9` M3 Max, `n=6–8` Samsung, `n=4–6` iPhone with `--spin 150` and fresh Safari web processes) gave `U-sdf` `19.85 ms` vs `TB-msdf` `22.59 ms` on `P-flat`, `25.32` vs `28.74 ms` on `P-10k`, and `25.41` vs `TB-batch` `22.20 ms` on `L-hud` (Apple M3 Max); `26.56` vs `28.80 ms` (`P-flat`), `28.15` vs `38.59 ms` (`P-10k`), `32.01` vs `29.06 ms` (`L-hud`), and `33.81` vs `29.62 ms` (`L-3d`) on Samsung SM-S942Z (Chrome 158); and `38.72` vs `28.69 ms` (`P-flat`), `47.59` vs `28.15 ms` (`L-hud`), and `49.15` vs `38.66 ms` (`P-10k`) on iPhone 12 Pro Max (Mobile Safari 26.6.2).
+2. Mutation → GPU completion (`n = 30` edits, `n = 32` width changes). `U1` (`1.80 ms` `U-sdf`, `0.50 ms` ready; `1.68 ms` `U-sdf-cpu`) leads all engines; `U2` unseen Cyrillic (`U-sdf` `1.88 ms` e2e / `0.87 ms` ready, `U-extra` `1.79 ms`, `U-slug` `2.46 ms`, `U-sdf-baked` `1.78 ms`). `reflow()` avoids DOM reads (`0.032 ms` standalone CPU median; `1.37 ms` end-to-end / `0.06 ms` ready vs `1.64 ms` CSS + `rebuild()`).
+3. Whole `3200×2400` frame batches (`E1`, `n = 8`), `E2` GPU timestamps (`0.062 / 0.062 / 0.064 ms` on `P-flat` / `D-160` / `L-hud`), `E3` `ioreg`. Net text cost (`E2` net) over empty clear (`0.057 ms` WebGPU, `0.126 ms` WebGL2) on `P-flat`: `0.005 ms` (`ultra-text` SDF) vs `0.010 ms` (`troika`) and `0.017 ms` (`glyph` MSDF); on tilted `P-tilt` (`0.070 vs 0.139 ms` E2), `U-sdf` (`0.013 ms` net) and `troika` (`0.012 ms` net) both sit below the `0.020 ms` clear-noise floor while WebGPU clear keeps `ultra-text` whole frames faster. On `P-10k`, `U-sdf` (`0.117 ms` E1 / `0.012 ms` CPU / `0.090 ms` E2) is `8.51×` faster E1 and `80.65×` lower CPU than `G-msdf` (`0.999 / 0.996 ms`), and ahead of `TB-msdf` (`0.100 ms` E2). On `L-hud`, `troika` 200 `Text` is CPU-bound (`1.689 ms` CPU/frame, 200 draws) vs `0.012 ms` `U-lab-A`.
+4. Post-renderer GPU allocations: `U-slug` `125 KiB` (`0.12 MiB`); `U-sdf` `356 KiB` (`0.35 MiB` resident, `646 KiB` / `0.63 MiB` W1 GPU peak, `356 KiB` CPU peak); `glyph` ASCII bake `1,473 KiB` (`1.44 MiB` MSDF) / `247 KiB` (`0.24 MiB` Slug); `troika` `2,084 KiB` (`2.04 MiB`: `2048×128` 256-glyph RGBA slab + buffers `1.04 MiB` + generator canvas `1.00 MiB`).
 5. Verified on `shots/zoom-grid.png` (`"Rag Kerning quartz 0.5% Ж"` at 1×/10×/100× vs Chrome DOM).
 
-Three.js's own routes, without a text library, measured in `2026-12-02` (`U-sdf` reproduced at `40.1 ms` `C1`, `G-msdf` at `76.3 ms` and `T-text` at `83.8 ms`) and refreshed for 7-library M3 Max steady on `2026-12-08`: **text shapes** (`FontLoader` + `ShapeGeometry`, 12 segments per curve, a Latin-only typeface JSON) take `99.8 ms` to a first frame, `3.66 MiB` of GPU memory, `0.191 ms` CPU per frame for 200 flat labels (`0.388 ms` 3D; 200 draws) and `11.0 kB` br to download; a **canvas texture** (2D canvas text at the device pixel ratio on a plane, `2026-12-02`) takes `25.3 ms` for one block but `146.5 ms` for 200 labels, `6.26 MiB` (plus `4.7 MiB` in the canvas itself), `0.235 ms` CPU per frame for 200 labels and `0.1 kB` br, and blurs once magnified.
+Three.js's own routes, without a text library, measured in `2026-12-02` (`U-sdf` reproduced at `40.1 ms` `C1`, `G-msdf` at `76.3 ms` and `T-text` at `83.8 ms`) and refreshed for 7-library M3 Max steady on `2026-12-10`: **text shapes** (`FontLoader` + `ShapeGeometry`, 12 segments per curve, a Latin-only typeface JSON) take `99.8 ms` to a first frame, `3.66 MiB` of GPU memory, `0.175 ms` CPU per frame for 200 flat labels (`0.382 ms` 3D; 200 draws) and `11.0 kB` br to download; a **canvas texture** (2D canvas text at the device pixel ratio on a plane, `2026-12-02`) takes `25.3 ms` for one block but `146.5 ms` for 200 labels, `6.26 MiB` (plus `4.7 MiB` in the canvas itself), `0.235 ms` CPU per frame for 200 labels and `0.1 kB` br, and blurs once magnified. Arms `X-shape` and `C-canvas` in [`benchmarks/vs-ecosystem`](./benchmarks/vs-ecosystem/README.md).
 
-Six more three.js text libraries: **three-blocks** 1.0.0 (`2026-12-08` same-session runs alongside `ultra-text`), **lettra** 0.3.0 (`2026-12-08` 7-library M3 Max steady + `2026-12-03` C1), **three-msdf-text-utils** 1.5.0, **@foxglove/three-text** 0.6.1, **three-text** 0.6.5 (`2026-12-03`), and **three-spritetext** 1.10.0 (`2026-12-08` 7-library M3 Max steady + `2026-12-03` C1). `three-blocks`, `three-msdf-text-utils`, and `lettra` draw MSDF text from an atlas baked ahead of time (`159 kB` br JSON+PNG). They hold `0.85`, `1.12` and `0.88 MiB` of GPU memory against `0.40 MiB` (`410 KiB`) and download `164`, `170` and `163 kB` br against `67.2 kB`; skipping DOM read and atlas bake gives them `27.1` (`TB-msdf`), `28.3` and `24.8 ms` `C1` against live `U-sdf 30.2 ms` (`23.8` / `19.5 ms` with `-baked` / `-resume`), while live `U-sdf` leads 10k-glyph cold frames (`29.7` vs `30.7 ms` `C2`). `three-blocks`' `BatchedMSDFText` ties `U-lab-A` on 200 flat HUD labels (`0.014` vs `0.014 ms` CPU in 7-lib M3 Max; `0.013` vs `0.014 ms` in `--full`), leads 3D cold first frame (`24.3 ms` `C2` vs live `U-lab-batch 38.1 ms`, `27.4 ms` `-baked`, `15.4 ms` `-resume`), and trails `U-lab-batch` on 3D steady CPU (`0.025` vs `0.027 ms`), steady E2 (`0.063` vs `0.066 ms`), and VRAM (`505` vs `969 KiB`); lettra and three-msdf-text-utils spend `0.293` and `0.300 ms` per frame on 200 flat labels (`0.426` / `0.445 ms` 3D). In `2026-12-03`, **@foxglove/three-text** 0.6.1 took `50.3 ms`, `4.18 MiB`, `4.0 kB` br and `0.770 ms`; **three-text** 0.6.5 took `51.6 ms`, `0.46 MiB`, `371 kB` br and `0.697 ms`; and **three-spritetext** 1.10.0 holds `25.80 MiB` VRAM, `2.6 kB` br, `0.202 ms` CPU on 200 flat labels (`0.442 ms` 3D, `29.3 ms` `C1`), and blurs on zoom. In `B1–B10` stress tests, `ultra-text` renders unbaked Unicode (`42/42` vs `9/42`), 500-label batches (`4,606/4,606` vs `615/4,606`), multi-span CSS cards (5/5 in 2 draws vs 1/5 in 14 draws), 50k paragraphs (`47.66 ms` TTFF, `0.158 ms` E2), and GPU per-glyph motion (`0.015 ms` vs `0.065 ms` CPU).
+Six more three.js text libraries: **three-blocks** 1.0.0 (`2026-12-10` same-session runs alongside `ultra-text` for `three-blocks/msdf-text`, while `three-blocks` 1.0.0 also ships `three-blocks/text` DOM line sync and `three-blocks/experimental/runtime-sdf-text`, measured in the Windows live-GPU comparison at its default `256 px` SDF glyphs = `32.28 MiB`), **lettra** 0.3.0 (`2026-12-10` 7-library M3 Max steady + `2026-12-03` C1; ships `lettra bake` CLI and composable TSL `wipe`/`scramble` effects, unbatched 200 meshes), **three-msdf-text-utils** 1.5.0, **@foxglove/three-text** 0.6.1, **three-text** 0.6.5 (`2026-12-03`), and **three-spritetext** 1.10.0 (`2026-12-10` 7-library M3 Max steady + `2026-12-03` C1). `three-blocks/msdf-text`, `three-msdf-text-utils`, and `lettra` draw MSDF text from an atlas baked ahead of time (`159 kB` br JSON+PNG). They hold `0.85`, `1.12` and `0.88 MiB` of GPU memory against `0.35 MiB` (`356 KiB`) and download `164`, `170` and `163 kB` br against `69.4 kB`; live `U-sdf` (`20.8 ms` `C2` / `24.1 ms` `C1`; `16.3` / `20.9 ms` `-baked`; `12.8` / `16.9 ms` `-resume`) now leads even pre-baked `three-blocks` (`22.6` / `24.5 ms`), `lettra` (`24.8 ms` `C1`), and `three-msdf-text-utils` (`28.3 ms` `C1`) on cold 1k and 10k (`26.0` vs `29.0 ms` `C2`) first frames. `three-blocks`' `BatchedMSDFText` ties `U-lab-A` on 200 flat HUD labels (`0.013` vs `0.013 ms` CPU in 7-lib M3 Max; `0.013` vs `0.012 ms` in `--full`), leads 3D cold first frame (`22.2 ms` `C2` vs live `U-lab-batch 27.9 ms`, `19.9 ms` `-baked`, `13.5 ms` `-resume`), and trails `U-lab-batch` on 3D steady CPU (`0.025` vs `0.027–0.028 ms`), steady E2 (`0.062` vs `0.065 ms`), and VRAM (`503` vs `969 KiB`); lettra and three-msdf-text-utils spend `0.286` and `0.300 ms` per frame on 200 flat labels (`0.415` / `0.445 ms` 3D). In `2026-12-03`, **@foxglove/three-text** 0.6.1 took `50.3 ms`, `4.18 MiB`, `4.0 kB` br and `0.770 ms`; **three-text** 0.6.5 took `51.6 ms`, `0.46 MiB`, `371 kB` br and `0.697 ms`; and **three-spritetext** 1.10.0 holds `25.80 MiB` VRAM, `2.6 kB` br, `0.208 ms` CPU on 200 flat labels (`0.409 ms` 3D, `29.3 ms` `C1`), and blurs on zoom (see [fairness notes](./benchmarks/vs-ecosystem/README.md#fairness-notes) for `three-msdf-text-utils` mipmaps/default stroke, `@foxglove/three-text` r187 shims/double-sRGB, and `three-text` Knuth-Plass-only wrapping and `25 MiB` per-`Text` textures on 200 labels). In `B1–B10` stress tests ([break suite](./benchmarks/vs-ecosystem/README.md#break-suite-b1b10)), `ultra-text` renders unbaked Unicode (`42/42` vs `9/42`), 500-label batches (`4,606/4,606` vs `615/4,606`), multi-span CSS cards (5/5 in 2 draws vs 1/5 in 14 draws), 50k paragraphs (`38.75 ms` TTFF, `0.152 ms` E2), and GPU per-glyph motion (`0.014 ms` vs `0.066 ms` CPU).
 
-Payloads (Vite 8, `es2022`, `NODE_ENV=production`, `three/*` external, `1 kB = 1,000 B`, run `2026-12-08`): `DomText + Text` `76.0 kB` gzip / `67.2 kB` brotli (`95.9 kB` gz / `83.7 kB` br full root), `ultra-text/vanilla` `51.2 kB` gzip / `45.4 kB` brotli, `ultra-text/slug` `58.0 kB` gzip / `51.3 kB` brotli, `ultra-text/slug-vanilla` `48.2 kB` gzip / `42.9 kB` brotli (`+18.3 kB` gz / `+16.6 kB` br Slug lazy increment). Qualitative notes checked in [glyph](https://github.com/pmndrs/glyph) and [troika](https://github.com/protectwise/troika/tree/main/packages/troika-three-text). Local benchmarks in this repo: [dynamic text](benchmarks/dynamic-text/README.md) and [first-visit payload](benchmarks/first-visit/README.md).
+Payloads (`node benchmarks/vs-ecosystem/payload.js`, Vite 8, `es2022`, `NODE_ENV=production`, `three/*` external, `1 kB = 1,000 B`, run `2026-12-10`): `DomText + Text` `78.4 kB` gzip / `69.4 kB` brotli (`102.3 kB` gz / `89.2 kB` br full root), `ultra-text/vanilla` `53.0 kB` gzip / `47.1 kB` brotli, `ultra-text/slug` `59.7 kB` gzip / `52.8 kB` brotli, `ultra-text/slug-vanilla` `48.9 kB` gzip / `43.6 kB` brotli (`+19.1 kB` gz / `+17.5 kB` br Slug lazy increment). Qualitative feature notes verified directly against each pinned package's source and type declarations (10 Dec 2026); see [glyph](https://github.com/pmndrs/glyph) and [troika](https://github.com/protectwise/troika/tree/main/packages/troika-three-text) upstream. Reproduce: `pnpm build`, `cd benchmarks/vs-ecosystem && npm ci && node payload.js && node run.js --full`.
 
 ## Demo and documentation
 
-- [Documentation](https://ultra-text.makio.io/docs), with the TresJS, React Three Fiber, and Vanilla JS guides linked [above](#tresjs-react-three-fiber-and-vanilla-js).
-- [HTML/3D demo](https://ultra-text.makio.io/demo): live HTML beside its retained WebGPU copy, with colour emoji and SVG exhibits.
-- [Gallery](https://ultra-text.makio.io/): a WebGPU exhibition built with the library.
+```sh
+pnpm install --frozen-lockfile && pnpm dev
+```
 
-This repository holds the library only; the demo and gallery sources are not part of it.
+- [`/`](https://ultra-text.makio.io/) — WebGPU typography gallery showcase built on lower-level stages (`demo/` is all rights reserved).
+- [`/demo`](https://ultra-text.makio.io/demo) — side-by-side HTML vs SDF / Slug / Windfoil / 3D emoji demo (`DomText`).
+- [`/text-effects`](https://ultra-text.makio.io/text-effects) — CPU/GPU atlas selection, custom animated TSL fills, outlines, and drop shadows.
+- [`/docs`](https://ultra-text.makio.io/docs) — MIT written docs (with interactive 3D toggle), [`/docs-r3f`](https://ultra-text.makio.io/docs-r3f), [`/docs-tres`](https://ultra-text.makio.io/docs-tres), [`/docs-vanilla`](https://ultra-text.makio.io/docs-vanilla), [`/skills`](https://ultra-text.makio.io/skills).
+- [`demo/README.md`](./demo/README.md) — controls, query flags, and recording workflow.
 
 ## Development
 
 Node 22.23.2 (`.node-version`), pnpm 12.3.4, TypeScript 7 (`typescript` aliases TS 6 for eslint).
 
-```sh
-pnpm install --frozen-lockfile && pnpm test
-```
+| Command           | Purpose                                                           |
+| ----------------- | ----------------------------------------------------------------- |
+| `pnpm dev`        | Start Vite demo server.                                           |
+| `pnpm test`       | Run Vitest unit suite.                                            |
+| `pnpm test:e2e`   | Run Chromium WebGPU Playwright suite (manual CI / local GPU).     |
+| `pnpm typecheck`  | Type-check browser and Node configs.                              |
+| `pnpm lint`       | Run ESLint (`--max-warnings 0`).                                  |
+| `pnpm build`      | Build ESM modules + `.d.ts` into `dist/`.                         |
+| `pnpm build:demo` | Build demo into `demo-dist/`.                                     |
+| `pnpm check`      | Run formatting, lint, types, coverage, builds, size & package QA. |
 
-| Command          | Purpose                                                           |
-| ---------------- | ----------------------------------------------------------------- |
-| `pnpm test`      | Run the Vitest unit suite in jsdom.                               |
-| `pnpm typecheck` | Type-check browser and Node configs.                              |
-| `pnpm lint`      | Run ESLint (`--max-warnings 0`).                                  |
-| `pnpm build`     | Build ESM modules + `.d.ts` into `dist/`.                         |
-| `pnpm check`     | Run formatting, lint, types, coverage, builds, size & package QA. |
-
-The unit suite does not render; prefer local WebGPU hardware for rendering checks. See
-[`CONTRIBUTING.md`](./CONTRIBUTING.md) and [`AGENTS.md`](./AGENTS.md).
+See [`AGENTS.md`](https://github.com/Makio64/ultra-text/blob/main/AGENTS.md) for invariants and scoped verification.
 
 ## Built by Makio64 · Commercial support
 
@@ -897,7 +975,13 @@ support for your studio? Reach out via [makio.io](https://makio.io) or
 
 ## License
 
-[MIT](./LICENSE) © David Ronai. Windfoil-derived preprocessing and shader portions are Apache-2.0,
-and the Glyph-derived SDF effect composition and Slug-derived coverage evaluator keep their
-upstream MIT notices; see [third-party notices](./THIRD_PARTY_NOTICES.md), which also lists the
-licensed test fixtures.
+The library (`src/` and the published package) and its documentation are [MIT](./LICENSE)
+© David Ronai: use them freely, including to build your own scenes. Windfoil-derived
+preprocessing and shader portions are Apache-2.0; see
+[third-party notices](./THIRD_PARTY_NOTICES.md). The Glyph-derived SDF effect composition and
+the Slug-derived coverage evaluator are MIT licensed with their upstream notices included.
+
+The showcase site in `demo/` is not MIT. Its gallery, HTML/SDF and text-effects scenes, with
+their code, shaders, models, artwork and copy, are © 2026 David Ronai, all rights reserved;
+see [`demo/LICENSE`](./demo/LICENSE), served as
+[`/licenses/site.txt`](https://ultra-text.makio.io/licenses/site.txt).

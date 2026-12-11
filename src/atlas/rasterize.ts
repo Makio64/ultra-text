@@ -353,7 +353,7 @@ export function glyphPainter(
       lastTextRendering = ''
     },
     draw(glyph, text, fill = '#fff', offsetY = 0) {
-      throwIfAborted(signal)
+      if (signal?.aborted) throwIfAborted(signal)
       const targetFill = text ? '#606060' : fill
       if (lastFill !== targetFill) {
         context.fillStyle = targetFill
@@ -517,6 +517,7 @@ interface PackingGroup {
   readonly glyphs: MeasuredGlyph[]
   readonly prefixWidths: Float64Array | null
   readonly area: number
+  readonly sumW: number
 }
 
 const DIRECT_SHELF_LIMIT = 24
@@ -530,18 +531,21 @@ function preparePackingGroup(glyphs: MeasuredGlyph[]): PackingGroup {
       glyphs,
       prefixWidths: null,
       area: first.width * first.height * glyphs.length,
+      sumW: first.width * glyphs.length,
     }
   }
   // Direct shelf scans cost less than setting up row searches for short runs.
   const prefixWidths =
     glyphs.length > DIRECT_SHELF_LIMIT ? new Float64Array(glyphs.length + 1) : null
   let area = 0
+  let sumW = 0
   for (let i = 0; i < glyphs.length; i++) {
     const g = glyphs[i]!
     if (prefixWidths) prefixWidths[i + 1] = prefixWidths[i]! + g.width
+    sumW += g.width
     area += g.width * g.height
   }
-  return { glyphs, prefixWidths, area }
+  return { glyphs, prefixWidths, area, sumW }
 }
 
 /** Measures greedy shelves from their row ends. Groups are sorted tallest first. */
@@ -820,6 +824,138 @@ function isBetterPacking(
   )
 }
 
+function searchPackingCandidates(
+  packing: PackingGroup[],
+  groups: MeasuredGlyph[][],
+  measuredCount: number,
+  totalArea: number,
+  minWidthLimit: number,
+  heightLimit: number,
+  packingLimit: number,
+  minRequiredLimit: number,
+  signal: AbortSignal | undefined,
+): PackedGlyphs | null {
+  const best: PackedGlyphs = { width: 0, height: 0 }
+  let bestArea = Infinity
+  let bestWidth = 0
+  let bestLimit = 0
+  let bestSkyline = false
+  const minimumWidth = Math.min(
+    packingLimit,
+    align4(Math.max(minWidthLimit, Math.ceil(totalArea / heightLimit))),
+  )
+  // Skip skyline when every group has uniform heights so shelf packing is already tight.
+  const varyH = groups.some((g) => g[0]!.height !== g[g.length - 1]!.height)
+  let shelfBestWidth = minimumWidth
+  const markLen = (packingLimit >>> 2) + 1
+  if (packTestedMarks.length < markLen) packTestedMarks = new Int32Array(markLen)
+  const shelfEpoch = ++packTestedEpoch
+  const skyEpoch = ++packTestedEpoch
+
+  const tryOne = (w: number, skyline: boolean): number => {
+    if (signal?.aborted) throwIfAborted(signal)
+    const cw = align4(w)
+    if (cw < minimumWidth || cw > packingLimit) return -2
+    const maxH = Math.min(heightLimit, Math.floor(bestArea / cw))
+    if (
+      maxH < minRequiredLimit ||
+      align4(Math.max(minRequiredLimit, Math.ceil(totalArea / cw))) > maxH
+    )
+      return -2
+    const slot = cw >>> 2
+    const epoch = skyline ? skyEpoch : shelfEpoch
+    if (packTestedMarks[slot] === epoch) return -1
+    packTestedMarks[slot] = epoch
+    lastOverflowWidth = Infinity
+    if (
+      packGroups(packing, cw, maxH, skyline, trialBox) &&
+      (!best.width || isBetterPacking(trialBox, best))
+    ) {
+      best.width = trialBox.width
+      best.height = trialBox.height
+      bestWidth = cw
+      bestLimit = maxH
+      bestSkyline = skyline
+      bestArea = trialBox.width * trialBox.height
+      if (!skyline) shelfBestWidth = trialBox.width
+    }
+    return lastOverflowWidth
+  }
+
+  const tryWidthRange = (start: number, end: number, step: number, skyline: boolean): void => {
+    const hi = Math.min(packingLimit, align4(end))
+    for (let width = Math.max(minimumWidth, align4(start)); width <= hi;) {
+      const ov = tryOne(width, skyline)
+      if (ov === -2 || (ov === Infinity && !skyline)) break
+      const nextW = ov > 0 && ov < Infinity ? align4(ov) : 0
+      width = nextW > width + step ? nextW : width + step
+    }
+  }
+
+  let maxGroupSumW = 0
+  let maxGroupCount = 1
+  for (const g of packing) {
+    if (g.sumW > maxGroupSumW) {
+      maxGroupSumW = g.sumW
+      maxGroupCount = g.glyphs.length
+    }
+  }
+  const avgW = maxGroupSumW / maxGroupCount
+  const maxUsefulW = Math.min(packingLimit, align4(maxGroupSumW))
+  const sqrtW = Math.ceil(Math.sqrt(totalArea))
+  const needSky = (ratio = 1.075) =>
+    varyH && !(best.width && (best.height <= minRequiredLimit || bestArea <= totalArea * ratio))
+  const tryRow = (r: number, pad: number, skyline: boolean): boolean => {
+    const base = Math.ceil(maxGroupSumW / r)
+    if (base > packingLimit) return true
+    if (base < minimumWidth) return false
+    const w = Math.min(packingLimit, align4(base + (r > 1 ? Math.ceil(avgW * pad) : 0)))
+    const ov = tryOne(w, skyline)
+    if (ov > w && ov < Infinity && (!skyline || (needSky() && ov <= w + Math.max(24, avgW)))) {
+      tryOne(ov, skyline)
+    }
+    return true
+  }
+
+  const small = measuredCount <= DIRECT_SHELF_LIMIT || packingLimit - minimumWidth <= 128
+  if (small) {
+    tryWidthRange(minimumWidth, maxUsefulW, 4, false)
+  } else {
+    tryOne(sqrtW, false)
+    const minRows = Math.max(1, Math.ceil(maxGroupSumW / packingLimit))
+    for (let r = minRows; r <= Math.min(maxGroupCount, Math.max(minRows + 7, 10)); r++) {
+      if (!tryRow(r, 0.35, false)) break
+    }
+    if (!best.width) tryWidthRange(minimumWidth, packingLimit, 4, false)
+  }
+  if (needSky(small ? 1.075 : 1.06)) {
+    const maxValidW = align4(
+      Math.min(packingLimit, Math.floor(bestArea / minRequiredLimit), maxUsefulW),
+    )
+    if (small && (!best.width || maxValidW - minimumWidth <= 64)) {
+      tryWidthRange(minimumWidth, maxValidW, 8, true)
+    } else {
+      const minR = Math.max(1, Math.ceil(maxGroupSumW / (small ? maxValidW : packingLimit)))
+      for (let r = minR; r <= Math.min(maxGroupCount, minR + (small ? 3 : 2)); r++) {
+        if (r > minR && !needSky()) break
+        if (!tryRow(r, 0.2, true)) break
+        if (!small && r === minR && needSky(1.06)) tryRow(r, 0.4, true)
+        if (!needSky(1.06)) break
+      }
+      if (needSky()) tryOne(shelfBestWidth, true)
+      if (needSky()) tryOne(sqrtW, true)
+      if (needSky(1.12)) {
+        tryOne(sqrtW * 0.8, true)
+        tryOne(sqrtW * 1.2, true)
+      }
+    }
+  }
+  if (!best.width) return null
+  // Reproduce the winning trial with its original height limit and tie order.
+  packGroups(packing, bestWidth, bestLimit, bestSkyline, trialBox, true)
+  return best
+}
+
 const PROBE_BAKE_SIZE = 32
 
 function copyBandPair(
@@ -833,6 +969,30 @@ function copyBandPair(
   scratchPos: Int32Array,
   bandTop: number,
 ): void {
+  if (
+    (dark.byteOffset & 3) === 0 &&
+    (light.byteOffset & 3) === 0 &&
+    (black.byteOffset & 3) === 0 &&
+    (white.byteOffset & 3) === 0
+  ) {
+    const dark32 = new Uint32Array(dark.buffer, dark.byteOffset, dark.byteLength >>> 2)
+    const light32 = new Uint32Array(light.buffer, light.byteOffset, light.byteLength >>> 2)
+    const black32 = new Uint32Array(black.buffer, black.byteOffset, black.byteLength >>> 2)
+    const white32 = new Uint32Array(white.buffer, white.byteOffset, white.byteLength >>> 2)
+    for (let i = 0; i < band.length; i++) {
+      const g = band[i]!
+      const gw = g.width
+      let sOff = scratchPos[i * 2 + 1]! * scratchWidth + scratchPos[i * 2]!
+      let dOff = (g.y - bandTop) * dstWidth + g.x
+      for (let r = 0; r < g.height; r++) {
+        black32.set(dark32.subarray(sOff, sOff + gw), dOff)
+        white32.set(light32.subarray(sOff, sOff + gw), dOff)
+        sOff += scratchWidth
+        dOff += dstWidth
+      }
+    }
+    return
+  }
   const srcStride = scratchWidth * 4
   const dstStride = dstWidth * 4
   for (let i = 0; i < band.length; i++) {
@@ -847,6 +1007,78 @@ function copyBandPair(
       dOff += dstStride
     }
   }
+}
+
+function packProbeShelves(
+  probeGlyphs: MeasuredGlyph[],
+  packingLimit: number,
+): { width: number; height: number } | null {
+  if (!probeGlyphs.length) return null
+  if (probeGlyphs.length <= 4) return packShelves(probeGlyphs, packingLimit, packingLimit)
+  let maxW = 4
+  let area = 0
+  for (const g of probeGlyphs) {
+    if (g.width > maxW) maxW = g.width
+    area += g.width * g.height
+  }
+  if (maxW > packingLimit || area > packingLimit * packingLimit) {
+    return packShelves(probeGlyphs, packingLimit, packingLimit)
+  }
+  const group = preparePackingGroup(probeGlyphs)
+  const minRequired = align4(probeGlyphs[0]!.height)
+  if (minRequired > packingLimit) return null
+  const minimumWidth = Math.min(
+    packingLimit,
+    align4(Math.max(maxW, Math.ceil(area / packingLimit))),
+  )
+  let bestArea = Infinity
+  let bestW = -1
+  const bestOut: PackedGlyphs = { width: 0, height: 0 }
+  const trial: PackedGlyphs = { width: 0, height: 0 }
+  const markLen = (packingLimit >>> 2) + 1
+  if (packTestedMarks.length < markLen) packTestedMarks = new Int32Array(markLen)
+  const epoch = ++packTestedEpoch
+  const tryRange = (start: number, end: number, step: number): void => {
+    const lo = Math.max(minimumWidth, align4(start))
+    const hi = Math.min(packingLimit, align4(end))
+    for (let width = lo; width <= hi;) {
+      const maxH = Math.min(packingLimit, Math.floor(bestArea / width))
+      if (maxH < minRequired) break
+      const minH = align4(Math.max(minRequired, Math.ceil(area / width)))
+      if (minH > maxH) break
+      const slot = width >>> 2
+      if (packTestedMarks[slot] === epoch) {
+        width += step
+        continue
+      }
+      packTestedMarks[slot] = epoch
+      lastOverflowWidth = Infinity
+      if (
+        measureShelves(group, width, maxH, trial) &&
+        (bestW < 0 || isBetterPacking(trial, bestOut))
+      ) {
+        bestOut.width = trial.width
+        bestOut.height = trial.height
+        bestArea = trial.width * trial.height
+        bestW = width
+      }
+      if (lastOverflowWidth === Infinity) break
+      const nextW = align4(lastOverflowWidth)
+      width = nextW > width + step ? nextW : width + step
+    }
+  }
+  if (probeGlyphs.length <= 24 || packingLimit - minimumWidth <= 128) {
+    tryRange(minimumWidth, packingLimit, 4)
+  } else {
+    const sqrtW = Math.ceil(Math.sqrt(area))
+    tryRange(sqrtW, sqrtW, 4)
+    const denseEnd = Math.min(packingLimit, Math.max(minimumWidth + 256, align4(sqrtW * 1.5)))
+    tryRange(minimumWidth, denseEnd, 64)
+    if (denseEnd < packingLimit) tryRange(denseEnd + 128, packingLimit, 256)
+    if (bestW < 0) tryRange(minimumWidth, packingLimit, 4)
+    else if (bestArea > area * 1.03) tryRange(bestW - 8, bestW + 8, 4)
+  }
+  return packShelves(probeGlyphs, bestW > 0 ? bestW : packingLimit, packingLimit)
 }
 
 function isMockedCanvas(document: Document): boolean {
@@ -900,6 +1132,8 @@ type RasterPainter = ReturnType<typeof glyphPainter>
 type InitCanvasFn = (
   readBack: boolean,
   onShape?: (g: MeasuredGlyph) => void,
+  width?: number,
+  height?: number,
 ) => readonly [HTMLCanvasElement, CanvasRenderingContext2D, RasterPainter]
 
 function probeColorCandidates(
@@ -925,6 +1159,7 @@ function probeColorCandidates(
   bandCanvas: HTMLCanvasElement | null
   bandContext: CanvasRenderingContext2D | null
   bandPainter: RasterPainter | undefined
+  testedPassed: number
 } {
   const downscaleProbe =
     tested.length > 0 &&
@@ -934,12 +1169,13 @@ function probeColorCandidates(
     !tested.every((g) => isEmojiGrapheme(g.request.character)) &&
     !mockedCanvas
   const probeGlyphs = downscaleProbe ? scaleProbeGlyphs(tested, PROBE_BAKE_SIZE / bakeSize) : tested
-  const scratch = probeGlyphs.length ? packShelves(probeGlyphs, packingLimit, packingLimit) : null
+  const scratch = packProbeShelves(probeGlyphs, packingLimit)
   let dark: Uint8ClampedArray | undefined
   let light: Uint8ClampedArray | undefined
   let bandCanvas: HTMLCanvasElement | null = null
   let bandContext: CanvasRenderingContext2D | null = null
   let bandPainter: RasterPainter | undefined
+  let testedPassed = 0
   if (scratch) {
     const sw = scratch.width
     const sh = scratch.height
@@ -962,11 +1198,22 @@ function probeColorCandidates(
     dark = probePass('#000')
     targetContext.clearRect(0, 0, sw, sh)
     light = probePass('#fff')
+    const probeColored = colorGlyphs.classifyColorBandSlots(light, dark, sw, probeGlyphs)
     for (let i = 0; i < probeGlyphs.length; i++) {
-      if (!colorGlyphs.slotHasColor(light, dark, sw, probeGlyphs[i]!)) tested[i]!.flags = 2
+      if (probeColored[i]) testedPassed++
+      else tested[i]!.flags = 2
     }
   }
-  return { downscaleProbe, scratch, dark, light, bandCanvas, bandContext, bandPainter }
+  return {
+    downscaleProbe,
+    scratch,
+    dark,
+    light,
+    bandCanvas,
+    bandContext,
+    bandPainter,
+    testedPassed,
+  }
 }
 
 function drawColorBandAndEncode(
@@ -1087,31 +1334,32 @@ function drawColorBandAndEncode(
     width: glyph.width,
     height: glyph.height,
   }))
-  const encoded = colorGlyphs.encodeColorBand(
-    white,
-    black,
-    cw,
-    bleedHeight,
-    deferBleed ? 0 : padding,
-    bandSlots,
-  )
+  const encoded = deferBleed
+    ? undefined
+    : colorGlyphs.encodeColorBand(white, black, cw, bleedHeight, padding, bandSlots)
+  const colored = encoded
+    ? encoded.colored
+    : colorGlyphs.classifyColorBandSlots(white, black, cw, bandSlots)
   for (let i = 0; i < band.length; i++) {
     const glyph = band[i]!
     glyphSlots.set(
       glyph.request.key,
-      slotOf(glyph, padding, bakeSize, cw, ch, true, false, encoded.colored[i]),
+      slotOf(glyph, padding, bakeSize, cw, ch, true, false, colored[i]),
     )
   }
   let deferredBleed = false
   let colorBand: RasterColorBand | undefined
-  if (encoded.colored.some(Boolean)) {
-    let bandData = encoded.data
-    if (bleedHeight < bandHeight) {
-      bandData = new Uint8Array(cw * bandHeight * 4)
-      bandData.set(encoded.data)
-    }
-    if (deferBleed) {
+  if (colored.some(Boolean)) {
+    let bandData: Uint8Array
+    if (encoded) {
+      bandData = encoded.data
+      if (bleedHeight < bandHeight) {
+        bandData = new Uint8Array(cw * bandHeight * 4)
+        bandData.set(encoded.data)
+      }
+    } else {
       deferredBleed = true
+      bandData = new Uint8Array(cw * bandHeight * 4)
       const encodeFn = colorGlyphs.encodeColorBand
       registerDeferredColorBleed(bandData, {
         white,
@@ -1256,17 +1504,29 @@ function rasterizeLoaded(
   let canvas: HTMLCanvasElement | null = null
   let context: CanvasRenderingContext2D | null = null
   let painter: ReturnType<typeof glyphPainter> | undefined
-  const initCanvas = (readBack: boolean, onShape?: (g: MeasuredGlyph) => void) => {
+  const initCanvas = (
+    readBack: boolean,
+    onShape?: (g: MeasuredGlyph) => void,
+    width?: number,
+    height?: number,
+  ) => {
     const c = createCanvas(document)
+    if (width !== undefined) c.width = width
+    if (height !== undefined) c.height = height
     const ctx = c.getContext('2d', { willReadFrequently: readBack })
     if (!ctx) throw new Error('rasterizeGlyphAtlas: Canvas 2D is unavailable')
     return [c, ctx, glyphPainter(ctx, shaping, options.signal, onShape)] as const
   }
-  const ensureMainCanvas = (): void => {
+  const ensureMainCanvas = (width?: number, height?: number): void => {
     if (canvas) return
-    ;[canvas, context, painter] = initCanvas(softwareMain, (g) => {
-      shapes!.drawShapeSlot(context!, g, bakeSize)
-    })
+    ;[canvas, context, painter] = initCanvas(
+      softwareMain,
+      (g) => {
+        shapes!.drawShapeSlot(context!, g, bakeSize)
+      },
+      width,
+      height,
+    )
   }
   if (!sharedMeasure) ensureMainCanvas()
   let bandCanvas: HTMLCanvasElement | null = null
@@ -1348,7 +1608,7 @@ function rasterizeLoaded(
     let dark: Uint8ClampedArray | undefined
     let light: Uint8ClampedArray | undefined
     let downscaleProbe = false
-    let testedLen = 0
+    let testedPassed = 0
     if (needsColor) {
       let bandedCount = 0
       const tested: MeasuredGlyph[] = []
@@ -1368,11 +1628,10 @@ function rasterizeLoaded(
           if (!glyph.request.shape && known === undefined) tested.push(glyph)
         }
       }
-      testedLen = tested.length
       // rasterizeGlyphAtlas loaded the module: needsColor is set here.
       colorGlyphs = bandedCount ? colorGlyphsModule : undefined
       throwIfAborted(options.signal)
-      const probed = testedLen
+      const probed = tested.length
         ? probeColorCandidates(
             tested,
             measured.length,
@@ -1395,6 +1654,7 @@ function rasterizeLoaded(
         bandPainter = probed.bandPainter
       }
       downscaleProbe = probed?.downscaleProbe ?? false
+      testedPassed = probed?.testedPassed ?? 0
     } else {
       throwIfAborted(options.signal)
     }
@@ -1429,7 +1689,7 @@ function rasterizeLoaded(
     if (!band.length) releaseBandCanvas()
     if (widestGlyph > packingLimit) exceedsLimit = true
     let scratchPos: Int32Array | undefined
-    if (!downscaleProbe && !shapeRows.length && scratch && testedLen === band.length) {
+    if (!downscaleProbe && !shapeRows.length && scratch && testedPassed === band.length) {
       scratchPos = new Int32Array(band.length * 2)
       for (let i = 0; i < band.length; i++) {
         scratchPos[i * 2] = band[i]!.x
@@ -1451,158 +1711,29 @@ function rasterizeLoaded(
         if (glyph.height > tallestBand) tallestBand = glyph.height
       }
     }
-    let bestWidth = 4
-    let bestLimit = packingLimit
-    let bestSkyline = false
-    const bestBox: PackedGlyphs = { width: 4, height: 4 }
-    let best: PackedGlyphs | null = measured.length ? null : bestBox
+    let best: PackedGlyphs | null = measured.length ? null : { width: 4, height: 4 }
 
     if (!impossible && measured.length > 0) {
       const minRequiredLimit = groups.reduce((sum, g) => sum + align4(g[0]!.height), 0)
-      const searchPacking = (minWidthLimit: number, heightLimit: number): void => {
-        const minimumWidth = Math.min(
+      const runSearch = (minW: number, maxH: number) =>
+        searchPackingCandidates(
+          packing,
+          groups,
+          measured.length,
+          totalArea,
+          minW,
+          maxH,
           packingLimit,
-          align4(Math.max(minWidthLimit, Math.ceil(totalArea / heightLimit))),
-        )
-        // Skip skyline when every group has uniform heights so shelf packing is already tight.
-        const packerCount = groups.some((g) => g[0]!.height !== g[g.length - 1]!.height) ? 2 : 1
-        let bestArea = best ? best.width * best.height : Infinity
-        let shelfBestWidth = best?.width ?? minimumWidth
-        const markLen = (packingLimit >>> 2) + 1
-        if (packTestedMarks.length < markLen) packTestedMarks = new Int32Array(markLen)
-        const shelfEpoch = ++packTestedEpoch
-        const skyEpoch = ++packTestedEpoch
-        const tryWidthRange = (
-          start: number,
-          end: number,
-          step: number,
-          skyline: boolean,
-        ): void => {
-          const lo = Math.max(minimumWidth, align4(start))
-          const hi = Math.min(packingLimit, align4(end))
-          const epoch = skyline ? skyEpoch : shelfEpoch
-          for (let width = lo; width <= hi;) {
-            throwIfAborted(options.signal)
-            const maxCandidateHeight = Math.min(heightLimit, Math.floor(bestArea / width))
-            if (maxCandidateHeight < minRequiredLimit) break
-            const minH = align4(Math.max(minRequiredLimit, Math.ceil(totalArea / width)))
-            if (minH > maxCandidateHeight) break
-            const slot = width >>> 2
-            if (packTestedMarks[slot] === epoch) {
-              width += step
-              continue
-            }
-            packTestedMarks[slot] = epoch
-            lastOverflowWidth = Infinity
-            if (packGroups(packing, width, maxCandidateHeight, skyline, trialBox)) {
-              if (!best || isBetterPacking(trialBox, best)) {
-                bestBox.width = trialBox.width
-                bestBox.height = trialBox.height
-                best = bestBox
-                bestArea = trialBox.width * trialBox.height
-                bestWidth = width
-                bestLimit = maxCandidateHeight
-                bestSkyline = skyline
-                if (!skyline) shelfBestWidth = trialBox.width
-              }
-            }
-            if (lastOverflowWidth === Infinity) {
-              if (!skyline) break
-              width += step
-              continue
-            }
-            const nextW = align4(lastOverflowWidth)
-            width = nextW > width + step ? nextW : width + step
-          }
-        }
-        const refineAround = (
-          center: number,
-          radius: number,
-          step: number,
-          skyline: boolean,
-        ): void => {
-          tryWidthRange(center - radius, center + radius, step, skyline)
-          if (step > 4) {
-            const fine = best?.width ?? center
-            tryWidthRange(fine - 4, fine + 4, 4, skyline)
-          }
-        }
-        const maxValid = () => Math.min(packingLimit, Math.floor(bestArea / minRequiredLimit))
-        const trySkyline = () =>
-          packerCount === 2 &&
-          !(best && (best.height <= minRequiredLimit || bestArea <= totalArea * 1.075))
-        const small = measured.length <= 24 || packingLimit - minimumWidth <= 128
-        if (small) {
-          tryWidthRange(minimumWidth, packingLimit, 4, false)
-          if (trySkyline()) {
-            const maxValidW = align4(maxValid())
-            if (!best || maxValidW - minimumWidth <= 64) {
-              tryWidthRange(minimumWidth, maxValidW, 8, true)
-            } else {
-              tryWidthRange(minimumWidth, maxValidW, 24, true)
-              const skyBestW = best.width
-              refineAround(skyBestW, 12, 4, true)
-              if (Math.abs(shelfBestWidth - skyBestW) > 12) {
-                refineAround(shelfBestWidth, 8, 4, true)
-              }
-            }
-          }
-        } else {
-          const sqrtW = Math.ceil(Math.sqrt(totalArea))
-          tryWidthRange(sqrtW, sqrtW, 4, false)
-          const denseEnd = Math.min(packingLimit, Math.max(minimumWidth + 256, align4(sqrtW * 1.5)))
-          tryWidthRange(minimumWidth, denseEnd, 64, false)
-          if (denseEnd < packingLimit) tryWidthRange(denseEnd + 128, packingLimit, 256, false)
-          if (!best) tryWidthRange(minimumWidth, packingLimit, 4, false)
-          else if (bestArea > totalArea * 1.03) refineAround(shelfBestWidth, 8, 4, false)
-          if (trySkyline()) {
-            const probeSky = (w: number): void => {
-              const curMaxValidW = maxValid()
-              const cw = align4(w)
-              if (cw >= minimumWidth && cw <= curMaxValidW && cw * minRequiredLimit < bestArea) {
-                tryWidthRange(cw, cw, 4, true)
-              }
-            }
-            probeSky(shelfBestWidth)
-            if (trySkyline()) probeSky(sqrtW)
-            if (trySkyline()) {
-              let maxGroupWidth = 0
-              for (const g of packing) {
-                let w = 0
-                if (g.prefixWidths) w = g.prefixWidths[g.glyphs.length]!
-                else for (const glyph of g.glyphs) w += glyph.width
-                if (w > maxGroupWidth) maxGroupWidth = w
-              }
-              let lastBw = -1
-              for (let rows = 2; rows <= 6; rows++) {
-                if (bestArea <= totalArea * 1.075) break
-                const bw = align4(Math.ceil(maxGroupWidth / rows))
-                const curMaxValidW = maxValid()
-                if (bw < minimumWidth) break
-                if (bw === lastBw || bw > curMaxValidW) continue
-                lastBw = bw
-                tryWidthRange(bw, Math.min(curMaxValidW, bw + 16), 16, true)
-              }
-            }
-            if (trySkyline()) {
-              probeSky(sqrtW * 0.8)
-              probeSky(sqrtW * 1.2)
-            }
-            if (trySkyline()) {
-              if (best) probeSky(maxValid())
-              refineAround(best?.width ?? minimumWidth, 8, 4, true)
-            }
-          }
-        }
-      }
-      if (hasBandHeadroom) {
-        const bandLimit = Math.max(
           minRequiredLimit,
-          Math.floor((packingLimit - align4(tallestBand)) * 0.8),
+          options.signal,
         )
-        searchPacking(Math.max(widestGlyph, 4 * widestBand), bandLimit)
+      if (hasBandHeadroom) {
+        best = runSearch(
+          Math.max(widestGlyph, 4 * widestBand),
+          Math.max(minRequiredLimit, Math.floor((packingLimit - align4(tallestBand)) * 0.8)),
+        )
       }
-      if (!best) searchPacking(widestGlyph, packingLimit)
+      best ??= runSearch(widestGlyph, packingLimit)
     }
 
     if (!best) {
@@ -1619,8 +1750,6 @@ function rasterizeLoaded(
         `rasterizeGlyphAtlas: ${requests.length} glyphs exceed the ${maxAtlasSize}×${maxAtlasSize} atlas limit`,
       )
     }
-    // Reproduce the winning trial with its original height limit and tie order.
-    packGroups(packing, bestWidth, bestLimit, bestSkyline, trialBox, true)
 
     // The text rows, packed first, end where the shapes or else the colour band begin. Headroom
     // for later appends goes there, so the rows below move down once, now, never on an append.
@@ -1676,14 +1805,18 @@ function rasterizeLoaded(
     const ch = best.height
     const bandTop = band.length ? topOf(band) : 0
     const glyphSlots = new Map<string, GlyphSlot>()
-    ensureMainCanvas()
-    const prevW = canvas!.width
-    const prevH = canvas!.height
-    canvas!.width = cw
-    canvas!.height = ch
-    painter!.reset()
-    if (scratch && !reuseScratch && willReadFrequently && prevW * prevH === cw * ch) {
-      context!.clearRect(0, 0, cw, ch)
+    const existingCanvas = canvas as HTMLCanvasElement | null
+    if (!existingCanvas) {
+      ensureMainCanvas(cw, ch)
+    } else {
+      const prevW = existingCanvas.width
+      const prevH = existingCanvas.height
+      existingCanvas.width = cw
+      existingCanvas.height = ch
+      painter!.reset()
+      if (scratch && !reuseScratch && willReadFrequently && prevW * prevH === cw * ch) {
+        context!.clearRect(0, 0, cw, ch)
+      }
     }
     const drawMonochrome = (skipBand: boolean): void => {
       const drawItems = skipBand && band.length ? textRows.concat(shapeRows) : measured

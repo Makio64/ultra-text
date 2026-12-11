@@ -27,6 +27,97 @@ export function takeConfirmedColorKeys(atlas: object | undefined): Set<string> |
   return set
 }
 
+function rowHasColor32(light: Int32Array, dark: Int32Array, start: number, count: number): boolean {
+  const highBits = 0x808080
+  for (let at = start, end = start + count; at < end; at++) {
+    const w = light[at]!
+    if (w >= 0) continue
+    const b = dark[at]!
+    if ((w & ~b & highBits) === highBits && ((w - b) & highBits) === highBits) continue
+    return true
+  }
+  return false
+}
+
+function rowHasColorBytes(
+  white: Uint8ClampedArray,
+  black: Uint8ClampedArray,
+  start: number,
+  byteCount: number,
+): boolean {
+  for (let at = start, end = start + byteCount; at < end; at += 4) {
+    if (white[at + 3]! < 128) continue
+    if (
+      white[at]! - black[at]! < 128 ||
+      white[at + 1]! - black[at + 1]! < 128 ||
+      white[at + 2]! - black[at + 2]! < 128
+    ) {
+      return true
+    }
+  }
+  return false
+}
+
+function slotHasColor32(
+  light: Int32Array,
+  dark: Int32Array,
+  width: number,
+  slot: ColorSlot,
+): boolean {
+  const { x, y, width: slotW, height } = slot
+  if (slotW <= 0 || height <= 0) return false
+  const cy = y + (height >> 1)
+  let rowDown = cy * width + x
+  if (rowHasColor32(light, dark, rowDown, slotW)) return true
+  let rowUp = rowDown
+  let remDown = y + height - 1 - cy
+  let remUp = cy - y
+  while (remDown > 0 || remUp > 0) {
+    if (remDown > 0) {
+      remDown--
+      rowDown += width
+      if (rowHasColor32(light, dark, rowDown, slotW)) return true
+    }
+    if (remUp > 0) {
+      remUp--
+      rowUp -= width
+      if (rowHasColor32(light, dark, rowUp, slotW)) return true
+    }
+  }
+  return false
+}
+
+function slotHasColorBytes(
+  white: Uint8ClampedArray,
+  black: Uint8ClampedArray,
+  width: number,
+  slot: ColorSlot,
+): boolean {
+  const { x, y, width: slotW, height } = slot
+  if (slotW <= 0 || height <= 0) return false
+  const rowBytes = width * 4
+  const slotBytes = slotW * 4
+  const cy = y + (height >> 1)
+  let rowDown = cy * rowBytes + x * 4
+  if (rowHasColorBytes(white, black, rowDown, slotBytes)) return true
+  let rowUp = rowDown
+  let remDown = y + height - 1 - cy
+  let remUp = cy - y
+  while (remDown > 0 || remUp > 0) {
+    if (remDown > 0) {
+      remDown--
+      rowDown += rowBytes
+      if (rowHasColorBytes(white, black, rowDown, slotBytes)) return true
+    }
+    if (remUp > 0) {
+      remUp--
+      rowUp -= rowBytes
+      if (rowHasColorBytes(white, black, rowUp, slotBytes)) return true
+    }
+  }
+  return false
+}
+
 /** @internal Probe a glyph without constructing a colour band. */
 export function slotHasColor(
   white: Uint8ClampedArray,
@@ -37,38 +128,35 @@ export function slotHasColor(
   if (LITTLE_ENDIAN && (white.byteOffset & 3) === 0 && (black.byteOffset & 3) === 0) {
     const light = new Int32Array(white.buffer, white.byteOffset, white.byteLength >>> 2)
     const dark = new Int32Array(black.buffer, black.byteOffset, black.byteLength >>> 2)
-    const highBits = 0x808080
-    let row = slot.y * width + slot.x
-    const end = row + slot.height * width
-    const slotW = slot.width
-    for (; row < end; row += width) {
-      for (let at = row, rowEnd = row + slotW; at < rowEnd; at++) {
-        const w = light[at]!
-        if (w >= 0) continue
-        const b = dark[at]!
-        if ((w & ~b & highBits) === highBits && ((w - b) & highBits) === highBits) continue
-        return true
-      }
-    }
-    return false
+    return slotHasColor32(light, dark, width, slot)
   }
-  const rowBytes = width * 4
-  const slotBytes = slot.width * 4
-  const start = (slot.y * width + slot.x) * 4
-  const end = start + slot.height * rowBytes
-  for (let row = start; row < end; row += rowBytes) {
-    for (let at = row; at < row + slotBytes; at += 4) {
-      if (white[at + 3]! < 128) continue
-      if (
-        white[at]! - black[at]! < 128 ||
-        white[at + 1]! - black[at + 1]! < 128 ||
-        white[at + 2]! - black[at + 2]! < 128
-      ) {
-        return true
-      }
-    }
+  return slotHasColorBytes(white, black, width, slot)
+}
+
+/** @internal Classify band slots without WASM copies or allocating a dilated output buffer. */
+export function classifyColorBandSlots(
+  white: Uint8ClampedArray,
+  black: Uint8ClampedArray,
+  width: number,
+  slots: readonly ColorSlot[],
+): boolean[] {
+  const colored = new Array<boolean>(slots.length)
+  if (slots.length === 0) return colored
+  if (width <= 0 || white.byteLength === 0 || black.byteLength === 0) {
+    return colored.fill(false)
   }
-  return false
+  if (LITTLE_ENDIAN && (white.byteOffset & 3) === 0 && (black.byteOffset & 3) === 0) {
+    const light = new Int32Array(white.buffer, white.byteOffset, white.byteLength >>> 2)
+    const dark = new Int32Array(black.buffer, black.byteOffset, black.byteLength >>> 2)
+    for (let i = 0; i < slots.length; i++) {
+      colored[i] = slotHasColor32(light, dark, width, slots[i]!)
+    }
+    return colored
+  }
+  for (let i = 0; i < slots.length; i++) {
+    colored[i] = slotHasColorBytes(white, black, width, slots[i]!)
+  }
+  return colored
 }
 
 let scratchDistances = new Uint16Array(0)
@@ -366,6 +454,13 @@ function getColorMemViews(mem: WebAssembly.Memory): {
   return { u8: colorMemU8!, i32: colorMemI32!, u32: colorMemU32! }
 }
 
+function rowHasWords(words: Uint32Array, start: number, count: number): boolean {
+  for (let at = start, end = start + count; at < end; at++) {
+    if (words[at]) return true
+  }
+  return false
+}
+
 function classifyColoredSlots(
   words: Uint32Array,
   wordOffset: number,
@@ -374,19 +469,38 @@ function classifyColoredSlots(
 ): boolean[] {
   const colored = new Array<boolean>(slots.length)
   for (let i = 0; i < slots.length; i++) {
-    const slot = slots[i]!
-    const xEnd = slot.x + slot.width
-    const yEnd = slot.y + slot.height
+    const { x, y, width: slotW, height } = slots[i]!
+    if (slotW <= 0 || height <= 0) {
+      colored[i] = false
+      continue
+    }
+    const cy = y + (height >> 1)
+    let rowDown = wordOffset + cy * width + x
+    if (rowHasWords(words, rowDown, slotW)) {
+      colored[i] = true
+      continue
+    }
+    let rowUp = rowDown
+    let remDown = y + height - 1 - cy
+    let remUp = cy - y
     let found = false
-    for (let y = slot.y; y < yEnd; y++) {
-      const row = wordOffset + y * width
-      for (let x = slot.x; x < xEnd; x++) {
-        if (words[row + x]) {
+    while (remDown > 0 || remUp > 0) {
+      if (remDown > 0) {
+        remDown--
+        rowDown += width
+        if (rowHasWords(words, rowDown, slotW)) {
           found = true
           break
         }
       }
-      if (found) break
+      if (remUp > 0) {
+        remUp--
+        rowUp -= width
+        if (rowHasWords(words, rowUp, slotW)) {
+          found = true
+          break
+        }
+      }
     }
     colored[i] = found
   }
