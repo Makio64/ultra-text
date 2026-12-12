@@ -6,8 +6,28 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.5.0] - 2026-12-12
+
+### Added
+
+- `TextBatch.setTexts(edits)` updates several labels in one queued operation with one change notification.
+  Compatible static edits reuse geometry and GPU buffers.
+
+### Changed
+
+- Stable edits to separate DOM blocks skip unchanged glyphs between them.
+- `TextBatch` reuses validated label styles, overlaps eligible GPU setup with capture and limits
+  uploads for small groups of distant labels.
+- `DomText` overlaps outline and color texture imports with first-frame preparation and skips
+  unused incremental layout work for pixel-snapped or reshaped text.
+
 ### Fixed
 
+- `TextBatch` preserves label positions changed by a custom fill while replacing the material.
+- Slug vanilla rechecks the metadata width when a layout changes its size-switch flag.
+- Slug and Windfoil restore the correct glyph colors when a newer rebuild supersedes an edit.
+- Slug vanilla cached updates match fresh glyph positions and preserve color-only edits when the
+  layout shares requests and blocks.
 - Fixed missing references in emitted TypeScript declarations for consumers using full library checks.
 - Updated the bundled Agent Skill and README with renderer-specific examples, correct reflow units,
   and teardown instructions that keep the first frame visible.
@@ -409,7 +429,8 @@ First public release, for Three.js r187 (`>=0.187.0 <0.188.0`).
   with typed-array instance packs.
 - Enforced size budgets for the public entry and each optional chunk.
 
-[Unreleased]: https://github.com/Makio64/ultra-text/compare/v1.4.0...HEAD
+[Unreleased]: https://github.com/Makio64/ultra-text/compare/v1.5.0...HEAD
+[1.5.0]: https://github.com/Makio64/ultra-text/releases/tag/v1.5.0
 [1.4.0]: https://github.com/Makio64/ultra-text/releases/tag/v1.4.0
 [1.3.0]: https://www.npmjs.com/package/ultra-text/v/1.3.0
 [1.2.0]: https://www.npmjs.com/package/ultra-text/v/1.2.0

@@ -9,6 +9,7 @@ import {
   isImmutableCapture,
   isUnclippedSnapshot,
   snapshotFlags,
+  supportsIncrementalCapture,
 } from './markup.js'
 import {
   DEPTH_ATTRIBUTE,
@@ -260,6 +261,8 @@ export interface SnapshotIncrementalPatch {
   readonly dirtyStart: number
   readonly dirtyOldEnd: number
   readonly dirtyNewEnd: number
+  /** Ordered [start, end) pairs when clean blocks between edits retain their offsets. */
+  readonly dirtyRanges?: readonly number[] | undefined
   readonly prevCount: number
   readonly newCount: number
   readonly constZ: number | null
@@ -308,15 +311,7 @@ const optKeyStr = (o: DomSdfOptions): string =>
   `${o.textSelector ?? DEFAULT_TEXT_SELECTOR}\u0001${o.rectSelector ?? DEFAULT_RECT_SELECTOR}\u0001${o.ignoreSelector ?? DEFAULT_IGNORE_SELECTOR}\u0001${o.bakeSize ?? 96}\u0001${o.pixelsPerUnit ?? 1}\u0001${o.cjkLineBreaking !== false}\u0001${o.rtlReflow !== false}\u0001${shapesClusters(o)}\u0001${o.textBackend ?? 'sdf'}\u0001${o.textDepth ?? 1}\u0001${o.includeRootBackground !== false}\u0001${o.panelDepth ?? -1}\u0001${o.rectDepth ?? 0}\u0001${o.extraGlyphs ?? ''}`
 
 function incrementalOptKey(o: DomSdfOptions): string | null {
-  return o.svg ||
-    o.textShaping === 'browser' ||
-    (o.layoutEngine ?? 'range') !== 'range' ||
-    o.outline === 'css' ||
-    o.dropShadow === 'css' ||
-    o.pixelSnap ||
-    o.reshape
-    ? null
-    : optKeyStr(o)
+  return supportsIncrementalCapture(o) ? optKeyStr(o) : null
 }
 
 const styleNodeIds = new WeakMap<Node, number>()
@@ -2937,7 +2932,7 @@ export function collectDomSnapshotIncremental(
   }
   const maxDirty = Math.max(8, blockCount >> 3)
   const dirtyIndices: number[] = []
-  const paintDirtyIndices: number[] = []
+  let paintOnly: boolean | undefined
   let reboundNodes: Map<number, Text> | undefined
   let hinted = false
   let invalidHint = false
@@ -2964,18 +2959,16 @@ export function collectDomSnapshotIncremental(
         (entry[22] ? 1 : 0)
       if (lac !== expAc || el.id !== entry[6] || depthAttrOf(el) !== entry[7]) return -1
     }
-    if (tc) {
-      if (styleOrCls || paintDirtyIndices.length || dirtyIndices.length >= maxDirty) return 1
+    if (tc && styleOrCls) return 1
+    if (tc || styleOrCls) {
+      if (dirtyIndices.length >= maxDirty || (dirtyIndices.length && paintOnly !== styleOrCls))
+        return 1
+      paintOnly = styleOrCls
       dirtyIndices.push(i)
-    } else {
-      if (tn !== entry[1]) {
-        reboundNodes ??= new Map()
-        reboundNodes.set(i, tn)
-      }
-      if (styleOrCls) {
-        if (dirtyIndices.length || paintDirtyIndices.length >= maxDirty) return 1
-        paintDirtyIndices.push(i)
-      }
+    }
+    if (!tc && tn !== entry[1]) {
+      reboundNodes ??= new Map()
+      reboundNodes.set(i, tn)
     }
     return 0
   }
@@ -3010,13 +3003,12 @@ export function collectDomSnapshotIncremental(
     }
     if (!validHints) {
       invalidHint = true
-      dirtyIndices.length = paintDirtyIndices.length = 0
+      dirtyIndices.length = 0
       reboundNodes = undefined
-    } else if (!dirtyIndices.length && !paintDirtyIndices.length) {
+    } else if (!dirtyIndices.length) {
       return fullCapture()
     } else {
       if (dirtyIndices.length > 1) dirtyIndices.sort((a, b) => a - b)
-      if (paintDirtyIndices.length > 1) paintDirtyIndices.sort((a, b) => a - b)
       hinted = true
     }
   } else if (dirtyHints && dirtyHints.size > maxDirty) {
@@ -3040,12 +3032,12 @@ export function collectDomSnapshotIncremental(
       }
       el = el.nextElementSibling
     }
-    if (el !== null || (dirtyIndices.length === 0 && paintDirtyIndices.length === 0)) {
+    if (el !== null || dirtyIndices.length === 0) {
       return fullCapture()
     }
   }
 
-  const hasInFlowDirty = dirtyIndices.some((bi) => !entries[bi]![8])
+  const hasInFlowDirty = !paintOnly && dirtyIndices.some((bi) => !entries[bi]![8])
   const [rootLeft, rootTop, cachedRootRight, cachedRootBottom, rootWidth, rootHeight] =
     cachedRootRect
   let liveRootRight = cachedRootRight
@@ -3066,12 +3058,17 @@ export function collectDomSnapshotIncremental(
     return fullCapture()
   }
 
+  // Dirty indices are in document order. Keep contiguous edits together and retain
+  // the covering interval for consumers that cannot skip unchanged blocks.
+  const ranges: number[] = []
+  const markRange = (start: number, end: number): void => {
+    if (ranges.at(-1) === start) ranges[ranges.length - 1] = end
+    else ranges.push(start, end)
+  }
+  let stableOffsets = !hasInFlowDirty
   const finishMulti = (
     glyphs: GlyphLayout[],
     nextE: readonly MultiBlockEntry[],
-    dirtyStart: number,
-    dirtyOldEnd: number,
-    dirtyNewEnd: number,
     sum: readonly [number, number, number],
     colorOnly = false,
     h = prevSnapshot.height,
@@ -3086,6 +3083,7 @@ export function collectDomSnapshotIncremental(
     odc = offDevCount,
     rm = requestMap,
   ): DomLayoutSnapshot => {
+    const dirtyOldEnd = ranges.at(-1) ?? 0
     const snap = commitIncSnapshot(
       prevSnapshot.width,
       h,
@@ -3095,12 +3093,12 @@ export function collectDomSnapshotIncremental(
       reqs,
       sig,
       lc,
-      dirtyStart,
+      ranges[0] ?? 0,
       dirtyOldEnd,
-      dirtyNewEnd,
+      dirtyOldEnd + glyphs.length - prevSnapshot.glyphs.length,
       sum,
       needsRequestRebuild,
-      colorOnly ? { colorOnly: true } : undefined,
+      { colorOnly, dirtyRanges: stableOffsets && ranges.length > 2 ? ranges : undefined },
       prevSnapshot,
       root,
       rootStyle,
@@ -3133,7 +3131,7 @@ export function collectDomSnapshotIncremental(
     return snap
   }
 
-  if (paintDirtyIndices.length > 0) {
+  if (paintOnly) {
     const stripPaint = (s: string | null) =>
       s
         ? s
@@ -3145,7 +3143,7 @@ export function collectDomSnapshotIncremental(
     const prevGlyphs = prevSnapshot.glyphs
     const immutable = isImmutableCapture()
     const paintVals: (readonly [MutableGlyph['color'], CSSStyleDeclaration])[] = []
-    for (const bi of paintDirtyIndices) {
+    for (const bi of dirtyIndices) {
       const entry = entries[bi]!
       const block = entry[0]
       const style = view.getComputedStyle(block)
@@ -3176,10 +3174,8 @@ export function collectDomSnapshotIncremental(
       ? prevGlyphs.slice()
       : prevGlyphs.map((g): GlyphLayout => ({ ...g, clip: [...g.clip] }))
     const nextEntries = entries.slice()
-    let dirtyStart = 0
-    let dirtyOldEnd = 0
-    for (let pi = 0; pi < paintDirtyIndices.length; pi++) {
-      const bi = paintDirtyIndices[pi]!
+    for (let pi = 0; pi < dirtyIndices.length; pi++) {
+      const bi = dirtyIndices[pi]!
       const prevEntry = entries[bi]!
       const block = prevEntry[0]
       const gStart = prevEntry[9]
@@ -3190,8 +3186,7 @@ export function collectDomSnapshotIncremental(
       nextInl[15] = nextColor
       ;(nextInl as unknown[])[19] = undefined
       if (!sameBox4(prevColor, nextColor)) {
-        if (!dirtyOldEnd) dirtyStart = gStart
-        dirtyOldEnd = gEnd
+        markRange(gStart, gEnd)
         for (let k = gStart; k < gEnd; k++) nextGlyphs[k] = { ...nextGlyphs[k]!, color: nextColor }
       }
       const updatedEntry: MultiBlockEntry = [...prevEntry] as MultiBlockEntry
@@ -3214,15 +3209,7 @@ export function collectDomSnapshotIncremental(
         }
       }
     }
-    return finishMulti(
-      nextGlyphs,
-      nextEntries,
-      dirtyStart,
-      dirtyOldEnd,
-      dirtyOldEnd,
-      prevGlyphSummary,
-      true,
-    )
+    return finishMulti(nextGlyphs, nextEntries, prevGlyphSummary, true)
   }
 
   let blockDys: Float64Array | null = null
@@ -3508,9 +3495,6 @@ export function collectDomSnapshotIncremental(
   const newCount = prevCount + totalDelta
   const immutable = isImmutableCapture()
   const nextBlocks = prevSnapshot.blocks.slice()
-  let dirtyStart = prevCount
-  let dirtyOldEnd = 0
-  let anyDirtyGlyphSpan = false
 
   const updateDirtyEntry = (
     res: DirtyResult,
@@ -3562,13 +3546,17 @@ export function collectDomSnapshotIncremental(
     return updatedEntry
   }
 
-  const zeroDeltaImmutable = totalDelta === 0 && !hasInFlowDirty && immutable
-  const nextGlyphs = zeroDeltaImmutable ? prevGlyphs.slice() : new Array<GlyphLayout>(newCount)
-  const nextEntries = zeroDeltaImmutable ? entries.slice() : new Array<MultiBlockEntry>(blockCount)
+  // A grow and a shrink can cancel each other while shifting every label
+  // between them. Check each block before visiting just the dirty entries.
+  stableOffsets &&= immutable && results.every((r) => r[5].length === r[1][10] - r[1][9])
+  const nextGlyphs = stableOffsets ? prevGlyphs.slice() : new Array<GlyphLayout>(newCount)
+  const nextEntries = stableOffsets ? entries.slice() : new Array<MultiBlockEntry>(blockCount)
   let dstCursor = 0
   let shift = 0
+  const skipClean = stableOffsets && !reboundNodes
   let dIdx = 0
-  for (let i = 0; i < blockCount; i++) {
+  for (let cursor = 0; cursor < (skipClean ? results.length : blockCount); cursor++) {
+    const i = skipClean ? results[cursor]![0] : cursor
     const prevEntry = entries[i]!
     const rebound = reboundNodes?.get(i)
     if (dIdx < results.length && results[dIdx]![0] === i) {
@@ -3577,17 +3565,13 @@ export function collectDomSnapshotIncremental(
       const oldEnd = prevEntry[10]
       const newStart = oldStart + shift
       const newEnd = newStart + res[5].length
-      if (zeroDeltaImmutable) dstCursor = newStart
+      if (stableOffsets) dstCursor = newStart
       for (const g of res[5]) nextGlyphs[dstCursor++] = g
       shift += res[5].length - (oldEnd - oldStart)
       nextBlocks[i] = res[7]
       nextEntries[i] = updateDirtyEntry(res, newStart, newEnd)
       if (oldEnd > oldStart || res[5].length > 0) {
-        if (!anyDirtyGlyphSpan) {
-          dirtyStart = oldStart
-          anyDirtyGlyphSpan = true
-        }
-        dirtyOldEnd = oldEnd
+        markRange(oldStart, oldEnd)
       }
     } else {
       const gStart = prevEntry[9]
@@ -3597,7 +3581,7 @@ export function collectDomSnapshotIncremental(
       const shifted = shiftY !== 0
       let blockClip: readonly [number, number, number, number] | undefined
       if (!shifted) {
-        if (zeroDeltaImmutable && shift === 0) {
+        if (stableOffsets && shift === 0) {
           dstCursor = gEnd
         } else if (immutable) {
           for (let k = gStart; k < gEnd; k++) nextGlyphs[dstCursor++] = prevGlyphs[k]!
@@ -3635,15 +3619,11 @@ export function collectDomSnapshotIncremental(
               prevBl.clip[3] + shiftY,
             ],
           }
-          if (!anyDirtyGlyphSpan) {
-            dirtyStart = gStart
-            anyDirtyGlyphSpan = true
-          }
-          dirtyOldEnd = gEnd
+          markRange(gStart, gEnd)
         }
       }
       if (shift === 0 && !rebound && dy === 0) {
-        if (!zeroDeltaImmutable) nextEntries[i] = prevEntry
+        if (!stableOffsets) nextEntries[i] = prevEntry
       } else {
         const shiftedEntry: MultiBlockEntry = [...prevEntry] as MultiBlockEntry
         if (rebound) shiftedEntry[1] = rebound
@@ -3678,11 +3658,6 @@ export function collectDomSnapshotIncremental(
       }
     }
   }
-  if (!anyDirtyGlyphSpan) {
-    dirtyStart = 0
-    dirtyOldEnd = 0
-  }
-  const dirtyNewEnd = dirtyOldEnd + totalDelta
 
   let oMinZ = Infinity
   let dOld = 0
@@ -3733,9 +3708,6 @@ export function collectDomSnapshotIncremental(
   return finishMulti(
     nextGlyphs,
     nextEntries,
-    dirtyStart,
-    dirtyOldEnd,
-    dirtyNewEnd,
     nextSum,
     false,
     liveRootHeight * invScale,

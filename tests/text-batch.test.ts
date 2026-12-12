@@ -1,6 +1,8 @@
+import { vec4 } from 'three/tsl'
 import {
   BundleGroup,
   Group,
+  InstancedBufferGeometry,
   Mesh,
   MeshBasicNodeMaterial,
   OrthographicCamera,
@@ -15,8 +17,11 @@ import {
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type * as AppendAtlasModule from '../src/atlas/appendAtlas.js'
+import type * as BuildAtlasModule from '../src/atlas/buildAtlas.js'
+import * as gpuAtlas from '../src/atlas/gpuAtlas.js'
 import type * as RasterModule from '../src/atlas/rasterize.js'
 import type { RasterizeOptions } from '../src/atlas/rasterize.js'
+import * as glyphGeometry from '../src/text/glyphGeometry.js'
 import type {
   BuildSdfAtlasOptions,
   DomLayoutSnapshot,
@@ -48,6 +53,7 @@ const mocks = vi.hoisted(() => ({
         renderer: WebGPURenderer,
         raster: RasterAtlas,
         options?: BuildSdfAtlasOptions,
+        hook?: BuildAtlasModule.ProvisionalAtlasHook,
       ) => Promise<SdfAtlas>
     >(),
   appendGlyphs: vi.fn<typeof AppendAtlasModule.appendGlyphs>(),
@@ -62,7 +68,8 @@ vi.mock('../src/atlas/rasterize.js', async (importOriginal) => ({
   rasterizeGlyphAtlas: mocks.rasterize,
 }))
 
-vi.mock('../src/atlas/buildAtlas.js', () => ({
+vi.mock('../src/atlas/buildAtlas.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof BuildAtlasModule>()),
   buildSdfAtlas: mocks.buildAtlas,
 }))
 
@@ -171,6 +178,14 @@ function makeRaster(requests: readonly GlyphRequest[] = []): RasterAtlas {
   }
 }
 
+function deferred<T>() {
+  let resolve!: (value: T) => void
+  const promise = new Promise<T>((done) => {
+    resolve = done
+  })
+  return { promise, resolve }
+}
+
 function makeRenderer(): WebGPURenderer {
   return {
     initialized: true,
@@ -225,6 +240,88 @@ afterEach(() => {
 })
 
 describe('TextBatch', () => {
+  it('starts GPU preparation before capture, respecting CPU and cold Windows auto choices', async () => {
+    const prepare = vi.spyOn(gpuAtlas, 'prepareAtlasPasses').mockImplementation(() => undefined)
+    const renderer = makeRenderer()
+    const entries = [{ text: 'A' }]
+    vi.spyOn(navigator, 'platform', 'get').mockReturnValue('Win32')
+    Object.assign(renderer.backend, {
+      device: { adapterInfo: { vendor: 'nvidia', architecture: 'blackwell' } },
+    })
+    ;(await TextBatch.create(renderer, entries, { atlasMode: 'auto' })).dispose()
+    ;(await TextBatch.create(renderer, entries, { atlasMode: 'cpu', quality: 'high' })).dispose()
+    expect(prepare).not.toHaveBeenCalled()
+
+    mocks.snapshot.mockClear()
+    const pending = TextBatch.create(renderer, entries, { quality: 'high', padding: 10 })
+    expect(prepare).toHaveBeenCalledOnce()
+    expect(prepare).toHaveBeenCalledWith(
+      renderer,
+      10,
+      true,
+      expect.any(AbortSignal),
+      expect.any(Number),
+    )
+    expect(mocks.snapshot).not.toHaveBeenCalled()
+    ;(await pending).dispose()
+    ;(await TextBatch.create(renderer, entries, { atlasMode: 'gpu' })).dispose()
+    expect(prepare).toHaveBeenCalledTimes(2)
+    Object.assign(renderer, { initialized: false })
+    ;(await TextBatch.create(renderer, entries, { atlasMode: 'gpu' })).dispose()
+    expect(prepare).toHaveBeenCalledTimes(2)
+  })
+
+  it('adopts staged geometry only after its GPU atlas validates', async () => {
+    const pack = vi.spyOn(glyphGeometry, 'createBatchedGlyphGeometry')
+    const candidate = { ...makeAtlas(), mode: 'gpu' as const }
+    const onChange = vi.fn()
+    mocks.buildAtlas.mockImplementationOnce((_renderer, _raster, _options, hook) => {
+      hook?.stage(candidate)
+      expect(pack).toHaveBeenCalledOnce()
+      expect(onChange).not.toHaveBeenCalled()
+      return Promise.resolve(candidate)
+    })
+    const batch = await TextBatch.create(makeRenderer(), [{ text: 'AB' }], { onChange })
+    expect(pack).toHaveBeenCalledOnce()
+    expect(pack).toHaveReturnedWith(expect.objectContaining({ geometry: batch.mesh.geometry }))
+    expect(onChange).toHaveBeenCalledOnce()
+    batch.dispose()
+  })
+
+  it('releases staged geometry on rollback and repacks against the fallback atlas', async () => {
+    const pack = vi.spyOn(glyphGeometry, 'createBatchedGlyphGeometry')
+    const dispose = vi.spyOn(InstancedBufferGeometry.prototype, 'dispose')
+    const fallback = makeAtlas(['A'])
+    mocks.buildAtlas.mockImplementationOnce((_renderer, _raster, _options, hook) => {
+      hook?.stage({ ...makeAtlas(), mode: 'gpu' })
+      hook?.rollback()
+      expect(dispose).toHaveBeenCalledOnce()
+      return Promise.resolve(fallback)
+    })
+    const batch = await TextBatch.create(makeRenderer(), [{ text: 'AB' }])
+    expect(pack).toHaveBeenCalledTimes(2)
+    expect(batch.mesh.geometry.instanceCount).toBe(1)
+    expect(batch.atlasTexture).toBe(fallback.texture)
+    batch.dispose()
+  })
+
+  it('cleans up both staged geometry and the returned atlas when creation aborts', async () => {
+    const controller = new AbortController()
+    const dispose = vi.spyOn(InstancedBufferGeometry.prototype, 'dispose')
+    const candidate = { ...makeAtlas(), mode: 'gpu' as const }
+    mocks.buildAtlas.mockImplementationOnce((_renderer, _raster, _options, hook) => {
+      hook?.stage(candidate)
+      controller.abort(new Error('cancel validation'))
+      return Promise.resolve(candidate)
+    })
+    await expect(
+      TextBatch.create(makeRenderer(), [{ text: 'A' }], { signal: controller.signal }),
+    ).rejects.toThrow('cancel validation')
+    expect(candidate.dispose).toHaveBeenCalledOnce()
+    expect(dispose).toHaveBeenCalledOnce()
+    expect(document.querySelector('[data-ultra-text-host]')).toBeNull()
+  })
+
   it('builds a single-draw-call Group with clipped DOM host, literal text, and static motion defaults', async () => {
     const renderer = makeRenderer()
     const onChange = vi.fn()
@@ -397,6 +494,331 @@ describe('TextBatch', () => {
     batch.dispose()
   })
 
+  it.each(['setText', 'add'] as const)(
+    'retains placements changed by a replacement fill during %s',
+    async (method) => {
+      const fill = vi.fn(() => vec4(1))
+      const batch = await TextBatch.create(
+        makeRenderer(),
+        [{ text: 'A' }, { text: '', scale: 2 }],
+        {
+          motion: method === 'add' ? { mode: 'slide-up' } : false,
+          fill,
+        },
+      )
+      const original = batch.mesh.material
+      fill.mockImplementationOnce(() => {
+        batch.setPosition(0, 9, 7, 2)
+        batch.setPosition(1, 42, 5, 0)
+        return vec4(1)
+      })
+      if (method === 'add') await batch.add({ text: 'BBB', position: [3, 4, 5] })
+      else await batch.setText(1, 'BBB')
+
+      expect(batch.mesh.material).not.toBe(original)
+      expect(transformAt(batch, 0)).toEqual([9, 7, 2, 1, 0, 0, 0, 1])
+      expect(transformAt(batch, 1)).toEqual([42, 5, 0, 2, 0, 0, 0, 1])
+      if (method === 'add') {
+        expect(transformAt(batch, 2).slice(0, 3)).toEqual([3, 4, 5])
+        expect(batch.mesh.material.maxSequence.value).toBe(2)
+      }
+      batch.dispose()
+    },
+  )
+
+  it('batches DOM writes, keeps the last edit per index, and snapshots caller input', async () => {
+    const onChange = vi.fn()
+    const batch = await TextBatch.create(makeRenderer(), [{ text: 'A' }, { text: 'B' }], {
+      onChange,
+    })
+    const host = document.querySelector('[data-ultra-text-host]')!
+    const edits: [number, string][] = [
+      [1, 'Ω'],
+      [0, 'BB'],
+      [1, 'AA'],
+    ]
+    mocks.snapshot.mockClear().mockImplementation((el) => {
+      expect(host.textContent).toBe('BBAA')
+      return makeSnapshot(el.textContent)
+    })
+    onChange.mockClear()
+    const pending = batch.setTexts(edits)
+    edits[1]![1] = 'wrong'
+    edits.length = 0
+    expect(await pending).toBe(batch)
+    expect(mocks.snapshot).toHaveBeenCalledTimes(2)
+    expect(mocks.appendGlyphs).not.toHaveBeenCalled()
+    expect(batch.stats.glyphs).toBe(4)
+    expect(onChange).toHaveBeenCalledExactlyOnceWith(batch, 'setText')
+    await batch.setTexts([])
+    expect(onChange).toHaveBeenCalledOnce()
+    batch.dispose()
+    await expect(batch.setTexts([])).rejects.toThrow('disposed')
+  })
+
+  it('validates the queued batch before writing and restores every item on capture failure', async () => {
+    const batch = await TextBatch.create(makeRenderer(), [
+      { text: 'A' },
+      { text: 'B' },
+      { text: 'C' },
+    ])
+    const host = document.querySelector('[data-ultra-text-host]')!
+    const removal = batch.remove(2)
+    const invalid = batch.setTexts([
+      [0, 'wrong'],
+      [2, 'removed'],
+    ])
+    await removal
+    await expect(invalid).rejects.toThrow('removed')
+    await expect(
+      batch.setTexts([
+        [1, 'wrong'],
+        [1.2, 'bad'],
+      ]),
+    ).rejects.toThrow(RangeError)
+    expect(host.textContent).toBe('AB')
+    const original = batch.mesh.geometry
+    mocks.snapshot
+      .mockImplementationOnce(() => makeSnapshot('B'))
+      .mockImplementationOnce(() => {
+        throw Error('read failed')
+      })
+    await expect(
+      batch.setTexts([
+        [0, 'B'],
+        [1, 'A'],
+      ]),
+    ).rejects.toThrow('read failed')
+    expect(host.textContent).toBe('AB')
+    expect(batch.mesh.geometry).toBe(original)
+    await batch.setTexts([
+      [0, ''],
+      [1, 'A'],
+    ])
+    expect(batch.stats.glyphs).toBe(1)
+    batch.dispose()
+  })
+
+  it('grows the atlas in edit order, publishing only after all replacements are ready', async () => {
+    const onChange = vi.fn()
+    const batch = await TextBatch.create(makeRenderer(), [{ text: 'A' }, { text: 'B' }], {
+      onChange,
+    })
+    const prev = batch.atlasTexture
+    const tmp = makeAtlas(['C', 'B'])
+    const started = deferred<undefined>()
+    const last = deferred<SdfAtlas>()
+    mocks.buildAtlas.mockResolvedValueOnce(tmp).mockImplementationOnce(() => {
+      started.resolve(undefined)
+      return last.promise
+    })
+    const pending = batch.setTexts([
+      [0, 'discarded'],
+      [1, 'D'],
+      [0, 'CC'],
+    ])
+    await started.promise
+    const keys = mocks.rasterize.mock.calls.map(([, reqs]) => reqs.map((r) => r.character))
+    expect(keys).toEqual([
+      ['A', 'B'],
+      ['C', 'B'],
+      ['C', 'D'],
+    ])
+    expect(batch.atlasTexture).toBe(prev)
+    expect(onChange).toHaveBeenCalledOnce()
+    batch.setMotion({ mode: 'slide-up' })
+    expect(batch.mesh.geometry.instanceCount).toBe(2)
+    batch.setPosition(1, 4, 5, 6)
+    last.resolve(makeAtlas(['C', 'D']))
+    await pending
+    expect(tmp.dispose.mock.calls).toHaveLength(1)
+    expect(batch.mesh.geometry.instanceCount).toBe(3)
+    expect(transformAt(batch, 1).slice(0, 3)).toEqual([4, 5, 6])
+    expect(onChange).toHaveBeenCalledTimes(2)
+    batch.dispose()
+  })
+
+  it('releases provisional atlases and keeps the old batch when the last edit fails', async () => {
+    const batch = await TextBatch.create(makeRenderer(), [{ text: 'A' }, { text: 'B' }])
+    const prev = batch.atlasTexture
+    const tmp = makeAtlas(['C', 'B'])
+    mocks.buildAtlas.mockResolvedValueOnce(tmp).mockRejectedValueOnce(Error('overflow'))
+    await expect(
+      batch.setTexts([
+        [0, 'C'],
+        [1, 'D'],
+      ]),
+    ).rejects.toThrow('overflow')
+    expect(tmp.dispose.mock.calls).toHaveLength(1)
+    expect(batch.atlasTexture).toBe(prev)
+    expect(document.querySelector('[data-ultra-text-host]')!.textContent).toBe('AB')
+    await batch.setText(0, 'B')
+    expect(batch.atlasTexture).toBe(prev)
+    batch.dispose()
+  })
+
+  it.each(['setText', 'setTexts', 'add'] as const)(
+    'notifies %s subscribers before disposal queued during capture',
+    async (method) => {
+      const events: [string, number][] = []
+      const batch = await TextBatch.create(makeRenderer(), [{ text: 'AB' }], {
+        onChange: (current, reason) => events.push([reason, current.stats.glyphs]),
+      })
+      mocks.snapshot.mockImplementationOnce((el) => {
+        queueMicrotask(() => batch.dispose())
+        return makeSnapshot(el.textContent)
+      })
+      if (method === 'add') await batch.add({ text: 'A' })
+      else if (method === 'setText') await batch.setText(0, 'BA')
+      else await batch.setTexts([[0, 'B']])
+      expect(events).toEqual([
+        ['init', 2],
+        method === 'add' ? ['add', 3] : ['setText', method === 'setText' ? 2 : 1],
+      ])
+      expect(batch.atlasTexture).toBeNull()
+    },
+  )
+
+  it('leaves the published replacement intact if onChange throws', async () => {
+    const onChange = vi.fn()
+    const batch = await TextBatch.create(makeRenderer(), [{ text: 'A' }], { onChange })
+    const next = makeAtlas(['B'])
+    mocks.buildAtlas.mockResolvedValueOnce(next)
+    onChange.mockImplementationOnce(() => {
+      throw Error('consumer')
+    })
+    await expect(batch.setTexts([[0, 'BB']])).rejects.toThrow('consumer')
+    expect(batch.atlasTexture).toBe(next.texture)
+    expect(batch.stats.glyphs).toBe(2)
+    expect(next.dispose.mock.calls).toHaveLength(0)
+    expect(document.querySelector('[data-ultra-text-host]')!.textContent).toBe('BB')
+    batch.dispose()
+    expect(next.dispose.mock.calls).toHaveLength(1)
+  })
+
+  it('aborts a group waiting on fonts without swapping live content', async () => {
+    const controller = new AbortController()
+    const batch = await TextBatch.create(makeRenderer(), [{ text: 'A' }, { text: 'B' }], {
+      signal: controller.signal,
+    })
+    const previous = batch.mesh.geometry
+    Object.defineProperty(document, 'fonts', {
+      configurable: true,
+      value: { ready: deferred<undefined>().promise },
+    })
+    const pending = batch.setTexts([
+      [0, 'B'],
+      [1, 'A'],
+    ])
+    await Promise.resolve()
+    controller.abort()
+    await expect(pending).rejects.toMatchObject({ name: 'AbortError' })
+    expect(batch.mesh.geometry).toBe(previous)
+    expect(document.querySelector('[data-ultra-text-host]')!.textContent).toBe('AB')
+    batch.dispose()
+  })
+
+  it('retains compatible buffers, preserving pending edits and moving only changed glyphs', async () => {
+    const atlas = makeAtlas()
+    atlas.glyphs.set('face\u0000B', { ...makeSlot('B'), u0: 0.5, planeX0: 2 })
+    mocks.buildAtlas.mockResolvedValueOnce(atlas)
+    const batch = await TextBatch.create(
+      makeRenderer(),
+      Array.from({ length: 100 }, () => ({ text: 'A' })),
+    )
+    const geometry = batch.mesh.geometry
+    const disposed = vi.spyOn(geometry, 'dispose')
+    const transforms = geometry.getAttribute('sdfGroupTransforms')
+    const rects = geometry.getAttribute('sdfRect') as StorageBufferAttribute
+    const uv = geometry.getAttribute('sdfUvRect') as StorageBufferAttribute
+    const before = rects.array.slice()
+    batch.setPosition(15, 1, 2, 3)
+    await batch.setTexts([
+      [99, 'B'],
+      [0, 'B'],
+    ])
+    await batch.setText(98, 'B')
+    expect(batch.mesh.geometry).toBe(geometry)
+    expect(geometry.getAttribute('sdfGroupTransforms')).toBe(transforms)
+    expect(transformAt(batch, 15).slice(0, 3)).toEqual([1, 2, 3])
+    expect(rects.array[0]).toBe(before[0]! + 1)
+    expect(rects.array.slice(4, 98 * 4)).toEqual(before.slice(4, 98 * 4))
+    expect(rects.array[99 * 4]).toBe(before[99 * 4]! + 1)
+    for (const attr of [rects, uv]) {
+      expect(attr.updateRanges).toEqual(
+        expect.arrayContaining([
+          { start: 392, count: 8 },
+          { start: 0, count: 4 },
+        ]),
+      )
+    }
+    expect(disposed).not.toHaveBeenCalled()
+    await batch.setTexts([
+      [0, 'AA'],
+      [99, 'A'],
+    ])
+    expect(batch.mesh.geometry).not.toBe(geometry)
+    expect(disposed).toHaveBeenCalledOnce()
+    expect(batch.stats.glyphs).toBe(101)
+    batch.dispose()
+  })
+
+  it('falls back before touching the geometry when a packed attribute is missing', async () => {
+    const atlas = makeAtlas()
+    atlas.glyphs.set('face\u0000B', { ...makeSlot('B'), planeX0: 2 })
+    mocks.buildAtlas.mockResolvedValueOnce(atlas)
+    const batch = await TextBatch.create(makeRenderer(), [{ text: 'A' }])
+    const old = batch.mesh.geometry
+    const rects = old.getAttribute('sdfRect').array.slice()
+    old.deleteAttribute('sdfColor')
+    await batch.setText(0, 'B')
+    expect(batch.mesh.geometry).not.toBe(old)
+    expect(old.getAttribute('sdfRect').array).toEqual(rects)
+    expect(batch.mesh.geometry.hasAttribute('sdfColor')).toBe(true)
+    batch.dispose()
+  })
+
+  it('keeps a published replacement alive when an old geometry disposal listener throws', async () => {
+    const batch = await TextBatch.create(makeRenderer(), [{ text: 'A' }])
+    const next = makeAtlas(['B'])
+    mocks.buildAtlas.mockResolvedValueOnce(next)
+    batch.mesh.geometry.addEventListener('dispose', () => {
+      throw Error('listener')
+    })
+    await expect(batch.setText(0, 'BB')).rejects.toThrow('listener')
+    expect(batch.atlasTexture).toBe(next.texture)
+    expect(next.dispose.mock.calls).toHaveLength(0)
+    expect(batch.stats.glyphs).toBe(2)
+    expect(document.querySelector('[data-ultra-text-host]')!.textContent).toBe('BB')
+    batch.dispose()
+    expect(next.dispose.mock.calls).toHaveLength(1)
+  })
+
+  it('preflights every label before a changed depth forces a full rebuild', async () => {
+    const batch = await TextBatch.create(makeRenderer(), [{ text: 'A' }, { text: 'B' }])
+    const original = batch.mesh.geometry
+    const oldRects = original.getAttribute('sdfRect').array.slice()
+    mocks.snapshot.mockImplementation((el) => {
+      const s = makeSnapshot(el.textContent)
+      return {
+        ...s,
+        glyphs: s.glyphs.map((g) => ({
+          ...g,
+          originX: g.originX + 1,
+          z: el.textContent === 'A' ? 2 : 1,
+        })),
+      }
+    })
+    await batch.setTexts([
+      [0, 'B'],
+      [1, 'A'],
+    ])
+    expect(batch.mesh.geometry).not.toBe(original)
+    expect(original.getAttribute('sdfRect').array).toEqual(oldRects)
+    expect(batch.mesh.geometry.hasAttribute('sdfMeta')).toBe(true)
+    batch.dispose()
+  })
+
   it('supports add(), remove(), concurrent setText(), empty batches, extraGlyphs, and renderBundle', async () => {
     const renderer = makeRenderer()
     const empty = await TextBatch.create(renderer, [], { extraGlyphs: '012', renderBundle: true })
@@ -425,6 +847,35 @@ describe('TextBatch', () => {
     expect(transformAt(empty, 1)).toEqual([4, 5, 6, 1, 0, 0, 0, 1])
 
     empty.dispose()
+  })
+
+  it('serializes item CSS once per insertion and rejects invalid styles before mounting', async () => {
+    const renderer = makeRenderer()
+    const badItem = { text: 'B', css: { fontSize: Number.NaN } }
+    await expect(TextBatch.create(renderer, [{ text: 'A' }, badItem])).rejects.toThrow('finite')
+    expect(document.body.children).toHaveLength(0)
+    const fontSize = vi.fn(() => 18)
+    const item = {
+      text: 'AB',
+      css: {
+        get fontSize() {
+          return fontSize()
+        },
+      },
+    }
+    const batch = await TextBatch.create(renderer, [{ text: 'A' }, item], {
+      css: { color: 'red', fontSize: 14 },
+    })
+    const host = document.querySelector('[data-ultra-text-host]')!
+    expect(fontSize).toHaveBeenCalledOnce()
+    expect((host.children[0] as HTMLElement).style.fontSize).toBe('14px')
+    expect((host.children[1] as HTMLElement).style.fontSize).toBe('18px')
+    await expect(batch.add(badItem)).rejects.toThrow('finite')
+    expect(host.children).toHaveLength(2)
+    await batch.add(item)
+    expect(fontSize).toHaveBeenCalledTimes(2)
+    expect((host.children[2] as HTMLElement).style.color).toBe('red')
+    batch.dispose()
   })
 
   it('rejects invalid input and cleans up on abort or disposal', async () => {

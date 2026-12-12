@@ -1138,6 +1138,61 @@ describe('instanced DOM geometry', () => {
     geometry.dispose()
   })
 
+  it('preflights all sparse edits before writing, then skips the gaps for text and paint', () => {
+    const glyphs = Array.from({ length: 400 }, () => snapshot.glyphs[0]!)
+    const base = { ...snapshot, glyphs }
+    const { geometry } = createGlyphGeometry(base, atlas, 0)
+    const patch = {
+      dirtyStart: 0,
+      dirtyOldEnd: 400,
+      dirtyNewEnd: 400,
+      dirtyRanges: [0, 1, 399, 400],
+      prevCount: 400,
+      newCount: 400,
+      motionPadding: 0,
+      atlas,
+      maxSequence: 4,
+      minZ: 2,
+      maxZ: 2,
+    }
+    const edited = glyphs.slice()
+    edited[0] = { ...glyphs[0]!, originX: 18 }
+    edited[399] = { ...glyphs[399]!, glyphKey: 'missing' }
+    const rect = geometry.getAttribute('sdfRect') as BufferAttribute
+    const before = rect.array.slice()
+    const apply = (changes = edited, colorOnly = false) => {
+      const next = { ...base, glyphs: changes }
+      snapshotFlags.set(next, SNAPSHOT_FLAG_IMMUTABLE_DOM)
+      return updateIncrementalGlyphContent(geometry, { ...patch, snapshot: next, colorOnly })
+    }
+    expect(apply()).toBeNull()
+    expect(rect.array).toEqual(before)
+    expect(rect.version).toBe(0)
+
+    edited[399] = { ...glyphs[399]!, originX: 35 }
+    const readGap = vi.fn(() => glyphs[200]!)
+    Object.defineProperty(edited, 200, { get: readGap })
+    expect(apply()).toBe(4)
+    expect(readGap).not.toHaveBeenCalled()
+    expect(rect.updateRanges).toEqual([
+      { start: 0, count: 4 },
+      { start: 1596, count: 4 },
+    ])
+    const painted = glyphs.slice()
+    Object.defineProperty(painted, 200, { get: readGap })
+    for (const i of [0, 399]) painted[i] = { ...edited[i]!, color: [0, 1, 0, 1] }
+    expect(apply(painted, true)).toBe(4)
+    expect(readGap).not.toHaveBeenCalled()
+    expect((geometry.getAttribute('sdfColor') as BufferAttribute).updateRanges).toEqual(
+      rect.updateRanges,
+    )
+    const fresh = createGlyphGeometry({ ...base, glyphs: painted }, atlas, 0)
+    for (const k of Object.keys(geometry.attributes))
+      expect(geometry.getAttribute(k).array).toEqual(fresh.geometry.getAttribute(k).array)
+    fresh.geometry.dispose()
+    geometry.dispose()
+  })
+
   it('incrementally updates localized edits across delta=0, delta<0, and delta>0 with copyWithin parity', () => {
     const slotB: GlyphSlot = { ...glyphSlot, key: 'face\u0000B', character: 'B', u0: 0.5, u1: 0.75 }
     const multiAtlas: SdfAtlas = {

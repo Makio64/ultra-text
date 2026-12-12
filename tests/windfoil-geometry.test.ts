@@ -17,6 +17,7 @@ import {
   updateAnalyticGeometry,
   updateWindfoilGlyphGeometry,
 } from '../src/windfoil/geometry.js'
+import { updateIncrementalAnalyticGeometry } from '../src/windfoil/mixed.js'
 import type { WindfoilGlyphHeader } from '../src/windfoil/preprocess.js'
 import type { DomLayoutSnapshot, GlyphLayout } from '../src/types.js'
 
@@ -94,6 +95,62 @@ const glyphs = new Map<string, WindfoilGlyphHeader>([
 ])
 
 describe('Windfoil instanced geometry', () => {
+  it('checks and uploads only disjoint spans when incremental analytic edits keep their counts', () => {
+    const rows = Array.from({ length: 400 }, (_, i) => (i % 2 ? firstGlyph : snapshot.glyphs[2]!))
+    const base = { ...snapshot, glyphs: rows }
+    const { geometry } = createWindfoilGlyphGeometry(base, glyphs, 0)
+    const patch = {
+      dirtyStart: 0,
+      dirtyOldEnd: 400,
+      dirtyNewEnd: 400,
+      dirtyRanges: [0, 1, 399, 400],
+      prevCount: 400,
+      newCount: 400,
+      maxSequence: 6,
+      minZ: 2,
+      maxZ: 3,
+      constZ: null,
+      needsRequestRebuild: false,
+    }
+    const tracked = new Map(glyphs)
+    let reads = 0
+    tracked.get = (key: string) => {
+      reads++
+      return glyphs.get(key)
+    }
+    const edit = rows.slice()
+    for (const i of [0, 399]) edit[i] = { ...rows[i]!, originX: 45 }
+    const next = { ...base, glyphs: edit }
+    expect(updateIncrementalAnalyticGeometry(geometry, base, next, tracked, 0, false, patch)).toBe(
+      6,
+    )
+    expect(reads).toBeLessThanOrEqual(4)
+    const ranges = [
+      { start: 0, count: 4 },
+      { start: 1596, count: 4 },
+    ]
+    expect((geometry.getAttribute('sdfRect') as InstancedBufferAttribute).updateRanges).toEqual(
+      ranges,
+    )
+    const paint = edit.slice()
+    for (const i of [0, 399]) paint[i] = { ...edit[i]!, color: [1, 1, 1, 1] }
+    const painted = { ...next, glyphs: paint }
+    expect(
+      updateIncrementalAnalyticGeometry(geometry, next, painted, tracked, 0, false, {
+        ...patch,
+        colorOnly: true,
+      }),
+    ).toBe(6)
+    expect((geometry.getAttribute('sdfColor') as InstancedBufferAttribute).updateRanges).toEqual(
+      ranges,
+    )
+    const fresh = createWindfoilGlyphGeometry(painted, glyphs, 0)
+    for (const k of Object.keys(geometry.attributes))
+      expect(geometry.getAttribute(k).array).toEqual(fresh.geometry.getAttribute(k).array)
+    fresh.geometry.dispose()
+    geometry.dispose()
+  })
+
   it('maps OpenType y-up bounds onto DOM-local quads and packs analytic headers', () => {
     const { geometry, maxSequence } = createWindfoilGlyphGeometry(snapshot, glyphs, 24)
 

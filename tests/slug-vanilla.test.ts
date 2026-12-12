@@ -341,6 +341,119 @@ describe('buildVanillaSlugAtlas, packers, and createVanillaSlugPipeline', () => 
     expect(buffers.every((b) => b.destroyed)).toBe(true)
   })
 
+  it.each([0, 2])('rejects a cached metadata width change with %i glyphs', async (count) => {
+    const source = makeSnapshot()
+    const atlas = await buildVanillaSlugAtlas(null, source.requests, {
+      outlineProvider: createTrueTypeOutlineProvider(latinBuffer),
+    })
+    const plain = { ...source, glyphs: source.glyphs.slice(0, count) }
+    const switched = { ...plain, sizeSwitched: true as const }
+    const packed = packSlugGlyphInstances(switched, atlas)
+    expect(packed.metaItemSize).toBe(3)
+    expect(updateSlugGlyphInstances(packed, switched, atlas)).not.toBeNull()
+    expect(updateSlugGlyphInstances(packed, plain, atlas)).toBeNull()
+    expect(packed).toEqual(packSlugGlyphInstances(switched, atlas))
+
+    const narrow = packSlugGlyphInstances(plain, atlas)
+    expect(narrow.metaItemSize).toBe(2)
+    expect(updateSlugGlyphInstances(narrow, plain, atlas)).not.toBeNull()
+    expect(updateSlugGlyphInstances(narrow, switched, atlas)).toBeNull()
+    atlas.dispose()
+  })
+
+  it('keeps three metadata values when a glyph still specifies switchEm after a flag change', async () => {
+    const source = makeSnapshot()
+    const atlas = await buildVanillaSlugAtlas(null, source.requests, {
+      outlineProvider: createTrueTypeOutlineProvider(latinBuffer),
+    })
+    const explicit = { ...source, glyphs: source.glyphs.map((g) => ({ ...g, switchEm: 0 })) }
+    const switched = { ...explicit, sizeSwitched: true as const }
+    const packed = packSlugGlyphInstances(switched, atlas)
+    expect(updateSlugGlyphInstances(packed, switched, atlas)).not.toBeNull()
+    expect(updateSlugGlyphInstances(packed, explicit, atlas)).not.toBeNull()
+    expect(packed).toEqual(packSlugGlyphInstances(explicit, atlas))
+    atlas.dispose()
+  })
+
+  it('keeps cached fractional glyph rectangles byte-exact and uploads only changed glyphs', async () => {
+    const { device } = makeFakeDevice()
+    const source = makeSnapshot(Array.from({ length: 100 }, (_, i) => (i % 2 ? 'B' : 'A')))
+    const atlas = await buildVanillaSlugAtlas(null, source.requests, {
+      outlineProvider: createTrueTypeOutlineProvider(latinBuffer),
+    })
+    const snapshot = {
+      ...source,
+      glyphs: source.glyphs.map((g, i) => ({
+        ...g,
+        fontSize: 19.5,
+        originX: i * 10.211,
+        lineBottom: i * 19.483 + 2.119,
+        baselineOffset: 1.25,
+      })),
+    }
+    const instances = packSlugGlyphInstances(snapshot, atlas)
+    const gpu = uploadSlugGlyphBuffers(device, instances)
+    const write = vi.spyOn(device.queue, 'writeBuffer')
+    const update = (next: DomLayoutSnapshot) => {
+      write.mockClear()
+      const fresh = packSlugGlyphInstances(next, atlas)
+      expect(updateSlugGlyphInstances(instances, next, atlas)).not.toBeNull()
+      gpu.update(instances)
+      expect(instances.rects).toEqual(fresh.rects)
+      expect(instances.glyphRects).toEqual(fresh.glyphRects)
+      expect(instances.colors).toEqual(fresh.colors)
+    }
+
+    update(snapshot)
+    update(snapshot)
+    expect(write).not.toHaveBeenCalled()
+    // New glyph objects can share both requests and block layout with a prior snapshot.
+    const glyphs = snapshot.glyphs.slice()
+    glyphs[7] = { ...glyphs[7]!, color: [1, 0, 0, 1] }
+    update({ ...snapshot, glyphs })
+    expect(write).toHaveBeenCalledTimes(1)
+    expect(write).toHaveBeenCalledWith(gpu.colors, 28, new Uint8Array([255, 0, 0, 255]))
+    update({ ...snapshot, glyphs })
+    expect(write).not.toHaveBeenCalled()
+
+    const moved = glyphs.slice()
+    moved[8] = { ...moved[8]!, originX: 12.34 }
+    update({ ...snapshot, glyphs: moved })
+    expect(write).toHaveBeenCalledTimes(1)
+    expect(write).toHaveBeenCalledWith(gpu.rects, 128, instances.rects.slice(32, 36))
+    gpu.dispose()
+    atlas.dispose()
+  })
+
+  it('keeps skipped indices, variable sizes and baseline offsets aligned across cached updates', async () => {
+    const source = makeSnapshot(['A', 'B', 'A', 'A'])
+    const atlas = await buildVanillaSlugAtlas(null, source.requests, {
+      outlineProvider: createTrueTypeOutlineProvider(latinBuffer),
+    })
+    const glyphs = [
+      { ...source.glyphs[0]!, glyphKey: 'missing' },
+      source.glyphs[1]!,
+      { ...source.glyphs[2]!, fontSize: 21.125 },
+      { ...source.glyphs[3]!, fontSize: 12.375 },
+    ]
+    const snapshot = { ...source, glyphs }
+    const instances = packSlugGlyphInstances(snapshot, atlas)
+    expect(instances.count).toBe(3)
+    expect(updateSlugGlyphInstances(instances, snapshot, atlas)).not.toBeNull()
+
+    const next = {
+      ...snapshot,
+      glyphs: glyphs.map(({ baselineOffset: _offset, ...g }, i) => ({
+        ...g,
+        lineBottom: 2.119 + i * 1.175,
+        ...(i === 2 ? {} : { baselineOffset: i * 0.235 }),
+      })),
+    }
+    expect(updateSlugGlyphInstances(instances, next, atlas)).not.toBeNull()
+    expect(instances).toEqual(packSlugGlyphInstances(next, atlas))
+    atlas.dispose()
+  })
+
   it('emits no-discard structured WGSL when depthWriteEnabled is false and keeps cutout discard when depthWriteEnabled is true', () => {
     const { device, shaders } = makeFakeDevice()
     const blendPipeline = createVanillaSlugPipeline(device, { format: 'bgra8unorm' })

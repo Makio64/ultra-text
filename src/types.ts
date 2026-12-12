@@ -1328,7 +1328,7 @@ export interface TextBatchOptions {
   renderBundle?: boolean | undefined
   /** Aborts initial creation and pending async content operations. */
   signal?: AbortSignal | undefined
-  /** Invoked after initial build and async content updates (`setText`, `add`, `remove`). */
+  /** Invoked after build or publication. A nonempty `setTexts` group emits one `setText` change. */
   onChange?: ((batch: TextBatch, reason: TextBatchChangeReason) => void) | undefined
 }
 

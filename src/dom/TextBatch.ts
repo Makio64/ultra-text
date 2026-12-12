@@ -11,10 +11,11 @@ import {
 } from 'three/webgpu'
 
 import type * as AppendAtlasModule from '../atlas/appendAtlas.js'
-import { buildSdfAtlas } from '../atlas/buildAtlas.js'
+import { buildSdfAtlas, prepareBatchAtlas, type ProvisionalAtlasHook } from '../atlas/buildAtlas.js'
 import { isColorCandidate, rasterizeGlyphAtlas, type RasterizeOptions } from '../atlas/rasterize.js'
 import {
   createBatchedGlyphGeometry,
+  patchBatchedGlyphs,
   refitBatchedGlyphBounds,
   updateBatchedGlyphPlacement,
   updateBatchedGlyphPositions,
@@ -30,7 +31,6 @@ import type {
   SdfAtlas,
   SdfMotionOptions,
   TextAnchor,
-  TextBatchChangeReason,
   TextBatchItem,
   TextBatchOptions,
   TextBatchStats,
@@ -220,6 +220,12 @@ function freezeOptions(options: TextBatchOptions): Readonly<TextBatchOptions> {
   return Object.freeze(copy)
 }
 
+interface CapturedEdit {
+  readonly index: number
+  readonly rawSnapshot: DomLayoutSnapshot
+  readonly snapshot: DomLayoutSnapshot
+}
+
 interface BatchSlot {
   active: boolean
   visible: boolean
@@ -379,9 +385,13 @@ export class TextBatch extends Group {
     const baseCssText = frozen.css !== undefined ? cssDeclarations(doc, frozen.css) : ''
     const baseClassName = frozen.cssClass !== undefined ? classNames(frozen.cssClass) : ''
 
-    for (const item of items) {
+    // Validate before preparing GPU work and reuse the serialized declarations at mount.
+    const styles: string[] = []
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i]!
       if (item.anchor !== undefined) resolveAnchorFactor(item.anchor)
-      if (item.css !== undefined) mergeCssText(doc, frozen.css, baseCssText, item.css)
+      const css = item.css
+      if (css !== undefined) styles[i] = mergeCssText(doc, frozen.css, baseCssText, css)
     }
 
     const externalSignal = frozen.signal
@@ -414,16 +424,24 @@ export class TextBatch extends Group {
     }
 
     let atlas: SdfAtlas | null = null
-    let geometry: InstancedBufferGeometry | null = null
+    let packed: ReturnType<typeof createBatchedGlyphGeometry> | undefined
     let material: SdfTextMaterial | null = null
 
     try {
-      for (const item of items) {
+      prepareBatchAtlas(
+        renderer,
+        frozen.atlasMode,
+        frozen.padding ?? 12,
+        frozen.quality === 'high',
+        controller.signal,
+      )
+      for (let i = 0; i < items.length; i++) {
+        const item = items[i]!
         const el = doc.createElement('div')
         el.setAttribute('data-text-block', '')
         const cls = mergeClassNames(baseClassName, item.cssClass)
         if (cls) el.className = cls
-        const style = mergeCssText(doc, frozen.css, baseCssText, item.css)
+        const style = styles[i] ?? baseCssText
         if (style) el.style.cssText = style
         el.textContent = item.text
         host.append(el)
@@ -500,6 +518,29 @@ export class TextBatch extends Group {
       const layoutReadMs = performance.now() - layoutStarted
       throwIfAborted(controller.signal)
 
+      const motion: SdfMotionOptions | false =
+        frozen.motion === false ? false : { mode: 'none', ...frozen.motion }
+      const animated = isMotionActive(motion)
+      const motionPadding = animated ? (motion === false ? 0 : (motion.strength ?? 18)) : 0
+      const pack = (candidate: SdfAtlas) =>
+        createBatchedGlyphGeometry(
+          slots.map((s) => s.snapshot),
+          candidate,
+          initialPlacements,
+          motionPadding,
+          {
+            omitUnclipped: !animated && !frozen.vertex,
+            omitZeroMeta: !animated && !frozen.vertex,
+          },
+        )
+      let stagedAtlas: SdfAtlas | undefined
+      let stagedMs = 0
+      const rollback = (): void => {
+        packed?.geometry.dispose()
+        packed = undefined
+        stagedAtlas = undefined
+        stagedMs = 0
+      }
       const atlasStarted = performance.now()
       atlas = await TextBatch.#buildAtlas(
         renderer,
@@ -508,29 +549,33 @@ export class TextBatch extends Group {
         frozen,
         controller.signal,
         true,
-      )
-      const atlasBuildMs = performance.now() - atlasStarted
-      throwIfAborted(controller.signal)
-
-      const motion: SdfMotionOptions | false =
-        frozen.motion === false ? false : { mode: 'none', ...frozen.motion }
-      const animated = isMotionActive(motion)
-      const motionPadding = animated ? (motion === false ? 0 : (motion.strength ?? 18)) : 0
-
-      const geomStarted = performance.now()
-      const built = createBatchedGlyphGeometry(
-        slots.map((s) => s.snapshot),
-        atlas,
-        initialPlacements,
-        motionPadding,
         {
-          omitUnclipped: !animated && !frozen.vertex,
-          omitZeroMeta: !animated && !frozen.vertex,
+          // Pack while the GPU validates the atlas. Material creation waits for the
+          // final texture, so custom material callbacks never see speculative state.
+          stage(candidate) {
+            if (controller.signal.aborted || packed) return
+            const start = performance.now()
+            try {
+              packed = pack(candidate)
+              stagedAtlas = candidate
+              stagedMs = performance.now() - start
+            } catch {
+              // A geometry error must not trigger GPU fallback. Retry after validation.
+              rollback()
+            }
+          },
+          rollback,
         },
       )
-      geometry = built.geometry
-      material = TextBatch.#createMaterial(frozen, atlas, built.maxSequence, motion, animated)
-      const geometryBuildMs = performance.now() - geomStarted
+      throwIfAborted(controller.signal)
+      if (stagedAtlas !== atlas) rollback()
+      const geomStarted = performance.now()
+      const atlasBuildMs = Math.max(0, geomStarted - atlasStarted - stagedMs)
+      packed ??= pack(atlas)
+      const { geometry, maxSequence } = packed
+      material = TextBatch.#createMaterial(frozen, atlas, maxSequence, motion, animated)
+      throwIfAborted(controller.signal)
+      const geometryBuildMs = stagedMs + (performance.now() - geomStarted)
 
       const stats: Readonly<TextBatchStats> = Object.freeze({
         items: slots.length,
@@ -577,7 +622,7 @@ export class TextBatch extends Group {
       frozen.onChange?.(batch, 'init')
       return batch
     } catch (error) {
-      geometry?.dispose()
+      packed?.geometry.dispose()
       material?.dispose()
       atlas?.dispose()
       host.remove()
@@ -732,43 +777,49 @@ export class TextBatch extends Group {
 
   /**
    * Updates item `index`'s text content, captures only that item's DOM node,
-   * appends missing glyphs into the live atlas when possible, and rebuilds
-   * batched geometry while preserving all other items and live transforms.
+   * and updates the shared atlas and geometry while preserving live transforms.
    */
   async setText(index: number, text: string): Promise<this> {
+    return this.setTexts([[index, text]])
+  }
+
+  /**
+   * Publishes changes in first-index occurrence order. The last string for each index wins.
+   * Indices are checked when the operation reaches the front of the queue.
+   */
+  async setTexts(edits: readonly (readonly [index: number, text: string])[]): Promise<this> {
+    // Snapshot mutable caller input before the first await.
+    const pending = new Map(edits)
     return this.#enqueue(async () => {
       this.#assertAlive()
-      if (!Number.isInteger(index) || index < 0 || index >= this.#slots.length) {
-        throw new RangeError(`TextBatch.setText: index ${String(index)} is out of bounds`)
-      }
-      const slot = this.#slots[index]!
-      if (!slot.active || !slot.el) {
-        throw new RangeError(`TextBatch.setText: item ${String(index)} has been removed`)
-      }
-      const opSignal = this.#opSignal()
-      slot.el.textContent = text
-      await waitForHostFonts(this.#doc, [opSignal])
-      throwIfAborted(opSignal)
-
-      const layoutStarted = performance.now()
-      const rawSnapshot = TextBatch.#captureElement(slot.el, text, this.#snapshotOpts)
-      const anchored = applySnapshotAnchor(rawSnapshot, slot.anchor)
-      const layoutReadMs = performance.now() - layoutStarted
-
-      for (const req of rawSnapshot.requests) {
-        if (!req.shape) this.#fonts.set(req.font.key, req.font)
-      }
-
-      const prevRaw = slot.rawSnapshot
-      const prevSnap = slot.snapshot
-      slot.rawSnapshot = rawSnapshot
-      slot.snapshot = anchored
-
+      if (!pending.size) return this
+      const signal = this.#opSignal()
+      throwIfAborted(signal)
+      const changes = Array.from(pending, ([index, text]) => {
+        if (!Number.isInteger(index) || index < 0 || index >= this.#slots.length) {
+          throw new RangeError(`TextBatch.setText: index ${String(index)} is out of bounds`)
+        }
+        const slot = this.#slots[index]!
+        if (!slot.active || !slot.el) {
+          throw new RangeError(`TextBatch.setText: item ${String(index)} has been removed`)
+        }
+        return { index, text, el: slot.el, anchor: slot.anchor, previous: slot.el.textContent }
+      })
+      const transaction = { published: false }
       try {
-        await this.#commitGeometryAndAtlas(rawSnapshot.requests, layoutReadMs, opSignal, 'setText')
+        for (const { el, text } of changes) el.textContent = text
+        await waitForHostFonts(this.#doc, [signal])
+        throwIfAborted(signal)
+        const start = performance.now()
+        const captures = changes.map(({ index, el, text, anchor }) => {
+          const rawSnapshot = TextBatch.#captureElement(el, text, this.#snapshotOpts)
+          return { index, rawSnapshot, snapshot: applySnapshotAnchor(rawSnapshot, anchor) }
+        })
+        await this.#commitGeometryAndAtlas(captures, performance.now() - start, signal, transaction)
       } catch (error) {
-        slot.rawSnapshot = prevRaw
-        slot.snapshot = prevSnap
+        if (!transaction.published && !this.#disposed) {
+          for (const { el, previous } of changes) el.textContent = previous
+        }
         throw error
       }
       return this
@@ -789,18 +840,18 @@ export class TextBatch extends Group {
     return this.#enqueue(async () => {
       this.#assertAlive()
       if (item.anchor !== undefined) resolveAnchorFactor(item.anchor)
-      if (item.css !== undefined)
-        mergeCssText(this.#doc, this.options.css, this.#baseCssText, item.css)
+      const style = mergeCssText(this.#doc, this.options.css, this.#baseCssText, item.css)
       const opSignal = this.#opSignal()
       const el = this.#doc.createElement('div')
       el.setAttribute('data-text-block', '')
       const cls = mergeClassNames(this.#baseClassName, item.cssClass)
       if (cls) el.className = cls
-      const style = mergeCssText(this.#doc, this.options.css, this.#baseCssText, item.css)
       if (style) el.style.cssText = style
       el.textContent = item.text
       this.#host.append(el)
 
+      const index = this.#slots.length
+      const transaction = { published: false }
       try {
         await waitForHostFonts(this.#doc, [opSignal])
         throwIfAborted(opSignal)
@@ -811,15 +862,10 @@ export class TextBatch extends Group {
         const anchored = applySnapshotAnchor(rawSnapshot, anchor)
         const layoutReadMs = performance.now() - layoutStarted
 
-        for (const req of rawSnapshot.requests) {
-          if (!req.shape) this.#fonts.set(req.font.key, req.font)
-        }
-
         const scale = item.placement?.scale ?? item.scale ?? 1
         const quaternion = item.placement?.quaternion ?? item.quaternion
         const position = item.placement?.position ?? item.position
         const visible = item.visible !== false
-        const index = this.#slots.length
         const slot: BatchSlot = {
           active: true,
           visible,
@@ -830,29 +876,25 @@ export class TextBatch extends Group {
           rawSnapshot,
           snapshot: anchored,
         }
-        this.#slots.push(slot)
-        if (scale !== 1 || quaternion !== undefined) this.#hasCustomScaleOrQuat = true
-        if (!visible) this.#hiddenOrRemovedCount++
-
-        try {
-          await this.#commitGeometryAndAtlas(rawSnapshot.requests, layoutReadMs, opSignal, 'add', {
-            index,
+        await this.#commitGeometryAndAtlas(
+          [{ index, rawSnapshot, snapshot: anchored }],
+          layoutReadMs,
+          opSignal,
+          transaction,
+          {
+            slot,
             placement: {
               ...(position ? { position } : {}),
               ...(quaternion ? { quaternion } : {}),
               scale: visible ? scale : 0,
             },
-          })
-        } catch (error) {
-          this.#slots.pop()
-          if (!visible) this.#hiddenOrRemovedCount--
-          throw error
-        }
-        return index
+          },
+        )
       } catch (error) {
-        el.remove()
+        if (!transaction.published) el.remove()
         throw error
       }
+      return index
     })
   }
 
@@ -987,18 +1029,11 @@ export class TextBatch extends Group {
     }
   }
 
-  #collectPlacements(override?: {
-    readonly index: number
-    readonly placement: BatchedGlyphPlacement
-  }): BatchedGlyphPlacement[] {
+  #collectPlacements(): BatchedGlyphPlacement[] {
     const transforms = (this.#geometry.getAttribute('sdfGroupTransforms') as StorageBufferAttribute)
       .array as Float32Array
     const placements = new Array<BatchedGlyphPlacement>(this.#slots.length)
     for (let i = 0; i < this.#slots.length; i++) {
-      if (override?.index === i) {
-        placements[i] = override.placement
-        continue
-      }
       const slot = this.#slots[i]!
       if (!slot.active) {
         placements[i] = { scale: 0 }
@@ -1018,107 +1053,141 @@ export class TextBatch extends Group {
     atlas: SdfAtlas,
     motion: SdfMotionOptions | false,
     animated: boolean,
-    override?: { readonly index: number; readonly placement: BatchedGlyphPlacement },
+    edits?: readonly CapturedEdit[],
+    addition?: BatchedGlyphPlacement,
   ): { geometry: InstancedBufferGeometry; maxSequence: number } {
     const motionPadding = animated ? (motion === false ? 0 : (motion.strength ?? 18)) : 0
-    return createBatchedGlyphGeometry(
-      this.#slots.map((s) => s.snapshot),
-      atlas,
-      this.#collectPlacements(override),
-      motionPadding,
-      {
-        omitUnclipped: !animated && !this.options.vertex,
-        omitZeroMeta: !animated && !this.options.vertex,
-      },
+    const snapshots = this.#slots.map((s) => s.snapshot)
+    if (edits) for (const edit of edits) snapshots[edit.index] = edit.snapshot
+    const placements = this.#collectPlacements()
+    if (addition) placements.push(addition)
+    return createBatchedGlyphGeometry(snapshots, atlas, placements, motionPadding, {
+      omitUnclipped: !animated && !this.options.vertex,
+      omitZeroMeta: !animated && !this.options.vertex,
+    })
+  }
+
+  async #growAtlas(
+    prevAtlas: SdfAtlas,
+    edits: readonly CapturedEdit[],
+    through: number,
+    signal: AbortSignal,
+    fonts: ReadonlyMap<string, FontStyleSnapshot>,
+  ): Promise<SdfAtlas> {
+    const mod =
+      this.#appendMod ??
+      (await (this.#appendCache ??= import('../atlas/appendAtlas.js')
+        .then((m) => (this.#appendMod = m))
+        .catch(() => null)))
+    throwIfAborted(signal)
+
+    let patched: SdfAtlas | null = null
+    if (mod) {
+      try {
+        patched = await mod.appendGlyphs(
+          this.renderer,
+          this.#doc,
+          prevAtlas,
+          edits[through]!.rawSnapshot.requests,
+          {
+            ...(this.options.colorGlyphs !== undefined
+              ? { colorGlyphs: this.options.colorGlyphs }
+              : {}),
+            ...(this.options.bakeSize !== undefined ? { bakeSize: this.options.bakeSize } : {}),
+          },
+          signal,
+        )
+      } catch (error) {
+        if (signal.aborted) throw error
+        patched = null
+      }
+    }
+    if (patched) return patched
+    throwIfAborted(signal)
+    // Only a full repack needs a complete snapshot list. Preserve serial packing order.
+    const snapshots = this.#slots.map((slot) => slot.rawSnapshot)
+    for (let i = 0; i <= through; i++) snapshots[edits[i]!.index] = edits[i]!.rawSnapshot
+    const requestMap = new Map<string, GlyphRequest>()
+    for (const snapshot of snapshots) {
+      for (const req of snapshot.requests) requestMap.set(req.key, req)
+    }
+    if (this.#extraChars.length > 0) {
+      TextBatch.#appendExtraRequests(
+        fonts.values(),
+        this.#extraChars,
+        requestMap,
+        this.options.colorGlyphs,
+      )
+    }
+    return TextBatch.#buildAtlas(
+      this.renderer,
+      this.#doc,
+      [...requestMap.values()],
+      this.options,
+      signal,
+      'headroom',
     )
   }
 
+  #publishEdits(edits: readonly CapturedEdit[], fonts: Map<string, FontStyleSnapshot>): void {
+    for (const { index, rawSnapshot, snapshot } of edits) {
+      const slot = this.#slots[index]!
+      slot.rawSnapshot = rawSnapshot
+      slot.snapshot = snapshot
+    }
+    this.#fonts = fonts
+  }
+
   async #commitGeometryAndAtlas(
-    newRequests: readonly GlyphRequest[],
+    edits: readonly CapturedEdit[],
     layoutReadMs: number,
     signal: AbortSignal,
-    reason: TextBatchChangeReason,
-    override?: { readonly index: number; readonly placement: BatchedGlyphPlacement },
+    transaction: { published: boolean },
+    addition?: { slot: BatchSlot; placement: BatchedGlyphPlacement },
   ): Promise<void> {
     const prevAtlas = this.#atlas
-    let nextAtlas: SdfAtlas = prevAtlas
-    let ownsNewAtlas = false
+    let nextAtlas = prevAtlas
     let atlasBuildMs = 0
-
-    if (!sdfAtlasCovers(prevAtlas, newRequests, this.options.colorGlyphs)) {
-      const atlasStarted = performance.now()
-      const mod =
-        this.#appendMod ??
-        (await (this.#appendCache ??= import('../atlas/appendAtlas.js')
-          .then((m) => (this.#appendMod = m))
-          .catch(() => null)))
-      throwIfAborted(signal)
-
-      let patched: SdfAtlas | null = null
-      if (mod) {
-        try {
-          patched = await mod.appendGlyphs(
-            this.renderer,
-            this.#doc,
-            prevAtlas,
-            newRequests,
-            {
-              ...(this.options.colorGlyphs !== undefined
-                ? { colorGlyphs: this.options.colorGlyphs }
-                : {}),
-              ...(this.options.bakeSize !== undefined ? { bakeSize: this.options.bakeSize } : {}),
-            },
-            signal,
-          )
-        } catch (error) {
-          if (signal.aborted) throw error
-          patched = null
-        }
-      }
-      throwIfAborted(signal)
-
-      if (patched) {
-        nextAtlas = patched
-      } else {
-        const requestMap = new Map<string, GlyphRequest>()
-        for (const slot of this.#slots) {
-          if (!slot.active) continue
-          for (const req of slot.rawSnapshot.requests) requestMap.set(req.key, req)
-        }
-        if (this.#extraChars.length > 0) {
-          TextBatch.#appendExtraRequests(
-            this.#fonts.values(),
-            this.#extraChars,
-            requestMap,
-            this.options.colorGlyphs,
-          )
-        }
-        nextAtlas = await TextBatch.#buildAtlas(
-          this.renderer,
-          this.#doc,
-          [...requestMap.values()],
-          this.options,
-          signal,
-          'headroom',
-        )
-        ownsNewAtlas = true
-      }
-      atlasBuildMs = performance.now() - atlasStarted
-    }
-
+    const fonts = new Map(this.#fonts)
     let nextGeometry: InstancedBufferGeometry | null = null
     let nextMaterial: SdfTextMaterial | null = null
     try {
       throwIfAborted(signal)
+      // Grow in input order. Combining misses changes packing and mipmap samples.
+      // A repack sees only the edits through its own index, just like serial setText.
+      for (let i = 0; i < edits.length; i++) {
+        const { rawSnapshot } = edits[i]!
+        for (const req of rawSnapshot.requests) if (!req.shape) fonts.set(req.font.key, req.font)
+        if (sdfAtlasCovers(nextAtlas, rawSnapshot.requests, this.options.colorGlyphs)) continue
+        const start = performance.now()
+        const previous = nextAtlas
+        nextAtlas = await this.#growAtlas(previous, edits, i, signal, fonts)
+        if (previous.texture !== prevAtlas.texture && previous.texture !== nextAtlas.texture)
+          previous.dispose()
+        throwIfAborted(signal)
+        atlasBuildMs += performance.now() - start
+      }
       const geomStarted = performance.now()
-      const built = this.#rebuildGeometryForCurrentSlots(
-        nextAtlas,
-        this.#motion,
-        this.#animated,
-        override,
-      )
-      nextGeometry = built.geometry
-
+      if (
+        !addition &&
+        nextAtlas === prevAtlas &&
+        !this.#animated &&
+        !this.options.vertex &&
+        !this.#renderBundle &&
+        patchBatchedGlyphs(this.#geometry, nextAtlas, edits)
+      ) {
+        this.#publishEdits(edits, fonts)
+        this.#stats = Object.freeze({
+          ...this.#stats,
+          layoutReadMs,
+          geometryBuildMs: performance.now() - geomStarted,
+          atlasBuildMs: 0,
+        })
+        // Notify in the same turn as publication. The caller can dispose at the next await.
+        transaction.published = true
+        this.options.onChange?.(this, 'setText')
+        return
+      }
       const needNewMaterial =
         nextAtlas.texture !== prevAtlas.texture ||
         nextAtlas.width !== prevAtlas.width ||
@@ -1128,18 +1197,36 @@ export class TextBatch extends Group {
         nextAtlas.colorLayer?.texture !== prevAtlas.colorLayer?.texture
 
       if (needNewMaterial) {
+        // A custom fill can move live labels. Collect placements only after it returns.
         nextMaterial = TextBatch.#createMaterial(
           this.options,
           nextAtlas,
-          built.maxSequence,
+          0,
           this.#motion,
           this.#animated,
         )
+        throwIfAborted(signal)
       }
+      const built = this.#rebuildGeometryForCurrentSlots(
+        nextAtlas,
+        this.#motion,
+        this.#animated,
+        edits,
+        addition?.placement,
+      )
+      nextGeometry = built.geometry
+      if (nextMaterial) nextMaterial.maxSequence.value = built.maxSequence
       const geometryBuildMs = performance.now() - geomStarted
 
       const prevGeom = this.#geometry
       const prevMat = this.#material
+      if (addition) {
+        const { slot } = addition
+        this.#slots.push(slot)
+        if (slot.scale !== 1 || slot.quaternion) this.#hasCustomScaleOrQuat = true
+        if (!slot.visible) this.#hiddenOrRemovedCount++
+      }
+      this.#publishEdits(edits, fonts)
       this.#atlas = nextAtlas
       this.#geometry = nextGeometry
       this.mesh.geometry = nextGeometry
@@ -1156,10 +1243,6 @@ export class TextBatch extends Group {
         this.#renderBundle.needsUpdate = true
       }
 
-      prevGeom.dispose()
-      if (nextMaterial) prevMat.dispose()
-      if (ownsNewAtlas) prevAtlas.dispose()
-
       this.#stats = Object.freeze({
         items: this.count,
         visibleItems: this.#visibleCount(),
@@ -1173,11 +1256,23 @@ export class TextBatch extends Group {
         geometryBuildMs,
         textStorageBytes: sdfStorageBytes(nextAtlas, this.options.quality === 'high'),
       })
-      this.options.onChange?.(this, reason)
+      transaction.published = true
+      try {
+        prevGeom.dispose()
+      } finally {
+        try {
+          if (nextMaterial) prevMat.dispose()
+        } finally {
+          if (nextAtlas.texture !== prevAtlas.texture) prevAtlas.dispose()
+        }
+      }
+      if (!this.#disposed) this.options.onChange?.(this, addition ? 'add' : 'setText')
     } catch (error) {
+      // A disposal listener or onChange can throw after the replacement became live.
+      if (transaction.published) throw error
       nextGeometry?.dispose()
       nextMaterial?.dispose()
-      if (ownsNewAtlas) nextAtlas.dispose()
+      if (nextAtlas.texture !== prevAtlas.texture) nextAtlas.dispose()
       throw error
     }
   }
@@ -1216,6 +1311,7 @@ export class TextBatch extends Group {
     options: Readonly<TextBatchOptions>,
     signal: AbortSignal,
     appendable: RasterizeOptions['appendable'],
+    provisional?: ProvisionalAtlasHook,
   ): Promise<SdfAtlas> {
     const isWebGpu =
       renderer.initialized &&
@@ -1248,7 +1344,12 @@ export class TextBatch extends Group {
     }
     copyDefined(atlasOptions as Record<string, unknown>, options, ['cpuWorker'])
     try {
-      return await buildSdfAtlas(renderer, raster, atlasOptions)
+      return await buildSdfAtlas(
+        renderer,
+        raster,
+        atlasOptions,
+        isGpuUpload ? provisional : undefined,
+      )
     } finally {
       raster.canvas.width = 0
       raster.canvas.height = 0

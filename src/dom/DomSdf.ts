@@ -66,7 +66,12 @@ import type * as DomAnalyticModule from './domAnalytic.js'
 import type { ContentExtrasController, StagedExtras } from './domExtras.js'
 import type * as DomExtrasModule from './domExtras.js'
 import type * as SvgCaptureModule from './svgCapture.js'
-import { DEFAULT_RECT_SELECTOR, resolveAnchorFactor, withImmutableCapture } from './markup.js'
+import {
+  DEFAULT_RECT_SELECTOR,
+  resolveAnchorFactor,
+  supportsIncrementalCapture,
+  withImmutableCapture,
+} from './markup.js'
 import { collectDomSnapshot, pendingMultiRoots } from './snapshot.js'
 import type * as SnapshotIncrementalModule from './snapshotIncremental.js'
 import type { SnapshotIncrementalPatch } from './snapshotIncremental.js'
@@ -93,7 +98,7 @@ const EMPTY_STATS: Readonly<DomSdfStats> = Object.freeze({
 })
 
 type RetainedTextBackend = SdfAtlas | WindfoilBackend
-type AnalyticPlan = ReturnType<(typeof DomAnalyticModule)['resolveAnalyticPlan']>
+type AnalyticPlan = ReturnType<(typeof DomAnalyticModule)['resolveAutoPlan']>
 
 function isWindfoilBackend(backend: RetainedTextBackend): backend is WindfoilBackend {
   return 'kind' in backend
@@ -1244,6 +1249,8 @@ export class DomSdf extends Group {
       ): void => {
         if (opts.textShaping === 'browser') return
         const hasProvider = !!analyticOpts?.outlineProvider
+        // Every new analytic mesh uses mixed.js, even with a supplied outline and no SDF.
+        if (!preloadBackend && !this.#c) void import('../windfoil/mixed.js').catch(() => undefined)
         preloadBackend ??= (
           kind === 'slug' ? import('../slug/runtime.js') : import('../windfoil/runtime.js')
         ).catch(() => null)
@@ -1277,7 +1284,6 @@ export class DomSdf extends Group {
         ) {
           preloaded |= 2
           void import('../windfoil/requests.js').catch(() => undefined)
-          void import('../windfoil/mixed.js').catch(() => undefined)
         }
       }
       if (
@@ -1301,13 +1307,15 @@ export class DomSdf extends Group {
         guard()
       }
 
-      // The rarer paths below live in their own methods: Safari compiles an async function's
-      // bytecode several times slower than a plain one, roughly in proportion to its size, and
-      // this one runs once on every page's first frame.
-      const { backendKind, analytic }: AnalyticPlan =
-        mayAutoAnalytic || requestedBackend === 'slug' || requestedBackend === 'windfoil'
-          ? await this.#ap(mayAutoAnalytic, requestedBackend, preloadAnalytic, guard)
-          : { backendKind: 'sdf', analytic: {} }
+      // Only auto needs the device to choose a backend. For explicit backends the DOM read
+      // can run while domAnalytic loads; the backend build joins that import before using it.
+      const { backendKind, analytic }: AnalyticPlan = mayAutoAnalytic
+        ? await this.#ap(preloadAnalytic, guard)
+        : {
+            backendKind: requestedBackend,
+            analytic:
+              (requestedBackend === 'slug' ? (opts.slug ?? opts.windfoil) : opts.windfoil) ?? {},
+          }
       const isAnalyticOption = backendKind === 'windfoil' || backendKind === 'slug'
 
       if (prewarm && !this.#gp && isWebGpu() && !cpuUpload()) prewarmGpu(true)
@@ -1323,12 +1331,7 @@ export class DomSdf extends Group {
       const layoutStarted = now()
       const previousSnapshot = this.#ps ?? this.snapshot
       const incrementalEligible =
-        !opts.svg &&
-        opts.textShaping !== 'browser' &&
-        opts.layoutEngine !== 'pretext' &&
-        opts.outline !== 'css' &&
-        opts.dropShadow !== 'css' &&
-        !('mock' in collectDomSnapshot)
+        supportsIncrementalCapture(opts) && !('mock' in collectDomSnapshot)
       const canIncremental =
         incrementalEligible &&
         previousSnapshot !== null &&
@@ -1486,14 +1489,13 @@ export class DomSdf extends Group {
           appendable?: RasterizeOptions['appendable'],
           allowProvisional = false,
         ): Promise<SdfAtlas> => {
+          const hasColor = requests.some((request) => isColorCandidate(request, opts.colorGlyphs))
+          // Start the optional texture helper with colour detection. buildSdfAtlas still
+          // owns the texture and only requires the import if a colour band survives.
+          if (hasColor) void import('../atlas/colorTexture.js').catch(() => undefined)
           const cpuRaster =
             opts.atlasMode === 'cpu' ||
-            (!requests.some(
-              // Match the rasterizer's truthiness check for shapes in JavaScript input.
-              // eslint-disable-next-line @typescript-eslint/prefer-nullish-coalescing
-              (request) => request.shape || isColorCandidate(request, opts.colorGlyphs),
-            ) &&
-              cpuUpload())
+            (!hasColor && cpuUpload() && !requests.some((request) => request.shape))
           const isGpuUpload = !cpuRaster && isWebGpu()
           prewarmGpu(isGpuUpload)
           const rasterOptions: RasterizeOptions = {
@@ -1636,6 +1638,7 @@ export class DomSdf extends Group {
             controller.signal,
             preloadAnalytic,
             activePatch,
+            patchMatchesPrev,
           )
         } else {
           const sdfBundle = this.#c as ContentBundle | null
@@ -1735,18 +1738,16 @@ export class DomSdf extends Group {
 
   /** The analytic backend plan: initialises an `auto` renderer first so it can tell Slug apart. */
   async #ap(
-    mayAutoAnalytic: boolean,
-    requestedBackend: NonNullable<DomSdfOptions['textBackend']>,
     preloadAnalytic: Promise<typeof DomAnalyticModule> | null,
     guard: () => void,
   ): Promise<AnalyticPlan> {
-    if (mayAutoAnalytic && !this.renderer.initialized && typeof this.renderer.init === 'function') {
+    if (!this.renderer.initialized && typeof this.renderer.init === 'function') {
       await this.renderer.init()
       guard()
     }
     const am = await this.#lam(preloadAnalytic)
     guard()
-    return am.resolveAnalyticPlan(this.renderer, this.options, mayAutoAnalytic, requestedBackend)
+    return am.resolveAutoPlan(this.renderer, this.options)
   }
 
   /** Loads the optional atlas-append chunk once and patches `atlas` in place. */
@@ -1841,9 +1842,13 @@ export class DomSdf extends Group {
     signal: AbortSignal,
     preloadAnalytic: Promise<typeof DomAnalyticModule> | null,
     patch?: SnapshotIncrementalPatch | null,
+    patchMatchesPrev?: typeof SnapshotIncrementalModule.patchMatchesPrevSnapshot,
   ): Promise<AnalyticContentBundle | null> {
     const am = await this.#lam(preloadAnalytic)
     throwIfAborted(signal)
+    // In-place writes can precede the awaited commit. A superseding rebuild must
+    // refresh the whole geometry until #sw records the matching snapshot.
+    if (canUpdateInPlace) this.#cm = false
     return am.applyAnalyticContent(
       snapshot,
       backend,
@@ -1856,6 +1861,7 @@ export class DomSdf extends Group {
       signal,
       throwIfAborted,
       patch,
+      patchMatchesPrev,
     )
   }
 

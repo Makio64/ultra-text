@@ -326,41 +326,44 @@ export function updateIncrementalAnalyticGeometry(
 
   const delta = dirtyNewEnd - dirtyOldEnd
   const nextGlyphs = nextSnapshot.glyphs
+  const ranges = patch.dirtyRanges ?? [dirtyStart, dirtyNewEnd]
   if (patch.colorOnly && delta === 0) {
     const colors = colorAttr.array
-    let cStart = 0
-    let cEnd = -1
     let prevCol: GlyphLayout['color'] | undefined
     let c0 = 0
     let c1 = 0
     let c2 = 0
     let c3 = 0
-    for (let i = dirtyStart; i < dirtyNewEnd; i++) {
-      const col = nextGlyphs[i]!.color
-      if (col !== prevCol) {
-        prevCol = col
-        c0 = byte(col[0])
-        c1 = byte(col[1])
-        c2 = byte(col[2])
-        c3 = byte(col[3])
+    for (let j = 0; j < ranges.length; j += 2) {
+      let cStart = 0
+      let cEnd = -1
+      for (let i = ranges[j]!; i < ranges[j + 1]!; i++) {
+        const col = nextGlyphs[i]!.color
+        if (col !== prevCol) {
+          prevCol = col
+          c0 = byte(col[0])
+          c1 = byte(col[1])
+          c2 = byte(col[2])
+          c3 = byte(col[3])
+        }
+        const off = i * 4
+        if (
+          colors[off] !== c0 ||
+          colors[off + 1] !== c1 ||
+          colors[off + 2] !== c2 ||
+          colors[off + 3] !== c3
+        ) {
+          colors[off] = c0
+          colors[off + 1] = c1
+          colors[off + 2] = c2
+          colors[off + 3] = c3
+          if (cEnd < 0) cStart = off
+          cEnd = off + 4
+        }
       }
-      const off = i * 4
-      if (
-        colors[off] !== c0 ||
-        colors[off + 1] !== c1 ||
-        colors[off + 2] !== c2 ||
-        colors[off + 3] !== c3
-      ) {
-        colors[off] = c0
-        colors[off + 1] = c1
-        colors[off + 2] = c2
-        colors[off + 3] = c3
-        if (cEnd < 0) cStart = off
-        cEnd = off + 4
-      }
+      flushAttributeUpdate(colorAttr, cStart, cEnd)
     }
     invalidateAnalyticGeometry(geometry)
-    flushAttributeUpdate(colorAttr, cStart, cEnd)
     return patch.maxSequence
   }
 
@@ -373,7 +376,7 @@ export function updateIncrementalAnalyticGeometry(
     if (fontEm) {
       if (newCount === 0) {
         expectedEm = 0
-      } else if (dirtyStart > 0 || dirtyOldEnd < prevCount) {
+      } else if (patch.dirtyRanges || dirtyStart > 0 || dirtyOldEnd < prevCount) {
         const prevEm = uniformRec[UNIFORM_EM]
         if (prevEm === undefined) return null
         expectedEm = prevEm
@@ -386,32 +389,34 @@ export function updateIncrementalAnalyticGeometry(
   const checkClip = !clipAttr && !isUnclippedSnapshot(nextSnapshot)
   let prevKey: string | undefined
   let prevHeader: WindfoilGlyphHeader | undefined
-  for (let i = dirtyStart; i < dirtyNewEnd; i++) {
-    const glyph = nextGlyphs[i]!
-    if (glyph.motionOrigin) return null
-    const key = glyph.glyphKey
-    const header =
-      key === prevKey ? prevHeader : ((prevKey = key), (prevHeader = glyphsMap.get(key)))
-    if (!header?.monotonePieceCount || (header.layers?.length ?? 1) > 1) return null
-    const layer = header.layers?.[0] ?? header
-    if ('paintKind' in layer) return null
-    if (!metaAttr) {
-      if (glyph.z !== nextZ) return null
-      if (fontEm && fixedGlyphEm(glyph) !== expectedEm) return null
-    }
-    if (checkClip) {
-      const scale = glyph.fontSize / header.unitsPerEm
-      const baseline = glyph.lineBottom + (glyph.baselineOffset ?? -header.descent * scale)
-      const ox = glyph.originX
-      const b = layer.bbox
-      const c = glyph.clip
-      if (
-        ox + b[0] * scale < c[0] ||
-        baseline + b[1] * scale < c[1] ||
-        ox + b[2] * scale > c[2] ||
-        baseline + b[3] * scale > c[3]
-      ) {
-        return null
+  for (let j = 0; j < ranges.length; j += 2) {
+    for (let i = ranges[j]!; i < ranges[j + 1]!; i++) {
+      const glyph = nextGlyphs[i]!
+      if (glyph.motionOrigin) return null
+      const key = glyph.glyphKey
+      const header =
+        key === prevKey ? prevHeader : ((prevKey = key), (prevHeader = glyphsMap.get(key)))
+      if (!header?.monotonePieceCount || (header.layers?.length ?? 1) > 1) return null
+      const layer = header.layers?.[0] ?? header
+      if ('paintKind' in layer) return null
+      if (!metaAttr) {
+        if (glyph.z !== nextZ) return null
+        if (fontEm && fixedGlyphEm(glyph) !== expectedEm) return null
+      }
+      if (checkClip) {
+        const scale = glyph.fontSize / header.unitsPerEm
+        const baseline = glyph.lineBottom + (glyph.baselineOffset ?? -header.descent * scale)
+        const ox = glyph.originX
+        const b = layer.bbox
+        const c = glyph.clip
+        if (
+          ox + b[0] * scale < c[0] ||
+          baseline + b[1] * scale < c[1] ||
+          ox + b[2] * scale > c[2] ||
+          baseline + b[3] * scale > c[3]
+        ) {
+          return null
+        }
       }
     }
   }
@@ -438,18 +443,6 @@ export function updateIncrementalAnalyticGeometry(
     )
   }
 
-  let rS = 0,
-    rE = -1,
-    clS = 0,
-    clE = -1,
-    coS = 0,
-    coE = -1,
-    mS = 0,
-    mE = -1,
-    boS = 0,
-    boE = -1,
-    baS = 0,
-    baE = -1
   const writeF = (
     arr: Float32Array,
     off: number,
@@ -488,87 +481,109 @@ export function updateIncrementalAnalyticGeometry(
     c1 = 0,
     c2 = 0,
     c3 = 0
-  for (let i = dirtyStart; i < dirtyNewEnd; i++) {
-    const glyph = nextGlyphs[i]!
-    const key = glyph.glyphKey
-    const header =
-      key === prevKey ? prevHeader! : ((prevKey = key), (prevHeader = glyphsMap.get(key)!))
-    const layer = header.layers?.[0] ?? header
-    const off = i * 4
-    const scale = glyph.fontSize / header.unitsPerEm
-    const baseline = glyph.lineBottom + (glyph.baselineOffset ?? -header.descent * scale)
-    const ox = glyph.originX
-    const b = layer.bbox
-    ;[rS, rE] = writeF(
-      rects,
-      off,
-      ox + b[0] * scale,
-      baseline + b[1] * scale,
-      ox + b[2] * scale,
-      baseline + b[3] * scale,
-      rS,
-      rE,
-    )
-    if (clips) {
-      const c = glyph.clip
-      ;[clS, clE] = writeF(clips, off, c[0], c[1], c[2], c[3], clS, clE)
-    }
-    const col = glyph.color
-    if (col !== prevCol) {
-      prevCol = col
-      c0 = byte(col[0])
-      c1 = byte(col[1])
-      c2 = byte(col[2])
-      c3 = byte(col[3])
-    }
-    if (!trackSameLen) {
-      colors[off] = c0
-      colors[off + 1] = c1
-      colors[off + 2] = c2
-      colors[off + 3] = c3
-    } else if (
-      colors[off] !== c0 ||
-      colors[off + 1] !== c1 ||
-      colors[off + 2] !== c2 ||
-      colors[off + 3] !== c3
-    ) {
-      colors[off] = c0
-      colors[off + 1] = c1
-      colors[off + 2] = c2
-      colors[off + 3] = c3
-      if (coE < 0) coS = off
-      coE = off + 4
-    }
-    if (metadata) {
-      const m = i * expectedMeta
-      const em = expectedMeta === 3 ? (fontEm ? fixedGlyphEm(glyph) : (glyph.switchEm ?? 0)) : 0
-      if (!trackSameLen) {
-        metadata[m] = glyph.sequence
-        metadata[m + 1] = glyph.z
-        if (expectedMeta === 3) metadata[m + 2] = em
-      } else if (
-        metadata[m] !== Math.fround(glyph.sequence) ||
-        metadata[m + 1] !== Math.fround(glyph.z) ||
-        (expectedMeta === 3 && metadata[m + 2] !== Math.fround(em))
-      ) {
-        metadata[m] = glyph.sequence
-        metadata[m + 1] = glyph.z
-        if (expectedMeta === 3) metadata[m + 2] = em
-        if (mE < 0) mS = m
-        mE = m + expectedMeta
+  for (let j = 0; j < ranges.length; j += 2) {
+    let rS = 0,
+      rE = -1,
+      clS = 0,
+      clE = -1,
+      coS = 0,
+      coE = -1,
+      mS = 0,
+      mE = -1,
+      boS = 0,
+      boE = -1,
+      baS = 0,
+      baE = -1
+    for (let i = ranges[j]!; i < ranges[j + 1]!; i++) {
+      const glyph = nextGlyphs[i]!
+      const key = glyph.glyphKey
+      const header =
+        key === prevKey ? prevHeader! : ((prevKey = key), (prevHeader = glyphsMap.get(key)!))
+      const layer = header.layers?.[0] ?? header
+      const off = i * 4
+      const scale = glyph.fontSize / header.unitsPerEm
+      const baseline = glyph.lineBottom + (glyph.baselineOffset ?? -header.descent * scale)
+      const ox = glyph.originX
+      const b = layer.bbox
+      ;[rS, rE] = writeF(
+        rects,
+        off,
+        ox + b[0] * scale,
+        baseline + b[1] * scale,
+        ox + b[2] * scale,
+        baseline + b[3] * scale,
+        rS,
+        rE,
+      )
+      if (clips) {
+        const c = glyph.clip
+        ;[clS, clE] = writeF(clips, off, c[0], c[1], c[2], c[3], clS, clE)
       }
+      const col = glyph.color
+      if (col !== prevCol) {
+        prevCol = col
+        c0 = byte(col[0])
+        c1 = byte(col[1])
+        c2 = byte(col[2])
+        c3 = byte(col[3])
+      }
+      if (!trackSameLen) {
+        colors[off] = c0
+        colors[off + 1] = c1
+        colors[off + 2] = c2
+        colors[off + 3] = c3
+      } else if (
+        colors[off] !== c0 ||
+        colors[off + 1] !== c1 ||
+        colors[off + 2] !== c2 ||
+        colors[off + 3] !== c3
+      ) {
+        colors[off] = c0
+        colors[off + 1] = c1
+        colors[off + 2] = c2
+        colors[off + 3] = c3
+        if (coE < 0) coS = off
+        coE = off + 4
+      }
+      if (metadata) {
+        const m = i * expectedMeta
+        const em = expectedMeta === 3 ? (fontEm ? fixedGlyphEm(glyph) : (glyph.switchEm ?? 0)) : 0
+        if (!trackSameLen) {
+          metadata[m] = glyph.sequence
+          metadata[m + 1] = glyph.z
+          if (expectedMeta === 3) metadata[m + 2] = em
+        } else if (
+          metadata[m] !== Math.fround(glyph.sequence) ||
+          metadata[m + 1] !== Math.fround(glyph.z) ||
+          (expectedMeta === 3 && metadata[m + 2] !== Math.fround(em))
+        ) {
+          metadata[m] = glyph.sequence
+          metadata[m + 1] = glyph.z
+          if (expectedMeta === 3) metadata[m + 2] = em
+          if (mE < 0) mS = m
+          mE = m + expectedMeta
+        }
+      }
+      ;[boS, boE] = writeF(bounds, off, b[0], b[1], b[2], b[3], boS, boE)
+      ;[baS, baE] = writeF(
+        bands,
+        off,
+        layer.rowBase,
+        layer.bandCount,
+        layer.bandH,
+        layer.invH,
+        baS,
+        baE,
+      )
     }
-    ;[boS, boE] = writeF(bounds, off, b[0], b[1], b[2], b[3], boS, boE)
-    ;[baS, baE] = writeF(
-      bands,
-      off,
-      layer.rowBase,
-      layer.bandCount,
-      layer.bandH,
-      layer.invH,
-      baS,
-      baE,
-    )
+    if (trackSameLen) {
+      flushAttributeUpdate(rectAttr, rS, rE)
+      if (clipAttr) flushAttributeUpdate(clipAttr, clS, clE)
+      flushAttributeUpdate(colorAttr, coS, coE)
+      if (metaAttr) flushAttributeUpdate(metaAttr, mS, mE)
+      flushAttributeUpdate(boundsAttr, boS, boE)
+      flushAttributeUpdate(bandAttr, baS, baE)
+    }
   }
 
   geometry.instanceCount = newCount
@@ -576,14 +591,7 @@ export function updateIncrementalAnalyticGeometry(
     uniformRec[UNIFORM_DEPTH] = nextZ
     if (fontEm) uniformRec[UNIFORM_EM] = expectedEm
   }
-  if (trackSameLen) {
-    flushAttributeUpdate(rectAttr, rS, rE)
-    if (clipAttr) flushAttributeUpdate(clipAttr, clS, clE)
-    flushAttributeUpdate(colorAttr, coS, coE)
-    if (metaAttr) flushAttributeUpdate(metaAttr, mS, mE)
-    flushAttributeUpdate(boundsAttr, boS, boE)
-    flushAttributeUpdate(bandAttr, baS, baE)
-  } else {
+  if (!trackSameLen) {
     const fEnd = dirtyOldEnd < prevCount ? newCount : dirtyNewEnd
     flushAttributeUpdate(rectAttr, dirtyStart * 4, fEnd * 4)
     if (clipAttr) flushAttributeUpdate(clipAttr, dirtyStart * 4, fEnd * 4)

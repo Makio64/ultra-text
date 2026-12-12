@@ -3,7 +3,7 @@ import type { WebGPURenderer } from 'three/webgpu'
 import type { BuildSdfAtlasOptions, RasterAtlas, SdfAtlas } from '../types.js'
 import { prefersColdCpu } from './coldAtlas.js'
 import type { PreparedCpuWorker } from './cpuWorker.js'
-import { buildGpuSdfAtlas } from './gpuAtlas.js'
+import { buildGpuSdfAtlas, prepareAtlasPasses } from './gpuAtlas.js'
 import { peekDeferredColorBleed, TILED_MAX_TEXELS } from './gpuCommon.js'
 
 function retainAtlas(atlas: SdfAtlas, signal?: AbortSignal): SdfAtlas {
@@ -69,6 +69,31 @@ async function withColorLayer(
 }
 
 let warnedGpuFallback = false
+
+/** @internal Start compiling for live labels before DOM capture knows the atlas dimensions. */
+export function prepareBatchAtlas(
+  renderer: WebGPURenderer,
+  mode: BuildSdfAtlasOptions['mode'],
+  padding: number,
+  mipmaps: boolean,
+  signal: AbortSignal,
+): void {
+  // Preparing marks the device warm. Defer any possible cold CPU choice to the packed
+  // raster, where its actual area and colour layers are known.
+  if (
+    mode === 'cpu' ||
+    !renderer.initialized ||
+    !(renderer.backend as { isWebGPUBackend?: boolean } | undefined)?.isWebGPUBackend ||
+    prefersColdCpu(renderer, mode, mipmaps, padding)
+  )
+    return
+  try {
+    // Same medium-atlas hint as DomSdf.prewarmGpu. The encoder uses the actual dimensions.
+    prepareAtlasPasses(renderer, padding, mipmaps, signal, 512 * 512)
+  } catch {
+    // Speculative setup cannot bypass the normal GPU failure and CPU fallback paths.
+  }
+}
 
 /** @internal Hook for overlapping GPU SDF validation with downstream geometry creation. */
 export interface ProvisionalAtlasHook {

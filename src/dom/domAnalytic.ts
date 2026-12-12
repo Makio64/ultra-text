@@ -29,11 +29,9 @@ import type { AnalyticIncrementalPatch, PatchMatchesPrev } from '../windfoil/mix
 
 export type { AnalyticIncrementalPatch, PatchMatchesPrev } from '../windfoil/mixed.js'
 
-export function resolveAnalyticPlan(
+export function resolveAutoPlan(
   renderer: WebGPURenderer,
   opts: DomSdfOptions,
-  mayAuto: boolean,
-  req: 'sdf' | 'windfoil' | 'slug' | 'auto',
 ): { readonly backendKind: 'sdf' | 'windfoil' | 'slug'; readonly analytic: WindfoilOptions } {
   interface CapBackend {
     readonly isWebGPUBackend?: boolean
@@ -53,21 +51,16 @@ export function resolveAnalyticPlan(
     (limits?.maxVertexBuffers ?? 8) >= 8 &&
     (limits?.maxStorageBuffersInFragmentStage ?? 8) >= 2 &&
     (limits?.maxStorageBuffersPerShaderStage ?? 8) >= 2
-  const backendKind: 'sdf' | 'windfoil' | 'slug' = mayAuto
-    ? slugOk
-      ? 'slug'
-      : 'sdf'
-    : (req as 'sdf' | 'windfoil' | 'slug')
-  const analytic: WindfoilOptions =
-    mayAuto && backendKind === 'slug'
-      ? {
-          ...opts.windfoil,
-          ...opts.slug,
-          sdfBelowPx: opts.slug?.sdfBelowPx ?? opts.windfoil?.sdfBelowPx ?? opts.bakeSize ?? 96,
-          fallback: 'sdf-glyphs',
-        }
-      : ((backendKind === 'slug' ? (opts.slug ?? opts.windfoil) : opts.windfoil) ?? {})
-  return { backendKind, analytic }
+  if (!slugOk) return { backendKind: 'sdf', analytic: {} }
+  return {
+    backendKind: 'slug',
+    analytic: {
+      ...opts.windfoil,
+      ...opts.slug,
+      sdfBelowPx: opts.slug?.sdfBelowPx ?? opts.windfoil?.sdfBelowPx ?? opts.bakeSize ?? 96,
+      fallback: 'sdf-glyphs',
+    },
+  }
 }
 
 export interface AnalyticRetainedResult {

@@ -94,10 +94,10 @@ See also [llms.txt](https://ultra-text.makio.io/llms.txt) and the
 - `@chenglou/pretext` (`^1.0.0`) is the only runtime dependency, loaded dynamically (~38 kB
   min+brotli) only when `layoutEngine: 'pretext'` is requested.
 - Enforced `size-limit` budget for the whole entry (every export in one IIFE, unlike the
-  tree-shaken figures above): **80.84 kB** min+brotli (limit 82 kB, excluding Three.js and
-  lazy chunks), plus **6.86 kB** optional `TextBatch` (limit 15 kB), **74.74 kB** Slug entry
-  (limit 75 kB), **8.84 kB** CPU fallback and **5.76 kB** CPU worker asset (limits 10 kB each),
-  **736 B** CSS text effects (limit 5 kB), **3.63 kB** direct reflow (limit 8 kB), **14.87 kB**
+  tree-shaken figures above): **80.96 kB** min+brotli (limit 82 kB, excluding Three.js and
+  lazy chunks), plus **7.38 kB** optional `TextBatch` (limit 15 kB), **74.74 kB** Slug entry
+  (limit 75 kB), **8.8 kB** CPU fallback and **5.76 kB** CPU worker asset (limits 10 kB each),
+  **730 B** CSS text effects (limit 5 kB), **3.6 kB** direct reflow (limit 8 kB), **14.89 kB**
   incremental DOM snapshot (limit 15 kB), and **22.07 kB** trace worker asset (limit 25 kB).
 
 > [!NOTE]
@@ -254,15 +254,30 @@ scene.add(batch)
 batch.setPosition(0, -180, 50, 0) // synchronous GPU storage buffer update, 0 DOM reads
 batch.setVisible(1, false)
 await batch.setText(0, 'Sensor A · 42°C') // captures only item 0 and appends missing glyphs
+await batch.setTexts([
+  [0, 'Sensor A · 43°C'],
+  [1, 'Sensor B · 28°C'],
+])
 ```
 
 - **Synchronous hot path (zero DOM reads)**: `setPosition(index, x, y, z)`,
   `setPlacement(index, placement)`, `setPositions(positions, startOrIndices?, count?)`,
   `setVisible(index, visible)`, `refitBounds()`, and `setMotion(options)`.
+  Position changes to existing labels survive a material replacement, including changes made
+  inside a custom `fill` callback.
 - **Serialized async edits**: `await add(item)` (returns item index), `await setText(index, text)`,
   and `await remove(index)` update only the affected item, lazily append unseen glyphs to the shared
   `SdfAtlas` when space allows, and trigger `onChange(batch, reason)`
   (`'init' | 'setText' | 'add' | 'remove'`).
+- **Grouped text changes** use `await batch.setTexts([[index, text], ...])`. Each call copies its
+  input and runs in the same queue as `setText`. Indices keep their first position in the group.
+  The last string for a repeated index wins.
+  Invalid or removed indices reject the group before any writes. Empty groups do nothing.
+  A successful group publishes once and calls `onChange(batch, 'setText')` once. If the callback
+  throws, the promise rejects and the published text remains visible.
+- For frequently changing counters, pass `extraGlyphs: '0123456789'` at creation. Compatible
+  static edits reuse the existing GPU buffers. Changes to layout or atlas coverage can require
+  new geometry. New glyphs enter the atlas in label input order to preserve sampling quality.
 - **Properties & defaults**: exposes `count`, `mesh`, `stats` (`TextBatchStats`), and `atlasTexture`.
   Defaults match `DomText` except `anchor: 'center'`, `motion: { mode: 'none' }`, and
   `castShadow: false`. `billboard?: boolean | 'y'` and `sizeAttenuation?: boolean` are also
@@ -798,7 +813,7 @@ defines public contracts.
 
 `DomText` (`DomSdf`) extends `THREE.Group` and exposes `width`, `height`, `stats`, `atlasTexture`, `setMotion()`, `reflow()`, `rebuild()`, `dispose()`, and static `DomText.prewarmGpu()`. Under pure Windfoil/Slug, `atlasTexture` and `atlasMode` are `null` (`textStorageBytes` reports curve/row storage). Callers own resources returned by lower-level helpers and types exported alongside `svgToWindfoilOutlines`, `windfoilOutlineFromSvgPaths`, `createWindfoilShapes`, and `createSvgEmojiOutlineProvider`.
 
-`createBatchedGlyphGeometry(snapshots, atlas, placements, motionPadding?)` merges texts that share an atlas and a material into one instanced geometry, so the batch draws in a single call: pass one `BatchedGlyphPlacement` per snapshot, move texts later with `updateBatchedGlyphPlacement(geometry, index, placement)`, or bulk-update XYZ triples with `updateBatchedGlyphPositions(geometry, positions, startIndexOrIndices?, count?)` (the bulk update resets each affected label to unit scale and identity rotation; e.g. `updateBatchedGlyphPositions(geometry, [1, 2, 3, 4, 5, 6], [9, 2])` moves label 9 to (1, 2, 3) and label 2 to (4, 5, 6), with repeated indices taking the last position), and tighten the bounds with `refitBatchedGlyphBounds(geometry)`. Each text's placement lives in a per-text storage buffer (`sdfGroupTransforms`) indexed by a per-instance `sdfGroupIndex` attribute that every text material applies where a geometry carries it and ignores otherwise. Lower-level `createBatchedGlyphGeometry` batches need a new geometry for text content changes; use high-level `TextBatch` for live `setText`, `add`, and `remove`.
+`createBatchedGlyphGeometry(snapshots, atlas, placements, motionPadding?)` merges texts that share an atlas and a material into one instanced geometry, so the batch draws in a single call: pass one `BatchedGlyphPlacement` per snapshot, move texts later with `updateBatchedGlyphPlacement(geometry, index, placement)`, or bulk-update XYZ triples with `updateBatchedGlyphPositions(geometry, positions, startIndexOrIndices?, count?)` (the bulk update resets each affected label to unit scale and identity rotation; e.g. `updateBatchedGlyphPositions(geometry, [1, 2, 3, 4, 5, 6], [9, 2])` moves label 9 to (1, 2, 3) and label 2 to (4, 5, 6), with repeated indices taking the last position), and tighten the bounds with `refitBatchedGlyphBounds(geometry)`. Each text's placement lives in a per-text storage buffer (`sdfGroupTransforms`) indexed by a per-instance `sdfGroupIndex` attribute that every text material applies where a geometry carries it and ignores otherwise. Lower-level `createBatchedGlyphGeometry` batches need a new geometry for text content changes; use high-level `TextBatch` for live `setText`, `setTexts`, `add`, and `remove`.
 
 ### Exported types
 

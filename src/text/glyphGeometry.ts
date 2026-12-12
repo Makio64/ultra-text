@@ -487,7 +487,6 @@ function writeGlyphBatch(
   const limit = maxCount - base
   let canSkip = !!prev && prev[1] === root && prev[2] === atlas.bakeSize && prev[3] === flags
   const prevGlyphs = canSkip ? prev![0] : undefined
-  if (dirty) dirty.fill(-1)
 
   if (
     !dirty &&
@@ -1299,6 +1298,7 @@ function commitGlyphUpdate(
     trimAttribute,
     runAttribute,
   ]
+  dirtyBounds.fill(-1)
   const ok = writeGlyphBatch(
     snapshot,
     atlas,
@@ -1343,6 +1343,7 @@ export interface IncrementalGlyphPatch {
   readonly dirtyStart: number
   readonly dirtyOldEnd: number
   readonly dirtyNewEnd: number
+  readonly dirtyRanges?: readonly number[] | undefined
   readonly prevCount: number
   readonly newCount: number
   readonly constZ?: number | null
@@ -1401,13 +1402,16 @@ export function updateIncrementalGlyphContent(
   ) {
     return null
   }
+  const ranges = patch.dirtyRanges ?? [dirtyStart, dirtyNewEnd]
   if (patch.colorOnly && delta === 0) {
     const colors = colorAttribute.array
     dirtyBounds.fill(-1)
     dirtyAttrs = [colorAttribute]
-    for (let i = dirtyStart; i < dirtyNewEnd; i++) {
-      const c = glyphs[i]!.color
-      writeDirty4(colors, i * 4, byte(c[0]), byte(c[1]), byte(c[2]), byte(c[3]), dirtyBounds, 0)
+    for (let j = 0; j < ranges.length; j += 2) {
+      for (let i = ranges[j]!; i < ranges[j + 1]!; i++) {
+        const c = glyphs[i]!.color
+        writeDirty4(colors, i * 4, byte(c[0]), byte(c[1]), byte(c[2]), byte(c[3]), dirtyBounds, 0)
+      }
     }
     flushDirty()
     const prev = prevBatchCache.get(geometry)
@@ -1438,7 +1442,7 @@ export function updateIncrementalGlyphContent(
       nextZ = patch.constZ
     } else if (newCount === 0) {
       nextZ = 0
-    } else if (dirtyStart > 0 || dirtyOldEnd < prevCount) {
+    } else if (patch.dirtyRanges || dirtyStart > 0 || dirtyOldEnd < prevCount) {
       const prevZ = (geometry as DepthGeometry)[UNIFORM_DEPTH]
       if (prevZ === undefined) return null
       nextZ = prevZ
@@ -1447,7 +1451,7 @@ export function updateIncrementalGlyphContent(
     }
   }
 
-  // Preflight dirty range before mutating any buffers so fallback leaves geometry untouched.
+  // Preflight all dirty ranges before mutating any buffers so fallback leaves geometry untouched.
   const atlasGlyphs = atlas.glyphs
   const trustUnclipped = !clipAttribute && isUnclippedSnapshot(snapshot)
   const checkClip = !clipAttribute && !trustUnclipped
@@ -1455,14 +1459,16 @@ export function updateIncrementalGlyphContent(
   const invBakeSize = 1 / atlas.bakeSize
   let prevKey: string | undefined
   let prevSlot: GlyphSlot | undefined
-  for (let i = dirtyStart; i < dirtyNewEnd; i++) {
-    const glyph = glyphs[i]!
-    if (!metaAttribute && glyph.z !== nextZ) return null
-    const gKey = glyph.glyphKey
-    const slot =
-      gKey === prevKey ? prevSlot : ((prevKey = gKey), (prevSlot = atlasGlyphs.get(gKey)))
-    if (!slot) return null
-    if (checkClip && isGlyphOutsideClip(glyph, slot, invBakeSize, shaped)) return null
+  for (let j = 0; j < ranges.length; j += 2) {
+    for (let i = ranges[j]!; i < ranges[j + 1]!; i++) {
+      const glyph = glyphs[i]!
+      if (!metaAttribute && glyph.z !== nextZ) return null
+      const gKey = glyph.glyphKey
+      const slot =
+        gKey === prevKey ? prevSlot : ((prevKey = gKey), (prevSlot = atlasGlyphs.get(gKey)))
+      if (!slot) return null
+      if (checkClip && isGlyphOutsideClip(glyph, slot, invBakeSize, shaped)) return null
+    }
   }
 
   let maxSequence = patch.maxSequence ?? 0
@@ -1534,25 +1540,28 @@ export function updateIncrementalGlyphContent(
       colorAttribute,
       trimAttribute,
     ]
-    writeGlyphBatch(
-      snapshot,
-      atlas,
-      rects,
-      clips,
-      metadata,
-      expectedMeta,
-      null,
-      undefined,
-      uvRects,
-      trims,
-      colors,
-      capacity,
-      dirtyBounds,
-      geometry,
-      dirtyStart,
-      dirtyStart,
-      dirtyNewEnd,
-    )
+    dirtyBounds.fill(-1)
+    for (let j = 0; j < ranges.length; j += 2) {
+      writeGlyphBatch(
+        snapshot,
+        atlas,
+        rects,
+        clips,
+        metadata,
+        expectedMeta,
+        null,
+        undefined,
+        uvRects,
+        trims,
+        colors,
+        capacity,
+        dirtyBounds,
+        geometry,
+        ranges[j],
+        ranges[j],
+        ranges[j + 1],
+      )
+    }
     flushDirty()
   }
 
@@ -2499,5 +2508,91 @@ export function refitBatchedGlyphBounds(geometry: InstancedBufferGeometry): bool
   if (!data) return false
   data.sd = false
   setBatchedBounds(geometry, data)
+  return true
+}
+
+/**
+ * Reuse a static batch only if its ranges, bounds and shader attributes stay valid.
+ * Pack into scratch first so a late mismatch never leaves half an edit on the GPU.
+ */
+export function patchBatchedGlyphs(
+  geometry: BatchedGeometry,
+  atlas: SdfAtlas,
+  edits: readonly { readonly index: number; readonly snapshot: DomLayoutSnapshot }[],
+): boolean {
+  const data = geometry[BATCHED_DATA]
+  const depth = (geometry as DepthGeometry)[UNIFORM_DEPTH]
+  const fits = (name: string, type: typeof Float32Array | typeof Uint16Array | typeof Uint8Array) =>
+    instanceAttribute(geometry, name, 4) && attrOf(geometry, name)!.array instanceof type
+  if (
+    !data ||
+    data.p ||
+    depth === undefined ||
+    geometry.hasAttribute('sdfClip') ||
+    geometry.hasAttribute('sdfMeta') ||
+    geometry.hasAttribute('sdfRunMotion') ||
+    !instanceAttribute(geometry, 'sdfGroupIndex', 1) ||
+    geometry.getAttribute('sdfGroupTransforms') !== data.t ||
+    !fits('sdfRect', Float32Array) ||
+    !fits('sdfUvRect', Uint16Array) ||
+    !fits('sdfTrim', Uint16Array) ||
+    !fits('sdfColor', Uint8Array)
+  )
+    return false
+
+  const ranges = data.r
+  let count = 0
+  const snapshots: DomLayoutSnapshot[] = []
+  for (const { index, snapshot } of edits) {
+    const b = index * 4
+    if (
+      Math.fround(snapshot.width) !== data.b[b] ||
+      Math.fround(snapshot.height) !== data.b[b + 1] ||
+      snapshot.glyphs.length !== ranges[index * 2 + 1]! - ranges[index * 2]! ||
+      snapshot.textShaping === 'browser' ||
+      metaSize(snapshot) === 3 ||
+      needsRunMotion(snapshot)
+    )
+      return false
+    snapshots.push(snapshot)
+    count += snapshot.glyphs.length
+  }
+  const { rects, uvRects, trims, colors } = allocateGlyphArrays(count, true, null, false)
+  if (!trims || !canFastPack(uvRects, trims, colors)) return false
+  writeFastPackedGlyphs(snapshots, atlas, rects, uvRects, trims, colors)
+  if (batchSummary[0] !== count || batchSummary[4] || batchSummary[5] !== depth || batchSummary[6])
+    return false
+
+  // Align writes to whole glyphs, including packed u8 and u16 attributes.
+  function scatter(key: string, src: Float32Array | Uint16Array | Uint8Array): void {
+    const attr = attrOf(geometry, key)!
+    const dst = attr.array
+    let offset = 0,
+      lo = Infinity,
+      hi = 0
+    for (const { index } of edits) {
+      const start = ranges[index * 2]! * 4,
+        end = ranges[index * 2 + 1]! * 4
+      for (let p = start; p < end; p++, offset++) {
+        if (dst[p] !== src[offset]) {
+          dst[p] = src[offset]!
+          if (p < lo) lo = p
+          if (p >= hi) hi = p + 1
+        }
+      }
+      // The uploader coalesces nearby edits and caps its queue at eight ranges.
+      // Keep distant labels separate for small groups without flooding dense updates.
+      if (hi && edits.length <= 8) {
+        flushAttributeUpdate(attr, lo & ~3, (hi + 3) & ~3)
+        lo = Infinity
+        hi = 0
+      }
+    }
+    if (hi) flushAttributeUpdate(attr, lo & ~3, (hi + 3) & ~3)
+  }
+  scatter('sdfRect', rects)
+  scatter('sdfUvRect', uvRects)
+  scatter('sdfTrim', trims)
+  scatter('sdfColor', colors)
   return true
 }

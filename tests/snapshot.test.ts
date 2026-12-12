@@ -28,7 +28,13 @@ import { DomSdf } from '../src/dom/DomSdf.js'
 import * as glyphGeometryModule from '../src/text/glyphGeometry.js'
 import { createGlyphGeometry, updateGlyphContent } from '../src/text/glyphGeometry.js'
 import { reflowSnapshot } from '../src/text/reflow.js'
-import { Mesh, Texture, type InstancedBufferGeometry, type WebGPURenderer } from 'three/webgpu'
+import {
+  Mesh,
+  Texture,
+  WebGPUBackend,
+  type InstancedBufferGeometry,
+  type WebGPURenderer,
+} from 'three/webgpu'
 import type { DomLayoutSnapshot, GlyphSlot, SdfAtlas } from '../src/types.js'
 
 interface Box {
@@ -4650,6 +4656,111 @@ describe('emoji cluster capture', () => {
       expect(patchSame.needsRequestRebuild).toBe(false)
       cleanAttrSpy.mockRestore()
 
+      // Distant changes have an unchanged middle. Hints can arrive out of order.
+      const head = blocks[0]!
+      const second = blocks[1]!
+      const tail = blocks[11]!
+      // Supersede a Windfoil edit after it writes colors but before its snapshot commits.
+      // The following sparse edit must restore the gap from the committed snapshot.
+      const analytic = await DomSdf.create(
+        {
+          init: () => Promise.resolve(),
+          backend: Object.assign(Object.create(WebGPUBackend.prototype) as object, {
+            has: () => false,
+            destroyAttribute: vi.fn(),
+          }),
+          info: { destroyAttribute: vi.fn() },
+        } as unknown as WebGPURenderer,
+        root,
+        {
+          ...opts,
+          observe: false,
+          tone: false,
+          textBackend: 'windfoil',
+          windfoil: {
+            outlineProvider: () => ({
+              unitsPerEm: 32,
+              ascent: 32,
+              descent: 0,
+              bbox: [0, 0, 16, 32] as const,
+              quadratics: [
+                0, 0, 8, 0, 16, 0, 16, 0, 16, 16, 16, 32, 16, 32, 8, 32, 0, 32, 0, 32, 0, 16, 0, 0,
+              ],
+            }),
+          },
+        },
+      )
+      const paints = [head, blocks[dirtyIdx]!, tail]
+      const styles = paints.map((el) => el.getAttribute('style')!)
+      try {
+        const green = () =>
+          (analytic.getObjectByName('ultra-text text') as Mesh).geometry.getAttribute('sdfColor')
+            .array[patchSame.dirtyStart * 4 + 1]
+        const original = green()
+        for (const changeEnds of [true, false]) {
+          paints[1]!.style.color = 'red'
+          const firstPaint = analytic.rebuild()
+          for (let i = 0; i < 100 && green() === original; i++) await Promise.resolve()
+          expect(green()).toBe(0)
+          paints[1]!.setAttribute('style', styles[1]!)
+          if (changeEnds) {
+            head.style.color = 'green'
+            tail.style.color = 'green'
+          }
+          const nextPaint = analytic.rebuild()
+          await expect(firstPaint).rejects.toMatchObject({ name: 'AbortError' })
+          await nextPaint
+          expect(green()).toBe(original)
+        }
+      } finally {
+        analytic.dispose()
+        paints.forEach((el, i) => el.setAttribute('style', styles[i]!))
+      }
+
+      const hints = new Set([tail, head, second])
+      const capture = (prev: DomLayoutSnapshot) =>
+        withImmutableCapture(() => collectDomSnapshotIncremental(root, opts, prev, hints))
+      head.textContent = 'LBL_00_BA'
+      second.textContent = 'LBL_01_BA'
+      tail.textContent = 'LBL_11_BA'
+      const sparse = capture(snapHintSame)
+      expect(getIncrementalPatch(sparse)?.dirtyRanges).toEqual([0, 18, 99, 108])
+      expect(sparse.glyphs[40]).toBe(snapHintSame.glyphs[40])
+      expect(sparse.glyphs).toEqual(
+        withImmutableCapture(() => collectDomSnapshot(root, opts)).glyphs,
+      )
+
+      const oldStyles = [head.getAttribute('style')!, tail.getAttribute('style')!]
+      head.style.color = 'red'
+      tail.style.color = 'green'
+      const paint = capture(sparse)
+      expect(getIncrementalPatch(paint)).toMatchObject({
+        colorOnly: true,
+        dirtyRanges: [0, 9, 99, 108],
+      })
+      expect(paint.glyphs).toEqual(
+        withImmutableCapture(() => collectDomSnapshot(root, opts)).glyphs,
+      )
+
+      // Opposing length changes retain total count, but still move the middle glyphs.
+      head.textContent = 'LBL_00_B'
+      tail.textContent = 'LBL_11_BAA'
+      const shifted = capture(paint)
+      expect(getIncrementalPatch(shifted)).toMatchObject({
+        dirtyStart: 0,
+        dirtyOldEnd: 108,
+        dirtyNewEnd: 108,
+      })
+      expect(getIncrementalPatch(shifted)?.dirtyRanges).toBeUndefined()
+      expect(shifted.glyphs).toEqual(
+        withImmutableCapture(() => collectDomSnapshot(root, opts)).glyphs,
+      )
+      head.setAttribute('style', oldStyles[0]!)
+      tail.setAttribute('style', oldStyles[1]!)
+      head.textContent = 'LBL_00_AB'
+      second.textContent = 'LBL_01_AB'
+      tail.textContent = 'LBL_11_AB'
+
       // 2. Shrink (delta < 0) and grow (delta > 0) emit exact patch bounds and maxSequence.
       dirtyText.data = '05'
       const snapShrink = withImmutableCapture(() =>
@@ -6701,6 +6812,7 @@ describe('Wave 1 dom-fast optimizations', () => {
             return [domRect({ left: b.left, top: b.top + 2, width: b.width, height: 16 })]
           },
         })
+        range.getBoundingClientRect = () => range.getClientRects()[0]!
         return range
       }
 
@@ -6838,6 +6950,17 @@ describe('Wave 1 dom-fast optimizations', () => {
         expect(setTimerSpy.mock.calls.some((call) => call[1] === 100)).toBe(true)
         domSdf.dispose()
         expect(clearTimerSpy).toHaveBeenCalled()
+
+        // Neither capture supports incremental layout. Don't load its chunk after the first draw.
+        for (const options of [{ pixelSnap: true }, { reshape: (text: string) => text }]) {
+          setTimerSpy.mockClear()
+          const fullCapture = await DomSdf.create(fakeRenderer, labels[0]!, {
+            ...domSdf.options,
+            ...options,
+          })
+          fullCapture.dispose()
+          expect(setTimerSpy.mock.calls.some((call) => call[1] === 100)).toBe(false)
+        }
       } finally {
         if (origCtxDesc)
           Object.defineProperty(HTMLCanvasElement.prototype, 'getContext', origCtxDesc)

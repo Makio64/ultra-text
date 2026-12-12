@@ -675,18 +675,28 @@ function fillSlugGlyphRect(
   return out
 }
 
-type VanillaReflowSlugCache = readonly [
-  glyphs: ReadonlyMap<string, WindfoilGlyphHeader>,
-  requests: DomLayoutSnapshot['requests'],
-  blocks: DomLayoutSnapshot['blocks'],
-  glyphCount: number,
-  count: number,
-  drawableCount: number,
-  metaItemSize: 2 | 3,
-  deltas: Float32Array,
-  glyphIdx: Int32Array | null,
-  glyphsList: readonly GlyphLayout[],
+// Keep full-precision products shared across occurrences of each glyph and size.
+// Add the baseline before the vertical offset, just as fillSlugGlyphRect does.
+type SlugOffset = readonly [
+  x0: number,
+  y0: number,
+  x1: number,
+  y1: number,
+  fallbackBaseline: number,
+  fontSize: number,
 ]
+
+interface VanillaReflowSlugCache {
+  readonly glyphs: ReadonlyMap<string, WindfoilGlyphHeader>
+  readonly atlasSize: number
+  readonly glyphCount: number
+  readonly count: number
+  readonly metaItemSize: 2 | 3
+  readonly sizeSwitched: DomLayoutSnapshot['sizeSwitched']
+  readonly offsets: readonly SlugOffset[]
+  readonly indices: Int32Array | null
+  readonly layout: readonly GlyphLayout[]
+}
 
 export interface SlugPackOptions {
   readonly capacity?: number | undefined
@@ -804,7 +814,6 @@ function sameSlugReflowSpecs(a: readonly GlyphLayout[], b: readonly GlyphLayout[
     if (
       g.glyphKey !== p.glyphKey ||
       g.fontSize !== p.fontSize ||
-      g.baselineOffset !== p.baselineOffset ||
       g.z !== p.z ||
       g.switchEm !== p.switchEm ||
       g.motionOrigin !== undefined ||
@@ -976,8 +985,11 @@ function populateSlugInstances(
   metaItemSize: 2 | 3,
   trackDirty = false,
   prevCount = 0,
+  offsets?: SlugOffset[],
+  indices?: Int32Array | null,
 ): { maxSequence: number; minZ: number; maxZ: number } {
   if (trackDirty) resetSlugDirty()
+  const styles = offsets ? new Map<WindfoilGlyphHeader, SlugOffset>() : undefined
   let instance = 0
   let drawable = 0
   let maxSequence = 0
@@ -985,10 +997,29 @@ function populateSlugInstances(
   let maxZ = 0
   let prevKey: string | undefined
   let prevHeader: WindfoilGlyphHeader | undefined
-  for (const glyph of snapshot.glyphs) {
+  for (let i = 0; i < snapshot.glyphs.length; i++) {
+    const glyph = snapshot.glyphs[i]!
     const key = glyph.glyphKey
     const header = key === prevKey ? prevHeader : ((prevKey = key), (prevHeader = glyphs.get(key)))
     if (!header?.monotonePieceCount) continue
+    if (offsets) {
+      let offset = styles!.get(header)
+      if (offset?.[5] !== glyph.fontSize) {
+        const bbox = header.layers?.[0]?.bbox ?? header.bbox
+        const scale = glyph.fontSize / header.unitsPerEm
+        offset = [
+          bbox[0] * scale,
+          bbox[1] * scale,
+          bbox[2] * scale,
+          bbox[3] * scale,
+          -header.descent * scale,
+          glyph.fontSize,
+        ]
+        styles!.set(header, offset)
+      }
+      offsets[drawable] = offset
+      if (indices) indices[drawable] = i
+    }
     const ordinal = glyph.motionOrigin?.[2] ?? drawable
     const rect = fillSlugGlyphRect(glyph, header, scratchSlugRect)
     const rectOffset = drawable * 4
@@ -1103,20 +1134,23 @@ export function updateSlugGlyphInstances(
   const gLen = gList.length
   const cache = !instances.layered ? vanillaReflowCache.get(instances) : undefined
   if (
-    cache?.[0] === atlas.glyphs &&
-    cache[3] === gLen &&
-    cache[4] === instances.count &&
-    cache[5] === instances.drawableCount &&
-    cache[6] === instances.metaItemSize &&
-    (instances.metaItemSize === 3 || (!snapshot.sizeSwitched && !needsRunMotion(snapshot))) &&
-    ((cache[1] === snapshot.requests && cache[2] === snapshot.blocks) ||
-      sameSlugReflowSpecs(cache[9], gList))
+    cache?.glyphs === atlas.glyphs &&
+    cache.atlasSize === atlas.glyphs.size &&
+    !atlas.layered &&
+    cache.glyphCount === gLen &&
+    cache.count === instances.count &&
+    cache.count === instances.drawableCount &&
+    cache.metaItemSize === instances.metaItemSize &&
+    // The flag alone can force a third component, even for an empty glyph list.
+    cache.sizeSwitched === snapshot.sizeSwitched &&
+    (instances.metaItemSize === 3 || !needsRunMotion(snapshot)) &&
+    // A recolor can reuse the requests and blocks while replacing glyph objects.
+    (cache.layout === gList || sameSlugReflowSpecs(cache.layout, gList))
   ) {
     resetSlugDirty()
-    const count = instances.count
     const metaItemSize = instances.metaItemSize
-    const deltas = cache[7]
-    const glyphIdx = cache[8]
+    const offsets = cache.offsets
+    const indices = cache.indices
     const rects = instances.rects
     const clips = instances.clips
     const meta = instances.metadata
@@ -1129,15 +1163,16 @@ export function updateSlugGlyphInstances(
     let fc1 = 0
     let fc2 = 0
     let fc3 = 0
-    for (let i = 0; i < count; i++) {
-      const g = gList[glyphIdx ? glyphIdx[i]! : i]!
-      const ox = g.originX
-      const lb = g.lineBottom
+    for (let i = 0; i < cache.count; i++) {
+      const g = gList[indices ? indices[i]! : i]!
       const o = i * 4
-      const x0 = Math.fround(ox + deltas[o]!)
-      const y0 = Math.fround(lb + deltas[o + 1]!)
-      const x1 = Math.fround(ox + deltas[o + 2]!)
-      const y1 = Math.fround(lb + deltas[o + 3]!)
+      const offset = offsets[i]!
+      const ox = g.originX
+      const lb = g.lineBottom + (g.baselineOffset ?? offset[4])
+      const x0 = Math.fround(ox + offset[0])
+      const y0 = Math.fround(lb + offset[1])
+      const x1 = Math.fround(ox + offset[2])
+      const y1 = Math.fround(lb + offset[3])
       if (rects[o] !== x0 || rects[o + 1] !== y0 || rects[o + 2] !== x1 || rects[o + 3] !== y1) {
         rects[o] = glyphRects[o] = x0
         rects[o + 1] = glyphRects[o + 1] = y0
@@ -1207,6 +1242,8 @@ export function updateSlugGlyphInstances(
   vanillaReflowCache.delete(instances)
   const prevCount = instances.count
   const prevDraw = instances.drawableCount
+  const offsets = layered ? undefined : new Array<SlugOffset>(count)
+  const indices = offsets && count !== gLen ? new Int32Array(count) : null
   const target: VanillaSlugBacking | VanillaSlugGlyphInstances = backing ?? instances
   const { maxSequence, minZ, maxZ } = populateSlugInstances(
     snapshot,
@@ -1215,6 +1252,8 @@ export function updateSlugGlyphInstances(
     metaItemSize,
     true,
     prevCount,
+    offsets,
+    indices,
   )
   if (backing && (count !== prevCount || drawable !== prevDraw)) {
     const cut = <T extends Float32Array | Uint8Array>(a: T, stride: number, n: number): T =>
@@ -1231,45 +1270,18 @@ export function updateSlugGlyphInstances(
     instances.glyphRects = cut(backing.glyphRects, 4, drawable)
   }
   recordSlugDirty(instances, snapshotSlugDirty())
-  if (!layered) {
-    const deltas = new Float32Array(count * 4)
-    let glyphIdx: Int32Array | null = null
-    let idx = 0
-    let prevKey: string | undefined
-    let prevHeader: WindfoilGlyphHeader | undefined
-    for (let i = 0; i < gLen; i++) {
-      const g = gList[i]!
-      const key = g.glyphKey
-      const header =
-        key === prevKey ? prevHeader : ((prevKey = key), (prevHeader = atlas.glyphs.get(key)))
-      if (!header?.monotonePieceCount) continue
-      if (!glyphIdx && i !== idx) {
-        glyphIdx = new Int32Array(count)
-        for (let k = 0; k < idx; k++) glyphIdx[k] = k
-      }
-      if (glyphIdx) glyphIdx[idx] = i
-      const bbox = header.layers?.[0]?.bbox ?? header.bbox
-      const scale = g.fontSize / header.unitsPerEm
-      const baseOff = g.baselineOffset ?? -header.descent * scale
-      const o = idx * 4
-      deltas[o] = bbox[0] * scale
-      deltas[o + 1] = baseOff + bbox[1] * scale
-      deltas[o + 2] = bbox[2] * scale
-      deltas[o + 3] = baseOff + bbox[3] * scale
-      idx++
-    }
-    vanillaReflowCache.set(instances, [
-      atlas.glyphs,
-      snapshot.requests,
-      snapshot.blocks,
-      gLen,
+  if (offsets) {
+    vanillaReflowCache.set(instances, {
+      glyphs: atlas.glyphs,
+      atlasSize: atlas.glyphs.size,
+      glyphCount: gLen,
       count,
-      drawable,
       metaItemSize,
-      deltas,
-      glyphIdx,
-      gList,
-    ])
+      sizeSwitched: snapshot.sizeSwitched,
+      offsets,
+      indices,
+      layout: gList,
+    })
   }
   instances.maxSequence = maxSequence
   instances.bounds = computeInstanceBounds(

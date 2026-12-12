@@ -1,4 +1,4 @@
-import type { DomLayoutSnapshot, TextAnchor } from '../types.js'
+import type { DomLayoutSnapshot, DomSdfOptions, TextAnchor } from '../types.js'
 
 /**
  * The markup contract's default selectors. The `data-text-*` names lead; the original
@@ -7,6 +7,19 @@ import type { DomLayoutSnapshot, TextAnchor } from '../types.js'
 export const DEFAULT_TEXT_SELECTOR = '[data-text-block], [data-sdf-block]'
 export const DEFAULT_RECT_SELECTOR = '[data-text-rect], [data-sdf-rect]'
 export const DEFAULT_IGNORE_SELECTOR = '[data-text-ignore], [data-sdf-ignore]'
+
+/** @internal Check before scheduling a deferred import as well as when building the cache. */
+export function supportsIncrementalCapture(options: DomSdfOptions): boolean {
+  return (
+    !options.svg &&
+    options.textShaping !== 'browser' &&
+    (options.layoutEngine ?? 'range') === 'range' &&
+    options.outline !== 'css' &&
+    options.dropShadow !== 'css' &&
+    !options.pixelSnap &&
+    !options.reshape
+  )
+}
 
 export const SNAPSHOT_FLAG_RUN_MOTION = 1
 export const SNAPSHOT_FLAG_IMMUTABLE_DOM = 2
