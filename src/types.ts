@@ -898,7 +898,8 @@ export interface DomSdfOptions {
   motion?: SdfMotionOptions
   /**
    * Retain the capture so `DomSdf.reflow(width)` can re-wrap the text without
-   * reading the DOM again. Costs roughly 200 bytes per glyph; off by default.
+   * reading the DOM again. Pass the width in local units (CSS pixels divided
+   * by `pixelsPerUnit`). Costs roughly 200 bytes per glyph; off by default.
    */
   reflowable?: boolean
   /**

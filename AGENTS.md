@@ -3,6 +3,10 @@
 These instructions apply to the entire repository. Keep changes narrow, preserve unrelated
 work in the tree, and use the source and tests as the authority when prose disagrees.
 
+For **using the library in an app**, start with the [bundled Agent Skill](./skills/ultra-text/SKILL.md).
+It routes Three.js, React, Vue and raw WebGPU integrations to their examples. The instructions
+below cover work on the library itself.
+
 ## Toolchain
 
 - Node.js 22.23.2, pinned in `.node-version` and shared by CI
@@ -91,6 +95,7 @@ Useful targeted commands:
 pnpm exec vitest run tests/dom-sdf.test.ts
 pnpm exec vitest run tests/build-atlas.test.ts
 pnpm exec prettier --check README.md AGENTS.md
+pnpm build && pnpm check:examples
 ```
 
 | Change                            | Minimum verification                                         |
@@ -103,6 +108,10 @@ pnpm exec prettier --check README.md AGENTS.md
 `pnpm check` runs formatting, lint, type-checking, coverage, the library build, size limits,
 `publint`, `attw`, and a pack dry run. CI runs the same command. The unit suite does not
 render; prefer local WebGPU hardware for rendering checks.
+
+After building, `pnpm check:examples` compiles the README quick start and the skill's
+`ts` examples against the public package declarations. It runs as part of `pnpm package:check`.
+Check framework snippets in a consumer with the matching React or Vue starter.
 
 Shader snapshot tests (`tests/sdf-shaders.test.ts`, `tests/windfoil-shaders.test.ts`) pin the
 WGSL that the development Three.js generates. When only Three.js changes, diff the old and new

@@ -1,79 +1,92 @@
 <!-- SPDX-License-Identifier: MIT -->
 
-# Framework Integration Reference (R3F, TresJS)
+# React Three Fiber and TresJS
 
-Starter components are **copy-once consumer source files** licensed under **MIT**—not npm subpaths (`ultra-text/r3f` and `ultra-text/tres` do not exist). Always import runtime code from `ultra-text`, `ultra-text/slug`, `ultra-text/vanilla`, or `ultra-text/slug-vanilla`.
+Choose the starter that matches the app's installed framework. Copy the files into the app
+beside the example component and keep the [MIT notice](https://ultra-text.makio.io/integrations/LICENSE).
+They import `ultra-text` and use one shared Three.js r187 installation. There are no
+`ultra-text/r3f` or `ultra-text/tres` package exports.
 
-## Starter files (download or copy from the docs site)
+| Framework         | Files                                                                                                                                                                     | Renderer setup                                                                                              |
+| ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| R3F 9             | [UltraText.tsx](https://ultra-text.makio.io/integrations/r3f/UltraText.tsx)                                                                                               | `gl` factory and `state.gl`                                                                                 |
+| R3F 10 prerelease | [UltraText.tsx](https://ultra-text.makio.io/integrations/r3f/v10/UltraText.tsx)                                                                                           | `renderer` factory and `state.renderer`                                                                     |
+| TresJS 5 / Vue 3  | [UltraText.vue](https://ultra-text.makio.io/integrations/tres/UltraText.vue) and [UltraTextCanvas.vue](https://ultra-text.makio.io/integrations/tres/UltraTextCanvas.vue) | In Vite import `templateCompilerOptions` from `@tresjs/core` and use `vue({ ...templateCompilerOptions })`. |
 
-| Framework                     | Starter file(s)                                                                       | Library entry | Notes                                                                              |
-| ----------------------------- | ------------------------------------------------------------------------------------- | ------------- | ---------------------------------------------------------------------------------- |
-| React Three Fiber v9 (stable) | `https://ultra-text.makio.io/integrations/r3f/UltraText.tsx`                          | `ultra-text`  | Uses `gl={async ({ canvas }) => ...}` and `useThree((s) => s.gl)`.                 |
-| React Three Fiber v10 (alpha) | `https://ultra-text.makio.io/integrations/r3f/v10/UltraText.tsx`                      | `ultra-text`  | Uses `renderer={async ({ canvas }) => ...}` and `useThree((s) => s.renderer)`.     |
-| TresJS / Vue 3                | `https://ultra-text.makio.io/integrations/tres/UltraText.vue` & `UltraTextCanvas.vue` | `ultra-text`  | Add `vue({ ...templateCompilerOptions })` from `@tresjs/core` in `vite.config.ts`. |
+The starters create a WebGPU canvas. If a scene already has an initialized `WebGPURenderer`,
+put just `UltraText` inside that scene. Mount the canvas on the client in SSR apps.
+Keep the HTML source outside the canvas. Give its parent and the canvas room to lay out.
 
-Canonical integration guide for coding agents: `https://ultra-text.makio.io/integrations/AGENTS.md`
+## React Three Fiber
 
-## Declarative & HTML-capture usage
+Use a callback ref with state so React passes the element on mount and on replacement.
+Reading `ref.current` during the initial render alone won't trigger that update.
 
-All copy-once starters support **both** declarative string text (`Text`) and live DOM capture (`DomText`):
+```tsx
+import { useState } from 'react'
+import { UltraText, UltraTextCanvas } from './UltraText'
 
-- **R3F (`UltraText.tsx` / `v10/UltraText.tsx`)**:
-  ```tsx
-  <UltraTextCanvas>
-    <UltraText css={{ fontSize: 48, color: '#ffffff', width: 400, textAlign: 'center' }}>
-      Hello WebGPU
-    </UltraText>
-    <UltraText source={sourceEl} />
-  </UltraTextCanvas>
-  ```
-- **TresJS (`UltraText.vue` / `UltraTextCanvas.vue`)**:
-  ```vue
-  <UltraTextCanvas>
-    <UltraText text="Hello WebGPU" :css="{ fontSize: 48, color: '#ffffff' }" />
-    <UltraText :source="sourceEl" />
-  </UltraTextCanvas>
-  ```
+const options = { quality: 'high' } as const
 
-## Migrating from `troika-three-text` / `@react-three/drei <Text>`
+export function Heading({ title }: { title: string }) {
+  const [source, setSource] = useState<HTMLHeadingElement | null>(null)
+  return (
+    <div style={{ height: 320, background: '#101820' }}>
+      <h1 ref={setSource} style={{ position: 'absolute', clipPath: 'inset(100%)', color: 'white' }}>
+        {title}
+      </h1>
+      <UltraTextCanvas frameloop="demand">
+        <UltraText source={source} options={options} />
+      </UltraTextCanvas>
+    </div>
+  )
+}
+```
 
-With the starters' default `pixelsPerUnit: 100`, `1` world unit = `100` CSS px. Outline and shadow lengths are local units
-too (`width: 0.02` = 2 CSS px), never CSS px; `padding` is in atlas texels and caps how wide they can grow:
+For a string alone, omit the heading and ref and use
+`<UltraText css={{ fontSize: 32, color: 'white' }}>{title}</UltraText>`.
 
-| `troika` / `drei <Text>`            | `ultra-text` equivalent                                                                                                         |
-| ----------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
-| `fontSize={0.48}`                   | `css={{ fontSize: 48 }}`                                                                                                        |
-| `color="#ff5500"`                   | `css={{ color: '#ff5500' }}`                                                                                                    |
-| `maxWidth={4}`                      | `css={{ width: 400 }}` (add `options={{ reflowable: true }}` for `reflow()`)                                                    |
-| `textAlign="center"`                | `css={{ textAlign: 'center' }}`                                                                                                 |
-| `outlineWidth={0.02}`               | `options={{ outline: { width: 0.02 }, padding: 24 }}`                                                                           |
-| `outlineColor="#000"`               | `options={{ outline: { color: '#000', opacity: 1 } }}`                                                                          |
-| `outlineBlur`                       | `options={{ outline: { width: 0.02, blur: 0.01, color: '#000' }, padding: 24 }}`                                                |
-| `anchorX="center" anchorY="middle"` | `center={true}` (default on starters via `anchor: 'center'`), or `options={{ anchor: 'center' }}` / `anchor: [ax, ay]` directly |
-| `onSync={fn}`                       | `await text.ready` / `await DomText.create(...)` / `await text.rebuild()`                                                       |
+## TresJS
 
-## Lifecycle & correctness rules for frameworks
+```vue
+<script setup lang="ts">
+import { ref } from 'vue'
+import UltraText from './UltraText.vue'
+import UltraTextCanvas from './UltraTextCanvas.vue'
 
-1. **Keep source HTML outside the canvas**: render normal semantic HTML (`<article ref={setSource}>`) in the DOM, mark blocks with `data-text-block` (or `data-sdf-block`)—or omit `textSelector` on simple HTML so `root` captures as one implicit block while still honoring `data-text-ignore` and `data-text-rect`—and never apply `hidden` or `display: none`.
-2. **Await initialization + fonts inside the async effect**:
-   - Wait for `await renderer.init()` (or `Promise.all([gpuRenderer.init(), document.fonts.ready])` in TresJS) before calling `DomText.create`.
-   - Always pass `{ signal: controller.signal }`, check `if (controller.signal.aborted)` before and after every `await`, and call `next.dispose()` immediately if aborted before state assignment (critical for React Strict Mode double-mounting and fast prop swaps).
-3. **Clean up on unmount or source change**:
-   - Abort the in-flight `AbortController`.
-   - Detach (`owned?.removeFromParent()`) and dispose (`owned?.dispose()`) the `DomText` instance.
-   - Keep `renderer.dispose()` owned by the canvas wrapper—never dispose the shared renderer from a text component.
-4. **Keep `options` reference-stable**: declare `const textOptions = { quality: 'high' } as const` outside the component or wrap in `useMemo`, because a new `options` object identity triggers a full teardown and rebuild.
-5. **Account for `pixelsPerUnit: 100` in 3D scenes**: the framework starters default to `100` CSS pixels per world unit so a 600 px card is `6` units wide. Scale Z depths and motion strength accordingly:
-   ```ts
-   const pixelsPerUnit = options?.pixelsPerUnit ?? 100
-   // e.g. panelDepth: -1 / pixelsPerUnit, motion: { mode: 'slide-up', strength: 18 / pixelsPerUnit }
-   ```
-6. **On-demand & continuous render loops (`frameloop="demand"`)**: library `motion.mode` defaults to `'none'` (`1.4.0`), and the R3F and TresJS starters wire `anchor` (`'center'` when `center={true}`) plus `onChange -> invalidate()`, eliminating any per-frame `useFrame`/`useLoop` centering loop. `<UltraTextCanvas frameloop="demand">` in R3F works out of the box (and `UltraText` also invalidates on cleanup/DOM rebuilds). Keep `frameloop="always"` / `render-mode="always"` only when using animated TSL `motion` or scene-driven animation.
-7. **SSR frameworks (Next.js, Nuxt, SvelteKit, Astro)**: DOM measurement and WebGPU require a browser. Guard capture and mount `<UltraTextCanvas>` only on the client.
+defineProps<{ title: string }>()
+const source = ref<HTMLHeadingElement | null>(null)
+</script>
 
-## Verified baselines
+<template>
+  <div style="height: 320px; background: #101820">
+    <h1 ref="source" style="position: absolute; clip-path: inset(100%); color: white">
+      {{ title }}
+    </h1>
+    <UltraTextCanvas>
+      <UltraText :source="source" />
+    </UltraTextCanvas>
+  </div>
+</template>
+```
 
-- **Three.js**: `>=0.187.0 <0.188.0` (matches `package.json` peer dependency; use one Three.js copy).
-- **R3F v9**: `@react-three/fiber` 9.8.2 + React 19.3.1 (verified 24 November 2026 with Three.js `0.187.0`).
-- **R3F v10 alpha**: `@react-three/fiber` 10.0.0-alpha.6 + React 19.3.1 (prerelease APIs subject to change).
-- **TresJS**: `@tresjs/core` 5.12.0 + Vue 3.5.47 (verified 4 December 2026 with Three.js `0.187.0`).
+For a string alone, omit the heading and ref and use
+`<UltraText :text="title" :css="{ fontSize: 32, color: 'white' }" />`.
+
+## Editing or adapting the starters
+
+- Change the HTML, `text`, `css` or `cssClass` for live edits. Keep the `options` object stable
+  across renders. Replacing it or the source element recreates the capture.
+- The starters center the capture and use 100 CSS pixels per local unit. When migrating from
+  Drei or Troika, a font size of 0.48 and max width of 4 become `css={{ fontSize: 48, width: 400 }}`.
+  Set the color and alignment in CSS and load fonts with `@font-face`. For a two-pixel outline
+  use `{ outline: { width: 0.02, color: '#000' }, padding: 24 }` in the stable options object.
+  Outline and shadow lengths use local units, padding uses atlas texels.
+- For sync notifications pass `options.onChange`. Preserve the starter's `invalidate()` call on
+  capture, rebuild, reflow and removal. Use continuous rendering for motion or time-based TSL.
+- In custom wrappers, await renderer initialization and fonts. Pass an `AbortSignal` to
+  creation, abort on cleanup, and dispose any result that arrives after cleanup. Detach
+  and dispose owned text on replacement or unmount. The canvas owns the renderer.
+- Type-check the copied files with the app. Exercise text edits, element swaps and unmounts
+  in a browser, including React Strict Mode. See the [integration guide](https://ultra-text.makio.io/integrations/AGENTS.md)
+  for the tested framework versions.

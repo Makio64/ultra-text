@@ -6,6 +6,12 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed missing references in emitted TypeScript declarations for consumers using full library checks.
+- Updated the bundled Agent Skill and README with renderer-specific examples, correct reflow units,
+  and teardown instructions that keep the first frame visible.
+
 ## [1.4.0] - 2026-12-11
 
 ### Breaking / Default Changes

@@ -93,9 +93,10 @@
     "publint": "publint",
     "attw": "attw --pack . --profile esm-only",
     "pack:check": "pnpm pack --dry-run",
-    "package:check": "pnpm run build && pnpm run size && pnpm run publint && pnpm run attw && pnpm run pack:check",
+    "check:examples": "node scripts/check-examples.js",
+    "package:check": "pnpm run build && pnpm run check:examples && pnpm run size && pnpm run publint && pnpm run attw && pnpm run pack:check",
     "compat:three": "node scripts/check-three-compat.js",
-    "check": "pnpm run format:check && pnpm run lint && pnpm run typecheck && pnpm run test:coverage && pnpm run build && pnpm run size && pnpm run publint && pnpm run attw && pnpm run pack:check",
+    "check": "pnpm run format:check && pnpm run lint && pnpm run typecheck && pnpm run test:coverage && pnpm run package:check",
     "prepack": "pnpm run build",
     "prepublishOnly": "pnpm run check"
   },

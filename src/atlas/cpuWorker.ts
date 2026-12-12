@@ -1,5 +1,4 @@
 import {
-  CPU_WORKER_COLD_MIN_PIXELS,
   CPU_WORKER_WARM_MIN_PIXELS,
   EARLY_WORKERS_SYMBOL,
   WARM_WORKER_CHECK_SYMBOL,
@@ -17,7 +16,6 @@ const MAX_WARM_WORKERS = 6
 const STRIP_MIN_PIXELS = 262_144
 /** Atlases at or below this pixel count run faster synchronously than paying worker IPC. */
 export const CPU_WORKER_MIN_PIXELS = CPU_WORKER_WARM_MIN_PIXELS
-export { CPU_WORKER_COLD_MIN_PIXELS }
 
 /** Synchronous strip encoder callback for hybrid main-thread + worker bakes. */
 export type EncodeStripSync = (

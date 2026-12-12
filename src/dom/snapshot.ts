@@ -710,7 +710,6 @@ export type MutableGlyph = { -readonly [K in keyof GlyphLayout]: GlyphLayout[K] 
  * element (inline markup, text split around <strong>), so each parent is resolved once; `null`
  * marks a skipped one.
  */
-/** @internal */
 export type InlineStyle = [
   decorations: readonly TextDecorationLayout[],
   font: FontStyleSnapshot,

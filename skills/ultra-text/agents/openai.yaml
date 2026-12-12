@@ -1,0 +1,4 @@
+interface:
+  display_name: 'ultra-text'
+  short_description: 'Render live HTML and 3D labels with WebGPU'
+  default_prompt: 'Use $ultra-text to render a live, accessible HTML heading in my WebGPU scene.'

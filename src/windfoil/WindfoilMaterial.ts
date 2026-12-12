@@ -38,8 +38,6 @@ import {
 } from '../text/GlyphTextMaterial.js'
 import { resolveTextTone } from '../text/tone.js'
 
-export { runBeautyClipDiffuseColor }
-
 /** Storage buffers retained by one Windfoil outline atlas. */
 export interface WindfoilStorage {
   /**

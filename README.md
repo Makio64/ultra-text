@@ -14,7 +14,7 @@ scripts, and accessibility keep working, with no font files to fetch and no offl
 [Live HTML/3D Demo](https://ultra-text.makio.io/demo) ·
 [3D Gallery](https://ultra-text.makio.io/) ·
 [Docs](https://ultra-text.makio.io/docs) ·
-[Agent Skill](https://ultra-text.makio.io/skills) ·
+[Agent Skill](#using-a-coding-agent) ·
 [Benchmarks](#comparison-with-other-3d-web-text-libraries) ·
 [Changelog](https://github.com/Makio64/ultra-text/blob/main/CHANGELOG.md)
 
@@ -40,26 +40,47 @@ retained `THREE.Group` (or packed typed arrays from `ultra-text/vanilla`).
 - **Browser-matched ink, TSL shaders on top:** `tone` matches the browser's font weight. Add
   custom TSL `fill`/`vertex` hooks, `motion`, blurred or CSS-captured `outline`/`dropShadow`, CSS
   decorations, inline SVG, and colour emoji.
-- **Ready for coding agents:** `npx skills add Makio64/ultra-text` installs the
-  [Agent Skill](https://ultra-text.makio.io/skills) (`SKILL.md` + stack references, in git and
-  npm). Agents can also read [`llms.txt`](https://ultra-text.makio.io/llms.txt) and the
-  [integration instructions](https://ultra-text.makio.io/integrations/AGENTS.md).
+- **Coding agents** can start with the [bundled Agent Skill](./skills/ultra-text/SKILL.md)
+  for the installed version. It includes working examples and guides by renderer.
 
 ## Install
 
+For Three.js, React Three Fiber or TresJS, keep a single copy of Three.js r187.
+
 ```sh
-# Coding agents (Claude Code, Cursor, Codex, Antigravity, Windsurf):
-npx skills add Makio64/ultra-text
-
-# Three.js WebGPU / R3F / TresJS:
 npm install ultra-text three@0.187
-npm install --save-dev @types/three@0.187
-
-# Three-free engines (custom WebGPU):
-npm install ultra-text
+npm install --save-dev @types/three@0.187  # TypeScript
 ```
 
-**Requirements & budgets:**
+For raw WebGPU, install just `npm install ultra-text`. The vanilla entries have no Three.js
+runtime dependency. Their shared declarations reference Three.js types, so for full
+TypeScript declaration checks install `@types/three@0.187` as a dev dependency.
+
+### Using a coding agent
+
+Point your agent at `node_modules/ultra-text/skills/ultra-text/SKILL.md` after installation.
+The guide and references ship with the package. To register that exact version with a
+compatible agent, run the following from your app.
+
+```sh
+npx skills add ./node_modules/ultra-text
+```
+
+You can also install the skill from GitHub with `npx skills add Makio64/ultra-text`.
+Both commands install only the skill. The React and Vue guides link to hosted starter files.
+
+| I want to…                            | Start with                                                                          | Guide                                                           |
+| ------------------------------------- | ----------------------------------------------------------------------------------- | --------------------------------------------------------------- |
+| Mirror live HTML or style a string    | `DomText` or `Text` from `ultra-text`                                               | [Quick start](#quick-start) · [Strings](#string-text-with-css)  |
+| Render many billboard labels          | `TextBatch` from `ultra-text`                                                       | [Batching](#batched-labels--gpu-billboarding-textbatch)         |
+| Use Slug alone in Three.js            | `DomSlug` or `SlugText` from `ultra-text/slug`                                      | [Three.js and TSL](./skills/ultra-text/references/three-tsl.md) |
+| Use React Three Fiber or TresJS       | Copy the component for your framework                                               | [React and Vue](./skills/ultra-text/references/frameworks.md)   |
+| Use a custom WebGPU engine or TypeGPU | `ultra-text/vanilla` for SDF data or `ultra-text/slug-vanilla` for a glyph pipeline | [Raw WebGPU](./skills/ultra-text/references/vanilla-webgpu.md)  |
+
+See also [llms.txt](https://ultra-text.makio.io/llms.txt) and the
+[integration instructions](https://ultra-text.makio.io/integrations/AGENTS.md).
+
+### Requirements and budgets
 
 - ESM only (`require()` unsupported), Canvas 2D, font-loading APIs, `Range`, and
   `ResizeObserver`/`MutationObserver` (unless `observe: false`).
@@ -85,58 +106,77 @@ npm install ultra-text
 
 ## Quick start
 
-Mark only the DOM content that should cross into Three.js:
+This example renders a live heading in a full-window canvas. The HTML stays accessible.
+Clipping hides the duplicate while preserving layout. A single heading needs no special
+attributes. For several blocks or backgrounds, see the [markup contract](#markup-contract).
 
 ```html
-<article id="profile" data-text-rect data-text-receive-shadow>
-  <p data-text-block>Runtime type, laid out by the browser.</p>
-
-  <div class="tag" data-text-rect>
-    <span data-text-block data-text-depth="4">WebGPU + TSL</span>
-  </div>
-
-  <button data-text-ignore>HTML-only action</button>
-</article>
+<h1 id="title">Hello, WebGPU!</h1>
+<style>
+  body {
+    margin: 0;
+    background: #101820;
+  }
+  #title {
+    position: absolute;
+    clip-path: inset(100%);
+    color: white;
+    font: bold clamp(24px, 6vw, 64px) sans-serif;
+  }
+</style>
 ```
 
-Then render it with Three.js `WebGPURenderer`, imported from `three/webgpu` (the classic
-`WebGLRenderer` from `three` is not supported):
+Run this TypeScript module in the browser after the heading mounts. In an existing app,
+reuse the initialized renderer, camera and scene. Call `dispose()` when leaving the page
+or unmounting the example.
 
 ```ts
-import { PerspectiveCamera, Scene, WebGPURenderer } from 'three/webgpu'
+import { OrthographicCamera, Scene, WebGPURenderer } from 'three/webgpu'
 import { DomText } from 'ultra-text'
 
+const source = document.querySelector<HTMLElement>('#title')
+if (!source) throw new Error('Missing #title')
+
 const renderer = new WebGPURenderer({ antialias: true })
-renderer.setPixelRatio(devicePixelRatio)
-renderer.setSize(innerWidth, innerHeight)
-renderer.domElement.setAttribute('aria-hidden', 'true') // the HTML stays the accessible copy
-document.body.append(renderer.domElement)
 await renderer.init()
+renderer.setPixelRatio(devicePixelRatio)
+renderer.setClearColor(0x101820)
+renderer.domElement.setAttribute('aria-hidden', 'true')
+renderer.domElement.style.display = 'block'
+document.body.append(renderer.domElement)
 
 const scene = new Scene()
-const camera = new PerspectiveCamera(40, innerWidth / innerHeight, 0.1, 5000)
-camera.position.z = 900
+const camera = new OrthographicCamera(-1, 1, 1, -1, 0.1, 2000)
+camera.position.z = 500
+function resize() {
+  renderer.setSize(innerWidth, innerHeight)
+  camera.left = -innerWidth / 2
+  camera.right = innerWidth / 2
+  camera.top = innerHeight / 2
+  camera.bottom = -innerHeight / 2
+  camera.updateProjectionMatrix()
+}
 
-// Capture only after webfonts can affect the measured layout.
 await document.fonts.ready
-const source = document.querySelector<HTMLElement>('#profile')
-if (!source) throw new Error('Missing #profile')
-
-const domText = await DomText.create(renderer, source, {
-  quality: 'high',
-  anchor: 'center',
-})
+const domText = await DomText.create(renderer, source, { anchor: 'center', onError: console.error })
 scene.add(domText)
+resize()
+window.addEventListener('resize', resize)
+await renderer.setAnimationLoop(() => renderer.render(scene, camera))
 
-renderer.setAnimationLoop(() => {
-  renderer.render(scene, camera)
-})
-
-// Later:
-renderer.setAnimationLoop(null)
-scene.remove(domText)
-domText.dispose()
+export async function dispose() {
+  await renderer.setAnimationLoop(null)
+  window.removeEventListener('resize', resize)
+  domText.removeFromParent()
+  domText.dispose()
+  renderer.dispose()
+  renderer.domElement.remove()
+}
 ```
+
+Edit the heading's text to verify live updates. If the canvas is blank, check
+`domText.stats.glyphs`. Zero glyphs can indicate an empty source, a selector that did
+not match or transparent text. With glyphs present, check camera framing and contrast.
 
 `DomSdf` is the same class under its original name. As of `1.4.0`, `motion.mode` defaults to `'none'`
 (static text—pass `motion: { mode: 'slide-up' }` or call `setMotion()` when animation is wanted), and
@@ -161,12 +201,9 @@ const text = await Text.create('Hello, WebGPU!', {
     width: 320,
   },
   cssClass: 'headline',
+  anchor: 'center',
 })
 scene.add(text)
-
-// Later:
-scene.remove(text)
-text.dispose()
 ```
 
 `css` accepts a camelCase/kebab-case style object or CSS string (numeric lengths default to `px`;
@@ -185,12 +222,13 @@ text.setClass(['headline', 'compact']) // replaces classes
 await text.rebuild() // required only with observe: false or external stylesheet edits
 ```
 
-Default observers auto-rebuild on text, inline style, or class changes. Call `dispose()` to clean
-up GPU resources, observers, and the owned DOM node. Types `TextOptions`, `TextCss`, and
+Default observers auto-rebuild on text, inline style, or class changes. On unmount, call
+`text.removeFromParent()` and `text.dispose()` to release GPU resources, observers and the owned DOM node. Types `TextOptions`, `TextCss`, and
 `TextClass` are exported at the root.
 
 ## Batched labels & GPU billboarding (`TextBatch`)
 
+Batched geometry requires WebGPU storage buffers. On WebGL2 use individual `Text` objects.
 Use `TextBatch.create(renderer, items, options)` to render 200+ independently placed, live-editable
 labels in **1 draw call** with GPU `billboard: true | 'y'`, optional `sizeAttenuation: false`
 (constant CSS-pixel size across perspective depth), and zero per-frame CPU quaternion math:
@@ -250,7 +288,6 @@ or zero Three.js with `ultra-text/vanilla`; see
   <UltraText css={{ fontSize: 48, color: '#ffffff', width: 400, textAlign: 'center' }}>
     Hello WebGPU
   </UltraText>
-  <UltraText source={sourceElement} />
 </UltraTextCanvas>
 ```
 
@@ -258,9 +295,11 @@ or zero Three.js with `ultra-text/vanilla`; see
 <!-- TresJS / Vue 3 (after copying UltraText.vue & UltraTextCanvas.vue) -->
 <UltraTextCanvas>
   <UltraText text="Hello WebGPU" :css="{ fontSize: 48, color: '#ffffff' }" />
-  <UltraText :source="sourceElement" />
 </UltraTextCanvas>
 ```
+
+To mirror an existing element instead, replace the string component with a source binding.
+See [complete React and Vue examples](./skills/ultra-text/references/frameworks.md).
 
 ### Migrating from `troika-three-text` / `@react-three/drei <Text>`
 
@@ -271,7 +310,7 @@ or zero Three.js with `ultra-text/vanilla`; see
 | `maxWidth={4}`                      | `css={{ width: 400 }}` (add `reflowable: true` for fast width-only `reflow(width)`)                           |
 | `textAlign="center"`                | `css={{ textAlign: 'center' }}` (`'left' \| 'center' \| 'right' \| 'justify'`)                                |
 | `outlineWidth={0.02}`               | `outline: { width: 0.02 }` + `padding: 24` (local units, like `fontSize`: 2 CSS px)                           |
-| `outlineColor="#000"`               | `outline: { color: '#000', opacity: 1 }`                                                                      |
+| `outlineColor="#000"`               | `outline: { width: 0.02, color: '#000', opacity: 1 }`                                                         |
 | `outlineBlur`                       | `outline: { width: 0.02, blur: 0.01, color: '#000' }` + `padding: 24`                                         |
 | `anchorX="center" anchorY="middle"` | `anchor: 'center'` (`center={true}` on starters), or `anchor: [ax, ay]`                                       |
 | `onSync={fn}`                       | `onChange: (inst, reason) => ...`, `await text.ready`, `await DomText.create(...)`, or `await text.rebuild()` |
@@ -289,8 +328,9 @@ const domText = await DomText.create(source, gpuDevice as unknown as VanillaGpuD
   quality: 'high',
   reflowable: true,
   onChange(instance, reason) {
-    // Upload instance.glyphs, instance.plainRects, instance.decorations
-    // and bind instance.atlas.gpuTexture (or instance.atlas.data on CPU)
+    if (reason === 'dispose') return
+    // Upload instance.glyphs and any rectangles or decorations.
+    // Bind instance.atlas.gpuTexture when present, otherwise upload instance.atlas.data.
   },
 })
 ```
@@ -303,7 +343,7 @@ Exports `DomText` (`DomSdf`, `VanillaDomText`), `Text` (`VanillaText`), `collect
 
 ### Slug-only entries (`ultra-text/slug` and `ultra-text/slug-vanilla`)
 
-Dedicated WebGPU curve entries with zero SDF/worker code and `0.12 MiB` paragraph VRAM (`125 KiB` TTF / `0.16 MiB` traced):
+Dedicated WebGPU curve entries with zero SDF code and `0.12 MiB` paragraph VRAM (`125 KiB` TTF / `0.16 MiB` traced):
 `ultra-text/slug` (`52.8 kB` brotli / `59.7 kB` min+gzip) and Three-free `ultra-text/slug-vanilla` (`43.6 kB` brotli / `48.9 kB` min+gzip):
 
 ```ts
@@ -436,7 +476,9 @@ readout.textContent = `${ms.toFixed(1)} ms`
 await domText.rebuild() // stats.atlasBuildMs === 0 while glyphs match
 ```
 
-For fast width-only re-wrapping without reading the DOM, baking, or reallocating buffers:
+For fast width-only re-wrapping, pass the width in local units (`cssWidth / pixelsPerUnit`).
+At the default scale of 1, 560 CSS pixels is 560 units. At the framework starters' scale
+of 100, call `domText.reflow(5.6)`. Update the CSS width as well to keep it on the next rebuild.
 
 ```ts
 const domText = await DomText.create(renderer, source, { reflowable: true })
@@ -655,7 +697,7 @@ const text = await DomText.create(renderer, source, {
 - **`fill({ uv, position, color, colorWeight, glyphIndex })`** → linear RGBA `vec4`. Coverage, DOM opacity, clipping, motion, and shadow masking remain applied. Pass `tone: false` for textured/painted fills; on SDF, mix via `colorWeight` to keep emoji colours.
 - **`vertex({ position, center, uv, glyphIndex, sequence, rect, clip })`** → displaced local `vec3`. Clipping runs pre-hook so Z waves do not get clipped; runs across beauty, shadow passes, decorations, and companions.
 - **Outlines & drop shadows**: rendered from SDF on every backend (analytic backends add an SDF companion underlay batch in 2 draws: e.g. 45,840 B in 1 draw vs 551,824 B in 2 draws on 77 glyphs in Chrome 156 / M3 Max). Pass `blur` for soft-edged outlines/shadows (clamped inside `pxRange` with zero extra texture reads), or pass `outline: 'css'` / `dropShadow: 'css'` to auto-capture CSS `-webkit-text-stroke` and `text-shadow` lazily (`src/dom/cssEffects.ts` loads only when `'css'` is requested). Outlines cap below half `padding`; empty `outline` defaults to black `1` unit; empty `dropShadow` to black `0.5` opacity at `(2, -2)`.
-- **Decorations**: solid CSS `underline`, `overline`, and `line-through` capture into an instanced batch that tracks `reflow()` and motion (wavy/dotted/double/skip-ink omitted). See `./demo/text-effects.html` (`/text-effects`).
+- **Decorations**: solid CSS `underline`, `overline`, and `line-through` capture into an instanced batch that tracks `reflow()` and motion (wavy/dotted/double/skip-ink omitted). See the [text effects demo](https://ultra-text.makio.io/text-effects).
 
 ### Analytic Slug and Windfoil backends
 
@@ -936,30 +978,23 @@ Payloads (`node benchmarks/vs-ecosystem/payload.js`, Vite 8, `es2022`, `NODE_ENV
 
 ## Demo and documentation
 
-```sh
-pnpm install --frozen-lockfile && pnpm dev
-```
-
-- [`/`](https://ultra-text.makio.io/) — WebGPU typography gallery showcase built on lower-level stages (`demo/` is all rights reserved).
+- [`/`](https://ultra-text.makio.io/) — WebGPU typography gallery showcase built on lower-level stages.
 - [`/demo`](https://ultra-text.makio.io/demo) — side-by-side HTML vs SDF / Slug / Windfoil / 3D emoji demo (`DomText`).
 - [`/text-effects`](https://ultra-text.makio.io/text-effects) — CPU/GPU atlas selection, custom animated TSL fills, outlines, and drop shadows.
 - [`/docs`](https://ultra-text.makio.io/docs) — MIT written docs (with interactive 3D toggle), [`/docs-r3f`](https://ultra-text.makio.io/docs-r3f), [`/docs-tres`](https://ultra-text.makio.io/docs-tres), [`/docs-vanilla`](https://ultra-text.makio.io/docs-vanilla), [`/skills`](https://ultra-text.makio.io/skills).
-- [`demo/README.md`](./demo/README.md) — controls, query flags, and recording workflow.
 
 ## Development
 
 Node 22.23.2 (`.node-version`), pnpm 12.3.4, TypeScript 7 (`typescript` aliases TS 6 for eslint).
 
-| Command           | Purpose                                                           |
-| ----------------- | ----------------------------------------------------------------- |
-| `pnpm dev`        | Start Vite demo server.                                           |
-| `pnpm test`       | Run Vitest unit suite.                                            |
-| `pnpm test:e2e`   | Run Chromium WebGPU Playwright suite (manual CI / local GPU).     |
-| `pnpm typecheck`  | Type-check browser and Node configs.                              |
-| `pnpm lint`       | Run ESLint (`--max-warnings 0`).                                  |
-| `pnpm build`      | Build ESM modules + `.d.ts` into `dist/`.                         |
-| `pnpm build:demo` | Build demo into `demo-dist/`.                                     |
-| `pnpm check`      | Run formatting, lint, types, coverage, builds, size & package QA. |
+| Command               | Purpose                                                                                  |
+| --------------------- | ---------------------------------------------------------------------------------------- |
+| `pnpm test`           | Run Vitest unit suite.                                                                   |
+| `pnpm typecheck`      | Type-check browser and Node configs.                                                     |
+| `pnpm lint`           | Run ESLint (`--max-warnings 0`).                                                         |
+| `pnpm build`          | Build ESM modules + `.d.ts` into `dist/`.                                                |
+| `pnpm check:examples` | After building, type-check the quick start and Agent Skill examples against the package. |
+| `pnpm check`          | Run formatting, lint, types, coverage, builds, size & package QA.                        |
 
 See [`AGENTS.md`](https://github.com/Makio64/ultra-text/blob/main/AGENTS.md) for invariants and scoped verification.
 
@@ -981,7 +1016,6 @@ preprocessing and shader portions are Apache-2.0; see
 [third-party notices](./THIRD_PARTY_NOTICES.md). The Glyph-derived SDF effect composition and
 the Slug-derived coverage evaluator are MIT licensed with their upstream notices included.
 
-The showcase site in `demo/` is not MIT. Its gallery, HTML/SDF and text-effects scenes, with
+The showcase site has a separate license. Its gallery, HTML/SDF and text-effects scenes, with
 their code, shaders, models, artwork and copy, are © 2026 David Ronai, all rights reserved;
-see [`demo/LICENSE`](./demo/LICENSE), served as
-[`/licenses/site.txt`](https://ultra-text.makio.io/licenses/site.txt).
+see [`/licenses/site.txt`](https://ultra-text.makio.io/licenses/site.txt).

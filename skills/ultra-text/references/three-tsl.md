@@ -2,9 +2,50 @@
 
 # Three.js & TSL Reference (`ultra-text` and `ultra-text/slug`)
 
-Target runtime: ESM with `three` (`>=0.187.0 <0.188.0`), `WebGPURenderer` from `three/webgpu`, and nodes from `three/tsl`.
+Use one Three.js r187 instance and import nodes from `three/tsl`. For an existing
+scene, reuse its camera and renderer. For a new browser app, this setup frames the
+origin with 1 local unit per CSS pixel. Combine it with **one** example below.
+The DOM examples expect a connected, measurable `source` element.
 
-## Core options (`DomTextOptions` / `DomSdfOptions`)
+```ts
+import { OrthographicCamera, Scene, WebGPURenderer } from 'three/webgpu'
+
+const scene = new Scene()
+const camera = new OrthographicCamera(-1, 1, 1, -1, 0.1, 2000)
+camera.position.z = 500
+const renderer = new WebGPURenderer({ antialias: true })
+await renderer.init()
+renderer.setPixelRatio(devicePixelRatio)
+renderer.domElement.setAttribute('aria-hidden', 'true')
+document.body.append(renderer.domElement)
+
+function resize() {
+  renderer.setSize(innerWidth, innerHeight)
+  camera.left = -innerWidth / 2
+  camera.right = innerWidth / 2
+  camera.top = innerHeight / 2
+  camera.bottom = -innerHeight / 2
+  camera.updateProjectionMatrix()
+}
+resize()
+window.addEventListener('resize', resize)
+await document.fonts.ready
+await renderer.setAnimationLoop(() => renderer.render(scene, camera))
+
+export async function stop() {
+  await renderer.setAnimationLoop(null)
+  window.removeEventListener('resize', resize)
+  renderer.dispose()
+  renderer.domElement.remove()
+}
+```
+
+Use `pixelsPerUnit: 1` (the default) with this camera. For the world-unit examples in
+`SKILL.md`, change their `pixelsPerUnit` to 1 or use the app's own world-space camera.
+On teardown, remove and dispose the text and call `await stop()` for this owned renderer.
+For static scenes you can render once after adding the text and again on changes and resize.
+
+## Root entry options (`ultra-text`, `DomTextOptions` / `DomSdfOptions`)
 
 | Option                 | Default             | Notes                                                                                                                                                                                                                                                                            |
 | ---------------------- | ------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -16,14 +57,14 @@ Target runtime: ESM with `three` (`>=0.187.0 <0.188.0`), `WebGPURenderer` from `
 | `textShaping`          | `'auto'`            | Shaped clusters for combining marks, Indic/SE Asian syllables, conjoining jamo, and joining scripts (`'none'` for code points alone, `'browser'` for whole-run shaping such as Latin `fi` ligatures via Range + SDF).                                                            |
 | `cjkLineBreaking`      | `true`              | CJK reflow breaks between ideographs, kana, and Hangul (`false` keeps only captured breaks).                                                                                                                                                                                     |
 | `rtlReflow`            | `true`              | Reflow RTL blocks from their right edge (Range engine only; `false` reflows from left).                                                                                                                                                                                          |
-| `renderBundle`         | `false`             | Replay generated draws in a WebGPU render bundle for a dedicated static HUD pass (`DomSdf` / `Text` only; rendered separately from ordinary transparent meshes).                                                                                                                 |
+| `renderBundle`         | `false`             | Replay generated draws in a WebGPU render bundle for a dedicated static HUD pass (also supported by `TextBatch`). Bundles render separately from ordinary transparent meshes.                                                                                                    |
 | `tone`                 | on                  | Matches browser ink weight; pass `{ backdrop: '#0b0b0d' }` when light text sits over a dark 3D scene, or `false` for exact coverage.                                                                                                                                             |
 | `extraGlyphs`          | `—`                 | Pre-bake dynamic digits/symbols/emoji sequences so live edits repack instances without rebuilding the atlas.                                                                                                                                                                     |
 | `outline / dropShadow` | `—`                 | Local-unit outline (`width`, `blur`, `color`, `opacity`) and shadow (`offsetX`, `offsetY`, `blur`, `color`, `opacity`), or `'css'` to auto-capture CSS `-webkit-text-stroke` / `text-shadow`. Supported on all backends (SDF underlay under Windfoil/Slug).                      |
 | `textSelector`         | `[data-text-block]` | Selector for captured text blocks (plus `data-sdf-block`). When omitted and no element matches, `root` itself is captured as a single implicit block (respecting `data-text-ignore` and `data-text-rect`).                                                                       |
 | `anchor`               | `'bottom-left'`     | Local origin `[0..1, 0..1]` inside the captured box (`'bottom-left'`, `'center'`, `'top-right'`, `[ax, ay]`), applied across init, `rebuild()`, and `reflow()` while leaving `instance.position` free. Defaults to `'center'` on `TextBatch`.                                    |
 | `onChange`             | `—`                 | Callback `(instance, reason) => void` fired after initial commit (`'init'`), content-changing `rebuild()` (`'rebuild'`), or `reflow()` (`'reflow'`). (`TextBatch` passes `'init' \| 'setText' \| 'add' \| 'remove'`).                                                            |
-| `motion`               | `'none'` (`1.4.0`)  | `{ enabled, mode, strength, speed, stagger }`. `mode` defaults to `'none'` (static text without the motion shader graph) until an animated mode (e.g. `'slide-up'`) is passed or applied via `setMotion()`.                                                                      |
+| `motion`               | `'none'`            | `{ enabled, mode, strength, speed, stagger }`. `mode` defaults to `'none'` (static text without the motion shader graph) until an animated mode (e.g. `'slide-up'`) is passed or applied via `setMotion()`.                                                                      |
 | `fill / vertex`        | `—`                 | Build-time TSL callbacks (`TextFill`, `TextVertex`) evaluated only while constructing materials.                                                                                                                                                                                 |
 | `observe / reflowable` | `true / false`      | Automatic DOM/Resize observation; `reflowable: true` retains metrics for width-only `reflow(width)` without reading the DOM.                                                                                                                                                     |
 | `pixelsPerUnit`        | `1`                 | Scales captured X/Y coordinates (`textDepth: 1`, `rectDepth: 0`, `panelDepth: -1` are unscaled).                                                                                                                                                                                 |
@@ -38,6 +79,7 @@ import { mix, sin, time, vec3, vec4 } from 'three/tsl'
 import { DomText } from 'ultra-text'
 
 const copy = await DomText.create(renderer, source, {
+  anchor: 'center',
   padding: 24,
   outline: { width: 1.2, color: '#cafae2', opacity: 0.8 },
   dropShadow: { offsetX: 5, offsetY: -6, color: '#030c09', opacity: 1 },
@@ -50,6 +92,7 @@ const copy = await DomText.create(renderer, source, {
     return position.add(vec3(0, bob, sin(center.x.mul(0.015).add(time)).mul(4)))
   },
 })
+scene.add(copy)
 ```
 
 - `fill` receives `{ uv, position, color, colorWeight, glyphIndex }` and returns linear RGBA `Node<'vec4'>`; coverage, `tone`, DOM opacity, and scene shadows still apply.
@@ -57,18 +100,24 @@ const copy = await DomText.create(renderer, source, {
 
 ## Analytic Slug & Windfoil outlines
 
-- **Pure Slug bundle (`ultra-text/slug`)**: exports `DomSlug` (aliased `DomText`), `SlugText` (aliased `Text`), `SlugMaterial`, `parseFont` / `createFontOutlineProvider` (alongside `parseTrueTypeFont` / `createTrueTypeOutlineProvider`), `createTracedOutlineProvider`, `createSvgEmojiOutlineProvider`, and omits all SDF rasterizer/AA-EDT/worker code.
-- **No font file needed by default**: if `outlineProvider` is omitted, `DomSlug` / `textBackend: 'slug'` / `'windfoil'` traces the browser's rendered glyphs on Canvas 2D (`traceSize: 256`, `traceTolerance: 0.25`, `worker: true` background worker pool by default — `9.475 ms` vs `13.14 ms` single-thread on 64-glyph 256 px trace, `37.7 ms` main-thread / `45.6 ms` preloaded C2 TTFF on 1,000-glyph trace on Apple M3 Max). Colour glyphs use an SDF companion on `ultra-text` (`fallback: 'sdf-glyphs'`) or `missingGlyphs: 'skip' | 'error'` on `ultra-text/slug`.
-- **Exact TTF & OTF (CFF) curves + optional WOFF2 hook**: when bundling a `.ttf` or `.otf` font (or `.woff2` with caller-supplied `decodeWoff2`), parse it once and reuse the provider:
+- Use `ultra-text` with `textBackend: 'auto'` for hybrid Slug + SDF on WebGPU and SDF on WebGL2.
+  To request Slug explicitly with fallback, use `{ textBackend: 'slug', slug: { fallback: 'sdf' } }`.
+  SDF handles bitmap glyphs with `fallback: 'sdf-glyphs'`, the default for traced fonts.
+- Use `ultra-text/slug` for pure WebGPU curves. `DomSlug` and `SlugText` (also exported as
+  `DomText` and `Text`) use `DomSlugOptions`. Omit `textBackend`, SDF atlas/quality settings,
+  `outline`, `dropShadow`, `renderBundle` and `textShaping: 'browser'`. Pick
+  `missingGlyphs: 'skip' | 'error'` or provide vector emoji.
+- Both entries trace loaded fonts via Canvas 2D by default. For exact outlines, load the
+  matching CSS face for layout and reuse one provider per TTF or CFF OTF font.
+  WOFF2 needs a caller-supplied `decodeWoff2`.
 
 ```ts
 import { DomSlug, createFontOutlineProvider } from 'ultra-text/slug'
 
 const fontBytes = await fetch('/fonts/inter.otf').then((r) => r.arrayBuffer())
-const outlineProvider = createFontOutlineProvider(fontBytes, {
-  // Optional: decodeWoff2: (bytes) => myWoff2Decompressor(bytes),
-})
-const copy = await DomSlug.create(renderer, source, { outlineProvider })
+const outlineProvider = createFontOutlineProvider(fontBytes)
+const copy = await DomSlug.create(renderer, source, { outlineProvider, anchor: 'center' })
+scene.add(copy)
 ```
 
 - Note on Windfoil: `textBackend: 'windfoil'` adapts upstream Windfoil (Apache-2.0); upstream notes patent considerations to evaluate for commercial use.
@@ -83,16 +132,26 @@ const copy = await DomSlug.create(renderer, source, { outlineProvider })
 
 ## Runtime updates & shared atlases
 
-- Early GPU warmup: call `DomSdf.prewarmGpu(renderer, { padding?, quality?, expectedTexels?, signal? })` synchronously after `await renderer.init()` to overlap JFA/mipmap pipeline setup with font loading when you want GPU encoding up front (omit it when relying on the Windows `atlasMode: 'auto'` cold CPU policy).
-- Motion uniforms update without rebuilding shaders or DOM: `copy.setMotion({ mode: 'offset', speed: 0.8 })`.
-- Width-only re-wrap: create with `{ reflowable: true }`, then call `copy.reflow(widthPx)` (`0.032 ms` standalone CPU median on Apple M3 Max at 1,000 glyphs, `0.236 ms` at 10,000 glyphs, `1.37 ms` end-to-end with GPU completion vs `1.64 ms` full DOM `rebuild()`).
-- Force rebuild: `await copy.rebuild()` (re-reads DOM, reuses retained atlas if glyph signature matches) or `await copy.rebuild({ atlas: true })`. Both SDF (`DomSdf`/`DomText`) and analytic (`DomSlug`, `DomSdf` with `textBackend: 'slug' | 'windfoil'`) allocate tight storage on `create()` and switch to headroom on the first unseen glyph so subsequent unseen glyphs append in place without recreating materials or pipelines.
+- Leave `atlasMode: 'auto'` and GPU prewarming off for ordinary live text. If deliberately
+  preparing GPU encoding, call `DomText.prewarmGpu(renderer)` after renderer initialization.
+- For a string, `label.text = message`, `label.setCss(css)` and `label.setClass(classes)`
+  replace the respective content, inline style and classes. `Text` owns its clipped HTML source.
+  When using `new Text(message, options)`, await `label.ready`. `Text.create` already waits.
+- `copy.options` holds frozen caller input. Recreate to change the backend, quality or shader hooks.
+  `copy.setMotion({ mode: 'offset', speed: 0.8 })` switches static text to animated materials
+  once, then updates uniforms. Render a new frame after manual changes.
+- `copy.reflow(cssWidth / pixelsPerUnit)` requires `reflowable: true`. It moves text only.
+  For rectangles, vertical blocks or `textShaping: 'browser'`, resize the source and rebuild.
+  If you reapply a slider width in `onChange`, guard with `reason === 'rebuild'` because
+  `reflow()` also fires a change event.
+- `await copy.rebuild()` rereads the DOM and can reuse the atlas. To force regeneration use
+  `{ atlas: true }` on the root entry or `{ outlines: true }` on `DomSlug`.
 - Lower-level SDF stages (`collectDomSnapshot`, `rasterizeGlyphAtlas`, `buildSdfAtlas`, `createGlyphGeometry`, `SdfTextMaterial`, `createRectGeometry`, `createRectMaterial`, `reflowSnapshot`) let multiple meshes share one `SdfAtlas`; pass `sharedAtlas` (matching `quality` and `colorGlyphs` mode) and dispose `sharedAtlas` only after every consumer has been disposed.
 - Many texts sharing an atlas and material can draw in 1 call via `createBatchedGlyphGeometry(snapshots, atlas, placements, motionPadding?)` (with `BatchedGlyphPlacement`: `{ position?, quaternion?, scale? }`); update individual placements in place with `updateBatchedGlyphPlacement(geometry, index, placement)`, bulk-write unit-identity `(x, y, z)` triples in one storage buffer upload with `updateBatchedGlyphPositions(geometry, positions, startIndexOrIndices?, count?)` (pass a numeric start index for contiguous writes or an `ArrayLike<number>` of indices for scattered writes, resetting any prior scale/rotation on affected texts), and recompute bounds with `refitBatchedGlyphBounds(geometry)`.
 
 ## `TextBatch`, GPU `billboard`, and `sizeAttenuation`
 
-`TextBatch` (`extends Group`, exported from `ultra-text`) is a high-level controller for rendering many independently positioned, live-editable labels (e.g. 200+ markers) in **1 draw call** with GPU billboarding and zero per-frame CPU quaternion math.
+`TextBatch` from `ultra-text` draws independently positioned labels in one call. The batched geometry requires WebGPU storage buffers. Use individual `Text` objects on WebGL2.
 
 ```ts
 import { TextBatch } from 'ultra-text'
@@ -100,8 +159,8 @@ import { TextBatch } from 'ultra-text'
 const batch = await TextBatch.create(
   renderer,
   [
-    { text: 'Node 1', position: [-200, 50, 0] },
-    { text: 'Node 2', position: [200, 50, 0], css: { color: '#7dd3fc' } },
+    { text: 'Node 1', position: [-70, 0, 0] },
+    { text: 'Node 2', position: [70, 0, 0], css: { color: '#7dd3fc' } },
   ],
   {
     css: { fontFamily: 'sans-serif', fontSize: 20, color: '#ffffff' },
@@ -111,7 +170,13 @@ const batch = await TextBatch.create(
   },
 )
 scene.add(batch)
+batch.setPosition(0, -80, 10, 0)
+await batch.setText(0, 'Node 1A')
 ```
+
+In demand-rendered scenes, invalidate after synchronous changes. Batch `onChange` runs
+only for initialization and async edits. On teardown call `batch.removeFromParent()`
+and `batch.dispose()`.
 
 - **Synchronous hot-path updates (zero DOM reads, GPU storage buffer upload)**:
   - `batch.setPosition(index, x, y, z)` / `batch.setPlacement(index, { position?, quaternion?, scale? })`
@@ -124,4 +189,4 @@ scene.add(batch)
   - `await batch.remove(index)` removes an item and rebuilds the compact batch geometry.
   - `batch.dispose()` idempotently frees geometry, material, atlas, and owned DOM elements.
 - **Inspecting state & options**: exposes `batch.count`, `batch.mesh`, `batch.stats` (`TextBatchStats`), and `batch.atlasTexture`. Defaults on `TextBatchOptions` match `DomTextOptions` except `anchor: 'center'`, `motion: { mode: 'none' }`, and `castShadow: false`.
-- **GPU `billboard` & `sizeAttenuation` on materials**: `billboard?: boolean | 'y'` (`TextBillboardMode`, default `false`) and `sizeAttenuation?: boolean` (default `true`) are also available directly on `SdfTextMaterial` (`GlyphTextMaterialOptions`) for standalone or custom `createBatchedGlyphGeometry` meshes. `billboard: true` orients quads to the camera in view space (including Perspective and Orthographic cameras and optional Z-roll); `billboard: 'y'` keeps local `+Y` upright while rotating around Y toward the camera; `sizeAttenuation: false` maintains constant CSS-pixel screen size regardless of distance.
+- **GPU `billboard` & `sizeAttenuation` on materials**: `billboard?: boolean | 'y'` (`TextBillboardMode`, default `false`) and `sizeAttenuation?: boolean` (default `true`) are also available directly on `SdfTextMaterial` (`SdfTextMaterialOptions`) for standalone or custom `createBatchedGlyphGeometry` meshes. `billboard: true` orients quads to the camera in view space (including Perspective and Orthographic cameras and optional Z-roll); `billboard: 'y'` keeps local `+Y` upright while rotating around Y toward the camera; `sizeAttenuation: false` maintains constant CSS-pixel screen size regardless of distance.

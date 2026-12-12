@@ -134,7 +134,7 @@ export interface SharedMvpColumns {
 const MVP_COLUMNS_KEY = Symbol.for('ultraTextMvpColumns')
 const KEEP_CLIP_KEY = Symbol.for('ultraTextKeepClipOut')
 
-/** @internal Per-build context passed from `GlyphTextMaterial` into `GlyphKeepHook`. */
+/** Per-build context passed from `GlyphTextMaterial` into `GlyphKeepHook`. */
 export interface GlyphKeepContext {
   readonly builder?: NodeBuilder
   readonly groupTransform?: {
