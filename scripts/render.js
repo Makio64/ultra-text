@@ -62,6 +62,9 @@ async function capture(browser, build, viewport, deviceScaleFactor, fallback) {
   }
 }
 
+// Linux Chrome composites with GL by default and has no shared image for a WebGPU canvas, so the
+// first getCurrentTexture() loses the device. SwiftShader Vulkan provides that shared image.
+const linux = process.platform === 'linux'
 const browser = await chromium.launch({
   channel: 'chrome',
   args: software
@@ -70,6 +73,7 @@ const browser = await chromium.launch({
         '--use-webgpu-adapter=swiftshader',
         '--enable-unsafe-webgpu',
         '--enable-unsafe-swiftshader',
+        ...(linux ? ['--enable-features=Vulkan', '--use-vulkan=swiftshader'] : []),
       ]
     : [],
 })
