@@ -695,6 +695,9 @@ describe('TextBatch', () => {
     const host = document.body.querySelector<HTMLElement>('[data-ultra-text-host]')!
     expect(host).not.toBeNull()
     expect(host.style.clipPath).toBe('inset(100%)')
+    expect(host.style.getPropertyValue('-webkit-text-size-adjust')).toBe('none')
+    expect(host.style.getPropertyValue('text-size-adjust')).toBe('none')
+    expect(host.style.getPropertyPriority('text-size-adjust')).toBe('important')
     const blocks = host.querySelectorAll('[data-text-block]')
     expect(blocks).toHaveLength(2)
     expect(blocks[0]!.textContent).toBe('<b>AB</b>')

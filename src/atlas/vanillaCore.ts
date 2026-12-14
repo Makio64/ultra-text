@@ -2036,6 +2036,9 @@ const BASE_TEXT_STYLE: Readonly<Record<string, string>> = {
   // a text without glyphs. The Three.js `Text` hides its host the same way (dom/textHost.ts).
   'clip-path': 'inset(100%)',
   'z-index': '-2147483648',
+  '-webkit-text-size-adjust': 'none',
+  '-moz-text-size-adjust': 'none',
+  'text-size-adjust': 'none',
 }
 
 function kebabProperty(name: string): string {

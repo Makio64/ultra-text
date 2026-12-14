@@ -83,7 +83,7 @@ export function createTextSource(
   const host = document.createElement('div')
   host.setAttribute('data-ultra-text-host', '')
   host.style.cssText =
-    'position:fixed;left:0;top:0;display:grid;width:max-content;max-width:100%;min-width:1px;min-height:1px;margin:0;padding:0;border:0;clip-path:inset(100%);pointer-events:none;z-index:-2147483648;'.replaceAll(
+    'position:fixed;left:0;top:0;display:grid;width:max-content;max-width:100%;min-width:1px;min-height:1px;margin:0;padding:0;border:0;clip-path:inset(100%);pointer-events:none;z-index:-2147483648;-webkit-text-size-adjust:none;-moz-text-size-adjust:none;text-size-adjust:none;'.replaceAll(
       ';',
       '!important;',
     ) + 'white-space:pre-wrap;'

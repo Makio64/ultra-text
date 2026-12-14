@@ -83,9 +83,15 @@ scene.add(copy)
 - Edit the source or assign `label.text`. Changes are observed by default. Use
   `await copy.rebuild()` after external stylesheet edits or with `observe: false`.
   Keep capture and rebuild out of the render loop.
-- For large preformatted or syntax-highlighted DOMs (thousands of lines/spans), measure and size
-  the container before setting `innerHTML`, use `white-space: pre`, exact pixel `line-height`,
-  flat single-`class` `<span>` tokens (no per-token `style` or extra attributes), and
+- For large preformatted or syntax-highlighted DOMs (thousands of lines/spans), put
+  `-webkit-text-size-adjust: 100%; text-size-adjust: 100%` on `:root` and
+  `-webkit-text-size-adjust: none; -moz-text-size-adjust: none; text-size-adjust: none` on
+  off-screen `DomText` / `DomSlug` capture roots (`Text`, `SlugText`, and `TextBatch` set this on
+  their internal hosts automatically), measure and size the container before setting
+  `innerHTML`, use `white-space: pre`, an **integer** pixel `line-height` (e.g. `20px`, avoiding
+  iOS WebKit fractional quantization such as `19.5px → 19.0px`), normalize shader-folded
+  coordinates from measured capture height rather than asserting `height === rows * cssLineHeight`,
+  emit flat single-`class` `<span>` tokens (no per-token `style` or extra attributes), and pass
   `rectSelector: ':not(*)'`, `includeRootBackground: false`, `observe: false` when static or
   shader-driven. See [Three.js and TSL](./references/three-tsl.md) and
   [vanilla](./references/vanilla-webgpu.md).

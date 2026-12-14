@@ -47,6 +47,12 @@ export async function captureCard(
   `plainRects`, `litRects` and `decorations`.
 - For lower-level control use `collectDomSnapshot`, `rasterizeGlyphAtlas`,
   `buildVanillaSdfAtlas`, `packGlyphInstances` and `updateGlyphContentInstances`.
+- Large `<pre>` code walls take the same fast capture path in `DomText.create` on both vanilla
+  entries and in `collectDomSnapshot`. Guard off-screen capture roots with
+  `-webkit-text-size-adjust: none; -moz-text-size-adjust: none; text-size-adjust: none`, prefer
+  integer pixel `line-height` (such as `20px` rather than `19.5px`) for mobile/iOS safety, and
+  keep them on the fast path as described in
+  [Large preformatted DOM capture](./three-tsl.md#large-preformatted-dom-capture).
 
 ## Slug glyphs in a render pass
 

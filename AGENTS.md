@@ -76,6 +76,13 @@ pnpm install --frozen-lockfile
   in sync with modules imported on a cold `DomSdf.create()` / `DomSlug.create()` so V8's
   `//# allFunctionsCalledOnLoad` compile hint covers the cold first-frame path.
 - Treat `DomText.options` as frozen caller input, not a resolved-default object.
+- Internal off-screen capture hosts (`src/dom/textHost.ts`, `src/dom/TextBatch.ts`,
+  `src/atlas/vanillaCore.ts`) must keep
+  `-webkit-text-size-adjust: none; -moz-text-size-adjust: none; text-size-adjust: none;` so
+  mobile browsers never inflate string-API captures. Never mutate CSS on caller-owned
+  `DomText` / `DomSlug` elements; keep mobile `text-size-adjust: none`, integer pixel
+  `line-height` (avoiding iOS WebKit fractional quantization such as `19.5px → 19.0px`), and
+  measured capture-height normalization guidance in the agent skill and docs.
 - Keep the package side-effect-free and tree-shakeable.
 - Add or update tests with behavior changes. Prefer regression tests that fail before the
   fix.

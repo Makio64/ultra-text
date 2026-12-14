@@ -57,21 +57,24 @@ import { classNames, cssDeclarations, waitForHostFonts } from './textHost.js'
 // A face's descriptors are mutable without loading a different font file. The
 // sizeAdjust descriptor is supported by some browsers but missing from lib.dom.
 type BatchFace = FontFace & { readonly sizeAdjust?: string }
-const FACE_FIELDS = [
-  'status',
-  'family',
-  'weight',
-  'style',
-  'stretch',
-  'sizeAdjust',
-  'unicodeRange',
-  'featureSettings',
-  'variationSettings',
-  'ascentOverride',
-  'descentOverride',
-  'lineGapOverride',
-  'display',
-] as const
+type BatchFaceKey =
+  | 'status'
+  | 'family'
+  | 'weight'
+  | 'style'
+  | 'stretch'
+  | 'sizeAdjust'
+  | 'unicodeRange'
+  | 'featureSettings'
+  | 'variationSettings'
+  | 'ascentOverride'
+  | 'descentOverride'
+  | 'lineGapOverride'
+  | 'display'
+const FACE_FIELDS =
+  'status family weight style stretch sizeAdjust unicodeRange featureSettings variationSettings ascentOverride descentOverride lineGapOverride display'.split(
+    ' ',
+  ) as readonly BatchFaceKey[]
 
 /** Detect loading cycles and changes to the faces themselves, even with a stable count. */
 function sameBatchFonts(doc: Document): () => boolean {
@@ -219,13 +222,9 @@ function mergeClassNames(baseClass: string, itemClass: TextClass | undefined): s
   return [...new Set(`${baseClass} ${extra}`.split(/\s+/).filter(Boolean))].join(' ')
 }
 
-function copyDefined(
-  target: Record<string, unknown>,
-  source: object,
-  keys: readonly string[],
-): void {
+function copyDefined(target: Record<string, unknown>, source: object, keys: string): void {
   const src = source as Record<string, unknown>
-  for (const key of keys) if (src[key] !== undefined) target[key] = src[key]
+  for (const key of keys.split(' ')) if (src[key] !== undefined) target[key] = src[key]
 }
 
 function abortError(message = 'The TextBatch operation was aborted'): DOMException {
@@ -309,6 +308,16 @@ function slotPlacement(
   }
 }
 
+function now(): number {
+  return performance.now()
+}
+
+function countSlots(slots: readonly BatchSlot[], visibleOnly?: boolean): number {
+  let n = 0
+  for (const slot of slots) if (slot.active && (!visibleOnly || slot.visible)) n++
+  return n
+}
+
 function makeBlockEl(doc: Document, cls: string, css: string, text?: string): HTMLDivElement {
   const el = doc.createElement('div')
   el.setAttribute('data-text-block', '')
@@ -318,9 +327,13 @@ function makeBlockEl(doc: Document, cls: string, css: string, text?: string): HT
   return el
 }
 
+type FrozenOptionKey = 'css' | 'cssClass' | 'motion' | 'tone' | 'outline' | 'dropShadow'
+
 function freezeOptions(options: TextBatchOptions): Readonly<TextBatchOptions> {
   const copy: TextBatchOptions = { ...options }
-  for (const k of ['css', 'cssClass', 'motion', 'tone', 'outline', 'dropShadow'] as const) {
+  for (const k of 'css cssClass motion tone outline dropShadow'.split(
+    ' ',
+  ) as readonly FrozenOptionKey[]) {
     const v = copy[k]
     if (v && typeof v === 'object') {
       ;(copy as Record<string, unknown>)[k] = Object.freeze(
@@ -472,7 +485,7 @@ export class TextBatch extends Group {
 
   /** Number of active items in the batch. */
   override get count(): number {
-    return this.#sl.length - this.#rc()
+    return countSlots(this.#sl)
   }
 
   /** Retained statistics for the batch. */
@@ -537,7 +550,7 @@ export class TextBatch extends Group {
     const host = doc.createElement('div')
     host.setAttribute('data-ultra-text-host', '')
     host.style.cssText =
-      'position:fixed;left:0;top:0;display:flex;flex-direction:column;align-items:flex-start;width:100%;min-width:1px;min-height:1px;margin:0;padding:0;border:0;clip-path:inset(100%);pointer-events:none;z-index:-2147483648;contain:layout style;'.replaceAll(
+      'position:fixed;left:0;top:0;display:flex;flex-direction:column;align-items:flex-start;width:100%;min-width:1px;min-height:1px;margin:0;padding:0;border:0;clip-path:inset(100%);pointer-events:none;z-index:-2147483648;contain:layout style;-webkit-text-size-adjust:none;-moz-text-size-adjust:none;text-size-adjust:none;'.replaceAll(
         ';',
         '!important;',
       ) + 'white-space:pre-wrap;'
@@ -545,12 +558,11 @@ export class TextBatch extends Group {
     const extraChars = frozen.extraGlyphs ? splitGraphemes(frozen.extraGlyphs) : []
 
     const snapshotOpts: DomSdfOptions = { includeRootBackground: false }
-    copyDefined(snapshotOpts as Record<string, unknown>, frozen, [
-      'pixelsPerUnit',
-      'bakeSize',
-      'padding',
-      'maxAtlasSize',
-    ])
+    copyDefined(
+      snapshotOpts as Record<string, unknown>,
+      frozen,
+      'pixelsPerUnit bakeSize padding maxAtlasSize',
+    )
 
     let atlas: SdfAtlas | null = null
     let packed: ReturnType<typeof createBatchedGlyphGeometry> | undefined
@@ -593,7 +605,7 @@ export class TextBatch extends Group {
       const helpers = await waitFontsAndHelpers(doc, controller.signal, helpersPromise)
       throwIfAborted(controller.signal)
 
-      const layoutStarted = performance.now()
+      const layoutStarted = now()
       const atlasFonts = sameBatchFonts(doc)
       const tabular =
         frozen.layout === 'tabular' && helpers
@@ -668,7 +680,7 @@ export class TextBatch extends Group {
         }
         TextBatch.#ae(fonts.values(), extraChars, requestMap, frozen.colorGlyphs)
       }
-      const layoutReadMs = performance.now() - layoutStarted
+      const layoutReadMs = now() - layoutStarted
       throwIfAborted(controller.signal)
 
       const motion: SdfMotionOptions | false =
@@ -694,7 +706,7 @@ export class TextBatch extends Group {
         stagedAtlas = undefined
         stagedMs = 0
       }
-      const atlasStarted = performance.now()
+      const atlasStarted = now()
       atlas = await TextBatch.#ba(
         renderer,
         doc,
@@ -707,11 +719,11 @@ export class TextBatch extends Group {
           // final texture, so custom material callbacks never see speculative state.
           stage(candidate) {
             if (controller.signal.aborted || packed) return
-            const start = performance.now()
+            const start = now()
             try {
               packed = pack(candidate)
               stagedAtlas = candidate
-              stagedMs = performance.now() - start
+              stagedMs = now() - start
             } catch {
               // A geometry error must not trigger GPU fallback. Retry after validation.
               rollback()
@@ -722,13 +734,13 @@ export class TextBatch extends Group {
       )
       throwIfAborted(controller.signal)
       if (stagedAtlas !== atlas) rollback()
-      const geomStarted = performance.now()
+      const geomStarted = now()
       const atlasBuildMs = Math.max(0, geomStarted - atlasStarted - stagedMs)
       packed ??= pack(atlas)
       const { geometry, maxSequence } = packed
       material = TextBatch.#cm(frozen, atlas, maxSequence, motion, animated)
       throwIfAborted(controller.signal)
-      const geometryBuildMs = stagedMs + (performance.now() - geomStarted)
+      const geometryBuildMs = stagedMs + (now() - geomStarted)
 
       const stats: Readonly<TextBatchStats> = Object.freeze({
         items: slots.length,
@@ -971,7 +983,7 @@ export class TextBatch extends Group {
       const transaction = { published: false }
       const tabular = this.#ta
       if (tabular) {
-        const start = performance.now()
+        const start = now()
         if (!tabular.checkFonts(this.#do)) this.#md()
         const directTabular = this.#dp()
         const digitsList = new Array<readonly GlyphRequest[]>(count)
@@ -996,9 +1008,9 @@ export class TextBatch extends Group {
           if (count > 1) tabular.endBatch()
         }
         if (matched === count) {
-          const layoutReadMs = performance.now() - start
+          const layoutReadMs = now() - start
           if (directTabular) {
-            const geomStarted = performance.now()
+            const geomStarted = now()
             if (
               patchTabularBatchedGlyphs(this.#ge, this.#at, this.#sl, indices, texts, digitsList)
             ) {
@@ -1016,7 +1028,7 @@ export class TextBatch extends Group {
                 slot.tabularText = text
                 slot.tabularDigits = digitsList[i]!
               }
-              return this.#pf(layoutReadMs, performance.now() - geomStarted, transaction)
+              return this.#pf(layoutReadMs, now() - geomStarted, transaction)
             }
           }
           const captures: CapturedEdit[] = new Array<CapturedEdit>(count)
@@ -1044,7 +1056,7 @@ export class TextBatch extends Group {
         for (let i = 0; i < count; i++) previous[i] = setElementText(els[i]!, texts[i]!)
         const helpers = await waitFontsAndHelpers(this.#do, signal, helpersPromise)
         throwIfAborted(signal)
-        const start = performance.now()
+        const start = now()
         if (tabular && !tabular.checkFonts(this.#do)) this.#md()
         let captures: CapturedEdit[] | undefined
         const flat =
@@ -1086,7 +1098,7 @@ export class TextBatch extends Group {
           flat?.endBatch()
           if (count > 1) tabular?.endBatch()
         }
-        await this.#cg(captures, performance.now() - start, signal, transaction)
+        await this.#cg(captures, now() - start, signal, transaction)
       } catch (error) {
         if (!transaction.published && !this.#di) {
           for (let i = 0; i < count; i++) setElementText(els[i]!, previous[i]!)
@@ -1123,7 +1135,7 @@ export class TextBatch extends Group {
         await waitFontsAndHelpers(this.#do, opSignal)
         throwIfAborted(opSignal)
 
-        const layoutStarted = performance.now()
+        const layoutStarted = now()
         const anchor = item.anchor ?? this.#da
         if (
           (this.#ta && !this.#ta.checkFonts(this.#do)) ||
@@ -1133,7 +1145,7 @@ export class TextBatch extends Group {
         }
         const anchored = TextBatch.#ca(el, item.text, anchor, this.#so)
         const tabularDigits = this.#ta?.remember(el, item.text, anchored, anchor)
-        const layoutReadMs = performance.now() - layoutStarted
+        const layoutReadMs = now() - layoutStarted
 
         const [slot, placement] = makeSlotAndPlacement(el, item, anchor, anchored, tabularDigits)
         await this.#cg(
@@ -1184,16 +1196,16 @@ export class TextBatch extends Group {
           slot.snapshot = EMPTY_SNAPSHOT
           if (wasVisible) this.#hr++
 
-          const geomStarted = performance.now()
+          const geomStarted = now()
           const built = this.#rg(this.#at, this.#mo, this.#an)
-          const geometryBuildMs = performance.now() - geomStarted
+          const geometryBuildMs = now() - geomStarted
           const prevGeom = this.#ge
           this.#ap(built)
           prevGeom.dispose()
 
           this.#us({
             items: this.count,
-            visibleItems: this.#vc(),
+            visibleItems: countSlots(this.#sl, true),
             glyphs: built.geometry.instanceCount,
             draws: built.geometry.instanceCount > 0 ? 1 : 0,
             atlasBuildMs: 0,
@@ -1264,18 +1276,6 @@ export class TextBatch extends Group {
       () => undefined,
     )
     return next
-  }
-
-  #rc(): number {
-    let removed = 0
-    for (const slot of this.#sl) if (!slot.active) removed++
-    return removed
-  }
-
-  #vc(): number {
-    let visible = 0
-    for (const slot of this.#sl) if (slot.active && slot.visible) visible++
-    return visible
   }
 
   #nu(): void {
@@ -1497,16 +1497,16 @@ export class TextBatch extends Group {
         ) {
           continue
         }
-        const start = performance.now()
+        const start = now()
         const previous = nextAtlas
         nextAtlas = await this.#ga(previous, edits, i, signal, fonts)
         if (previous.texture !== prevAtlas.texture && previous.texture !== nextAtlas.texture)
           previous.dispose()
         if (nextAtlas !== previous) verifiedKeys?.clear()
         throwIfAborted(signal)
-        atlasBuildMs += performance.now() - start
+        atlasBuildMs += now() - start
       }
-      const geomStarted = performance.now()
+      const geomStarted = now()
       if (
         !addition &&
         nextAtlas === prevAtlas &&
@@ -1514,7 +1514,7 @@ export class TextBatch extends Group {
         patchBatchedGlyphs(this.#ge, nextAtlas, edits)
       ) {
         this.#pe(edits, fonts)
-        this.#pf(layoutReadMs, performance.now() - geomStarted, transaction)
+        this.#pf(layoutReadMs, now() - geomStarted, transaction)
         return
       }
       const needNewMaterial =
@@ -1533,7 +1533,7 @@ export class TextBatch extends Group {
       const built = this.#rg(nextAtlas, this.#mo, this.#an, edits, addition?.placement)
       nextGeometry = built.geometry
       if (nextMaterial) nextMaterial.maxSequence.value = built.maxSequence
-      const geometryBuildMs = performance.now() - geomStarted
+      const geometryBuildMs = now() - geomStarted
 
       const prevGeom = this.#ge
       const prevMat = this.#ma
@@ -1549,7 +1549,7 @@ export class TextBatch extends Group {
 
       this.#us({
         items: this.count,
-        visibleItems: this.#vc(),
+        visibleItems: countSlots(this.#sl, true),
         glyphs: nextGeometry.instanceCount,
         draws: nextGeometry.instanceCount > 0 ? 1 : 0,
         atlasWidth: nextAtlas.width,
@@ -1682,16 +1682,11 @@ export class TextBatch extends Group {
       motion: animated ? motion : false,
       maxSequence,
     }
-    copyDefined(opts as unknown as Record<string, unknown>, options, [
-      'quality',
-      'tone',
-      'outline',
-      'dropShadow',
-      'fill',
-      'vertex',
-      'billboard',
-      'sizeAttenuation',
-    ])
+    copyDefined(
+      opts as unknown as Record<string, unknown>,
+      options,
+      'quality tone outline dropShadow fill vertex billboard sizeAttenuation',
+    )
     return new SdfTextMaterial(opts)
   }
 }

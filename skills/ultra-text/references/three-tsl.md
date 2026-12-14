@@ -189,15 +189,34 @@ To keep large code walls, logs, or tables on this fast path:
   probe span (`'0'.repeat(100)`), set final `pre.style.width` and off-screen position (`left` /
   `clip-path`) **before** assigning `pre.innerHTML` so the browser runs one layout instead of two
   before `DomText.create()`.
-- **Qualifying block CSS**: use `white-space: pre` (not `pre-wrap`), a fixed-width monospace font
+- **Qualifying block CSS**: use `white-space: pre` (not `pre-wrap`), `-webkit-text-size-adjust: none; -moz-text-size-adjust: none; text-size-adjust: none` on the off-screen source and `<pre>`, a fixed-width monospace font
   (equal printable ASCII advances, no kerning), horizontal LTR (`direction: ltr`),
-  `text-align: left` (not `justify`), zero `text-indent`, exact `1/64 px`-aligned pixel
-  `line-height` (such as `19.5px` or `20px`), no CSS multi-column (`column-count: auto`,
+  `text-align: left` (not `justify`), zero `text-indent`, an **integer** pixel
+  `line-height` (such as `20px`; prefer integers over `19.5px` on mobile), no CSS multi-column (`column-count: auto`,
   `column-width: auto`), no floats, no `letter-spacing`, `word-spacing`, `text-transform`,
   `text-decoration`, `font-variant`, `font-feature-settings`, CSS transforms, or `::before` /
   `::after` content, and neither `pixelSnap: true` nor `svg: true` on that block. To fold text
   into columns, rings, or curved 3D surfaces without breaking the fast path, capture one tall
   `white-space: pre` column and fold coordinates in a TSL `vertex` hook.
+- **Mobile, iOS & zoom capture safety**:
+  1. Off-screen `DomText` / `DomSlug` containers wider than a phone viewport trigger iOS WebKit and
+     mobile TextAutosizer _after_ `innerHTML` is populated (even when an empty-`<pre>` probe did
+     not), inflating lines (e.g. `19.5px` → `32px/line`); lock capture roots with
+     `-webkit-text-size-adjust: none; -moz-text-size-adjust: none; text-size-adjust: none` (`:root`
+     at `100%`). (`Text`, `SlugText`, and `TextBatch` set this automatically on their internal hosts.)
+  2. Prefer integer pixel `line-height` (e.g. `20px`) over fractional values like `19.5px`: iOS
+     WebKit lays out `19.5px` `<pre>` lines at `19.0px` even while `getComputedStyle().lineHeight`
+     reports `'19.5px'`, breaking fixed row-height assumptions and forcing `preMono` back to
+     per-glyph `Range`.
+  3. Never throw or assert `pre.getBoundingClientRect().height === rows * cssLineHeight`: browser
+     zoom (`80%`–`150%`), fractional DPR, forced accessibility text scaling, or fallback-font
+     metrics can alter measured height. In TSL `vertex` hooks that fold rows/cells, derive
+     `captureH`, `captureLine`, and post-`innerHTML` `captureCH` from the actual measured `<pre>`
+     (syncing fixed-height header blocks via CSS custom properties when needed) and set
+     `line-height: 0` on inline token/gutter spans that can trigger fallback fonts.
+  4. When capping `renderer.setPixelRatio(Math.min(devicePixelRatio, 2))`, pass
+     `renderer.getPixelRatio()` (not raw `devicePixelRatio`, which is `3` on iPhones) to
+     `stemDarkening` and post-processing.
 - **Flat single-`class` token spans (`spanCache` + `StyleGuard`)**: for syntax highlighting, emit
   direct-child `<span class="tok-...">text</span>` elements whose only attribute is `class` and
   whose only child is a single text node, changing only `color` or `opacity` (keeping the block's
@@ -217,7 +236,8 @@ import { DomText } from 'ultra-text'
 // Measure advance on an empty <pre> and size it before setting innerHTML (one layout pass).
 const pre = document.createElement('pre')
 pre.setAttribute('data-text-block', '')
-pre.style.cssText = 'white-space:pre;font:13px/19.5px Menlo,monospace;margin:0'
+pre.style.cssText =
+  'white-space:pre;font:13px/20px Menlo,monospace;margin:0;-webkit-text-size-adjust:none;-moz-text-size-adjust:none;text-size-adjust:none'
 source.append(pre)
 await document.fonts.ready
 

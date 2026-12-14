@@ -917,6 +917,8 @@ describe('VanillaDomText and VanillaText lifecycle', () => {
     // hidden by a clip: the capture skips an element that is `visibility: hidden`
     expect(text.element.style.visibility).toBe('')
     expect(text.element.style.getPropertyValue('clip-path')).toBe('inset(100%)')
+    expect(text.element.style.getPropertyValue('-webkit-text-size-adjust')).toBe('none')
+    expect(text.element.style.getPropertyValue('text-size-adjust')).toBe('none')
     expect(text.element.style.fontSize).toBe('28px')
     expect(text.element.style.lineHeight).toBe('1.4')
     expect(text.element.classList.contains('headline')).toBe(true)
@@ -928,6 +930,8 @@ describe('VanillaDomText and VanillaText lifecycle', () => {
     await text.setCss('font-size: 20px')
     expect(text.element.style.fontSize).toBe('20px')
     expect(text.element.style.getPropertyValue('clip-path')).toBe('inset(100%)')
+    expect(text.element.style.getPropertyValue('-webkit-text-size-adjust')).toBe('none')
+    expect(text.element.style.getPropertyValue('text-size-adjust')).toBe('none')
     await text.setClass('next-class')
     expect(text.element.classList.contains('next-class')).toBe(true)
     expect(text.element.classList.contains('headline')).toBe(false)

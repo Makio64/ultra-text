@@ -810,4 +810,15 @@ describe('Text', () => {
       initSpy.mockRestore()
     }
   })
+
+  it('locks internal host elements against mobile text-size-adjust inflation', async () => {
+    const text = await Text.create('Mobile Guard', { renderer, observe: false })
+    const host = document.body.querySelector<HTMLElement>('[data-ultra-text-host]')!
+    expect(host).not.toBeNull()
+    expect(host.style.getPropertyValue('-webkit-text-size-adjust')).toBe('none')
+    expect(host.style.getPropertyValue('text-size-adjust')).toBe('none')
+    expect(host.style.getPropertyPriority('text-size-adjust')).toBe('important')
+    text.dispose()
+    expect(host.isConnected).toBe(false)
+  })
 })

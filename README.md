@@ -626,7 +626,12 @@ set container `width` / position before assigning `innerHTML`, keep exact pixel 
 CSS multi-column — fold in a vertex shader instead), emit flat direct-child
 `<span class="...">text</span>` tokens (no per-token `style`/`data-*` or positional/sibling CSS
 selectors), and pass `rectSelector: ':not(*)'`, `includeRootBackground: false`, and
-`observe: false` when static or shader-driven. On an Apple M3 Max in Chrome `158.0.8127.108`
+`observe: false` when static or shader-driven. For mobile/iOS and zoomed browsers, also set
+`-webkit-text-size-adjust: none; -moz-text-size-adjust: none; text-size-adjust: none` on off-screen
+`DomText` containers, prefer an integer pixel `line-height` (e.g. `20px`) to avoid iOS WebKit
+fractional line-height quantization (`19.5px → 19.0px`), and normalize shader-folded row/cell pitch
+from measured `<pre>` height and character advance instead of asserting
+`height === rows * cssLineHeight`. On an Apple M3 Max in Chrome `158.0.8127.108`
 WebGPU (Cathedral of Code replay, `1,001,975` glyphs across `39,780` rows in one `<pre>`),
 `layoutReadMs` dropped from `1,935.1 ms` (`1.5.0`) to `177.6 ms` (`1.6.0`, `10.9×`), with
 `94.7×` fewer `Range` box reads (`996,023 → 10,520`), `563×` fewer `getComputedStyle` calls

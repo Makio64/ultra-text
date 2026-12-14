@@ -6,6 +6,10 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- Locked internal off-screen DOM capture hosts (`Text`, `SlugText`, `TextBatch`, `ultra-text/vanilla` `Text` in `src/dom/textHost.ts`, `src/dom/TextBatch.ts`, and `src/atlas/vanillaCore.ts`) with `-webkit-text-size-adjust: none; -moz-text-size-adjust: none; text-size-adjust: none` so mobile TextAutosizer never inflates string-API captures, and documented mobile `text-size-adjust`, integer pixel `line-height`, measured capture-height normalization, and `renderer.getPixelRatio()` rules across `AGENTS.md`, `README.md`, and `skills/ultra-text/`.
+
 ## [1.6.0] - 2026-12-14
 
 ### Added
