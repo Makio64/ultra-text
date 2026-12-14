@@ -215,7 +215,7 @@
     {
       "name": "slug entry (Three.js)",
       "path": "dist/slug.js",
-      "limit": "78 kB",
+      "limit": "75 kB",
       "ignore": [
         "three",
         "@chenglou/pretext",
@@ -231,7 +231,8 @@
         "./dist/windfoil/svg/convert.js",
         "./dist/windfoil/svg/pathConverter.js",
         "./dist/windfoil/emoji.js",
-        "./dist/windfoil/emojiMetrics.js"
+        "./dist/windfoil/emojiMetrics.js",
+        "./dist/windfoil/tracedOutlines.js"
       ]
     },
     {
@@ -251,7 +252,8 @@
         "./dist/windfoil/svg/convert.js",
         "./dist/windfoil/svg/pathConverter.js",
         "./dist/windfoil/emoji.js",
-        "./dist/windfoil/emojiMetrics.js"
+        "./dist/windfoil/emojiMetrics.js",
+        "./dist/windfoil/tracedOutlines.js"
       ]
     },
     {
