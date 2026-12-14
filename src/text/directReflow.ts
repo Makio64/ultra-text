@@ -1,10 +1,18 @@
 import type { InstancedBufferGeometry } from 'three/webgpu'
 import { hasDecorations, isDomSnapshot } from '../dom/markup.js'
 import type { DomLayoutSnapshot, SdfAtlas } from '../types.js'
-import { finishDirectReflow, getDirectReflowTarget } from './glyphGeometry.js'
-import type { CachedRun } from './reflow.js'
+import type { GlyphTextMaterial } from './GlyphTextMaterial.js'
+import { createGlyphGeometry } from './glyphGeometry.js'
+import { finishDirectReflow, getDirectReflowTarget, updateGlyphGeometry } from './glyphUpdates.js'
+import {
+  type CachedRun,
+  type ReflowState,
+  ensureReflowRuns,
+  reflowSnapshotWithState,
+} from './reflow.js'
 
 export * from './reflow.js'
+export * as sdfUpdates from '../dom/updateSdfContent.js'
 
 export interface LeftWrap {
   readonly minWidth: number
@@ -15,11 +23,59 @@ export interface LeftWrap {
 }
 
 /** @internal */
-export interface DirectReflowResult {
+export interface ReflowSize {
   readonly width: number
   readonly height: number
   readonly lines: number
+}
+
+/** @internal */
+export interface DirectReflowResult extends ReflowSize {
   readonly maxSequence: number
+}
+
+/** @internal */
+export interface ReflowContent {
+  readonly m: GlyphTextMaterial
+  readonly tg: InstancedBufferGeometry
+  readonly a: boolean
+  rg(geometry: InstancedBufferGeometry): void
+}
+
+/** @internal Apply an SDF reflow to the retained mesh, repacking only when needed. */
+export function reflowSdfContent(
+  content: ReflowContent,
+  snapshot: DomLayoutSnapshot,
+  width: number,
+  atlas: SdfAtlas,
+  strength: number,
+  allowOmit: boolean,
+  state: ReflowState,
+): ReflowSize & { readonly snapshot?: DomLayoutSnapshot } {
+  const runs = ensureReflowRuns(snapshot, state)
+  const direct = reflowGlyphGeometryDirect(content.tg, snapshot, atlas, width, strength, runs)
+  if (direct) {
+    content.m.maxSequence.value = direct.maxSequence
+    return direct
+  }
+  const reflowed = reflowSnapshotWithState(snapshot, width, state)
+  let maxSequence = updateGlyphGeometry(content.tg, reflowed, atlas, strength)
+  if (maxSequence === null) {
+    const omit = !content.a && allowOmit
+    const built = createGlyphGeometry(reflowed, atlas, strength, undefined, {
+      omitUnclipped: omit,
+      omitZeroMeta: omit,
+    })
+    content.rg(built.geometry)
+    maxSequence = built.maxSequence
+  }
+  content.m.maxSequence.value = maxSequence
+  return {
+    width: reflowed.width,
+    height: reflowed.height,
+    lines: reflowed.lineCount,
+    snapshot: reflowed,
+  }
 }
 
 const alignCodeOf = (a: DomLayoutSnapshot['blocks'][number]['textAlign']): number =>

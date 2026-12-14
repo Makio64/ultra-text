@@ -104,10 +104,11 @@ class WindfoilShapesGroup extends Group implements WindfoilShapes {
     })
   }
   setMotion(motion: SdfMotionOptions): this {
+    if (this.disposed) return this
     const live = { ...this.motion, ...motion }
     const material = this.mesh.material
     if (material.animated) material.setMotion(motion)
-    else if (isAnimatedMotion(live) && !this.disposed) {
+    else if (isAnimatedMotion(live)) {
       // Static shapes have no motion graph: the first animated mode swaps in an animated
       // twin, built before the static material is released.
       this.mesh.material = material.withMotion(live)
@@ -119,10 +120,19 @@ class WindfoilShapesGroup extends Group implements WindfoilShapes {
   override dispose(): void {
     if (this.disposed) return
     this.disposed = true
-    this.mesh.geometry.dispose()
-    this.mesh.material.dispose()
-    this.release()
-    super.dispose()
+    try {
+      this.mesh.geometry.dispose()
+    } finally {
+      try {
+        this.mesh.material.dispose()
+      } finally {
+        try {
+          this.release()
+        } finally {
+          super.dispose()
+        }
+      }
+    }
   }
 }
 export async function buildWindfoilShapes(
@@ -210,9 +220,15 @@ export async function buildWindfoilShapes(
       motion,
     )
   } catch (error) {
-    material?.dispose()
-    geometry?.dispose()
-    resources.release()
+    try {
+      material?.dispose()
+    } finally {
+      try {
+        geometry?.dispose()
+      } finally {
+        resources.release()
+      }
+    }
     throw error
   }
 }

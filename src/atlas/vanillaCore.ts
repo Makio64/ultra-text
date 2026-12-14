@@ -25,9 +25,7 @@ import {
   checkCommonAtlasLimits,
   deleteJfaDeviceCache,
   edtRadius,
-  encodeJfaWork,
   flushDeferredColorBleed,
-  getDeviceGpuPool,
   getJfaDeviceCache,
   getSyncJfaPipelines,
   loadJfaWgsl,
@@ -43,6 +41,7 @@ import {
   takeDeferredColorBleed,
   TILED_MAX_TEXELS,
 } from './gpuCommon.js'
+import { encodeJfaWork, getDeviceGpuPool } from './gpuUpload.js'
 import { isColorCandidate, rasterizeGlyphAtlas, type ShapeRows } from './rasterize.js'
 import type * as VanillaExtrasMod from './vanillaExtras.js'
 import {
@@ -256,8 +255,11 @@ export async function buildVanillaGpuSdfAtlas(
   } catch (error) {
     void scopes.close()
     pool.endBuild(transient, false, true)
-    gpuColorLayer?.gpuTexture?.destroy()
-    outputTexture?.destroy()
+    try {
+      gpuColorLayer?.gpuTexture?.destroy()
+    } finally {
+      outputTexture?.destroy()
+    }
     throw error
   }
 
@@ -266,8 +268,11 @@ export async function buildVanillaGpuSdfAtlas(
     pool.endBuild(transient, false, true)
     deleteJfaDeviceCache(device)
     mipMod?.clearDeviceMipPipelines(device)
-    gpuColorLayer?.gpuTexture?.destroy()
-    outputTexture.destroy()
+    try {
+      gpuColorLayer?.gpuTexture?.destroy()
+    } finally {
+      outputTexture.destroy()
+    }
     throw new Error(`buildVanillaGpuSdfAtlas: the device rejected the atlas passes: ${rejection}`)
   }
   pool.endBuild(transient, retainPool, false)
@@ -300,13 +305,19 @@ export async function buildVanillaGpuSdfAtlas(
       dispose(): void {
         if (disposed) return
         disposed = true
-        colorLayer?.gpuTexture?.destroy()
-        retainedTexture.destroy()
+        try {
+          colorLayer?.gpuTexture?.destroy()
+        } finally {
+          retainedTexture.destroy()
+        }
       },
     }
   } catch (error) {
-    ;(colorLayer ?? gpuColorLayer)?.gpuTexture?.destroy()
-    outputTexture.destroy()
+    try {
+      ;(colorLayer ?? gpuColorLayer)?.gpuTexture?.destroy()
+    } finally {
+      outputTexture.destroy()
+    }
     throw error
   }
 }
@@ -329,19 +340,27 @@ export async function buildVanillaSdfAtlas(
   /** @internal */
   controllerPolicy = false,
 ): Promise<VanillaSdfAtlas> {
-  options.signal?.throwIfAborted()
+  if (options.signal?.aborted) {
+    preparedWorker?.dispose()
+    options.signal.throwIfAborted()
+  }
   const mode = options.mode ?? 'auto'
   const device = resolveGpuDevice(deviceOrRenderer)
 
   const fallbackCpu = async (withDevice: boolean, useWorkerPolicy = controllerPolicy) => {
-    if (raster.colorBand) flushDeferredColorBleed(raster.colorBand.data)
-    const { buildVanillaCpuSdfAtlas } = await import('./vanillaCpuAtlas.js')
-    return buildVanillaCpuSdfAtlas(
-      raster,
-      withDevice ? { ...options, device } : options,
-      preparedWorker,
-      useWorkerPolicy,
-    )
+    try {
+      if (raster.colorBand) flushDeferredColorBleed(raster.colorBand.data)
+      const { buildVanillaCpuSdfAtlas } = await import('./vanillaCpuAtlas.js')
+      return await buildVanillaCpuSdfAtlas(
+        raster,
+        withDevice ? { ...options, device } : options,
+        preparedWorker,
+        useWorkerPolicy,
+      )
+    } catch (error) {
+      preparedWorker?.dispose()
+      throw error
+    }
   }
   if (mode === 'cpu') return fallbackCpu(true)
   if (!device) {
@@ -368,8 +387,8 @@ export async function buildVanillaSdfAtlas(
     try {
       return await fallbackCpu(true, true)
     } catch {
-      options.signal?.throwIfAborted()
       preparedWorker?.dispose()
+      options.signal?.throwIfAborted()
       return buildVanillaGpuSdfAtlas(device, raster, options)
     }
   }
@@ -379,7 +398,10 @@ export async function buildVanillaSdfAtlas(
     preparedWorker?.dispose()
     return built
   } catch (error) {
-    options.signal?.throwIfAborted()
+    if (options.signal?.aborted) {
+      preparedWorker?.dispose()
+      options.signal.throwIfAborted()
+    }
     if (!warnedVanillaGpuFallback) {
       warnedVanillaGpuFallback = true
       console.warn(
@@ -1583,6 +1605,7 @@ export class VanillaDomText {
               this.#rm = mod
             })
           : undefined
+      void reflowPromise?.catch(() => undefined)
       const doc = this.element.ownerDocument
       if ((doc.fonts as FontFaceSet | undefined)?.status !== 'loaded') {
         await waitForDocumentFonts(doc, signal)
@@ -1640,6 +1663,7 @@ export class VanillaDomText {
               this.#ex = mod
             })
           : undefined
+      void extrasPromise?.catch(() => undefined)
       const nextTone = this.resolveCaptureTone(snapshot)
 
       const reuseShared = Boolean(
@@ -2086,7 +2110,12 @@ export class VanillaText extends VanillaDomText {
     const element = createOwnedTextElement(text, options)
     super(element, options.device ?? options.renderer, stripTextOnlyOptions(options))
     this.#t = text
-    this.#acls(options.cssClass)
+    try {
+      this.#acls(options.cssClass)
+    } catch (error) {
+      this.dispose()
+      throw error
+    }
     this.ready = this.initInstance(options.signal)
   }
 

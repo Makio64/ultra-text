@@ -283,6 +283,7 @@ function createRetainedCurveStorage<T extends 'vec2' | 'vec4'>(
       ): boolean {
         if (disposed) return false
         const [maxC, maxR, rowAlign] = cap(hr)
+        if (needCurves > maxC || needRows > maxR) return false
         const ok =
           growAxis(0, needCurves, usedCurves, hr, maxC, curveComponents) &&
           growAxis(1, needRows, usedRows, hr, maxR, rowAlign)

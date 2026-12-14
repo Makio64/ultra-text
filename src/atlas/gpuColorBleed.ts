@@ -1,5 +1,5 @@
+import type { AtlasGpuPool } from './gpuUpload.js'
 import type {
-  AtlasGpuPool,
   ColorBleedDeviceLike,
   CommonCommandEncoderLike,
   CommonPipelineLike,
@@ -376,9 +376,14 @@ export function encodeGpuColorBleed(
     usage:
       texUsage.TEXTURE_BINDING | texUsage.COPY_DST | texUsage.COPY_SRC | texUsage.RENDER_ATTACHMENT,
   })
-  encodeColorBleedPasses(device, encoder, bleed, pool, transient, texture)
-  mipMod?.encodeMipmapChain(device, encoder, texture, mipLevelCount, 'rgba8unorm-srgb')
-  return texture
+  try {
+    encodeColorBleedPasses(device, encoder, bleed, pool, transient, texture)
+    mipMod?.encodeMipmapChain(device, encoder, texture, mipLevelCount, 'rgba8unorm-srgb')
+    return texture
+  } catch (error) {
+    texture.destroy()
+    throw error
+  }
 }
 
 /** Encodes an incremental colour-band patch and copies its runs into `liveColorTex`. */

@@ -136,6 +136,7 @@ export function prepareMipPipelineAsync(
   if (inflight) return inflight
   const job = device.createRenderPipelineAsync(mipPipelineDescriptor(cached, format)).then(
     (pipeline) => {
+      if (cached[pendingKey] === job) cached[pendingKey] = undefined
       if (mipPipelines.get(device) === cached) cached[key] ??= pipeline
     },
     (error: unknown) => {

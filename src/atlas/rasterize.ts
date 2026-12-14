@@ -1,14 +1,15 @@
 import type {
   ColorGlyphMode,
+  DomSdfOptions,
   GlyphRequest,
   GlyphSlot,
   RasterAtlas,
   RasterColorBand,
+  SdfAtlas,
 } from '../types.js'
 import type * as BrowserShapingModule from '../dom/browserShaping.js'
-import { isEmojiCandidate, isEmojiGrapheme } from '../dom/clusters.js'
-import type * as ColorGlyphsModule from './colorGlyphs.js'
-import { registerDeferredColorBleed } from './gpuCommon.js'
+import { isEmojiCandidate } from '../dom/clusters.js'
+import type * as ColorRasterModule from './colorRaster.js'
 import type * as ShapeRasterModule from './shapeRaster.js'
 import {
   allFontsLoaded,
@@ -22,6 +23,34 @@ import {
 } from '../dom/fontCanvas.js'
 
 export { createCanvas, isColorCandidate, setFontContext, waitForFonts }
+
+/** Checks whether every glyph request is already covered cleanly by `atlas`. */
+export function sdfAtlasCovers(
+  atlas: SdfAtlas,
+  requests: readonly GlyphRequest[],
+  colorGlyphs: DomSdfOptions['colorGlyphs'],
+): boolean {
+  let bitmap: boolean | undefined
+  if (colorGlyphs === 'none') bitmap = requests.some((request) => request.shape?.bitmap)
+  return requests.every((request) => {
+    const slot = atlas.glyphs.get(request.key)
+    return (
+      slot !== undefined &&
+      !(colorGlyphs === 'none' && bitmap && !request.shape && slot.color) &&
+      (!isColorCandidate(request, colorGlyphs) || slot.color !== undefined)
+    )
+  })
+}
+
+/** Computes approximate byte storage of an SDF atlas texture and optional colour band. */
+export function sdfStorageBytes(atlas: SdfAtlas, mipmaps: boolean): number {
+  const count = (w: number, h: number, bpp: number): number =>
+    w * h * bpp + (mipmaps && (w > 1 || h > 1) ? count(w >> 1 || 1, h >> 1 || 1, bpp) : 0)
+  return (
+    count(atlas.width, atlas.height, 1) +
+    (atlas.colorLayer ? count(atlas.width, atlas.colorLayer.height, 4) : 0)
+  )
+}
 
 /** Shared measured slot used by the lazy shape rasterizer. */
 export interface MeasuredGlyph {
@@ -91,7 +120,10 @@ export interface RasterRgbaSlices {
   readonly bottom: Uint8ClampedArray
 }
 
-const rasterRgbaCache = new WeakMap<HTMLCanvasElement, Uint8ClampedArray | RasterRgbaSlices>()
+export const rasterRgbaCache = new WeakMap<
+  HTMLCanvasElement,
+  Uint8ClampedArray | RasterRgbaSlices
+>()
 
 /** @internal Consumes and returns split top/bottom RGBA slices cached during rasterization. */
 export function takeRasterSlices(canvas: HTMLCanvasElement): RasterRgbaSlices | undefined {
@@ -113,7 +145,7 @@ export function takeRasterRgba(canvas: HTMLCanvasElement): Uint8ClampedArray | u
   return full
 }
 
-interface PackedGlyphs {
+export interface PackedGlyphs {
   width: number
   height: number
 }
@@ -182,7 +214,7 @@ function throwIfAborted(signal?: AbortSignal): void {
   }
 }
 
-function align4(value: number): number {
+export function align4(value: number): number {
   return Math.max(4, Math.ceil(value / 4) * 4)
 }
 
@@ -448,7 +480,7 @@ function groupByFont<T>(items: readonly T[], keyOf: (item: T) => string | null):
 }
 
 /** The first row of a non-empty run of packed glyphs. */
-function topOf(rows: readonly MeasuredGlyph[]): number {
+export function topOf(rows: readonly MeasuredGlyph[]): number {
   return rows.reduce((top, glyph) => (glyph.y < top ? glyph.y : top), rows[0]!.y)
 }
 
@@ -458,11 +490,18 @@ const groupBox: PackedGlyphs = { width: 0, height: 0 }
 const trialBox: PackedGlyphs = { width: 0, height: 0 }
 let packTestedEpoch = 0
 let packTestedMarks = new Int32Array(1024)
-let colorGlyphsModule: typeof ColorGlyphsModule | undefined
+let colorRasterModule: typeof ColorRasterModule | undefined
+
+// Fetch both modules in parallel on native ESM. A bundler can also preload the
+// colour codec independently when it knows the first frame includes emoji.
+async function loadColorRaster(): Promise<typeof ColorRasterModule> {
+  const [raster] = await Promise.all([import('./colorRaster.js'), import('./colorGlyphs.js')])
+  return raster
+}
 
 /** @internal Preload and compile the optional colour-glyph WASM module. */
 export async function prewarmColorGlyphs(): Promise<void> {
-  ;(colorGlyphsModule ??= await import('./colorGlyphs.js')).prewarmColorGlyphsWasm()
+  ;(colorRasterModule ??= await loadColorRaster()).prewarmColorGlyphsWasm()
 }
 
 function packShelvesInto(
@@ -522,7 +561,7 @@ interface PackingGroup {
 
 const DIRECT_SHELF_LIMIT = 24
 
-function preparePackingGroup(glyphs: MeasuredGlyph[]): PackingGroup {
+export function preparePackingGroup(glyphs: MeasuredGlyph[]): PackingGroup {
   const first = glyphs[0]!
   const last = glyphs[glyphs.length - 1]!
   // Equal endpoints in height-then-width order imply a uniform grid.
@@ -813,7 +852,7 @@ function packGroups(
   return true
 }
 
-function isBetterPacking(
+export function isBetterPacking(
   candidate: Pick<PackedGlyphs, 'width' | 'height'>,
   current: PackedGlyphs,
 ): boolean {
@@ -956,129 +995,16 @@ function searchPackingCandidates(
   return best
 }
 
-const PROBE_BAKE_SIZE = 32
-
-function copyBandPair(
-  dark: Uint8ClampedArray,
-  light: Uint8ClampedArray,
-  scratchWidth: number,
-  black: Uint8ClampedArray,
-  white: Uint8ClampedArray,
-  dstWidth: number,
-  band: readonly MeasuredGlyph[],
-  scratchPos: Int32Array,
-  bandTop: number,
-): void {
-  if (
-    (dark.byteOffset & 3) === 0 &&
-    (light.byteOffset & 3) === 0 &&
-    (black.byteOffset & 3) === 0 &&
-    (white.byteOffset & 3) === 0
-  ) {
-    const dark32 = new Uint32Array(dark.buffer, dark.byteOffset, dark.byteLength >>> 2)
-    const light32 = new Uint32Array(light.buffer, light.byteOffset, light.byteLength >>> 2)
-    const black32 = new Uint32Array(black.buffer, black.byteOffset, black.byteLength >>> 2)
-    const white32 = new Uint32Array(white.buffer, white.byteOffset, white.byteLength >>> 2)
-    for (let i = 0; i < band.length; i++) {
-      const g = band[i]!
-      const gw = g.width
-      let sOff = scratchPos[i * 2 + 1]! * scratchWidth + scratchPos[i * 2]!
-      let dOff = (g.y - bandTop) * dstWidth + g.x
-      for (let r = 0; r < g.height; r++) {
-        black32.set(dark32.subarray(sOff, sOff + gw), dOff)
-        white32.set(light32.subarray(sOff, sOff + gw), dOff)
-        sOff += scratchWidth
-        dOff += dstWidth
-      }
-    }
-    return
-  }
-  const srcStride = scratchWidth * 4
-  const dstStride = dstWidth * 4
-  for (let i = 0; i < band.length; i++) {
-    const g = band[i]!
-    const rowBytes = g.width * 4
-    let sOff = scratchPos[i * 2 + 1]! * srcStride + scratchPos[i * 2]! * 4
-    let dOff = (g.y - bandTop) * dstStride + g.x * 4
-    for (let r = 0; r < g.height; r++) {
-      black.set(dark.subarray(sOff, sOff + rowBytes), dOff)
-      white.set(light.subarray(sOff, sOff + rowBytes), dOff)
-      sOff += srcStride
-      dOff += dstStride
-    }
-  }
-}
-
-function packProbeShelves(
-  probeGlyphs: MeasuredGlyph[],
-  packingLimit: number,
-): { width: number; height: number } | null {
-  if (!probeGlyphs.length) return null
-  if (probeGlyphs.length <= 4) return packShelves(probeGlyphs, packingLimit, packingLimit)
-  let maxW = 4
-  let area = 0
-  for (const g of probeGlyphs) {
-    if (g.width > maxW) maxW = g.width
-    area += g.width * g.height
-  }
-  if (maxW > packingLimit || area > packingLimit * packingLimit) {
-    return packShelves(probeGlyphs, packingLimit, packingLimit)
-  }
-  const group = preparePackingGroup(probeGlyphs)
-  const minRequired = align4(probeGlyphs[0]!.height)
-  if (minRequired > packingLimit) return null
-  const minimumWidth = Math.min(
-    packingLimit,
-    align4(Math.max(maxW, Math.ceil(area / packingLimit))),
-  )
-  let bestArea = Infinity
-  let bestW = -1
-  const bestOut: PackedGlyphs = { width: 0, height: 0 }
-  const trial: PackedGlyphs = { width: 0, height: 0 }
-  const markLen = (packingLimit >>> 2) + 1
-  if (packTestedMarks.length < markLen) packTestedMarks = new Int32Array(markLen)
-  const epoch = ++packTestedEpoch
-  const tryRange = (start: number, end: number, step: number): void => {
-    const lo = Math.max(minimumWidth, align4(start))
-    const hi = Math.min(packingLimit, align4(end))
-    for (let width = lo; width <= hi;) {
-      const maxH = Math.min(packingLimit, Math.floor(bestArea / width))
-      if (maxH < minRequired) break
-      const minH = align4(Math.max(minRequired, Math.ceil(area / width)))
-      if (minH > maxH) break
-      const slot = width >>> 2
-      if (packTestedMarks[slot] === epoch) {
-        width += step
-        continue
-      }
-      packTestedMarks[slot] = epoch
-      lastOverflowWidth = Infinity
-      if (
-        measureShelves(group, width, maxH, trial) &&
-        (bestW < 0 || isBetterPacking(trial, bestOut))
-      ) {
-        bestOut.width = trial.width
-        bestOut.height = trial.height
-        bestArea = trial.width * trial.height
-        bestW = width
-      }
-      if (lastOverflowWidth === Infinity) break
-      const nextW = align4(lastOverflowWidth)
-      width = nextW > width + step ? nextW : width + step
-    }
-  }
-  if (probeGlyphs.length <= 24 || packingLimit - minimumWidth <= 128) {
-    tryRange(minimumWidth, packingLimit, 4)
-  } else {
-    const sqrtW = Math.ceil(Math.sqrt(area))
-    tryRange(sqrtW, sqrtW, 4)
-    const denseEnd = Math.min(packingLimit, Math.max(minimumWidth + 256, align4(sqrtW * 1.5)))
-    tryRange(minimumWidth, denseEnd, 64)
-    if (denseEnd < packingLimit) tryRange(denseEnd + 128, packingLimit, 256)
-    if (bestW < 0) tryRange(minimumWidth, packingLimit, 4)
-    else if (bestArea > area * 1.03) tryRange(bestW - 8, bestW + 8, 4)
-  }
-  return packShelves(probeGlyphs, bestW > 0 ? bestW : packingLimit, packingLimit)
+/** @internal Measure a colour probe and expose the next useful shelf width. */
+export function measureProbeShelves(
+  group: PackingGroup,
+  width: number,
+  limit: number,
+  out: PackedGlyphs,
+): number {
+  lastOverflowWidth = Infinity
+  if (!measureShelves(group, width, limit, out)) out.width = 0
+  return lastOverflowWidth
 }
 
 function isMockedCanvas(document: Document): boolean {
@@ -1090,7 +1016,7 @@ function isMockedCanvas(document: Document): boolean {
   return !getContextFn || 'mock' in getContextFn
 }
 
-function scaleFont(font: GlyphRequest['font'], mul: number, div = 1): GlyphRequest['font'] {
+export function scaleFont(font: GlyphRequest['font'], mul: number, div = 1): GlyphRequest['font'] {
   return {
     ...font,
     canvasFont: font.canvasFont.replace(
@@ -1098,292 +1024,6 @@ function scaleFont(font: GlyphRequest['font'], mul: number, div = 1): GlyphReque
       (size) => `${(Number.parseFloat(size) * mul) / div}px`,
     ),
   }
-}
-
-function scaleProbeGlyphs(tested: readonly MeasuredGlyph[], probeScale: number): MeasuredGlyph[] {
-  const scaledFonts = new Map<GlyphRequest['font'], GlyphRequest['font']>()
-  return tested.map((glyph) => {
-    let font = scaledFonts.get(glyph.request.font)
-    if (!font) {
-      font = scaleFont(glyph.request.font, probeScale)
-      scaledFonts.set(glyph.request.font, font)
-    }
-    const planeX0 = Math.floor(glyph.planeX0 * probeScale) - 1
-    const planeY0 = Math.floor(glyph.planeY0 * probeScale) - 1
-    const planeX1 = Math.ceil(glyph.planeX1 * probeScale) + 1
-    const planeY1 = Math.ceil(glyph.planeY1 * probeScale) + 1
-    return {
-      ...glyph,
-      request: { ...glyph.request, font },
-      width: Math.max(2, planeX1 - planeX0 + 2),
-      height: Math.max(2, planeY1 - planeY0 + 2),
-      planeX0,
-      planeY0,
-      planeX1,
-      planeY1,
-      descent: glyph.descent * probeScale,
-      advance: glyph.advance * probeScale,
-      drawOffsetX: glyph.drawOffsetX * probeScale,
-    }
-  })
-}
-
-type RasterPainter = ReturnType<typeof glyphPainter>
-type InitCanvasFn = (
-  readBack: boolean,
-  onShape?: (g: MeasuredGlyph) => void,
-  width?: number,
-  height?: number,
-) => readonly [HTMLCanvasElement, CanvasRenderingContext2D, RasterPainter]
-
-function probeColorCandidates(
-  tested: MeasuredGlyph[],
-  measuredCount: number,
-  bakeSize: number,
-  packingLimit: number,
-  mockedCanvas: boolean,
-  willReadFrequently: boolean,
-  initCanvas: InitCanvasFn,
-  ensureMainCanvas: () => void,
-  getMain: () => readonly [
-    HTMLCanvasElement | null,
-    CanvasRenderingContext2D | null,
-    RasterPainter | undefined,
-  ],
-  colorGlyphs: typeof ColorGlyphsModule,
-): {
-  downscaleProbe: boolean
-  scratch: { width: number; height: number } | null
-  dark: Uint8ClampedArray | undefined
-  light: Uint8ClampedArray | undefined
-  bandCanvas: HTMLCanvasElement | null
-  bandContext: CanvasRenderingContext2D | null
-  bandPainter: RasterPainter | undefined
-  testedPassed: number
-} {
-  const downscaleProbe =
-    tested.length > 0 &&
-    measuredCount > tested.length &&
-    bakeSize > PROBE_BAKE_SIZE &&
-    !tested.some((g) => g.request.shaping !== undefined) &&
-    !tested.every((g) => isEmojiGrapheme(g.request.character)) &&
-    !mockedCanvas
-  const probeGlyphs = downscaleProbe ? scaleProbeGlyphs(tested, PROBE_BAKE_SIZE / bakeSize) : tested
-  const scratch = packProbeShelves(probeGlyphs, packingLimit)
-  let dark: Uint8ClampedArray | undefined
-  let light: Uint8ClampedArray | undefined
-  let bandCanvas: HTMLCanvasElement | null = null
-  let bandContext: CanvasRenderingContext2D | null = null
-  let bandPainter: RasterPainter | undefined
-  let testedPassed = 0
-  if (scratch) {
-    const sw = scratch.width
-    const sh = scratch.height
-    if (!willReadFrequently) {
-      ;[bandCanvas, bandContext, bandPainter] = initCanvas(true)
-    } else ensureMainCanvas()
-    const [mainCanvas, mainContext, mainPainter] = getMain()
-    const targetCanvas = bandCanvas ?? mainCanvas!
-    const targetResized = targetCanvas.width !== sw || targetCanvas.height !== sh
-    targetCanvas.width = sw
-    targetCanvas.height = sh
-    const targetContext = bandContext ?? mainContext!
-    const targetPainter = bandPainter ?? mainPainter!
-    targetPainter.reset()
-    if (!targetResized) targetContext.clearRect(0, 0, sw, sh)
-    const probePass = (fill: string) => {
-      for (const glyph of probeGlyphs) targetPainter.draw(glyph, false, fill)
-      return targetContext.getImageData(0, 0, sw, sh).data
-    }
-    dark = probePass('#000')
-    targetContext.clearRect(0, 0, sw, sh)
-    light = probePass('#fff')
-    const probeColored = colorGlyphs.classifyColorBandSlots(light, dark, sw, probeGlyphs)
-    for (let i = 0; i < probeGlyphs.length; i++) {
-      if (probeColored[i]) testedPassed++
-      else tested[i]!.flags = 2
-    }
-  }
-  return {
-    downscaleProbe,
-    scratch,
-    dark,
-    light,
-    bandCanvas,
-    bandContext,
-    bandPainter,
-    testedPassed,
-  }
-}
-
-function drawColorBandAndEncode(
-  band: MeasuredGlyph[],
-  options: RasterizeOptions,
-  cw: number,
-  ch: number,
-  padding: number,
-  bakeSize: number,
-  willReadFrequently: boolean,
-  gpuUpload: boolean,
-  mockedCanvas: boolean,
-  scratch: { width: number; height: number } | null,
-  scratchPos: Int32Array | undefined,
-  dark: Uint8ClampedArray | undefined,
-  light: Uint8ClampedArray | undefined,
-  reuseScratch: boolean,
-  canvas: HTMLCanvasElement,
-  context: CanvasRenderingContext2D,
-  painter: RasterPainter,
-  initCanvas: InitCanvasFn,
-  bandState: {
-    canvas: HTMLCanvasElement | null
-    context: CanvasRenderingContext2D | null
-    painter: RasterPainter | undefined
-  },
-  releaseBandCanvas: () => void,
-  colorGlyphs: typeof ColorGlyphsModule,
-  glyphSlots: Map<string, GlyphSlot>,
-  drawMonochrome: (skipBand: boolean) => void,
-): RasterColorBand | undefined {
-  const bandTop = topOf(band)
-  const bandHeight = ch - bandTop
-  let bandUsed = bandHeight
-  if (options.appendable === 'headroom') {
-    let maxBandBottom = bandTop
-    for (const glyph of band) {
-      const b = glyph.y + glyph.height
-      if (b > maxBandBottom) maxBandBottom = b
-    }
-    bandUsed = Math.min(bandHeight, Math.max(1, maxBandBottom - bandTop))
-  }
-  const deferBleed = options.deferColorBleed === true && padding > 0 && cw * bandUsed >= 131_072
-  const bleedHeight = deferBleed ? bandHeight : bandUsed
-  const cpuPixelRead = !gpuUpload && !deferBleed
-  const useCopy = Boolean(scratchPos && dark && light && !mockedCanvas)
-  const skipBandDraw = !willReadFrequently || (useCopy && cpuPixelRead)
-  let black: Uint8ClampedArray | undefined
-  let white: Uint8ClampedArray | undefined
-  if (reuseScratch) {
-    if (!willReadFrequently) {
-      context.drawImage(bandState.canvas!, 0, bandTop)
-      releaseBandCanvas()
-    }
-    black = dark
-    white = light
-  } else {
-    if (!skipBandDraw) {
-      for (const glyph of band) painter.draw(glyph, false, '#000')
-      black = context.getImageData(0, bandTop, cw, bleedHeight).data
-      context.clearRect(0, bandTop, cw, bleedHeight)
-    }
-    drawMonochrome(skipBandDraw)
-    if (skipBandDraw) {
-      if (!bandState.canvas && !(useCopy && cpuPixelRead)) {
-        ;[bandState.canvas, bandState.context, bandState.painter] = initCanvas(true)
-      }
-      if (
-        useCopy &&
-        (cpuPixelRead ||
-          (typeof ImageData === 'function' &&
-            typeof bandState.context!.putImageData === 'function'))
-      ) {
-        black = new Uint8ClampedArray(cw * bleedHeight * 4)
-        white = new Uint8ClampedArray(cw * bleedHeight * 4)
-        copyBandPair(dark!, light!, scratch!.width, black, white, cw, band, scratchPos!, bandTop)
-        if (!cpuPixelRead) {
-          bandState.canvas!.width = cw
-          bandState.canvas!.height = bleedHeight
-          bandState.painter!.reset()
-          bandState.context!.putImageData(
-            new ImageData(white as Uint8ClampedArray<ArrayBuffer>, cw, bleedHeight),
-            0,
-            0,
-          )
-        }
-      } else {
-        const bandResized =
-          bandState.canvas!.width !== cw || bandState.canvas!.height !== bleedHeight
-        bandState.canvas!.width = cw
-        bandState.canvas!.height = bleedHeight
-        bandState.painter!.reset()
-        if (!bandResized) bandState.context!.clearRect(0, 0, cw, bleedHeight)
-        const drawBandPass = (fill: string): Uint8ClampedArray => {
-          for (const glyph of band) bandState.painter!.draw(glyph, false, fill, -bandTop)
-          return bandState.context!.getImageData(0, 0, cw, bleedHeight).data
-        }
-        black = drawBandPass('#000')
-        bandState.context!.clearRect(0, 0, cw, bleedHeight)
-        white = drawBandPass('#fff')
-      }
-      if (!cpuPixelRead) context.drawImage(bandState.canvas!, 0, bandTop)
-      releaseBandCanvas()
-    } else if (black) {
-      if (cpuPixelRead) {
-        const full = context.getImageData(0, 0, cw, ch).data
-        white = bandTop === 0 && bleedHeight === ch ? full : full.subarray(bandTop * cw * 4)
-        rasterRgbaCache.set(canvas, full)
-      } else {
-        white = context.getImageData(0, bandTop, cw, bleedHeight).data
-      }
-    }
-  }
-  if (!black || !white) return undefined
-  const bandSlots = band.map((glyph) => ({
-    x: glyph.x,
-    y: glyph.y - bandTop,
-    width: glyph.width,
-    height: glyph.height,
-  }))
-  const encoded = deferBleed
-    ? undefined
-    : colorGlyphs.encodeColorBand(white, black, cw, bleedHeight, padding, bandSlots)
-  const colored = encoded
-    ? encoded.colored
-    : colorGlyphs.classifyColorBandSlots(white, black, cw, bandSlots)
-  for (let i = 0; i < band.length; i++) {
-    const glyph = band[i]!
-    glyphSlots.set(
-      glyph.request.key,
-      slotOf(glyph, padding, bakeSize, cw, ch, true, false, colored[i]),
-    )
-  }
-  let deferredBleed = false
-  let colorBand: RasterColorBand | undefined
-  if (colored.some(Boolean)) {
-    let bandData: Uint8Array
-    if (encoded) {
-      bandData = encoded.data
-      if (bleedHeight < bandHeight) {
-        bandData = new Uint8Array(cw * bandHeight * 4)
-        bandData.set(encoded.data)
-      }
-    } else {
-      deferredBleed = true
-      bandData = new Uint8Array(cw * bandHeight * 4)
-      const encodeFn = colorGlyphs.encodeColorBand
-      registerDeferredColorBleed(bandData, {
-        white,
-        black,
-        width: cw,
-        height: bandHeight,
-        pxRange: padding,
-        applyCpu: () => {
-          bandData.set(encodeFn(white, black, cw, bandHeight, padding, []).data)
-        },
-      })
-    }
-    colorBand = { top: bandTop, height: bandHeight, data: bandData }
-  }
-  if (!rasterRgbaCache.has(canvas) && !deferredBleed) {
-    if (bandTop === 0 && bleedHeight === ch) {
-      rasterRgbaCache.set(canvas, white)
-    } else if (cpuPixelRead && bleedHeight === bandHeight) {
-      const top =
-        bandTop > 0 ? context.getImageData(0, 0, cw, bandTop).data : new Uint8ClampedArray(0)
-      rasterRgbaCache.set(canvas, { top, bottom: white })
-    }
-  }
-  return colorBand
 }
 
 /**
@@ -1442,15 +1082,15 @@ export async function rasterizeGlyphAtlas(
   }
   let shapingModule: typeof BrowserShapingModule | undefined
   let shapes: typeof ShapeRasterModule | undefined
-  if (!fontsReady || needsShaping || needsShapes || (needsColor && !colorGlyphsModule)) {
-    let loadedColor: typeof ColorGlyphsModule | undefined
+  if (!fontsReady || needsShaping || needsShapes || (needsColor && !colorRasterModule)) {
+    let loadedColor: typeof ColorRasterModule | undefined
     ;[, shapingModule, shapes, loadedColor] = await Promise.all([
       fontsReady ? undefined : waitForFonts(document, requests, options.signal),
       needsShaping ? import('../dom/browserShaping.js') : undefined,
       needsShapes ? import('./shapeRaster.js') : undefined,
-      needsColor && !colorGlyphsModule ? import('./colorGlyphs.js') : undefined,
+      needsColor && !colorRasterModule ? loadColorRaster() : undefined,
     ])
-    if (loadedColor) colorGlyphsModule = loadedColor
+    if (loadedColor) colorRasterModule = loadedColor
   }
   throwIfAborted(options.signal)
   return rasterizeLoaded(
@@ -1469,6 +1109,12 @@ export async function rasterizeGlyphAtlas(
     shapingModule?.setShapingContext,
     shapes,
   )
+}
+
+export function releaseCanvas(canvas: HTMLCanvasElement): void {
+  canvas.width = 0
+  canvas.height = 0
+  canvas.remove()
 }
 
 /**
@@ -1511,11 +1157,16 @@ function rasterizeLoaded(
     height?: number,
   ) => {
     const c = createCanvas(document)
-    if (width !== undefined) c.width = width
-    if (height !== undefined) c.height = height
-    const ctx = c.getContext('2d', { willReadFrequently: readBack })
-    if (!ctx) throw new Error('rasterizeGlyphAtlas: Canvas 2D is unavailable')
-    return [c, ctx, glyphPainter(ctx, shaping, options.signal, onShape)] as const
+    try {
+      if (width !== undefined) c.width = width
+      if (height !== undefined) c.height = height
+      const ctx = c.getContext('2d', { willReadFrequently: readBack })
+      if (!ctx) throw new Error('rasterizeGlyphAtlas: Canvas 2D is unavailable')
+      return [c, ctx, glyphPainter(ctx, shaping, options.signal, onShape)] as const
+    } catch (error) {
+      releaseCanvas(c)
+      throw error
+    }
   }
   const ensureMainCanvas = (width?: number, height?: number): void => {
     if (canvas) return
@@ -1528,21 +1179,19 @@ function rasterizeLoaded(
       height,
     )
   }
-  if (!sharedMeasure) ensureMainCanvas()
-  let bandCanvas: HTMLCanvasElement | null = null
-  let bandContext: CanvasRenderingContext2D | null = null
-  let bandPainter: ReturnType<typeof glyphPainter> | undefined
-  const releaseBandCanvas = (): void => {
-    if (!bandCanvas) return
-    bandCanvas.width = 0
-    bandCanvas.height = 0
-    bandCanvas.remove()
-    bandCanvas = null
-    bandContext = null
-    bandPainter = undefined
-  }
+  const color = needsColor
+    ? colorRasterModule!.createColorRaster(
+        options,
+        bakeSize,
+        padding,
+        gpuUpload,
+        mockedCanvas,
+        initCanvas,
+      )
+    : null
   let returned = false
   try {
+    if (!sharedMeasure) ensureMainCanvas()
     const measureContext = sharedMeasure ?? context!
     if (sharedMeasure) {
       const ctx = sharedMeasure as unknown as CanvasRenderingContext2D & {
@@ -1603,60 +1252,16 @@ function rasterizeLoaded(
         (a.request.key < b.request.key ? -1 : a.request.key > b.request.key ? 1 : 0),
     )
 
-    let colorGlyphs: typeof ColorGlyphsModule | undefined
-    let scratch: { width: number; height: number } | null = null
-    let dark: Uint8ClampedArray | undefined
-    let light: Uint8ClampedArray | undefined
-    let downscaleProbe = false
-    let testedPassed = 0
-    if (needsColor) {
-      let bandedCount = 0
-      const tested: MeasuredGlyph[] = []
-      const confirmedColor = colorGlyphsModule?.takeConfirmedColorKeys(
-        options.previousAtlas ?? document,
-      )
-      for (const glyph of measured) {
-        if ((glyph.flags! & 4) === 0) continue
-        const known = glyph.request.shape
-          ? undefined
-          : (previous?.get(glyph.request.key)?.color ??
-            (confirmedColor?.has(glyph.request.key) ? true : undefined))
-        if (known === false) glyph.flags = 2
-        else {
-          glyph.flags = 1
-          bandedCount++
-          if (!glyph.request.shape && known === undefined) tested.push(glyph)
-        }
-      }
-      // rasterizeGlyphAtlas loaded the module: needsColor is set here.
-      colorGlyphs = bandedCount ? colorGlyphsModule : undefined
-      throwIfAborted(options.signal)
-      const probed = tested.length
-        ? probeColorCandidates(
-            tested,
-            measured.length,
-            bakeSize,
-            packingLimit,
-            mockedCanvas,
-            willReadFrequently,
-            initCanvas,
-            ensureMainCanvas,
-            () => [canvas, context, painter],
-            colorGlyphs!,
-          )
-        : null
-      scratch = probed?.scratch ?? null
-      dark = probed?.dark
-      light = probed?.light
-      if (probed?.bandCanvas) {
-        bandCanvas = probed.bandCanvas
-        bandContext = probed.bandContext
-        bandPainter = probed.bandPainter
-      }
-      downscaleProbe = probed?.downscaleProbe ?? false
-      testedPassed = probed?.testedPassed ?? 0
-    } else {
-      throwIfAborted(options.signal)
+    const tested = color
+      ? colorRasterModule!.colorCandidates(measured, previous, options.previousAtlas ?? document)
+      : undefined
+    throwIfAborted(options.signal)
+    if (tested?.length) {
+      color!.probe(tested, measured.length, packingLimit, ensureMainCanvas, () => [
+        canvas,
+        context,
+        painter,
+      ])
     }
 
     // Three kinds of rows, top to bottom: text, monochrome shapes, colour.
@@ -1686,31 +1291,10 @@ function rasterizeLoaded(
       }
       groups = [textRows, shapeRows, band].filter((group) => group.length)
     }
-    if (!band.length) releaseBandCanvas()
+    color?.plan(band, !!textRows.length, !!shapeRows.length)
     if (widestGlyph > packingLimit) exceedsLimit = true
-    let scratchPos: Int32Array | undefined
-    if (!downscaleProbe && !shapeRows.length && scratch && testedPassed === band.length) {
-      scratchPos = new Int32Array(band.length * 2)
-      for (let i = 0; i < band.length; i++) {
-        scratchPos[i * 2] = band[i]!.x
-        scratchPos[i * 2 + 1] = band[i]!.y
-      }
-    }
     const impossible = totalArea > packingLimit * packingLimit || exceedsLimit
     const packing = impossible ? [] : groups.map(preparePackingGroup)
-    const hasBandHeadroom =
-      options.appendable === 'headroom' &&
-      textRows.length > 0 &&
-      !shapeRows.length &&
-      band.length > 0
-    let widestBand = 0
-    let tallestBand = 0
-    if (hasBandHeadroom) {
-      for (const glyph of band) {
-        if (glyph.width > widestBand) widestBand = glyph.width
-        if (glyph.height > tallestBand) tallestBand = glyph.height
-      }
-    }
     let best: PackedGlyphs | null = measured.length ? null : { width: 4, height: 4 }
 
     if (!impossible && measured.length > 0) {
@@ -1727,13 +1311,9 @@ function rasterizeLoaded(
           minRequiredLimit,
           options.signal,
         )
-      if (hasBandHeadroom) {
-        best = runSearch(
-          Math.max(widestGlyph, 4 * widestBand),
-          Math.max(minRequiredLimit, Math.floor((packingLimit - align4(tallestBand)) * 0.8)),
-        )
-      }
-      best ??= runSearch(widestGlyph, packingLimit)
+      best =
+        color?.search(runSearch, widestGlyph, minRequiredLimit, packingLimit) ??
+        runSearch(widestGlyph, packingLimit)
     }
 
     if (!best) {
@@ -1774,32 +1354,10 @@ function rasterizeLoaded(
         textBottom += room
       }
     }
-    if (hasBandHeadroom) {
-      best.width = Math.min(packingLimit, Math.max(best.width, align4(4 * widestBand)))
-      const bandUsed = best.height - topOf(band)
-      const bandRoom = Math.min(
-        packingLimit - best.height,
-        align4(Math.max(tallestBand, Math.ceil(bandUsed / 2))),
-      )
-      if (bandRoom > 0) best.height += bandRoom
-    }
+    color?.reserve(band, best, packingLimit)
 
-    let reuseScratch = false
-    if (
-      scratchPos &&
-      !textRows.length &&
-      options.appendable !== 'headroom' &&
-      best.width === scratch!.width &&
-      best.height === scratch!.height
-    ) {
-      reuseScratch = true
-      for (let i = 0; i < band.length; i++) {
-        if (band[i]!.x !== scratchPos[i * 2] || band[i]!.y !== scratchPos[i * 2 + 1]) {
-          reuseScratch = false
-          break
-        }
-      }
-    }
+    const reuseScratch =
+      !!color && !textRows.length && options.appendable !== 'headroom' && color.matches(band, best)
 
     const cw = best.width
     const ch = best.height
@@ -1814,7 +1372,7 @@ function rasterizeLoaded(
       existingCanvas.width = cw
       existingCanvas.height = ch
       painter!.reset()
-      if (scratch && !reuseScratch && willReadFrequently && prevW * prevH === cw * ch) {
+      if (color?.hasScratch && !reuseScratch && willReadFrequently && prevW * prevH === cw * ch) {
         context!.clearRect(0, 0, cw, ch)
       }
     }
@@ -1836,40 +1394,17 @@ function rasterizeLoaded(
     }
     let colorBand: RasterColorBand | undefined
     if (band.length) {
-      const bandState = { canvas: bandCanvas, context: bandContext, painter: bandPainter }
-      colorBand = drawColorBandAndEncode(
+      colorBand = color!.draw(
         band,
-        options,
         cw,
         ch,
-        padding,
-        bakeSize,
-        willReadFrequently,
-        gpuUpload,
-        mockedCanvas,
-        scratch,
-        scratchPos,
-        dark,
-        light,
         reuseScratch,
         canvas!,
         context!,
         painter!,
-        initCanvas,
-        bandState,
-        () => {
-          bandCanvas = bandState.canvas
-          bandContext = bandState.context
-          bandPainter = bandState.painter
-          releaseBandCanvas()
-        },
-        colorGlyphs!,
         glyphSlots,
         drawMonochrome,
       )
-      bandCanvas = bandState.canvas
-      bandContext = bandState.context
-      bandPainter = bandState.painter
     } else {
       drawMonochrome(false)
     }
@@ -1905,14 +1440,11 @@ function rasterizeLoaded(
       glyphs: glyphSlots,
     }
   } finally {
-    releaseBandCanvas()
+    color?.releaseBandCanvas()
     const active = canvas as HTMLCanvasElement | null
     if (active) {
-      if (!returned) {
-        active.width = 0
-        active.height = 0
-      }
-      active.remove()
+      if (returned) active.remove()
+      else releaseCanvas(active)
     }
   }
 }

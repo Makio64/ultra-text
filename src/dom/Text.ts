@@ -1,7 +1,7 @@
 import type { WebGPURenderer } from 'three/webgpu'
 
 import type { DomSdfOptions, TextClass, TextCss, TextOptions } from '../types.js'
-import { DomSdf, type DomSdfRebuildOptions } from './DomSdf.js'
+import { DomSdf, estimateAtlasTexels, type DomSdfRebuildOptions } from './DomSdf.js'
 import { allFontsLoaded } from './fontCanvas.js'
 import {
   classNames,
@@ -57,8 +57,12 @@ export class Text extends DomSdf {
     try {
       let revision = await this.#wf()
       this.#i = true
-      const initial = this.initialize()
-      this.#i = false
+      let initial: Promise<void>
+      try {
+        initial = this.initialize()
+      } finally {
+        this.#i = false
+      }
       await initial
       while (revision !== this.#r) {
         revision = await this.#wf()
@@ -77,13 +81,41 @@ export class Text extends DomSdf {
     let revision: number
     do {
       revision = this.#r
-      if (!allFontsLoaded(this.source.ownerDocument)) {
+      const doc = this.source.ownerDocument
+      if (allFontsLoaded(doc)) {
+        await Promise.resolve()
+        this.#a.signal.throwIfAborted()
+        this.options.signal?.throwIfAborted()
+      } else {
         this.source.getBoundingClientRect()
+        // Layout can start a web font request. Compile the initial SDF
+        // passes while the font loads.
+        const opts = this.options
+        if (
+          revision === 0 &&
+          (doc.fonts as FontFaceSet | undefined)?.status === 'loading' &&
+          (opts.textBackend ?? 'sdf') === 'sdf' &&
+          !opts.sharedAtlas &&
+          opts.atlasMode !== 'cpu'
+        ) {
+          const padding = opts.padding ?? 12
+          try {
+            DomSdf.prewarmGpu(this.renderer, {
+              atlasMode: opts.atlasMode ?? 'auto',
+              padding,
+              quality: opts.quality ?? 'standard',
+              expectedTexels: estimateAtlasTexels(this.source, opts.bakeSize ?? 96, padding),
+              signal: opts.signal ? AbortSignal.any([this.#a.signal, opts.signal]) : this.#a.signal,
+            })
+          } catch {
+            // Prewarming is speculative; rendering falls back to lazy initialization.
+          }
+        }
+        await waitForHostFonts(doc, [
+          this.#a.signal,
+          ...(this.options.signal ? [this.options.signal] : []),
+        ])
       }
-      await waitForHostFonts(this.source.ownerDocument, [
-        this.#a.signal,
-        ...(this.options.signal ? [this.options.signal] : []),
-      ])
     } while (revision !== this.#r)
     return revision
   }

@@ -1,5 +1,8 @@
 import type { GlyphSlot, RasterColorBand, SdfAtlasMode } from '../types.js'
+import { mipCount } from './gpuCommon.js'
 import type * as MipMod from './gpuMipmaps.js'
+
+export { mipCount }
 
 /** Structural WebGPU texture handle returned by GPU atlas builds. */
 export interface VanillaGpuTexture {
@@ -189,8 +192,6 @@ interface UsageGlobals {
 
 export const texUsageOf = () => (globalThis as UsageGlobals).GPUTextureUsage ?? DEFAULT_TEX_USAGE
 export const bufUsageOf = () => (globalThis as UsageGlobals).GPUBufferUsage ?? DEFAULT_BUF_USAGE
-export const mipCount = (w: number, h: number, mipmaps: boolean): number =>
-  mipmaps ? Math.floor(Math.log2(Math.max(w, h))) + 1 : 1
 
 /**
  * Upload a complete atlas texture, with mips when `mipMod` is there to make them, transferring

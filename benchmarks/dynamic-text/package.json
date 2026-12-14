@@ -1,0 +1,8 @@
+{
+  "name": "ultra-text-dynamic-text-benchmark",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "three-blocks": "1.0.0"
+  }
+}

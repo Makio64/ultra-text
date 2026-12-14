@@ -777,4 +777,74 @@ describe('the CPU SDF worker module', () => {
     }
     await expect(failing).rejects.toThrow('sync strip failed')
   })
+
+  it('disposes prepared worker on pre-aborted entry and releases warm workers if strip slicing throws', async () => {
+    const aborted = new AbortController()
+    aborted.abort(new DOMException('already aborted', 'AbortError'))
+    const prepared = { error: undefined, take: vi.fn(), dispose: vi.fn() }
+    expect(() =>
+      encodeInWorker(pixels([0, 255, 0]), 3, 1, 4, aborted.signal, prepared as never),
+    ).toThrow('already aborted')
+    expect(prepared.dispose).toHaveBeenCalledOnce()
+    expect(prepared.take).not.toHaveBeenCalled()
+
+    // Multi-strip slicing error on strip 2 leaves un-dispatched pooled workers reusable via warm pool.
+    let constructions = 0
+    const created: FakeWorker[] = []
+    vi.stubGlobal(
+      'Worker',
+      class extends FakeWorker {
+        override postMessage = vi.fn((data: unknown) => {
+          const payload = data as { width: number; outStart?: number; outEnd?: number }
+          const rows = (payload.outEnd ?? 0) - (payload.outStart ?? 0)
+          queueMicrotask(() =>
+            this.onmessage?.(
+              new MessageEvent('message', { data: new Uint8Array(payload.width * rows) }),
+            ),
+          )
+        })
+        constructor() {
+          super()
+          constructions++
+          created.push(this)
+        }
+      },
+    )
+    vi.stubGlobal('navigator', { hardwareConcurrency: 8 })
+
+    const width = 404
+    const height = 1596
+    const pxRange = 12
+    const rgba = new Uint8ClampedArray(width * height * 4)
+    let slices = 0
+    const sliceSpy = vi.spyOn(rgba, 'slice').mockImplementation(function (
+      this: Uint8ClampedArray,
+      start?: number,
+      end?: number,
+    ) {
+      slices++
+      if (slices === 2) throw new Error('strip slice failed')
+      return new Uint8ClampedArray(this.subarray(start, end))
+    })
+
+    try {
+      await expect(encodeInWorker(rgba, width, height, pxRange)).rejects.toThrow(
+        'strip slice failed',
+      )
+      expect(constructions).toBe(4)
+      expect(created[0]!.postMessage).toHaveBeenCalledOnce()
+      expect(created[1]!.postMessage).not.toHaveBeenCalled()
+      expect(created[2]!.postMessage).not.toHaveBeenCalled()
+      expect(created[3]!.postMessage).not.toHaveBeenCalled()
+
+      sliceSpy.mockRestore()
+      await expect(
+        encodeInWorker(new Uint8ClampedArray(rgba), width, height, pxRange),
+      ).resolves.toHaveLength(width * height)
+      // All 4 workers came from the warm pool rather than constructing extra workers.
+      expect(constructions).toBe(4)
+    } finally {
+      sliceSpy.mockRestore()
+    }
+  })
 })

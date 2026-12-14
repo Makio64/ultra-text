@@ -1,5 +1,12 @@
 export { buildSdfAtlas, rasterizeGlyphAtlas } from './atlas/index.js'
-export { collectDomSnapshot, DomSdf, DomText, Text, TextBatch } from './dom/index.js'
+export {
+  collectDomSnapshot,
+  DomSdf,
+  DomText,
+  prepareSdfText,
+  Text,
+  TextBatch,
+} from './dom/index.js'
 export {
   createBatchedGlyphGeometry,
   createGlyphGeometry,
@@ -36,6 +43,8 @@ export type {
   GlyphShape,
   GlyphShapePath,
   GlyphShapeStroke,
+  PrepareSdfTextOptions,
+  PreparedSdfText,
   RasterAtlas,
   RasterColorBand,
   RectLayout,

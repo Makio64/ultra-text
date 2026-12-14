@@ -15,7 +15,8 @@ import { allFontsLoaded, createSharedMeasureContext } from '../dom/fontCanvas.js
 import { atlasBaseMap, atlasRootOf } from '../dom/markup.js'
 import type * as ColorGlyphsModule from './colorGlyphs.js'
 import type * as CpuSdfModule from './cpuSdf.js'
-import { encodeGpuAtlasPatch, type AtlasGpuTexture } from './gpuAtlas.js'
+import type { AtlasGpuTexture } from './gpuAtlas.js'
+import { encodeGpuAtlasPatch } from './gpuPatch.js'
 import {
   appendCursors,
   createCanvas,
@@ -814,6 +815,7 @@ export async function appendGlyphs(
         drawCanvas.width = 0
         drawCanvas.height = 0
       }
+      signal.throwIfAborted()
       if (!ok) return null
       if (colorRuns.length && !liveColor && colorTex && !applyColorData(encodeColorCpu())) {
         return null
@@ -828,6 +830,7 @@ export async function appendGlyphs(
         drawCanvas.height = 0
       }
       const cpuEncoder = await cpuEncoderPromise
+      signal.throwIfAborted()
       const field = cpuEncoder.encodeSdfFromRgba(pixels, patchWidth, patchHeight, padding)
       const cpuColorField =
         colorRuns.length && colorMod && cWhite && cBlack ? encodeColorCpu() : undefined

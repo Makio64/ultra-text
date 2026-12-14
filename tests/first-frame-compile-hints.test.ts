@@ -28,6 +28,10 @@ describe('first-frame compile hints', () => {
 
   it('puts the hint on first-frame modules and nothing on the others', () => {
     expect(COMPILE_HINT).toBe('//# allFunctionsCalledOnLoad')
+    expect(firstFrameBanner('atlas/gpuEncode.js')).toBe(COMPILE_HINT)
+    expect(firstFrameBanner('atlas/gpuUpload.js')).toBe(COMPILE_HINT)
+    expect(firstFrameBanner('atlas/gpuPatch.js')).toBe('')
+    expect(firstFrameBanner('text/glyphUpdates.js')).toBe('')
     expect(firstFrameBanner('dom/snapshot.js')).toBe(COMPILE_HINT)
     expect(firstFrameBanner('text/SdfTextMaterial.js')).toBe(COMPILE_HINT)
     // Entries re-export, and optional chunks load on demand: neither runs before a first frame.

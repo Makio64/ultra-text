@@ -37,6 +37,7 @@ import type {
   FontStyleSnapshot,
   GlyphRequest,
   GlyphSlot,
+  SdfAtlas,
   WindfoilBoundingBox,
   WindfoilGlyphOutline,
 } from '../src/types.js'
@@ -2260,5 +2261,92 @@ describe('Ultra-Slug preprocessing and runtime', () => {
       await renderer.dispose()
       vi.unstubAllGlobals()
     }
+  })
+
+  it('hardens append/dispose cleanup in buildStandaloneSlugBackend and buildSlugBackend', async () => {
+    const renderer = rendererHarness()
+    const rectOutline = outline(rectangle())
+    const reqA: GlyphRequest = { key: 'test-font\u0000A', character: 'A', font }
+    const reqB: GlyphRequest = { key: 'test-font\u0000B', character: 'B', font }
+
+    // 1. Standalone Slug append() returns rejected Promise on pre-aborted signal & bails on dispose during async append.
+    let resolveB!: (o: WindfoilGlyphOutline) => void
+    const provider = vi.fn((req: GlyphRequest) =>
+      req.key === reqA.key
+        ? rectOutline
+        : new Promise<WindfoilGlyphOutline>((resolve) => {
+            resolveB = resolve
+          }),
+    )
+    const standalone = await buildStandaloneSlugBackend(
+      renderer,
+      [reqA],
+      { outlineProvider: provider },
+      new AbortController().signal,
+      true,
+    )
+    const preAbort = new AbortController()
+    preAbort.abort(new DOMException('stopped', 'AbortError'))
+    const appendPromise = standalone.append!([reqB], preAbort.signal)
+    await expect(appendPromise).rejects.toThrow('stopped')
+
+    const inflight = standalone.append!([reqB], new AbortController().signal)
+    standalone.dispose()
+    resolveB(rectOutline)
+    await expect(inflight).resolves.toBe(false)
+
+    // 2. buildSlugBackend append() disposes replacement companion atlas on abort & dispose() runs companionResource even if retained throws.
+    const nextTex = new Texture()
+    const disposeNextCompanion = vi.fn()
+    const disposeBaseCompanion = vi.fn()
+    const appendCtrl = new AbortController()
+    const reqMissing: GlyphRequest = { key: 'test-font\u0000M', character: 'M', font }
+    const baseAtlas: SdfAtlas = {
+      texture: new Texture(),
+      width: 16,
+      height: 16,
+      pxRange: 4,
+      bakeSize: 32,
+      glyphs: new Map<string, GlyphSlot>(),
+      mode: 'cpu',
+      dispose: disposeBaseCompanion,
+    }
+    const nextAtlas: SdfAtlas = {
+      texture: nextTex,
+      width: 16,
+      height: 16,
+      pxRange: 4,
+      bakeSize: 32,
+      glyphs: new Map<string, GlyphSlot>(),
+      mode: 'cpu',
+      dispose: disposeNextCompanion,
+    }
+    const companionBuilder = {
+      build: vi.fn(() => Promise.resolve(baseAtlas)),
+      append: vi.fn(() => {
+        appendCtrl.abort(new DOMException('append aborted', 'AbortError'))
+        return Promise.resolve(nextAtlas)
+      }),
+    }
+    const reqMissing2: GlyphRequest = { key: 'test-font\u0000N', character: 'N', font }
+    const slug = await buildSlugBackend(
+      renderer,
+      [reqA, reqMissing],
+      {
+        outlineProvider: (req) => (req.key === reqA.key ? rectOutline : null),
+        fallback: 'sdf-glyphs',
+      },
+      new AbortController().signal,
+      companionBuilder,
+    )
+    await expect(slug!.append!([reqMissing2], appendCtrl.signal)).rejects.toThrow('append aborted')
+    expect(disposeNextCompanion).toHaveBeenCalledOnce()
+
+    const backendObj = renderer.backend as unknown as { destroyAttribute: ReturnType<typeof vi.fn> }
+    backendObj.destroyAttribute.mockImplementationOnce(() => {
+      throw new Error('destroy boom')
+    })
+    expect(() => slug!.dispose()).toThrow('destroy boom')
+    expect(disposeBaseCompanion).toHaveBeenCalledOnce()
   })
 })

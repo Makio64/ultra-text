@@ -324,7 +324,10 @@ export function encodeInWorker(
   prepared?: PreparedCpuWorker | null,
   encodeStripSync?: EncodeStripSync,
 ): Promise<Uint8Array> {
-  signal?.throwIfAborted()
+  if (signal?.aborted) {
+    prepared?.dispose()
+    signal.throwIfAborted()
+  }
   if (prepared?.error !== undefined) {
     const earlyError = prepared.error
     prepared.dispose()
@@ -366,38 +369,47 @@ export function encodeInWorker(
 
   const out = new Uint8Array(width * height)
   const tasks = new Array<Promise<void>>(workerCount)
-  for (let i = startStrip; i < strips; i++) {
-    const outY0 = Math.floor((i * height) / strips)
-    const outY1 = Math.floor(((i + 1) * height) / strips)
-    const srcY0 = Math.max(0, outY0 - halo)
-    const srcY1 = Math.min(height, outY1 + halo)
-    const srcHeight = srcY1 - srcY0
-    const isLast = i === strips - 1
-    const stripRgba =
-      isLast && !encodeStripSync
-        ? new Uint8ClampedArray(
-            rgba.buffer,
-            rgba.byteOffset + srcY0 * rowBytes,
-            srcHeight * rowBytes,
-          )
-        : rgba.slice(srcY0 * rowBytes, srcY1 * rowBytes)
-    const expectedLength = (outY1 - outY0) * width
-    tasks[i - startStrip] = runWorkerTask(
-      workers[i - startStrip]!,
-      workerCtor,
-      {
-        rgba: stripRgba,
-        width,
-        height: srcHeight,
-        pxRange,
-        outStart: outY0 - srcY0,
-        outEnd: outY1 - srcY0,
-      },
-      expectedLength,
-      signal,
-    ).then((stripSdf) => {
-      out.set(stripSdf, outY0 * width)
-    })
+  let dispatched = 0
+  try {
+    for (let i = startStrip; i < strips; i++) {
+      const outY0 = Math.floor((i * height) / strips)
+      const outY1 = Math.floor(((i + 1) * height) / strips)
+      const srcY0 = Math.max(0, outY0 - halo)
+      const srcY1 = Math.min(height, outY1 + halo)
+      const srcHeight = srcY1 - srcY0
+      const isLast = i === strips - 1
+      const stripRgba =
+        isLast && !encodeStripSync
+          ? new Uint8ClampedArray(
+              rgba.buffer,
+              rgba.byteOffset + srcY0 * rowBytes,
+              srcHeight * rowBytes,
+            )
+          : rgba.slice(srcY0 * rowBytes, srcY1 * rowBytes)
+      const expectedLength = (outY1 - outY0) * width
+      tasks[i - startStrip] = runWorkerTask(
+        workers[i - startStrip]!,
+        workerCtor,
+        {
+          rgba: stripRgba,
+          width,
+          height: srcHeight,
+          pxRange,
+          outStart: outY0 - srcY0,
+          outEnd: outY1 - srcY0,
+        },
+        expectedLength,
+        signal,
+      ).then((stripSdf) => {
+        out.set(stripSdf, outY0 * width)
+      })
+      dispatched++
+    }
+  } catch (error) {
+    for (let j = dispatched; j < workers.length; j++) releaseWarm(workers[j]!, workerCtor)
+    if (dispatched > 0) void Promise.allSettled(tasks.slice(0, dispatched))
+    // eslint-disable-next-line @typescript-eslint/prefer-promise-reject-errors
+    return Promise.reject(error)
   }
   if (encodeStripSync && !signal?.aborted) {
     try {

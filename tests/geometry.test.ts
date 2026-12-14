@@ -30,7 +30,7 @@ import {
   updateGlyphGeometry,
   updateRectGeometry,
 } from '../src/text/geometry.js'
-import { updateIncrementalGlyphContent } from '../src/text/glyphGeometry.js'
+import { updateIncrementalGlyphContent } from '../src/text/glyphUpdates.js'
 import { SdfTextMaterial } from '../src/text/SdfTextMaterial.js'
 import { readyForShaderGeneration } from './helpers/shader-renderer.js'
 import { createReflowState, reflowSnapshotWithState } from '../src/text/reflow.js'

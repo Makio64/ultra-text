@@ -740,3 +740,55 @@ afterEach(() => {
   vi.unstubAllGlobals()
   vi.resetModules()
 })
+
+describe('Wave 6 trace module hardening', () => {
+  it('clears the cached loadOutlineMod promise after a transient dynamic import failure', async () => {
+    vi.resetModules()
+    let fail = true
+    vi.doMock('../src/windfoil/trace/outline.js', async (importOriginal) => {
+      if (fail) {
+        await Promise.resolve()
+        throw new Error('transient outline chunk failure')
+      }
+      return importOriginal()
+    })
+    const { installFakeFonts, installFakeGlyphCanvas } =
+      await import('./helpers/fake-glyph-canvas.js')
+    const fonts = installFakeFonts()
+    installFakeGlyphCanvas({
+      A: { boxes: [[0.1, 0, 0.8, 0.7]], advance: 0.9 },
+    })
+    try {
+      const { createTracedOutlineProvider } = await import('../src/windfoil/tracedOutlines.js')
+      const { provider } = createTracedOutlineProvider(document, { size: 64, worker: false })
+      const req = {
+        key: 'face\u0000A',
+        character: 'A',
+        font: {
+          key: 'face',
+          canvasFont: '64px Test',
+          family: 'Test',
+          weight: '400',
+          style: 'normal',
+          stretch: 'normal',
+          variant: 'normal',
+          kerning: 'none' as const,
+          featureSettings: 'normal',
+          variationSettings: 'normal',
+          opticalSizing: 'auto' as const,
+          size: 32,
+        },
+      }
+      await expect(provider(req, new AbortController().signal)).rejects.toMatchObject({
+        cause: { message: 'transient outline chunk failure' },
+      })
+
+      fail = false
+      const recovered = await provider(req, new AbortController().signal)
+      expect(recovered?.quadratics.length).toBeGreaterThan(0)
+    } finally {
+      vi.doUnmock('../src/windfoil/trace/outline.js')
+      fonts.restore()
+    }
+  })
+})

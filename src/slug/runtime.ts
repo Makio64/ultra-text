@@ -545,8 +545,11 @@ export async function buildSlugBackend(
               appendSignal,
             )
             if (!patched) return false
-            throwIfAborted(appendSignal)
-            if (isDisposed()) return false
+            if (appendSignal.aborted || isDisposed()) {
+              if (patched.texture !== rawCompanion!.texture) patched.dispose()
+              throwIfAborted(appendSignal)
+              return false
+            }
             rawCompanion = patched
             const companionGlyphs = companion!.glyphs as Map<string, GlyphSlot>
             for (const item of deltaMissing) {
@@ -595,10 +598,14 @@ export async function buildSlugBackend(
               appendSignal,
             )
             if (!patchedCompanion) return false
-            throwIfAborted(appendSignal)
           }
-          throwIfAborted(appendSignal)
-          if (isDisposed()) return false
+          if (appendSignal.aborted || isDisposed()) {
+            if (patchedCompanion && patchedCompanion.texture !== rawCompanion!.texture) {
+              patchedCompanion.dispose()
+            }
+            throwIfAborted(appendSignal)
+            return false
+          }
           retained.writeCurves(usedCurves, delta.curves)
           retained.writeRows(usedRows, delta.rows)
           usedCurves += delta.curves.length
@@ -654,15 +661,27 @@ export async function buildSlugBackend(
         dispose() {
           if (disposed) return
           disposed = true
-          retained.dispose()
-          colorResources?.dispose()
-          companionResource?.dispose()
+          try {
+            retained.dispose()
+          } finally {
+            try {
+              colorResources?.dispose()
+            } finally {
+              companionResource?.dispose()
+            }
+          }
         },
       }
     } catch (error) {
-      coverage?.dispose()
-      colorResources?.dispose()
-      companionResource?.dispose()
+      try {
+        coverage?.dispose()
+      } finally {
+        try {
+          colorResources?.dispose()
+        } finally {
+          companionResource?.dispose()
+        }
+      }
       throw error
     }
   } catch (error) {

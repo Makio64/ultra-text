@@ -25,7 +25,8 @@ import {
 import { colorSpaceToWorking, Var, vec3, vec4 } from 'three/tsl'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import { atlasDevice, buildGpuSdfAtlas, generateAtlasMips } from '../src/atlas/gpuAtlas.js'
+import { buildGpuSdfAtlas, generateAtlasMips } from '../src/atlas/gpuEncode.js'
+import { atlasDevice } from '../src/atlas/gpuAtlas.js'
 import { buildSlugBackend } from '../src/slug/runtime.js'
 import { createGlyphGeometry } from '../src/text/geometry.js'
 import { SdfTextMaterial, type SdfTextMaterialOptions } from '../src/text/SdfTextMaterial.js'

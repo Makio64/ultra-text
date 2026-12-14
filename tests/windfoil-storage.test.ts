@@ -10,7 +10,11 @@ vi.mock('three/tsl', async (importOriginal) => {
   }
   return { ...actual, storage }
 })
-import { abortable, createWindfoilStorage } from '../src/windfoil/storage.js'
+import {
+  abortable,
+  createRetainedWindfoilStorage,
+  createWindfoilStorage,
+} from '../src/windfoil/storage.js'
 describe('Windfoil storage transactions', () => {
   it('releases partial storage when node creation fails', () => {
     const destroyAttribute = vi.fn<(attribute: BufferAttribute) => void>(),
@@ -43,5 +47,27 @@ describe('Windfoil storage transactions', () => {
       promise = abortable(new Promise(() => undefined), abort.signal)
     abort.abort()
     await expect(promise).rejects.toMatchObject({ name: 'AbortError' })
+  })
+  it('returns false from grow() before reallocating curves if needRows exceeds maxRows', () => {
+    const destroyAttribute = vi.fn<(attribute: BufferAttribute) => void>()
+    const renderer = {
+      backend: Object.assign(Object.create(WebGPUBackend.prototype) as object, {
+        device: { limits: { maxStorageBufferBindingSize: 256, maxBufferSize: 256 } },
+        has: () => true,
+        destroyAttribute,
+      }),
+      info: { destroyAttribute: vi.fn() },
+    } as unknown as WebGPURenderer
+    const headroom = { minCurveFloats: 16, minRowUints: 4, rowAlign: 1 }
+    const storage = createRetainedWindfoilStorage(
+      renderer,
+      { curves: new Float32Array(4), rows: new Uint32Array(1) },
+      headroom,
+    )
+    expect(storage.curveCapacityFloats).toBe(20)
+    expect(storage.grow!(32, 80, 4, 1, headroom)).toBe(false)
+    expect(destroyAttribute).not.toHaveBeenCalled()
+    expect(storage.curveCapacityFloats).toBe(20)
+    storage.dispose()
   })
 })

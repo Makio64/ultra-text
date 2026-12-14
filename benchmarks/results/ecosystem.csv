@@ -1,0 +1,1265 @@
+host,scene,metric,arm,unit,n,p25,median,p75
+mac,D-160,CPU,C-canvas,ms,8,0.012437,0.0126,0.012706
+mac,D-160,CPU,FG-sdf,ms,8,0.014581,0.015231,0.016209
+mac,D-160,CPU,G-msdf,ms,8,0.020059,0.020569,0.021363
+mac,D-160,CPU,G-slug,ms,8,0.022328,0.022388,0.023044
+mac,D-160,CPU,LE-msdf,ms,8,0.011597,0.011919,0.012319
+mac,D-160,CPU,MU-msdf,ms,8,0.011272,0.0117,0.012175
+mac,D-160,CPU,SP-sprite,ms,8,0.012034,0.012225,0.012531
+mac,D-160,CPU,T-text,ms,8,0.002806,0.003075,0.003288
+mac,D-160,CPU,TB-msdf,ms,8,0.012634,0.013719,0.014241
+mac,D-160,CPU,TX-slug,ms,8,0.013025,0.013406,0.013691
+mac,D-160,CPU,U-sdf,ms,8,0.012359,0.012781,0.013125
+mac,D-160,CPU,U-slug,ms,8,0.013153,0.013413,0.013853
+mac,D-160,CPU,X-shape,ms,8,0.011256,0.011963,0.012478
+mac,D-160,GPU,C-canvas,ms,8,0.062239,0.062593,0.06439
+mac,D-160,GPU,FG-sdf,ms,8,0.080661,0.081249,0.083015
+mac,D-160,GPU,G-msdf,ms,8,0.084451,0.084531,0.085144
+mac,D-160,GPU,G-slug,ms,8,0.145295,0.149518,0.155455
+mac,D-160,GPU,LE-msdf,ms,8,0.059312,0.059551,0.060202
+mac,D-160,GPU,MU-msdf,ms,8,0.062963,0.063145,0.063645
+mac,D-160,GPU,SP-sprite,ms,8,0.058932,0.06003,0.060989
+mac,D-160,GPU,T-text,ms,8,0.145109,0.148645,0.222968
+mac,D-160,GPU,TB-msdf,ms,8,0.062004,0.062072,0.06216
+mac,D-160,GPU,TX-slug,ms,8,0.139487,0.145342,0.178878
+mac,D-160,GPU,U-sdf,ms,8,0.062072,0.062665,0.063854
+mac,D-160,GPU,U-slug,ms,8,0.104728,0.105196,0.106915
+mac,D-160,GPU,X-shape,ms,8,0.055931,0.056062,0.056114
+mac,D-160,draws,C-canvas,calls,1,,1,
+mac,D-160,draws,FG-sdf,calls,1,,2,
+mac,D-160,draws,G-msdf,calls,1,,2,
+mac,D-160,draws,G-slug,calls,1,,2,
+mac,D-160,draws,LE-msdf,calls,1,,1,
+mac,D-160,draws,MU-msdf,calls,1,,1,
+mac,D-160,draws,SP-sprite,calls,1,,1,
+mac,D-160,draws,T-text,calls,1,,1,
+mac,D-160,draws,TB-msdf,calls,1,,2,
+mac,D-160,draws,TX-slug,calls,1,,2,
+mac,D-160,draws,U-sdf,calls,1,,1,
+mac,D-160,draws,U-slug,calls,1,,1,
+mac,D-160,draws,X-shape,calls,1,,1,
+mac,D-160,frame,C-canvas,ms,8,0.113581,0.121656,0.147359
+mac,D-160,frame,FG-sdf,ms,8,0.139472,0.149325,0.174178
+mac,D-160,frame,G-msdf,ms,8,0.162447,0.1729,0.228931
+mac,D-160,frame,G-slug,ms,8,0.252141,0.275013,0.449478
+mac,D-160,frame,LE-msdf,ms,8,0.110441,0.123475,0.132609
+mac,D-160,frame,MU-msdf,ms,8,0.112225,0.118369,0.121831
+mac,D-160,frame,SP-sprite,ms,8,0.105994,0.137794,0.168184
+mac,D-160,frame,T-text,ms,8,0.180191,0.186694,0.230434
+mac,D-160,frame,TB-msdf,ms,8,0.118838,0.123669,0.130897
+mac,D-160,frame,TX-slug,ms,8,0.231803,0.259119,0.331781
+mac,D-160,frame,U-sdf,ms,8,0.116616,0.134606,0.17635
+mac,D-160,frame,U-slug,ms,8,0.183231,0.198006,0.225047
+mac,D-160,frame,X-shape,ms,8,0.105438,0.111962,0.119619
+mac,D-160,peak,C-canvas,B,1,,11114032,
+mac,D-160,peak,FG-sdf,B,1,,4199448,
+mac,D-160,peak,G-msdf,B,1,,1411384,
+mac,D-160,peak,G-slug,B,1,,135432,
+mac,D-160,peak,LE-msdf,B,1,,830580,
+mac,D-160,peak,MU-msdf,B,1,,1105024,
+mac,D-160,peak,SP-sprite,B,1,,604708,
+mac,D-160,peak,T-text,B,1,,2114430,
+mac,D-160,peak,TB-msdf,B,1,,829636,
+mac,D-160,peak,TX-slug,B,1,,138460,
+mac,D-160,peak,U-sdf,B,1,,227840,
+mac,D-160,peak,U-slug,B,1,,26332,
+mac,D-160,peak,X-shape,B,1,,59820,
+mac,D-160,resident,C-canvas,B,1,,11114032,
+mac,D-160,resident,FG-sdf,B,1,,4199448,
+mac,D-160,resident,G-msdf,B,1,,1411384,
+mac,D-160,resident,G-slug,B,1,,135432,
+mac,D-160,resident,LE-msdf,B,1,,830580,
+mac,D-160,resident,MU-msdf,B,1,,1105024,
+mac,D-160,resident,SP-sprite,B,1,,604708,
+mac,D-160,resident,T-text,B,1,,2114430,
+mac,D-160,resident,TB-msdf,B,1,,829636,
+mac,D-160,resident,TX-slug,B,1,,138460,
+mac,D-160,resident,U-sdf,B,1,,113008,
+mac,D-160,resident,U-slug,B,1,,26332,
+mac,D-160,resident,X-shape,B,1,,59820,
+mac,L-3d,C2,C-canvas x200,ms,10,109.44875,115.645,118.79625
+mac,L-3d,C2,FG-sdf x200,ms,10,357.545,364.5975,372.2275
+mac,L-3d,C2,G-msdf x200,ms,10,74.145,75.76,79.5225
+mac,L-3d,C2,LE-msdf x200,ms,10,136.54375,137.5275,151.92875
+mac,L-3d,C2,MU-msdf x200,ms,10,44.02125,44.665,44.82875
+mac,L-3d,C2,SP-sprite x200,ms,10,123.62375,129.85,151.95875
+mac,L-3d,C2,T-batch,ms,10,27.00125,27.475,31.46375
+mac,L-3d,C2,T-text x200,ms,10,40.84375,46.3425,49.16125
+mac,L-3d,C2,TB-batch,ms,10,22.22875,22.6125,22.9875
+mac,L-3d,C2,TB-msdf x200,ms,10,200.285,206.5875,210.1375
+mac,L-3d,C2,TX-slug x200,ms,10,767.08375,804.46,830.9925
+mac,L-3d,C2,U-lab-3d,ms,10,73.59,78.2125,80.675
+mac,L-3d,C2,U-lab-batch,ms,10,32.8925,34.46,37.84875
+mac,L-3d,C2,U-lab-batch-baked,ms,10,20.305,20.6675,20.80375
+mac,L-3d,C2,U-lab-batch-resume,ms,10,13.46375,13.9,14.7125
+mac,L-3d,C2,X-shape x200,ms,10,156.46,158.085,161.57
+mac,L-3d,CPU,C-canvas x200,ms,8,0.369453,0.374219,0.378675
+mac,L-3d,CPU,FG-sdf x200,ms,8,1.500822,1.552475,1.632453
+mac,L-3d,CPU,G-msdf x200,ms,8,0.235097,0.23615,0.242244
+mac,L-3d,CPU,LE-msdf x200,ms,8,0.420763,0.427388,0.435181
+mac,L-3d,CPU,MU-msdf x200,ms,8,0.413053,0.421375,0.427034
+mac,L-3d,CPU,SP-sprite x200,ms,8,0.406559,0.411456,0.417803
+mac,L-3d,CPU,T-batch,ms,8,0.138056,0.139056,0.144491
+mac,L-3d,CPU,T-text x200,ms,8,1.739287,1.767975,1.789291
+mac,L-3d,CPU,TB-batch,ms,8,0.02585,0.026563,0.027559
+mac,L-3d,CPU,TB-msdf x200,ms,8,0.977525,1.034269,1.090719
+mac,L-3d,CPU,TX-slug x200,ms,8,1.197019,1.2052,1.265503
+mac,L-3d,CPU,U-lab-3d,ms,8,0.533781,0.560475,0.614509
+mac,L-3d,CPU,U-lab-batch,ms,8,0.022841,0.023481,0.024738
+mac,L-3d,CPU,X-shape x200,ms,8,0.375422,0.38095,0.400809
+mac,L-3d,GPU,C-canvas x200,ms,8,0.077093,0.07754,0.078337
+mac,L-3d,GPU,FG-sdf x200,ms,8,0.113602,0.115238,0.11692
+mac,L-3d,GPU,G-msdf x200,ms,8,0.079989,0.080124,0.080374
+mac,L-3d,GPU,LE-msdf x200,ms,8,0.068619,0.06878,0.069832
+mac,L-3d,GPU,MU-msdf x200,ms,8,0.071978,0.072655,0.073484
+mac,L-3d,GPU,SP-sprite x200,ms,8,0.075301,0.077999,0.078712
+mac,L-3d,GPU,T-batch,ms,8,0.180286,0.186052,0.214781
+mac,L-3d,GPU,T-text x200,ms,8,0.152661,0.154427,0.156999
+mac,L-3d,GPU,TB-batch,ms,8,0.06465,0.064968,0.065036
+mac,L-3d,GPU,TB-msdf x200,ms,8,0.086385,0.086697,0.086957
+mac,L-3d,GPU,TX-slug x200,ms,8,0.232512,0.235767,0.238162
+mac,L-3d,GPU,U-lab-3d,ms,8,0.07089,0.071416,0.072853
+mac,L-3d,GPU,U-lab-batch,ms,8,0.06116,0.061301,0.061635
+mac,L-3d,GPU,X-shape x200,ms,8,0.121081,0.122581,0.123592
+mac,L-3d,draws,C-canvas x200,calls,1,,200,
+mac,L-3d,draws,FG-sdf x200,calls,1,,400,
+mac,L-3d,draws,G-msdf x200,calls,1,,2,
+mac,L-3d,draws,LE-msdf x200,calls,1,,200,
+mac,L-3d,draws,MU-msdf x200,calls,1,,200,
+mac,L-3d,draws,SP-sprite x200,calls,1,,200,
+mac,L-3d,draws,T-batch,calls,1,,1,
+mac,L-3d,draws,T-text x200,calls,1,,200,
+mac,L-3d,draws,TB-batch,calls,1,,1,
+mac,L-3d,draws,TB-msdf x200,calls,1,,400,
+mac,L-3d,draws,TX-slug x200,calls,1,,400,
+mac,L-3d,draws,U-lab-3d,calls,1,,200,
+mac,L-3d,draws,U-lab-batch,calls,1,,1,
+mac,L-3d,draws,X-shape x200,calls,1,,200,
+mac,L-3d,frame,C-canvas x200,ms,8,0.373012,0.377238,0.382138
+mac,L-3d,frame,FG-sdf x200,ms,8,1.506434,1.558244,1.640738
+mac,L-3d,frame,G-msdf x200,ms,8,0.238109,0.2438,0.255097
+mac,L-3d,frame,LE-msdf x200,ms,8,0.437119,0.448356,0.462428
+mac,L-3d,frame,MU-msdf x200,ms,8,0.432037,0.443987,0.455037
+mac,L-3d,frame,SP-sprite x200,ms,8,0.409841,0.417594,0.423466
+mac,L-3d,frame,T-batch,ms,8,0.162062,0.196475,0.213512
+mac,L-3d,frame,T-text x200,ms,8,1.742328,1.770719,1.792028
+mac,L-3d,frame,TB-batch,ms,8,0.110544,0.112037,0.119053
+mac,L-3d,frame,TB-msdf x200,ms,8,0.983275,1.039187,1.096625
+mac,L-3d,frame,TX-slug x200,ms,8,1.202203,1.212444,1.273059
+mac,L-3d,frame,U-lab-3d,ms,8,0.681319,0.709588,0.770684
+mac,L-3d,frame,U-lab-batch,ms,8,0.108125,0.117706,0.128634
+mac,L-3d,frame,X-shape x200,ms,8,0.381672,0.386881,0.406322
+mac,L-3d,peak,C-canvas x200,B,1,,5534164,
+mac,L-3d,peak,FG-sdf x200,B,1,,4662264,
+mac,L-3d,peak,G-msdf x200,B,1,,1625144,
+mac,L-3d,peak,LE-msdf x200,B,1,,1013848,
+mac,L-3d,peak,MU-msdf x200,B,1,,1265556,
+mac,L-3d,peak,SP-sprite x200,B,1,,44105384,
+mac,L-3d,peak,T-batch,B,1,,2187284,
+mac,L-3d,peak,T-text x200,B,1,,2175000,
+mac,L-3d,peak,TB-batch,B,1,,991892,
+mac,L-3d,peak,TB-msdf x200,B,1,,1015560,
+mac,L-3d,peak,TX-slug x200,B,1,,26770224,
+mac,L-3d,peak,U-lab-3d,B,1,,873952,
+mac,L-3d,peak,U-lab-batch,B,1,,873952,
+mac,L-3d,peak,X-shape x200,B,1,,5347580,
+mac,L-3d,resident,C-canvas x200,B,1,,5534164,
+mac,L-3d,resident,FG-sdf x200,B,1,,4662264,
+mac,L-3d,resident,G-msdf x200,B,1,,1625144,
+mac,L-3d,resident,LE-msdf x200,B,1,,1013848,
+mac,L-3d,resident,MU-msdf x200,B,1,,1265556,
+mac,L-3d,resident,SP-sprite x200,B,1,,44105384,
+mac,L-3d,resident,T-batch,B,1,,2187284,
+mac,L-3d,resident,T-text x200,B,1,,2175000,
+mac,L-3d,resident,TB-batch,B,1,,991892,
+mac,L-3d,resident,TB-msdf x200,B,1,,1015560,
+mac,L-3d,resident,TX-slug x200,B,1,,26770224,
+mac,L-3d,resident,U-lab-3d,B,1,,576896,
+mac,L-3d,resident,U-lab-batch,B,1,,515276,
+mac,L-3d,resident,X-shape x200,B,1,,5347580,
+mac,L-hud,C1,C-canvas x200,ms,10,125.10625,157.085,196.6525
+mac,L-hud,C1,FG-sdf x200,ms,10,375.09875,384.5725,450.69375
+mac,L-hud,C1,G-msdf x200,ms,10,114.07625,134.315,158.88875
+mac,L-hud,C1,LE-msdf x200,ms,10,145.9225,151.04,165.49875
+mac,L-hud,C1,MU-msdf x200,ms,10,51.93625,55.91,56.86
+mac,L-hud,C1,SP-sprite x200,ms,10,153.9575,178.07,221.40875
+mac,L-hud,C1,T-batch,ms,10,92.355,114.625,151.23375
+mac,L-hud,C1,T-text x200,ms,10,103.15125,120.9825,150.11625
+mac,L-hud,C1,TB-batch,ms,10,25.4275,27.08,32.68
+mac,L-hud,C1,TB-msdf x200,ms,10,215.98,226.5525,237.25875
+mac,L-hud,C1,TX-slug x200,ms,10,855.39625,894.515,913.935
+mac,L-hud,C1,U-lab-A,ms,10,31.60125,34.0025,36.5025
+mac,L-hud,C1,U-lab-A-baked,ms,10,27.90625,28.6725,30.835
+mac,L-hud,C1,U-lab-A-resume,ms,10,19.36875,21.0,23.44125
+mac,L-hud,C1,X-shape x200,ms,10,169.0725,171.3475,175.90875
+mac,L-hud,C2,C-canvas x200,ms,10,117.68375,122.4,126.775
+mac,L-hud,C2,FG-sdf x200,ms,10,372.84875,374.375,388.0325
+mac,L-hud,C2,G-msdf x200,ms,10,75.54875,76.7275,78.3375
+mac,L-hud,C2,LE-msdf x200,ms,10,146.3275,149.69,155.7225
+mac,L-hud,C2,MU-msdf x200,ms,10,44.66375,47.35,48.3275
+mac,L-hud,C2,SP-sprite x200,ms,10,145.285,158.125,179.0925
+mac,L-hud,C2,T-batch,ms,10,29.765,34.9925,40.045
+mac,L-hud,C2,T-text x200,ms,10,41.0925,42.87,48.29875
+mac,L-hud,C2,TB-batch,ms,10,22.9475,23.3425,25.57625
+mac,L-hud,C2,TB-msdf x200,ms,10,210.45375,213.465,220.7675
+mac,L-hud,C2,TX-slug x200,ms,10,839.2825,852.11,871.37375
+mac,L-hud,C2,U-lab-A,ms,10,27.7025,29.1625,32.08625
+mac,L-hud,C2,U-lab-A-baked,ms,10,20.48875,22.09,24.77125
+mac,L-hud,C2,U-lab-A-resume,ms,10,13.69875,14.9725,15.7375
+mac,L-hud,C2,X-shape x200,ms,10,162.86125,165.775,169.01875
+mac,L-hud,CPU,C-canvas x200,ms,8,0.228834,0.230463,0.231859
+mac,L-hud,CPU,FG-sdf x200,ms,8,0.924684,0.986388,1.097653
+mac,L-hud,CPU,G-msdf x200,ms,8,0.208138,0.211225,0.217531
+mac,L-hud,CPU,LE-msdf x200,ms,8,0.289178,0.2915,0.294062
+mac,L-hud,CPU,MU-msdf x200,ms,8,0.297425,0.300269,0.301584
+mac,L-hud,CPU,SP-sprite x200,ms,8,0.196944,0.198188,0.200844
+mac,L-hud,CPU,T-batch,ms,8,0.131231,0.131737,0.134525
+mac,L-hud,CPU,T-text x200,ms,8,1.665234,1.725663,1.755863
+mac,L-hud,CPU,TB-batch,ms,8,0.012634,0.013206,0.013269
+mac,L-hud,CPU,TB-msdf x200,ms,8,0.742031,0.754844,0.772428
+mac,L-hud,CPU,TX-slug x200,ms,8,0.738306,0.8124,0.874731
+mac,L-hud,CPU,U-lab-A,ms,8,0.011653,0.011781,0.012769
+mac,L-hud,CPU,X-shape x200,ms,8,0.181956,0.184669,0.185116
+mac,L-hud,GPU,C-canvas x200,ms,8,0.078327,0.078655,0.081666
+mac,L-hud,GPU,FG-sdf x200,ms,8,0.124228,0.139123,0.225163
+mac,L-hud,GPU,G-msdf x200,ms,8,0.079551,0.080072,0.081988
+mac,L-hud,GPU,LE-msdf x200,ms,8,0.07152,0.071655,0.075817
+mac,L-hud,GPU,MU-msdf x200,ms,8,0.076619,0.076926,0.078415
+mac,L-hud,GPU,SP-sprite x200,ms,8,0.077489,0.078103,0.11567
+mac,L-hud,GPU,T-batch,ms,8,0.198755,0.215906,0.421807
+mac,L-hud,GPU,T-text x200,ms,8,0.160463,0.163197,0.165067
+mac,L-hud,GPU,TB-batch,ms,8,0.067004,0.067135,0.068874
+mac,L-hud,GPU,TB-msdf x200,ms,8,0.090717,0.091416,0.092259
+mac,L-hud,GPU,TX-slug x200,ms,8,0.230158,0.233007,0.234965
+mac,L-hud,GPU,U-lab-A,ms,8,0.064775,0.065166,0.065416
+mac,L-hud,GPU,X-shape x200,ms,8,0.123133,0.125248,0.125957
+mac,L-hud,U3,C-canvas x200,ms,30,5.30625,7.09,11.07375
+mac,L-hud,U3,FG-sdf x200,ms,30,6.31625,8.12,11.64375
+mac,L-hud,U3,G-msdf x200,ms,30,4.04125,4.645,6.01625
+mac,L-hud,U3,LE-msdf x200,ms,30,4.62,5.6225,7.98375
+mac,L-hud,U3,MU-msdf x200,ms,30,3.9375,4.585,5.9625
+mac,L-hud,U3,SP-sprite x200,ms,30,4.095,6.195,9.4325
+mac,L-hud,U3,T-batch,ms,30,3.655,4.845,6.65
+mac,L-hud,U3,T-text x200,ms,30,6.5725,7.885,9.875
+mac,L-hud,U3,TB-batch,ms,30,1.49125,2.2725,2.95
+mac,L-hud,U3,TB-msdf x200,ms,30,3.795,4.725,5.67375
+mac,L-hud,U3,TX-slug x200,ms,30,16.7,18.75,20.69375
+mac,L-hud,U3,U-lab-A,ms,30,5.68625,6.9375,9.64625
+mac,L-hud,U3,X-shape x200,ms,30,3.6525,4.1775,5.09625
+mac,L-hud,draws,C-canvas x200,calls,1,,200,
+mac,L-hud,draws,FG-sdf x200,calls,1,,400,
+mac,L-hud,draws,G-msdf x200,calls,1,,2,
+mac,L-hud,draws,LE-msdf x200,calls,1,,200,
+mac,L-hud,draws,MU-msdf x200,calls,1,,200,
+mac,L-hud,draws,SP-sprite x200,calls,1,,200,
+mac,L-hud,draws,T-batch,calls,1,,1,
+mac,L-hud,draws,T-text x200,calls,1,,200,
+mac,L-hud,draws,TB-batch,calls,1,,1,
+mac,L-hud,draws,TB-msdf x200,calls,1,,400,
+mac,L-hud,draws,TX-slug x200,calls,1,,400,
+mac,L-hud,draws,U-lab-A,calls,1,,1,
+mac,L-hud,draws,X-shape x200,calls,1,,200,
+mac,L-hud,frame,C-canvas x200,ms,8,0.239241,0.243675,0.248731
+mac,L-hud,frame,FG-sdf x200,ms,8,0.930634,0.99425,1.102822
+mac,L-hud,frame,G-msdf x200,ms,8,0.212178,0.219787,0.2296
+mac,L-hud,frame,LE-msdf x200,ms,8,0.296453,0.299706,0.301822
+mac,L-hud,frame,MU-msdf x200,ms,8,0.302775,0.307512,0.344909
+mac,L-hud,frame,SP-sprite x200,ms,8,0.204384,0.211725,0.241147
+mac,L-hud,frame,T-batch,ms,8,0.212269,0.216375,0.333784
+mac,L-hud,frame,T-text x200,ms,8,1.667578,1.7279,1.759416
+mac,L-hud,frame,TB-batch,ms,8,0.118763,0.128906,0.170178
+mac,L-hud,frame,TB-msdf x200,ms,8,0.745725,0.759481,0.775937
+mac,L-hud,frame,TX-slug x200,ms,8,0.76795,0.867725,0.879937
+mac,L-hud,frame,U-lab-A,ms,8,0.129588,0.137,0.156353
+mac,L-hud,frame,X-shape x200,ms,8,0.229037,0.236825,0.244734
+mac,L-hud,peak,C-canvas x200,B,1,,5534164,
+mac,L-hud,peak,FG-sdf x200,B,1,,4662264,
+mac,L-hud,peak,G-msdf x200,B,1,,1625144,
+mac,L-hud,peak,LE-msdf x200,B,1,,1013848,
+mac,L-hud,peak,MU-msdf x200,B,1,,1265556,
+mac,L-hud,peak,SP-sprite x200,B,1,,44105384,
+mac,L-hud,peak,T-batch,B,1,,2187284,
+mac,L-hud,peak,T-text x200,B,1,,2175000,
+mac,L-hud,peak,TB-batch,B,1,,991892,
+mac,L-hud,peak,TB-msdf x200,B,1,,1015560,
+mac,L-hud,peak,TX-slug x200,B,1,,26770224,
+mac,L-hud,peak,U-lab-A,B,1,,757600,
+mac,L-hud,peak,X-shape x200,B,1,,5347580,
+mac,L-hud,resident,C-canvas x200,B,1,,5534164,
+mac,L-hud,resident,FG-sdf x200,B,1,,4662264,
+mac,L-hud,resident,G-msdf x200,B,1,,1625144,
+mac,L-hud,resident,LE-msdf x200,B,1,,1013848,
+mac,L-hud,resident,MU-msdf x200,B,1,,1265556,
+mac,L-hud,resident,SP-sprite x200,B,1,,44105384,
+mac,L-hud,resident,T-batch,B,1,,2187284,
+mac,L-hud,resident,T-text x200,B,1,,2175000,
+mac,L-hud,resident,TB-batch,B,1,,991892,
+mac,L-hud,resident,TB-msdf x200,B,1,,1015560,
+mac,L-hud,resident,TX-slug x200,B,1,,26770224,
+mac,L-hud,resident,U-lab-A,B,1,,443372,
+mac,L-hud,resident,X-shape x200,B,1,,5347580,
+mac,P-10k,C2,C-canvas,ms,10,29.515,30.2475,33.3125
+mac,P-10k,C2,FG-sdf,ms,10,53.84125,55.42,55.94
+mac,P-10k,C2,G-msdf,ms,10,65.155,65.8825,67.25125
+mac,P-10k,C2,G-slug,ms,10,73.97,75.7825,78.02625
+mac,P-10k,C2,LE-msdf,ms,10,27.1525,27.685,28.10875
+mac,P-10k,C2,MU-msdf,ms,10,41.1925,42.35,42.915
+mac,P-10k,C2,T-text,ms,10,36.15875,38.0575,41.41375
+mac,P-10k,C2,TB-msdf,ms,10,28.73875,29.335,29.70625
+mac,P-10k,C2,TX-slug,ms,10,70.84,72.17,73.45375
+mac,P-10k,C2,U-sdf,ms,10,26.34125,27.01,28.2425
+mac,P-10k,C2,U-sdf-baked,ms,10,20.64,21.1425,22.0575
+mac,P-10k,C2,U-sdf-cpu,ms,10,40.39375,42.1075,43.43875
+mac,P-10k,C2,U-sdf-resume,ms,10,13.9975,14.5375,14.6725
+mac,P-10k,C2,U-slug,ms,10,32.14875,32.57,33.845
+mac,P-10k,C2,U-slug-auto,ms,10,53.94,56.7775,61.7725
+mac,P-10k,C2,X-shape,ms,10,610.36375,617.7875,622.465
+mac,P-10k,CPU,C-canvas,ms,8,0.010682,0.011014,0.012415
+mac,P-10k,CPU,FG-sdf,ms,8,0.013188,0.014771,0.015181
+mac,P-10k,CPU,G-msdf,ms,8,0.968617,0.969686,0.972935
+mac,P-10k,CPU,G-slug,ms,8,1.312826,1.327428,1.335628
+mac,P-10k,CPU,LE-msdf,ms,8,0.010447,0.01099,0.011588
+mac,P-10k,CPU,MU-msdf,ms,8,0.010568,0.011558,0.012162
+mac,P-10k,CPU,T-text,ms,8,0.00279,0.003031,0.003182
+mac,P-10k,CPU,TB-msdf,ms,8,0.012301,0.012838,0.013351
+mac,P-10k,CPU,TX-slug,ms,8,0.012361,0.012597,0.012826
+mac,P-10k,CPU,U-sdf,ms,8,0.011069,0.012271,0.012826
+mac,P-10k,CPU,U-slug,ms,8,0.012923,0.013176,0.013671
+mac,P-10k,CPU,X-shape,ms,8,0.011455,0.012005,0.012252
+mac,P-10k,GPU,C-canvas,ms,8,0.071546,0.072103,0.072713
+mac,P-10k,GPU,FG-sdf,ms,8,0.1618,0.161862,0.16195
+mac,P-10k,GPU,G-msdf,ms,8,0.157513,0.157644,0.15782
+mac,P-10k,GPU,G-slug,ms,8,0.492337,0.492534,0.493196
+mac,P-10k,GPU,LE-msdf,ms,8,0.07979,0.079915,0.08089
+mac,P-10k,GPU,MU-msdf,ms,8,0.085916,0.086426,0.086703
+mac,P-10k,GPU,T-text,ms,8,0.18113,0.184698,0.186953
+mac,P-10k,GPU,TB-msdf,ms,8,0.099144,0.099269,0.0993
+mac,P-10k,GPU,TX-slug,ms,8,0.430759,0.432295,0.433514
+mac,P-10k,GPU,U-sdf,ms,8,0.090061,0.090259,0.090342
+mac,P-10k,GPU,U-slug,ms,8,0.446817,0.447056,0.447379
+mac,P-10k,GPU,X-shape,ms,8,0.33024,0.331536,0.332015
+mac,P-10k,draws,C-canvas,calls,1,,1,
+mac,P-10k,draws,FG-sdf,calls,1,,2,
+mac,P-10k,draws,G-msdf,calls,1,,2,
+mac,P-10k,draws,G-slug,calls,1,,2,
+mac,P-10k,draws,LE-msdf,calls,1,,1,
+mac,P-10k,draws,MU-msdf,calls,1,,1,
+mac,P-10k,draws,T-text,calls,1,,1,
+mac,P-10k,draws,TB-msdf,calls,1,,2,
+mac,P-10k,draws,TX-slug,calls,1,,2,
+mac,P-10k,draws,U-sdf,calls,1,,1,
+mac,P-10k,draws,U-slug,calls,1,,1,
+mac,P-10k,draws,X-shape,calls,1,,1,
+mac,P-10k,frame,C-canvas,ms,8,0.126504,0.154662,0.156528
+mac,P-10k,frame,FG-sdf,ms,8,0.182246,0.190483,0.203919
+mac,P-10k,frame,G-msdf,ms,8,0.973992,0.975145,0.983382
+mac,P-10k,frame,G-slug,ms,8,1.318418,1.334457,1.342047
+mac,P-10k,frame,LE-msdf,ms,8,0.114245,0.117452,0.129143
+mac,P-10k,frame,MU-msdf,ms,8,0.121685,0.132428,0.149215
+mac,P-10k,frame,T-text,ms,8,0.166969,0.189952,0.264203
+mac,P-10k,frame,TB-msdf,ms,8,0.120888,0.12506,0.134414
+mac,P-10k,frame,TX-slug,ms,8,0.472186,0.490797,0.630115
+mac,P-10k,frame,U-sdf,ms,8,0.118569,0.120386,0.136196
+mac,P-10k,frame,U-slug,ms,8,0.494716,0.517065,0.599867
+mac,P-10k,frame,X-shape,ms,8,0.371479,0.405085,0.438001
+mac,P-10k,peak,C-canvas,B,1,,20912924,
+mac,P-10k,peak,FG-sdf,B,1,,6123288,
+mac,P-10k,peak,G-msdf,B,1,,3013816,
+mac,P-10k,peak,G-slug,B,1,,2064904,
+mac,P-10k,peak,LE-msdf,B,1,,1748280,
+mac,P-10k,peak,MU-msdf,B,1,,1863124,
+mac,P-10k,peak,T-text,B,1,,2296076,
+mac,P-10k,peak,TB-msdf,B,1,,1352900,
+mac,P-10k,peak,TX-slug,B,1,,3036896,
+mac,P-10k,peak,U-sdf,B,1,,688940,
+mac,P-10k,peak,U-slug,B,1,,596224,
+mac,P-10k,peak,X-shape,B,1,,38329168,
+mac,P-10k,resident,C-canvas,B,1,,20912924,
+mac,P-10k,resident,FG-sdf,B,1,,6123288,
+mac,P-10k,resident,G-msdf,B,1,,3013816,
+mac,P-10k,resident,G-slug,B,1,,2064904,
+mac,P-10k,resident,LE-msdf,B,1,,1748280,
+mac,P-10k,resident,MU-msdf,B,1,,1863124,
+mac,P-10k,resident,T-text,B,1,,2296076,
+mac,P-10k,resident,TB-msdf,B,1,,1352900,
+mac,P-10k,resident,TX-slug,B,1,,3036896,
+mac,P-10k,resident,U-sdf,B,1,,688940,
+mac,P-10k,resident,U-slug,B,1,,596224,
+mac,P-10k,resident,X-shape,B,1,,38329168,
+mac,P-flat,C1,C-canvas,ms,10,24.8375,25.2025,25.5875
+mac,P-flat,C1,FG-sdf,ms,10,47.4175,49.03,49.7875
+mac,P-flat,C1,G-msdf,ms,10,73.88125,75.5575,80.65875
+mac,P-flat,C1,G-slug,ms,10,82.825,86.305,98.78625
+mac,P-flat,C1,LE-msdf,ms,10,22.6925,23.1125,24.04875
+mac,P-flat,C1,MU-msdf,ms,10,26.0725,26.675,27.215
+mac,P-flat,C1,SP-sprite,ms,10,31.555,32.53,33.0525
+mac,P-flat,C1,T-text,ms,10,54.58625,57.86,63.25
+mac,P-flat,C1,TB-msdf,ms,10,24.43125,24.605,24.90375
+mac,P-flat,C1,TX-slug,ms,10,49.575,51.0175,52.7875
+mac,P-flat,C1,U-sdf,ms,10,25.83875,25.9575,26.72
+mac,P-flat,C1,U-sdf-baked,ms,10,20.71875,21.155,21.48375
+mac,P-flat,C1,U-sdf-resume,ms,10,16.5975,16.9275,17.36375
+mac,P-flat,C1,U-slug,ms,10,31.88625,32.27,32.90375
+mac,P-flat,C1,X-shape,ms,10,95.485,97.1075,98.245
+mac,P-flat,C2,C-canvas,ms,10,20.15125,20.5675,22.08375
+mac,P-flat,C2,FG-sdf,ms,10,44.49625,45.4925,47.36125
+mac,P-flat,C2,G-msdf,ms,10,46.71,48.6775,50.13875
+mac,P-flat,C2,G-slug,ms,10,55.045,55.9375,57.5
+mac,P-flat,C2,LE-msdf,ms,10,21.61875,22.81,23.655
+mac,P-flat,C2,MU-msdf,ms,10,22.73875,23.31,25.53
+mac,P-flat,C2,SP-sprite,ms,10,27.1125,27.9625,28.75875
+mac,P-flat,C2,T-text,ms,10,21.83,23.085,25.11375
+mac,P-flat,C2,TB-msdf,ms,10,22.405,22.815,23.83625
+mac,P-flat,C2,TX-slug,ms,10,42.50875,43.1125,43.95875
+mac,P-flat,C2,U-sdf,ms,10,21.46375,21.8075,22.32125
+mac,P-flat,C2,U-sdf-baked,ms,10,16.05375,16.21,17.49875
+mac,P-flat,C2,U-sdf-cpu,ms,10,34.52125,35.465,38.4425
+mac,P-flat,C2,U-sdf-resume,ms,10,11.825,12.635,13.13125
+mac,P-flat,C2,U-slug,ms,10,26.36,26.9025,28.675
+mac,P-flat,C2,U-slug-auto,ms,10,47.05875,48.13,50.4275
+mac,P-flat,C2,X-shape,ms,10,89.955,92.315,96.75
+mac,P-flat,CPU,C-canvas,ms,8,0.011619,0.012956,0.013168
+mac,P-flat,CPU,FG-sdf,ms,8,0.013986,0.014827,0.015653
+mac,P-flat,CPU,G-msdf,ms,8,0.081478,0.08261,0.087649
+mac,P-flat,CPU,G-slug,ms,8,0.108404,0.114151,0.135055
+mac,P-flat,CPU,LE-msdf,ms,8,0.011226,0.011965,0.012193
+mac,P-flat,CPU,MU-msdf,ms,8,0.011926,0.012469,0.012885
+mac,P-flat,CPU,SP-sprite,ms,8,0.011305,0.01206,0.012972
+mac,P-flat,CPU,T-text,ms,8,0.002822,0.003097,0.003899
+mac,P-flat,CPU,TB-msdf,ms,8,0.012555,0.013145,0.014088
+mac,P-flat,CPU,TX-slug,ms,8,0.013097,0.013585,0.013947
+mac,P-flat,CPU,U-sdf,ms,8,0.011478,0.012075,0.012854
+mac,P-flat,CPU,U-sdf (A/A),ms,8,0.012162,0.013035,0.013436
+mac,P-flat,CPU,U-slug,ms,8,0.013113,0.013412,0.013947
+mac,P-flat,CPU,X-shape,ms,8,0.010936,0.011368,0.011981
+mac,P-flat,GPU,C-canvas,ms,8,0.058719,0.059426,0.060353
+mac,P-flat,GPU,FG-sdf,ms,8,0.076514,0.076582,0.077114
+mac,P-flat,GPU,G-msdf,ms,8,0.074535,0.074665,0.085332
+mac,P-flat,GPU,G-slug,ms,8,0.143211,0.143561,0.144774
+mac,P-flat,GPU,LE-msdf,ms,8,0.059327,0.060061,0.138592
+mac,P-flat,GPU,MU-msdf,ms,8,0.061499,0.061791,0.062306
+mac,P-flat,GPU,SP-sprite,ms,8,0.058296,0.060844,0.062572
+mac,P-flat,GPU,T-text,ms,8,0.150755,0.154885,0.157416
+mac,P-flat,GPU,TB-msdf,ms,8,0.062853,0.062895,0.063155
+mac,P-flat,GPU,TX-slug,ms,8,0.13829,0.139685,0.146899
+mac,P-flat,GPU,U-sdf,ms,8,0.062676,0.063853,0.139014
+mac,P-flat,GPU,U-sdf (A/A),ms,8,0.062697,0.064332,0.075827
+mac,P-flat,GPU,U-slug,ms,8,0.128342,0.128404,0.130118
+mac,P-flat,GPU,X-shape,ms,8,0.080769,0.082155,0.082753
+mac,P-flat,U1,C-canvas,ms,30,7.5175,9.1375,12.51625
+mac,P-flat,U1,FG-sdf,ms,30,3.17125,3.77,5.29375
+mac,P-flat,U1,G-msdf,ms,30,3.2875,4.1425,6.0325
+mac,P-flat,U1,G-slug,ms,30,3.44625,4.455,5.17
+mac,P-flat,U1,LE-msdf,ms,30,2.89,4.295,5.28875
+mac,P-flat,U1,MU-msdf,ms,30,5.83,6.445,7.73
+mac,P-flat,U1,SP-sprite,ms,30,5.73875,6.3225,7.87125
+mac,P-flat,U1,T-text,ms,30,3.225,4.23,6.72
+mac,P-flat,U1,TB-msdf,ms,30,3.02875,3.65,4.93875
+mac,P-flat,U1,TX-slug,ms,30,12.9675,14.575,16.01875
+mac,P-flat,U1,U-sdf,ms,30,2.625,3.015,5.195
+mac,P-flat,U1,U-sdf-baked,ms,30,3.965,6.8575,8.20875
+mac,P-flat,U1,U-sdf-cpu,ms,30,1.75375,2.2,2.7625
+mac,P-flat,U1,U-slug,ms,30,3.17625,4.08,4.55125
+mac,P-flat,U1,U-slug-auto,ms,30,1.93875,2.375,2.86625
+mac,P-flat,U1,X-shape,ms,30,69.07125,70.965,74.905
+mac,P-flat,U2,C-canvas,ms,30,5.06625,7.8725,10.45375
+mac,P-flat,U2,FG-sdf,ms,30,8.7175,9.865,11.63625
+mac,P-flat,U2,G-msdf,ms,30,3.0625,3.715,4.47
+mac,P-flat,U2,G-slug,ms,30,3.22,3.605,4.62625
+mac,P-flat,U2,LE-msdf,ms,30,3.48875,4.6425,6.0775
+mac,P-flat,U2,MU-msdf,ms,30,4.7625,5.43,6.8875
+mac,P-flat,U2,SP-sprite,ms,30,3.56125,3.9925,5.35875
+mac,P-flat,U2,T-text,ms,30,4.2725,5.4325,7.16
+mac,P-flat,U2,TB-msdf,ms,30,2.855,3.6875,4.6125
+mac,P-flat,U2,TX-slug,ms,30,12.2225,12.7325,14.73375
+mac,P-flat,U2,U-extra,ms,30,4.635,7.33,8.96125
+mac,P-flat,U2,U-sdf,ms,30,3.2325,4.3425,5.9025
+mac,P-flat,U2,U-sdf-baked,ms,30,4.96375,6.7675,8.96625
+mac,P-flat,U2,U-sdf-cpu,ms,30,2.46125,3.34,4.49875
+mac,P-flat,U2,U-slug,ms,30,3.14375,3.8025,5.51625
+mac,P-flat,U2,U-slug-auto,ms,30,3.46625,3.7425,4.73875
+mac,P-flat,draws,C-canvas,calls,1,,1,
+mac,P-flat,draws,FG-sdf,calls,1,,2,
+mac,P-flat,draws,G-msdf,calls,1,,2,
+mac,P-flat,draws,G-slug,calls,1,,2,
+mac,P-flat,draws,LE-msdf,calls,1,,1,
+mac,P-flat,draws,MU-msdf,calls,1,,1,
+mac,P-flat,draws,SP-sprite,calls,1,,1,
+mac,P-flat,draws,T-text,calls,1,,1,
+mac,P-flat,draws,TB-msdf,calls,1,,2,
+mac,P-flat,draws,TX-slug,calls,1,,2,
+mac,P-flat,draws,U-sdf,calls,1,,1,
+mac,P-flat,draws,U-sdf-cpu,calls,1,,1,
+mac,P-flat,draws,U-slug,calls,1,,1,
+mac,P-flat,draws,U-slug-auto,calls,1,,1,
+mac,P-flat,draws,X-shape,calls,1,,1,
+mac,P-flat,frame,C-canvas,ms,8,0.127186,0.135346,0.165849
+mac,P-flat,frame,FG-sdf,ms,8,0.119882,0.160252,0.227649
+mac,P-flat,frame,G-msdf,ms,8,0.1757,0.198915,0.250173
+mac,P-flat,frame,G-slug,ms,8,0.266203,0.294072,0.452571
+mac,P-flat,frame,LE-msdf,ms,8,0.124686,0.135943,0.302516
+mac,P-flat,frame,MU-msdf,ms,8,0.121329,0.13555,0.165574
+mac,P-flat,frame,SP-sprite,ms,8,0.102115,0.12577,0.157476
+mac,P-flat,frame,T-text,ms,8,0.201698,0.21077,0.280275
+mac,P-flat,frame,TB-msdf,ms,8,0.108451,0.121368,0.150039
+mac,P-flat,frame,TX-slug,ms,8,0.229387,0.247075,0.296447
+mac,P-flat,frame,U-sdf,ms,8,0.192689,0.223742,0.267107
+mac,P-flat,frame,U-sdf (A/A),ms,8,0.160094,0.22011,0.257909
+mac,P-flat,frame,U-slug,ms,8,0.219992,0.230818,0.315086
+mac,P-flat,frame,X-shape,ms,8,0.128443,0.133915,0.216973
+mac,P-flat,peak,C-canvas,B,1,,6565832,
+mac,P-flat,peak,FG-sdf,B,1,,4385368,
+mac,P-flat,peak,G-msdf,B,1,,1508536,
+mac,P-flat,peak,G-slug,B,1,,252424,
+mac,P-flat,peak,LE-msdf,B,1,,920280,
+mac,P-flat,peak,MU-msdf,B,1,,1179124,
+mac,P-flat,peak,SP-sprite,B,1,,27051656,
+mac,P-flat,peak,T-text,B,1,,2134076,
+mac,P-flat,peak,TB-msdf,B,1,,894148,
+mac,P-flat,peak,TX-slug,B,1,,480896,
+mac,P-flat,peak,U-sdf,B,1,,661504,
+mac,P-flat,peak,U-sdf-cpu,B,1,,364940,
+mac,P-flat,peak,U-slug,B,1,,128224,
+mac,P-flat,peak,U-slug-auto,B,1,,163656,
+mac,P-flat,peak,X-shape,B,1,,3833104,
+mac,P-flat,resident,C-canvas,B,1,,6565832,
+mac,P-flat,resident,FG-sdf,B,1,,4385368,
+mac,P-flat,resident,G-msdf,B,1,,1508536,
+mac,P-flat,resident,G-slug,B,1,,252424,
+mac,P-flat,resident,LE-msdf,B,1,,920280,
+mac,P-flat,resident,MU-msdf,B,1,,1179124,
+mac,P-flat,resident,SP-sprite,B,1,,27051656,
+mac,P-flat,resident,T-text,B,1,,2134076,
+mac,P-flat,resident,TB-msdf,B,1,,894148,
+mac,P-flat,resident,TX-slug,B,1,,480896,
+mac,P-flat,resident,U-sdf,B,1,,364940,
+mac,P-flat,resident,U-sdf-cpu,B,1,,364940,
+mac,P-flat,resident,U-slug,B,1,,128224,
+mac,P-flat,resident,U-slug-auto,B,1,,163656,
+mac,P-flat,resident,X-shape,B,1,,3833104,
+mac,P-flat,width,C-canvas,ms,32,5.60875,6.7825,7.565
+mac,P-flat,width,FG-sdf,ms,32,2.06125,2.6175,3.28625
+mac,P-flat,width,G-msdf,ms,32,2.295,2.6175,3.39
+mac,P-flat,width,G-slug,ms,32,2.035,2.77,4.29625
+mac,P-flat,width,LE-msdf,ms,32,2.65,3.23,3.81875
+mac,P-flat,width,MU-msdf,ms,32,3.60625,4.0375,5.0275
+mac,P-flat,width,SP-sprite,ms,32,5.27125,6.76,8.82
+mac,P-flat,width,T-text,ms,32,3.7625,5.0475,6.95125
+mac,P-flat,width,TB-msdf,ms,32,2.2725,2.725,4.01375
+mac,P-flat,width,TX-slug,ms,32,12.08625,12.9825,15.2925
+mac,P-flat,width,U-reflow,ms,32,1.135,2.33,3.78375
+mac,P-flat,width,U-sdf,ms,32,2.5125,4.6725,7.215
+mac,P-flat,width,U-sdf-cpu,ms,32,2.0825,2.5875,2.9425
+mac,P-flat,width,U-slug,ms,32,1.9225,2.305,2.88125
+mac,P-flat,width,U-slug-auto,ms,32,2.1075,2.7075,3.6125
+mac,P-flat,width,X-shape,ms,32,64.95625,68.2275,69.98625
+mac,P-tilt,CPU,C-canvas,ms,8,0.012538,0.012713,0.012959
+mac,P-tilt,CPU,FG-sdf,ms,8,0.014406,0.014812,0.014894
+mac,P-tilt,CPU,G-msdf,ms,8,0.112578,0.129763,0.176269
+mac,P-tilt,CPU,G-slug,ms,8,0.302691,0.354544,0.382322
+mac,P-tilt,CPU,LE-msdf,ms,8,0.010966,0.011606,0.011675
+mac,P-tilt,CPU,MU-msdf,ms,8,0.011134,0.011756,0.012084
+mac,P-tilt,CPU,SP-sprite,ms,8,0.012434,0.012762,0.012944
+mac,P-tilt,CPU,T-text,ms,8,0.002497,0.002662,0.003009
+mac,P-tilt,CPU,TB-msdf,ms,8,0.012844,0.013831,0.014212
+mac,P-tilt,CPU,TX-slug,ms,8,0.012603,0.013787,0.014075
+mac,P-tilt,CPU,U-sdf,ms,8,0.012722,0.012894,0.013081
+mac,P-tilt,CPU,U-slug,ms,8,0.013169,0.013731,0.013966
+mac,P-tilt,CPU,X-shape,ms,8,0.011819,0.012188,0.012525
+mac,P-tilt,GPU,C-canvas,ms,8,0.06914,0.069197,0.070286
+mac,P-tilt,GPU,FG-sdf,ms,8,0.101775,0.102123,0.102556
+mac,P-tilt,GPU,G-msdf,ms,8,0.107577,0.107654,0.108123
+mac,P-tilt,GPU,G-slug,ms,8,0.269131,0.269995,0.273855
+mac,P-tilt,GPU,LE-msdf,ms,8,0.063994,0.064207,0.065015
+mac,P-tilt,GPU,MU-msdf,ms,8,0.070687,0.070925,0.071207
+mac,P-tilt,GPU,SP-sprite,ms,8,0.069739,0.070322,0.072863
+mac,P-tilt,GPU,T-text,ms,8,0.15089,0.154854,0.162833
+mac,P-tilt,GPU,TB-msdf,ms,8,0.071015,0.07179,0.071978
+mac,P-tilt,GPU,TX-slug,ms,8,0.255043,0.256246,0.257892
+mac,P-tilt,GPU,U-sdf,ms,8,0.070207,0.07052,0.070786
+mac,P-tilt,GPU,U-slug,ms,8,0.208137,0.208466,0.208742
+mac,P-tilt,GPU,X-shape,ms,8,0.08277,0.082947,0.0839
+mac,P-tilt,draws,C-canvas,calls,1,,1,
+mac,P-tilt,draws,FG-sdf,calls,1,,2,
+mac,P-tilt,draws,G-msdf,calls,1,,2,
+mac,P-tilt,draws,G-slug,calls,1,,2,
+mac,P-tilt,draws,LE-msdf,calls,1,,1,
+mac,P-tilt,draws,MU-msdf,calls,1,,1,
+mac,P-tilt,draws,SP-sprite,calls,1,,1,
+mac,P-tilt,draws,T-text,calls,1,,1,
+mac,P-tilt,draws,TB-msdf,calls,1,,2,
+mac,P-tilt,draws,TX-slug,calls,1,,2,
+mac,P-tilt,draws,U-sdf,calls,1,,1,
+mac,P-tilt,draws,U-slug,calls,1,,1,
+mac,P-tilt,draws,X-shape,calls,1,,1,
+mac,P-tilt,frame,C-canvas,ms,8,0.106041,0.1261,0.136937
+mac,P-tilt,frame,FG-sdf,ms,8,0.150831,0.179656,0.205294
+mac,P-tilt,frame,G-msdf,ms,8,0.1713,0.205987,0.26595
+mac,P-tilt,frame,G-slug,ms,8,0.448231,0.518163,0.566172
+mac,P-tilt,frame,LE-msdf,ms,8,0.105459,0.123794,0.145287
+mac,P-tilt,frame,MU-msdf,ms,8,0.109325,0.1392,0.148466
+mac,P-tilt,frame,SP-sprite,ms,8,0.117669,0.132944,0.145756
+mac,P-tilt,frame,T-text,ms,8,0.178588,0.225169,0.239616
+mac,P-tilt,frame,TB-msdf,ms,8,0.113416,0.133538,0.1448
+mac,P-tilt,frame,TX-slug,ms,8,0.385544,0.443956,0.465903
+mac,P-tilt,frame,U-sdf,ms,8,0.112584,0.152856,0.170659
+mac,P-tilt,frame,U-slug,ms,8,0.334659,0.340231,0.373409
+mac,P-tilt,frame,X-shape,ms,8,0.1132,0.1373,0.170713
+mac,P-tilt,peak,C-canvas,B,1,,6565832,
+mac,P-tilt,peak,FG-sdf,B,1,,4385368,
+mac,P-tilt,peak,G-msdf,B,1,,1508536,
+mac,P-tilt,peak,G-slug,B,1,,252424,
+mac,P-tilt,peak,LE-msdf,B,1,,920280,
+mac,P-tilt,peak,MU-msdf,B,1,,1179124,
+mac,P-tilt,peak,SP-sprite,B,1,,27051656,
+mac,P-tilt,peak,T-text,B,1,,2134076,
+mac,P-tilt,peak,TB-msdf,B,1,,894148,
+mac,P-tilt,peak,TX-slug,B,1,,480896,
+mac,P-tilt,peak,U-sdf,B,1,,661504,
+mac,P-tilt,peak,U-slug,B,1,,128224,
+mac,P-tilt,peak,X-shape,B,1,,3833104,
+mac,P-tilt,resident,C-canvas,B,1,,6565832,
+mac,P-tilt,resident,FG-sdf,B,1,,4385368,
+mac,P-tilt,resident,G-msdf,B,1,,1508536,
+mac,P-tilt,resident,G-slug,B,1,,252424,
+mac,P-tilt,resident,LE-msdf,B,1,,920280,
+mac,P-tilt,resident,MU-msdf,B,1,,1179124,
+mac,P-tilt,resident,SP-sprite,B,1,,27051656,
+mac,P-tilt,resident,T-text,B,1,,2134076,
+mac,P-tilt,resident,TB-msdf,B,1,,894148,
+mac,P-tilt,resident,TX-slug,B,1,,480896,
+mac,P-tilt,resident,U-sdf,B,1,,364940,
+mac,P-tilt,resident,U-slug,B,1,,128224,
+mac,P-tilt,resident,X-shape,B,1,,3833104,
+radeon,D-160,CPU,C-canvas,ms,8,0.034784,0.038488,0.048209
+radeon,D-160,CPU,FG-sdf,ms,8,0.036812,0.041663,0.046828
+radeon,D-160,CPU,G-msdf,ms,8,0.039138,0.044031,0.066738
+radeon,D-160,CPU,G-slug,ms,8,0.044809,0.04985,0.050356
+radeon,D-160,CPU,LE-msdf,ms,8,0.027406,0.030906,0.0388
+radeon,D-160,CPU,MU-msdf,ms,8,0.02705,0.030381,0.045253
+radeon,D-160,CPU,SP-sprite,ms,8,0.031747,0.03985,0.04475
+radeon,D-160,CPU,T-text,ms,8,0.003134,0.004038,0.004412
+radeon,D-160,CPU,TB-msdf,ms,8,0.034444,0.035744,0.040925
+radeon,D-160,CPU,TX-slug,ms,8,0.027297,0.029175,0.036472
+radeon,D-160,CPU,U-sdf,ms,8,0.030647,0.03295,0.040862
+radeon,D-160,CPU,U-slug,ms,8,0.023581,0.031312,0.038959
+radeon,D-160,CPU,X-shape,ms,8,0.031391,0.035381,0.040828
+radeon,D-160,GPU,C-canvas,ms,8,0.255185,0.26026,0.267475
+radeon,D-160,GPU,FG-sdf,ms,8,0.227445,0.252328,0.27615
+radeon,D-160,GPU,G-msdf,ms,8,0.266205,0.27075,0.304505
+radeon,D-160,GPU,G-slug,ms,8,0.63928,0.64788,0.648175
+radeon,D-160,GPU,LE-msdf,ms,8,0.07008,0.0831,0.090855
+radeon,D-160,GPU,MU-msdf,ms,8,0.113305,0.11737,0.127845
+radeon,D-160,GPU,SP-sprite,ms,8,0.13081,0.13398,0.13932
+radeon,D-160,GPU,T-text,ms,8,0.272755,0.27488,0.27619
+radeon,D-160,GPU,TB-msdf,ms,8,0.0953,0.13683,0.137265
+radeon,D-160,GPU,TX-slug,ms,8,0.473925,0.47505,0.476105
+radeon,D-160,GPU,U-sdf,ms,8,0.063485,0.07374,0.079535
+radeon,D-160,GPU,U-slug,ms,8,0.27452,0.27485,0.28911
+radeon,D-160,GPU,X-shape,ms,8,0.057015,0.05773,0.05997
+radeon,D-160,draws,C-canvas,calls,1,,1,
+radeon,D-160,draws,FG-sdf,calls,1,,2,
+radeon,D-160,draws,G-msdf,calls,1,,2,
+radeon,D-160,draws,G-slug,calls,1,,2,
+radeon,D-160,draws,LE-msdf,calls,1,,1,
+radeon,D-160,draws,MU-msdf,calls,1,,1,
+radeon,D-160,draws,SP-sprite,calls,1,,1,
+radeon,D-160,draws,T-text,calls,1,,1,
+radeon,D-160,draws,TB-msdf,calls,1,,2,
+radeon,D-160,draws,TX-slug,calls,1,,2,
+radeon,D-160,draws,U-sdf,calls,1,,1,
+radeon,D-160,draws,U-slug,calls,1,,1,
+radeon,D-160,draws,X-shape,calls,1,,1,
+radeon,D-160,frame,C-canvas,ms,8,0.682341,0.704788,0.756959
+radeon,D-160,frame,FG-sdf,ms,8,0.602356,0.623094,0.670419
+radeon,D-160,frame,G-msdf,ms,8,0.607722,0.628594,0.674666
+radeon,D-160,frame,G-slug,ms,8,0.755709,0.802044,0.852509
+radeon,D-160,frame,LE-msdf,ms,8,0.509147,0.519106,0.569137
+radeon,D-160,frame,MU-msdf,ms,8,0.557678,0.594794,0.630078
+radeon,D-160,frame,SP-sprite,ms,8,0.609144,0.638119,0.703378
+radeon,D-160,frame,T-text,ms,8,0.171331,0.185294,0.208075
+radeon,D-160,frame,TB-msdf,ms,8,0.538731,0.547044,0.588891
+radeon,D-160,frame,TX-slug,ms,8,0.698147,0.714713,0.782053
+radeon,D-160,frame,U-sdf,ms,8,0.512884,0.531831,0.545941
+radeon,D-160,frame,U-slug,ms,8,0.610203,0.638794,0.662288
+radeon,D-160,frame,X-shape,ms,8,0.550559,0.583563,0.601941
+radeon,D-160,peak,C-canvas,B,1,,11114032,
+radeon,D-160,peak,FG-sdf,B,1,,4199448,
+radeon,D-160,peak,G-msdf,B,1,,1411384,
+radeon,D-160,peak,G-slug,B,1,,135432,
+radeon,D-160,peak,LE-msdf,B,1,,830580,
+radeon,D-160,peak,MU-msdf,B,1,,1105024,
+radeon,D-160,peak,SP-sprite,B,1,,604708,
+radeon,D-160,peak,T-text,B,1,,2114430,
+radeon,D-160,peak,TB-msdf,B,1,,829636,
+radeon,D-160,peak,TX-slug,B,1,,138460,
+radeon,D-160,peak,U-sdf,B,1,,114448,
+radeon,D-160,peak,U-slug,B,1,,26316,
+radeon,D-160,peak,X-shape,B,1,,59820,
+radeon,D-160,resident,C-canvas,B,1,,11114032,
+radeon,D-160,resident,FG-sdf,B,1,,4199448,
+radeon,D-160,resident,G-msdf,B,1,,1411384,
+radeon,D-160,resident,G-slug,B,1,,135432,
+radeon,D-160,resident,LE-msdf,B,1,,830580,
+radeon,D-160,resident,MU-msdf,B,1,,1105024,
+radeon,D-160,resident,SP-sprite,B,1,,604708,
+radeon,D-160,resident,T-text,B,1,,2114430,
+radeon,D-160,resident,TB-msdf,B,1,,829636,
+radeon,D-160,resident,TX-slug,B,1,,138460,
+radeon,D-160,resident,U-sdf,B,1,,114448,
+radeon,D-160,resident,U-slug,B,1,,26316,
+radeon,D-160,resident,X-shape,B,1,,59820,
+radeon,L-3d,C2,C-canvas x200,ms,10,558.64125,596.625,635.6125
+radeon,L-3d,C2,FG-sdf x200,ms,10,1190.5375,1227.5175,1243.32375
+radeon,L-3d,C2,G-msdf x200,ms,10,248.46125,254.18,256.81875
+radeon,L-3d,C2,LE-msdf x200,ms,10,520.1775,534.8875,536.17375
+radeon,L-3d,C2,MU-msdf x200,ms,10,201.89,209.0,217.41625
+radeon,L-3d,C2,SP-sprite x200,ms,10,783.64875,871.0875,958.14
+radeon,L-3d,C2,T-batch,ms,10,58.62625,60.01,62.05625
+radeon,L-3d,C2,T-text x200,ms,10,109.65625,119.2,122.27
+radeon,L-3d,C2,TB-batch,ms,10,142.0175,143.665,146.505
+radeon,L-3d,C2,TB-msdf x200,ms,10,785.11625,798.23,845.93125
+radeon,L-3d,C2,TX-slug x200,ms,10,2166.63875,2290.2075,2338.115
+radeon,L-3d,C2,U-lab-3d,ms,10,284.64125,299.185,317.12
+radeon,L-3d,C2,U-lab-batch,ms,10,138.475,141.0675,146.275
+radeon,L-3d,C2,U-lab-batch-baked,ms,10,90.33,93.2275,97.5
+radeon,L-3d,C2,U-lab-batch-resume,ms,10,72.74125,74.705,76.1725
+radeon,L-3d,C2,X-shape x200,ms,10,408.7475,414.5775,429.50625
+radeon,L-3d,CPU,C-canvas x200,ms,8,2.648617,2.769217,2.947867
+radeon,L-3d,CPU,FG-sdf x200,ms,8,7.69985,8.15965,8.342825
+radeon,L-3d,CPU,G-msdf x200,ms,8,1.087033,1.101983,1.119433
+radeon,L-3d,CPU,LE-msdf x200,ms,8,2.866633,3.322483,3.574133
+radeon,L-3d,CPU,MU-msdf x200,ms,8,2.921467,3.1798,3.282008
+radeon,L-3d,CPU,SP-sprite x200,ms,8,2.929067,3.256917,3.402883
+radeon,L-3d,CPU,T-batch,ms,8,0.587233,0.656583,0.676892
+radeon,L-3d,CPU,T-text x200,ms,8,5.1965,5.450017,5.563108
+radeon,L-3d,CPU,TB-batch,ms,8,0.117875,0.141617,0.149833
+radeon,L-3d,CPU,TB-msdf x200,ms,8,6.071358,6.2868,6.442167
+radeon,L-3d,CPU,TX-slug x200,ms,8,5.318325,6.305483,6.55055
+radeon,L-3d,CPU,U-lab-3d,ms,8,3.419725,3.790883,3.828742
+radeon,L-3d,CPU,U-lab-batch,ms,8,0.146508,0.168767,0.174042
+radeon,L-3d,CPU,X-shape x200,ms,8,2.715892,2.930933,3.014383
+radeon,L-3d,GPU,C-canvas x200,ms,8,0.5456,0.55273,0.56052
+radeon,L-3d,GPU,FG-sdf x200,ms,8,0.63967,0.6441,0.64773
+radeon,L-3d,GPU,G-msdf x200,ms,8,0.249135,0.25199,0.25285
+radeon,L-3d,GPU,LE-msdf x200,ms,8,0.30674,0.30935,0.311715
+radeon,L-3d,GPU,MU-msdf x200,ms,8,0.327295,0.33632,0.33835
+radeon,L-3d,GPU,SP-sprite x200,ms,8,0.77783,0.80425,0.816505
+radeon,L-3d,GPU,T-batch,ms,8,0.29193,0.29463,0.299195
+radeon,L-3d,GPU,T-text x200,ms,8,0.29642,0.30063,0.306185
+radeon,L-3d,GPU,TB-batch,ms,8,0.15117,0.15285,0.15417
+radeon,L-3d,GPU,TB-msdf x200,ms,8,0.611475,0.61308,0.61761
+radeon,L-3d,GPU,TX-slug x200,ms,8,1.796405,1.79936,1.81074
+radeon,L-3d,GPU,U-lab-3d,ms,8,0.261425,0.26889,0.27213
+radeon,L-3d,GPU,U-lab-batch,ms,8,0.102235,0.10451,0.107875
+radeon,L-3d,GPU,X-shape x200,ms,8,0.60643,0.61574,0.631585
+radeon,L-3d,draws,C-canvas x200,calls,1,,200,
+radeon,L-3d,draws,FG-sdf x200,calls,1,,400,
+radeon,L-3d,draws,G-msdf x200,calls,1,,2,
+radeon,L-3d,draws,LE-msdf x200,calls,1,,200,
+radeon,L-3d,draws,MU-msdf x200,calls,1,,200,
+radeon,L-3d,draws,SP-sprite x200,calls,1,,200,
+radeon,L-3d,draws,T-batch,calls,1,,1,
+radeon,L-3d,draws,T-text x200,calls,1,,200,
+radeon,L-3d,draws,TB-batch,calls,1,,1,
+radeon,L-3d,draws,TB-msdf x200,calls,1,,400,
+radeon,L-3d,draws,TX-slug x200,calls,1,,400,
+radeon,L-3d,draws,U-lab-3d,calls,1,,200,
+radeon,L-3d,draws,U-lab-batch,calls,1,,1,
+radeon,L-3d,draws,X-shape x200,calls,1,,200,
+radeon,L-3d,frame,C-canvas x200,ms,8,2.680783,2.805417,2.981825
+radeon,L-3d,frame,FG-sdf x200,ms,8,7.750083,8.214383,8.400225
+radeon,L-3d,frame,G-msdf x200,ms,8,1.11565,1.13295,1.145533
+radeon,L-3d,frame,LE-msdf x200,ms,8,2.900108,3.357883,3.611258
+radeon,L-3d,frame,MU-msdf x200,ms,8,2.958492,3.211983,3.315933
+radeon,L-3d,frame,SP-sprite x200,ms,8,2.9618,3.288567,3.435342
+radeon,L-3d,frame,T-batch,ms,8,0.5941,0.666117,0.685767
+radeon,L-3d,frame,T-text x200,ms,8,5.206708,5.46135,5.574233
+radeon,L-3d,frame,TB-batch,ms,8,0.831508,0.866617,0.876008
+radeon,L-3d,frame,TB-msdf x200,ms,8,6.124017,6.331017,6.496308
+radeon,L-3d,frame,TX-slug x200,ms,8,5.369867,6.36705,6.606008
+radeon,L-3d,frame,U-lab-3d,ms,8,3.465033,3.838983,3.871258
+radeon,L-3d,frame,U-lab-batch,ms,8,0.79115,0.80325,0.808125
+radeon,L-3d,frame,X-shape x200,ms,8,2.749617,2.96495,3.048408
+radeon,L-3d,peak,C-canvas x200,B,1,,5534164,
+radeon,L-3d,peak,FG-sdf x200,B,1,,4662264,
+radeon,L-3d,peak,G-msdf x200,B,1,,1625144,
+radeon,L-3d,peak,LE-msdf x200,B,1,,1013848,
+radeon,L-3d,peak,MU-msdf x200,B,1,,1265556,
+radeon,L-3d,peak,SP-sprite x200,B,1,,44105384,
+radeon,L-3d,peak,T-batch,B,1,,2187284,
+radeon,L-3d,peak,T-text x200,B,1,,2175000,
+radeon,L-3d,peak,TB-batch,B,1,,991892,
+radeon,L-3d,peak,TB-msdf x200,B,1,,1015560,
+radeon,L-3d,peak,TX-slug x200,B,1,,26770224,
+radeon,L-3d,peak,U-lab-3d,B,1,,574480,
+radeon,L-3d,peak,U-lab-batch,B,1,,512860,
+radeon,L-3d,peak,X-shape x200,B,1,,5347580,
+radeon,L-3d,resident,C-canvas x200,B,1,,5534164,
+radeon,L-3d,resident,FG-sdf x200,B,1,,4662264,
+radeon,L-3d,resident,G-msdf x200,B,1,,1625144,
+radeon,L-3d,resident,LE-msdf x200,B,1,,1013848,
+radeon,L-3d,resident,MU-msdf x200,B,1,,1265556,
+radeon,L-3d,resident,SP-sprite x200,B,1,,44105384,
+radeon,L-3d,resident,T-batch,B,1,,2187284,
+radeon,L-3d,resident,T-text x200,B,1,,2175000,
+radeon,L-3d,resident,TB-batch,B,1,,991892,
+radeon,L-3d,resident,TB-msdf x200,B,1,,1015560,
+radeon,L-3d,resident,TX-slug x200,B,1,,26770224,
+radeon,L-3d,resident,U-lab-3d,B,1,,574480,
+radeon,L-3d,resident,U-lab-batch,B,1,,512860,
+radeon,L-3d,resident,X-shape x200,B,1,,5347580,
+radeon,L-hud,C1,C-canvas x200,ms,10,254.7225,268.355,284.5575
+radeon,L-hud,C1,FG-sdf x200,ms,10,519.21875,548.495,555.3625
+radeon,L-hud,C1,G-msdf x200,ms,10,166.99625,169.98,174.29375
+radeon,L-hud,C1,LE-msdf x200,ms,10,265.4125,274.3325,282.44375
+radeon,L-hud,C1,MU-msdf x200,ms,10,116.6825,120.945,128.99
+radeon,L-hud,C1,SP-sprite x200,ms,10,360.16875,406.18,437.92375
+radeon,L-hud,C1,T-batch,ms,10,70.795,72.425,74.6575
+radeon,L-hud,C1,T-text x200,ms,10,105.42625,109.1425,114.4
+radeon,L-hud,C1,TB-batch,ms,10,77.44875,78.61,79.67125
+radeon,L-hud,C1,TB-msdf x200,ms,10,364.16875,383.1525,409.78875
+radeon,L-hud,C1,TX-slug x200,ms,10,1033.65375,1096.27,1264.99125
+radeon,L-hud,C1,U-lab-A,ms,10,79.06625,80.7725,83.28125
+radeon,L-hud,C1,U-lab-A-baked,ms,10,56.58375,57.885,59.25375
+radeon,L-hud,C1,U-lab-A-resume,ms,10,46.1625,46.7925,48.5325
+radeon,L-hud,C1,X-shape x200,ms,10,216.8625,220.7275,232.6825
+radeon,L-hud,C2,C-canvas x200,ms,10,246.55375,264.2175,305.9025
+radeon,L-hud,C2,FG-sdf x200,ms,10,498.91,527.0975,561.9175
+radeon,L-hud,C2,G-msdf x200,ms,10,130.95875,140.0275,146.5775
+radeon,L-hud,C2,LE-msdf x200,ms,10,266.66375,273.765,283.80875
+radeon,L-hud,C2,MU-msdf x200,ms,10,107.38,118.46,128.1525
+radeon,L-hud,C2,SP-sprite x200,ms,10,362.86375,424.24,514.4825
+radeon,L-hud,C2,T-batch,ms,10,34.35125,35.3725,37.4775
+radeon,L-hud,C2,T-text x200,ms,10,69.85625,70.8675,73.135
+radeon,L-hud,C2,TB-batch,ms,10,72.92,77.4675,78.55375
+radeon,L-hud,C2,TB-msdf x200,ms,10,360.02125,381.14,405.38125
+radeon,L-hud,C2,TX-slug x200,ms,10,1034.46625,1101.85,1209.47375
+radeon,L-hud,C2,U-lab-A,ms,10,73.9075,75.7425,81.29875
+radeon,L-hud,C2,U-lab-A-baked,ms,10,48.645,50.41,52.17375
+radeon,L-hud,C2,U-lab-A-resume,ms,10,39.15,40.0,41.41125
+radeon,L-hud,C2,X-shape x200,ms,10,211.2775,217.8275,235.2225
+radeon,L-hud,CPU,C-canvas x200,ms,8,1.072542,1.159517,1.52826
+radeon,L-hud,CPU,FG-sdf x200,ms,8,3.361888,3.752558,4.09124
+radeon,L-hud,CPU,G-msdf x200,ms,8,0.781714,0.819704,0.856421
+radeon,L-hud,CPU,LE-msdf x200,ms,8,1.321898,1.652571,1.809478
+radeon,L-hud,CPU,MU-msdf x200,ms,8,1.14374,1.430303,1.730126
+radeon,L-hud,CPU,SP-sprite x200,ms,8,1.36009,1.486018,1.773795
+radeon,L-hud,CPU,T-batch,ms,8,0.304736,0.386849,0.437986
+radeon,L-hud,CPU,T-text x200,ms,8,3.426163,4.296649,4.826804
+radeon,L-hud,CPU,TB-batch,ms,8,0.035496,0.057964,0.073193
+radeon,L-hud,CPU,TB-msdf x200,ms,8,3.008148,3.758125,4.521778
+radeon,L-hud,CPU,TX-slug x200,ms,8,2.963312,3.374755,3.53434
+radeon,L-hud,CPU,U-lab-A,ms,8,0.058305,0.061965,0.063363
+radeon,L-hud,CPU,X-shape x200,ms,8,1.046208,1.1627,1.357471
+radeon,L-hud,GPU,C-canvas x200,ms,8,0.42581,0.45013,0.48316
+radeon,L-hud,GPU,FG-sdf x200,ms,8,0.59557,0.60447,0.63433
+radeon,L-hud,GPU,G-msdf x200,ms,8,0.264075,0.26578,0.27084
+radeon,L-hud,GPU,LE-msdf x200,ms,8,0.22848,0.25297,0.282745
+radeon,L-hud,GPU,MU-msdf x200,ms,8,0.26649,0.28065,0.295885
+radeon,L-hud,GPU,SP-sprite x200,ms,8,0.70405,0.73879,0.758115
+radeon,L-hud,GPU,T-batch,ms,8,0.31769,0.32593,0.328205
+radeon,L-hud,GPU,T-text x200,ms,8,0.28752,0.31703,0.32065
+radeon,L-hud,GPU,TB-batch,ms,8,0.11534,0.11682,0.1185
+radeon,L-hud,GPU,TB-msdf x200,ms,8,0.486135,0.49215,0.496295
+radeon,L-hud,GPU,TX-slug x200,ms,8,1.68716,1.69458,1.729725
+radeon,L-hud,GPU,U-lab-A,ms,8,0.096055,0.09838,0.101715
+radeon,L-hud,GPU,X-shape x200,ms,8,0.503595,0.52856,0.54481
+radeon,L-hud,U3,C-canvas x200,ms,30,6.1175,6.41,6.7425
+radeon,L-hud,U3,FG-sdf x200,ms,30,10.4375,11.775,12.57875
+radeon,L-hud,U3,G-msdf x200,ms,30,7.54125,7.955,8.8975
+radeon,L-hud,U3,LE-msdf x200,ms,30,7.40875,7.675,8.66625
+radeon,L-hud,U3,MU-msdf x200,ms,30,7.425,7.7475,8.51125
+radeon,L-hud,U3,SP-sprite x200,ms,30,8.05125,8.42,8.66875
+radeon,L-hud,U3,T-batch,ms,30,4.1975,4.375,4.58375
+radeon,L-hud,U3,T-text x200,ms,30,8.7525,9.2525,9.77375
+radeon,L-hud,U3,TB-batch,ms,30,4.04,4.4725,4.85
+radeon,L-hud,U3,TB-msdf x200,ms,30,9.61625,10.1325,11.54125
+radeon,L-hud,U3,TX-slug x200,ms,30,36.71125,37.9575,39.8925
+radeon,L-hud,U3,U-lab-A,ms,30,3.79375,4.145,4.6625
+radeon,L-hud,U3,X-shape x200,ms,30,6.0275,6.3575,7.18
+radeon,L-hud,draws,C-canvas x200,calls,1,,200,
+radeon,L-hud,draws,FG-sdf x200,calls,1,,400,
+radeon,L-hud,draws,G-msdf x200,calls,1,,2,
+radeon,L-hud,draws,LE-msdf x200,calls,1,,200,
+radeon,L-hud,draws,MU-msdf x200,calls,1,,200,
+radeon,L-hud,draws,SP-sprite x200,calls,1,,200,
+radeon,L-hud,draws,T-batch,calls,1,,1,
+radeon,L-hud,draws,T-text x200,calls,1,,200,
+radeon,L-hud,draws,TB-batch,calls,1,,1,
+radeon,L-hud,draws,TB-msdf x200,calls,1,,400,
+radeon,L-hud,draws,TX-slug x200,calls,1,,400,
+radeon,L-hud,draws,U-lab-A,calls,1,,1,
+radeon,L-hud,draws,X-shape x200,calls,1,,200,
+radeon,L-hud,frame,C-canvas x200,ms,8,1.083032,1.171089,1.541008
+radeon,L-hud,frame,FG-sdf x200,ms,8,3.374826,3.765677,4.107081
+radeon,L-hud,frame,G-msdf x200,ms,8,0.818892,0.852835,0.86934
+radeon,L-hud,frame,LE-msdf x200,ms,8,1.332207,1.66453,1.820039
+radeon,L-hud,frame,MU-msdf x200,ms,8,1.15345,1.441862,1.741469
+radeon,L-hud,frame,SP-sprite x200,ms,8,1.385135,1.49971,1.786807
+radeon,L-hud,frame,T-batch,ms,8,0.332387,0.406888,0.440677
+radeon,L-hud,frame,T-text x200,ms,8,3.430422,4.300767,4.833225
+radeon,L-hud,frame,TB-batch,ms,8,0.653418,0.700064,0.746076
+radeon,L-hud,frame,TB-msdf x200,ms,8,3.022332,3.771978,4.535744
+radeon,L-hud,frame,TX-slug x200,ms,8,2.979091,3.390992,3.549965
+radeon,L-hud,frame,U-lab-A,ms,8,0.697964,0.728389,0.759945
+radeon,L-hud,frame,X-shape x200,ms,8,1.073711,1.175838,1.373628
+radeon,L-hud,peak,C-canvas x200,B,1,,5534164,
+radeon,L-hud,peak,FG-sdf x200,B,1,,4662264,
+radeon,L-hud,peak,G-msdf x200,B,1,,1625144,
+radeon,L-hud,peak,LE-msdf x200,B,1,,1013848,
+radeon,L-hud,peak,MU-msdf x200,B,1,,1265556,
+radeon,L-hud,peak,SP-sprite x200,B,1,,44105384,
+radeon,L-hud,peak,T-batch,B,1,,2187284,
+radeon,L-hud,peak,T-text x200,B,1,,2175000,
+radeon,L-hud,peak,TB-batch,B,1,,991892,
+radeon,L-hud,peak,TB-msdf x200,B,1,,1015560,
+radeon,L-hud,peak,TX-slug x200,B,1,,26770224,
+radeon,L-hud,peak,U-lab-A,B,1,,448332,
+radeon,L-hud,peak,X-shape x200,B,1,,5347580,
+radeon,L-hud,resident,C-canvas x200,B,1,,5534164,
+radeon,L-hud,resident,FG-sdf x200,B,1,,4662264,
+radeon,L-hud,resident,G-msdf x200,B,1,,1625144,
+radeon,L-hud,resident,LE-msdf x200,B,1,,1013848,
+radeon,L-hud,resident,MU-msdf x200,B,1,,1265556,
+radeon,L-hud,resident,SP-sprite x200,B,1,,44105384,
+radeon,L-hud,resident,T-batch,B,1,,2187284,
+radeon,L-hud,resident,T-text x200,B,1,,2175000,
+radeon,L-hud,resident,TB-batch,B,1,,991892,
+radeon,L-hud,resident,TB-msdf x200,B,1,,1015560,
+radeon,L-hud,resident,TX-slug x200,B,1,,26770224,
+radeon,L-hud,resident,U-lab-A,B,1,,448332,
+radeon,L-hud,resident,X-shape x200,B,1,,5347580,
+radeon,P-10k,C2,C-canvas,ms,10,200.4575,226.8425,247.74125
+radeon,P-10k,C2,FG-sdf,ms,10,169.765,176.5325,181.00375
+radeon,P-10k,C2,G-msdf,ms,10,216.45125,228.26,235.035
+radeon,P-10k,C2,G-slug,ms,10,274.26375,290.6825,308.2875
+radeon,P-10k,C2,LE-msdf,ms,10,141.6475,147.525,155.6375
+radeon,P-10k,C2,MU-msdf,ms,10,179.9725,184.325,191.61375
+radeon,P-10k,C2,T-text,ms,10,63.81875,64.7375,66.25625
+radeon,P-10k,C2,TB-msdf,ms,10,144.53,158.185,170.97
+radeon,P-10k,C2,TX-slug,ms,10,215.10875,222.355,230.62
+radeon,P-10k,C2,U-sdf,ms,10,126.185,133.0575,136.13125
+radeon,P-10k,C2,U-sdf-baked,ms,10,88.45375,93.9875,96.18125
+radeon,P-10k,C2,U-sdf-cpu,ms,10,125.25625,130.8325,136.72875
+radeon,P-10k,C2,U-sdf-resume,ms,10,70.5825,75.115,79.88375
+radeon,P-10k,C2,U-slug,ms,10,163.5275,168.1725,175.32875
+radeon,P-10k,C2,U-slug-auto,ms,10,221.2975,236.7375,241.05
+radeon,P-10k,C2,X-shape,ms,10,1275.25875,1280.8475,1318.76
+radeon,P-10k,CPU,C-canvas,ms,8,0.0221,0.023533,0.030975
+radeon,P-10k,CPU,FG-sdf,ms,8,0.01975,0.024633,0.032542
+radeon,P-10k,CPU,G-msdf,ms,8,1.568717,1.605017,1.6741
+radeon,P-10k,CPU,G-slug,ms,8,1.925925,1.9692,2.043167
+radeon,P-10k,CPU,LE-msdf,ms,8,0.017133,0.018783,0.021267
+radeon,P-10k,CPU,MU-msdf,ms,8,0.022533,0.027517,0.030275
+radeon,P-10k,CPU,T-text,ms,8,0.003867,0.004217,0.004358
+radeon,P-10k,CPU,TB-msdf,ms,8,0.026567,0.0301,0.03865
+radeon,P-10k,CPU,TX-slug,ms,8,0.020333,0.0213,0.022292
+radeon,P-10k,CPU,U-sdf,ms,8,0.020092,0.021833,0.026392
+radeon,P-10k,CPU,U-slug,ms,8,0.016992,0.025917,0.030342
+radeon,P-10k,CPU,X-shape,ms,8,0.024167,0.026033,0.030042
+radeon,P-10k,GPU,C-canvas,ms,8,0.684035,0.68679,0.694495
+radeon,P-10k,GPU,FG-sdf,ms,8,0.61513,0.64391,0.652785
+radeon,P-10k,GPU,G-msdf,ms,8,0.822935,0.84463,0.863915
+radeon,P-10k,GPU,G-slug,ms,8,2.38417,2.4634,2.491685
+radeon,P-10k,GPU,LE-msdf,ms,8,0.4501,0.45522,0.459635
+radeon,P-10k,GPU,MU-msdf,ms,8,0.569115,0.57471,0.58332
+radeon,P-10k,GPU,T-text,ms,8,0.695405,0.70077,0.70376
+radeon,P-10k,GPU,TB-msdf,ms,8,0.387045,0.391698,0.39807
+radeon,P-10k,GPU,TX-slug,ms,8,1.15093,1.18952,1.225865
+radeon,P-10k,GPU,U-sdf,ms,8,0.3764,0.379,0.382094
+radeon,P-10k,GPU,U-slug,ms,8,0.969985,1.01695,1.040885
+radeon,P-10k,GPU,X-shape,ms,8,1.72832,1.75579,1.77325
+radeon,P-10k,draws,C-canvas,calls,1,,1,
+radeon,P-10k,draws,FG-sdf,calls,1,,2,
+radeon,P-10k,draws,G-msdf,calls,1,,2,
+radeon,P-10k,draws,G-slug,calls,1,,2,
+radeon,P-10k,draws,LE-msdf,calls,1,,1,
+radeon,P-10k,draws,MU-msdf,calls,1,,1,
+radeon,P-10k,draws,T-text,calls,1,,1,
+radeon,P-10k,draws,TB-msdf,calls,1,,2,
+radeon,P-10k,draws,TX-slug,calls,1,,2,
+radeon,P-10k,draws,U-sdf,calls,1,,1,
+radeon,P-10k,draws,U-slug,calls,1,,1,
+radeon,P-10k,draws,X-shape,calls,1,,1,
+radeon,P-10k,frame,C-canvas,ms,8,1.1177,1.1256,1.129908
+radeon,P-10k,frame,FG-sdf,ms,8,0.934492,0.954367,0.9812
+radeon,P-10k,frame,G-msdf,ms,8,1.588925,1.6305,1.702825
+radeon,P-10k,frame,G-slug,ms,8,2.276367,2.285267,2.318125
+radeon,P-10k,frame,LE-msdf,ms,8,0.904417,0.9137,0.93005
+radeon,P-10k,frame,MU-msdf,ms,8,1.115833,1.132583,1.1605
+radeon,P-10k,frame,T-text,ms,8,0.518008,0.528233,0.549158
+radeon,P-10k,frame,TB-msdf,ms,8,0.842058,0.854083,0.873342
+radeon,P-10k,frame,TX-slug,ms,8,1.557175,1.562317,1.575817
+radeon,P-10k,frame,U-sdf,ms,8,0.839675,0.85975,0.870092
+radeon,P-10k,frame,U-slug,ms,8,1.274375,1.31325,1.33735
+radeon,P-10k,frame,X-shape,ms,8,2.214217,2.24665,2.265975
+radeon,P-10k,peak,C-canvas,B,1,,20912924,
+radeon,P-10k,peak,FG-sdf,B,1,,6123448,
+radeon,P-10k,peak,G-msdf,B,1,,3013816,
+radeon,P-10k,peak,G-slug,B,1,,2064904,
+radeon,P-10k,peak,LE-msdf,B,1,,1748280,
+radeon,P-10k,peak,MU-msdf,B,1,,1863124,
+radeon,P-10k,peak,T-text,B,1,,2296076,
+radeon,P-10k,peak,TB-msdf,B,1,,1352900,
+radeon,P-10k,peak,TX-slug,B,1,,3036896,
+radeon,P-10k,peak,U-sdf,B,1,,704892,
+radeon,P-10k,peak,U-slug,B,1,,596208,
+radeon,P-10k,peak,X-shape,B,1,,38329168,
+radeon,P-10k,resident,C-canvas,B,1,,20912924,
+radeon,P-10k,resident,FG-sdf,B,1,,6123448,
+radeon,P-10k,resident,G-msdf,B,1,,3013816,
+radeon,P-10k,resident,G-slug,B,1,,2064904,
+radeon,P-10k,resident,LE-msdf,B,1,,1748280,
+radeon,P-10k,resident,MU-msdf,B,1,,1863124,
+radeon,P-10k,resident,T-text,B,1,,2296076,
+radeon,P-10k,resident,TB-msdf,B,1,,1352900,
+radeon,P-10k,resident,TX-slug,B,1,,3036896,
+radeon,P-10k,resident,U-sdf,B,1,,704892,
+radeon,P-10k,resident,U-slug,B,1,,596208,
+radeon,P-10k,resident,X-shape,B,1,,38329168,
+radeon,P-flat,C1,C-canvas,ms,10,87.63875,89.205,94.32
+radeon,P-flat,C1,FG-sdf,ms,10,83.47375,85.435,86.79875
+radeon,P-flat,C1,G-msdf,ms,10,124.4275,130.485,133.38875
+radeon,P-flat,C1,G-slug,ms,10,149.41125,150.5575,159.18375
+radeon,P-flat,C1,LE-msdf,ms,10,70.06375,73.0675,77.69
+radeon,P-flat,C1,MU-msdf,ms,10,80.04375,81.735,85.10125
+radeon,P-flat,C1,SP-sprite,ms,10,120.25375,123.1825,131.90625
+radeon,P-flat,C1,T-text,ms,10,57.31625,58.4825,59.6225
+radeon,P-flat,C1,TB-msdf,ms,10,71.9075,72.345,74.20625
+radeon,P-flat,C1,TX-slug,ms,10,90.55125,92.535,97.91
+radeon,P-flat,C1,U-sdf,ms,10,72.37,73.135,75.43
+radeon,P-flat,C1,U-sdf-baked,ms,10,49.9375,52.275,54.5
+radeon,P-flat,C1,U-sdf-resume,ms,10,44.655,45.1325,46.49875
+radeon,P-flat,C1,U-slug,ms,10,83.86,88.0025,91.5325
+radeon,P-flat,C1,X-shape,ms,10,130.10875,131.1825,135.40375
+radeon,P-flat,C2,C-canvas,ms,10,84.71375,89.2575,93.83125
+radeon,P-flat,C2,FG-sdf,ms,10,77.48,78.0025,82.06625
+radeon,P-flat,C2,G-msdf,ms,10,93.305,94.8625,99.08375
+radeon,P-flat,C2,G-slug,ms,10,118.735,119.43,127.0175
+radeon,P-flat,C2,LE-msdf,ms,10,64.79875,66.1,72.3425
+radeon,P-flat,C2,MU-msdf,ms,10,78.6725,81.065,87.7575
+radeon,P-flat,C2,SP-sprite,ms,10,115.5225,117.2175,123.72125
+radeon,P-flat,C2,T-text,ms,10,20.51,21.34,22.1725
+radeon,P-flat,C2,TB-msdf,ms,10,67.9875,68.7325,72.845
+radeon,P-flat,C2,TX-slug,ms,10,81.43625,82.835,92.1325
+radeon,P-flat,C2,U-sdf,ms,10,64.81625,66.285,74.48875
+radeon,P-flat,C2,U-sdf-baked,ms,10,44.86375,47.605,48.4175
+radeon,P-flat,C2,U-sdf-cpu,ms,10,65.0925,67.475,69.2775
+radeon,P-flat,C2,U-sdf-resume,ms,10,37.68625,37.925,39.5975
+radeon,P-flat,C2,U-slug,ms,10,76.835,77.485,80.4375
+radeon,P-flat,C2,U-slug-auto,ms,10,110.7975,112.5625,121.48625
+radeon,P-flat,C2,X-shape,ms,10,126.96875,129.7225,131.19625
+radeon,P-flat,CPU,C-canvas,ms,8,0.035453,0.039887,0.044644
+radeon,P-flat,CPU,FG-sdf,ms,8,0.036388,0.039462,0.049975
+radeon,P-flat,CPU,G-msdf,ms,8,0.464894,0.49695,0.510947
+radeon,P-flat,CPU,G-slug,ms,8,0.699581,0.710444,0.728647
+radeon,P-flat,CPU,LE-msdf,ms,8,0.032,0.037769,0.043409
+radeon,P-flat,CPU,MU-msdf,ms,8,0.041241,0.042862,0.046397
+radeon,P-flat,CPU,SP-sprite,ms,8,0.032397,0.04165,0.046562
+radeon,P-flat,CPU,T-text,ms,8,0.003778,0.003962,0.004409
+radeon,P-flat,CPU,TB-msdf,ms,8,0.038269,0.04525,0.052272
+radeon,P-flat,CPU,TX-slug,ms,8,0.025237,0.028462,0.033616
+radeon,P-flat,CPU,U-sdf,ms,8,0.03345,0.035144,0.039388
+radeon,P-flat,CPU,U-sdf (A/A),ms,8,0.032194,0.033831,0.039241
+radeon,P-flat,CPU,U-slug,ms,8,0.028794,0.032194,0.034338
+radeon,P-flat,CPU,X-shape,ms,8,0.032088,0.037862,0.04905
+radeon,P-flat,GPU,C-canvas,ms,8,0.20542,0.2092,0.21302
+radeon,P-flat,GPU,FG-sdf,ms,8,0.16167,0.16726,0.186615
+radeon,P-flat,GPU,G-msdf,ms,8,0.18062,0.19387,0.2224
+radeon,P-flat,GPU,G-slug,ms,8,0.60069,0.61089,0.62491
+radeon,P-flat,GPU,LE-msdf,ms,8,0.06968,0.07211,0.07408
+radeon,P-flat,GPU,MU-msdf,ms,8,0.116875,0.11824,0.120059
+radeon,P-flat,GPU,SP-sprite,ms,8,0.23233,0.23583,0.239365
+radeon,P-flat,GPU,T-text,ms,8,0.224995,0.22762,0.229045
+radeon,P-flat,GPU,TB-msdf,ms,8,0.088695,0.09303,0.09603
+radeon,P-flat,GPU,TX-slug,ms,8,0.498435,0.50035,0.50281
+radeon,P-flat,GPU,U-sdf,ms,8,0.06783,0.06929,0.070015
+radeon,P-flat,GPU,U-sdf (A/A),ms,8,0.07879,0.08242,0.08442
+radeon,P-flat,GPU,U-slug,ms,8,0.342495,0.34281,0.34317
+radeon,P-flat,GPU,X-shape,ms,8,0.26017,0.26753,0.27103
+radeon,P-flat,U1,C-canvas,ms,30,7.9175,8.5025,9.16
+radeon,P-flat,U1,FG-sdf,ms,30,3.83,4.08,4.39
+radeon,P-flat,U1,G-msdf,ms,30,4.7225,4.99,5.60125
+radeon,P-flat,U1,G-slug,ms,30,6.1825,6.665,7.2525
+radeon,P-flat,U1,LE-msdf,ms,30,4.25625,4.5925,4.9975
+radeon,P-flat,U1,MU-msdf,ms,30,7.96625,8.9,9.29375
+radeon,P-flat,U1,SP-sprite,ms,30,17.86125,21.5275,24.96
+radeon,P-flat,U1,T-text,ms,30,2.51125,2.81,3.20375
+radeon,P-flat,U1,TB-msdf,ms,30,3.97,4.3725,4.72
+radeon,P-flat,U1,TX-slug,ms,30,16.1175,17.1475,19.53
+radeon,P-flat,U1,U-sdf,ms,30,3.655,3.9275,4.23
+radeon,P-flat,U1,U-sdf-baked,ms,30,3.85,4.2225,4.46625
+radeon,P-flat,U1,U-sdf-cpu,ms,30,4.51,4.745,5.1725
+radeon,P-flat,U1,U-slug,ms,30,3.69625,4.3375,4.6175
+radeon,P-flat,U1,U-slug-auto,ms,30,3.6475,3.85,4.34625
+radeon,P-flat,U1,X-shape,ms,30,84.02875,92.7975,96.1975
+radeon,P-flat,U2,C-canvas,ms,30,6.31125,6.62,7.04125
+radeon,P-flat,U2,FG-sdf,ms,30,9.97875,11.3325,13.62
+radeon,P-flat,U2,G-msdf,ms,30,4.5,4.8825,5.27875
+radeon,P-flat,U2,G-slug,ms,30,5.75,6.1825,6.88625
+radeon,P-flat,U2,LE-msdf,ms,30,4.6125,5.2375,5.8675
+radeon,P-flat,U2,MU-msdf,ms,30,6.13125,6.44,7.05
+radeon,P-flat,U2,SP-sprite,ms,30,17.9525,19.0125,21.6975
+radeon,P-flat,U2,T-text,ms,30,3.40875,3.675,3.94125
+radeon,P-flat,U2,TB-msdf,ms,30,3.83,3.95,4.3875
+radeon,P-flat,U2,TX-slug,ms,30,15.79,16.175,17.32
+radeon,P-flat,U2,U-extra,ms,30,4.19875,4.525,5.1125
+radeon,P-flat,U2,U-sdf,ms,30,4.3975,4.6175,4.7975
+radeon,P-flat,U2,U-sdf-baked,ms,30,4.39625,4.8825,5.36125
+radeon,P-flat,U2,U-sdf-cpu,ms,30,4.17875,4.28,4.8175
+radeon,P-flat,U2,U-slug,ms,30,4.3075,4.5775,4.64125
+radeon,P-flat,U2,U-slug-auto,ms,30,5.65125,5.875,6.1925
+radeon,P-flat,draws,C-canvas,calls,1,,1,
+radeon,P-flat,draws,FG-sdf,calls,1,,2,
+radeon,P-flat,draws,G-msdf,calls,1,,2,
+radeon,P-flat,draws,G-slug,calls,1,,2,
+radeon,P-flat,draws,LE-msdf,calls,1,,1,
+radeon,P-flat,draws,MU-msdf,calls,1,,1,
+radeon,P-flat,draws,SP-sprite,calls,1,,1,
+radeon,P-flat,draws,T-text,calls,1,,1,
+radeon,P-flat,draws,TB-msdf,calls,1,,2,
+radeon,P-flat,draws,TX-slug,calls,1,,2,
+radeon,P-flat,draws,U-sdf,calls,1,,1,
+radeon,P-flat,draws,U-sdf-cpu,calls,1,,1,
+radeon,P-flat,draws,U-slug,calls,1,,1,
+radeon,P-flat,draws,U-slug-auto,calls,1,,1,
+radeon,P-flat,draws,X-shape,calls,1,,1,
+radeon,P-flat,frame,C-canvas,ms,8,0.643856,0.684075,0.729306
+radeon,P-flat,frame,FG-sdf,ms,8,0.584316,0.605281,0.6563
+radeon,P-flat,frame,G-msdf,ms,8,0.644675,0.673456,0.70195
+radeon,P-flat,frame,G-slug,ms,8,0.904678,0.916931,0.935972
+radeon,P-flat,frame,LE-msdf,ms,8,0.540278,0.563438,0.579903
+radeon,P-flat,frame,MU-msdf,ms,8,0.601216,0.634856,0.686813
+radeon,P-flat,frame,SP-sprite,ms,8,0.711875,0.731744,0.761241
+radeon,P-flat,frame,T-text,ms,8,0.184053,0.198356,0.220725
+radeon,P-flat,frame,TB-msdf,ms,8,0.527938,0.577481,0.607272
+radeon,P-flat,frame,TX-slug,ms,8,0.742591,0.749162,0.756284
+radeon,P-flat,frame,U-sdf,ms,8,0.508547,0.580888,0.601609
+radeon,P-flat,frame,U-sdf (A/A),ms,8,0.605303,0.619888,0.63095
+radeon,P-flat,frame,U-slug,ms,8,0.723203,0.729025,0.738328
+radeon,P-flat,frame,X-shape,ms,8,0.697175,0.725038,0.763388
+radeon,P-flat,peak,C-canvas,B,1,,6565832,
+radeon,P-flat,peak,FG-sdf,B,1,,4385368,
+radeon,P-flat,peak,G-msdf,B,1,,1508536,
+radeon,P-flat,peak,G-slug,B,1,,252424,
+radeon,P-flat,peak,LE-msdf,B,1,,920280,
+radeon,P-flat,peak,MU-msdf,B,1,,1179124,
+radeon,P-flat,peak,SP-sprite,B,1,,27051656,
+radeon,P-flat,peak,T-text,B,1,,2134076,
+radeon,P-flat,peak,TB-msdf,B,1,,894148,
+radeon,P-flat,peak,TX-slug,B,1,,480896,
+radeon,P-flat,peak,U-sdf,B,1,,380892,
+radeon,P-flat,peak,U-sdf-cpu,B,1,,380892,
+radeon,P-flat,peak,U-slug,B,1,,128208,
+radeon,P-flat,peak,U-slug-auto,B,1,,165572,
+radeon,P-flat,peak,X-shape,B,1,,3833104,
+radeon,P-flat,resident,C-canvas,B,1,,6565832,
+radeon,P-flat,resident,FG-sdf,B,1,,4385368,
+radeon,P-flat,resident,G-msdf,B,1,,1508536,
+radeon,P-flat,resident,G-slug,B,1,,252424,
+radeon,P-flat,resident,LE-msdf,B,1,,920280,
+radeon,P-flat,resident,MU-msdf,B,1,,1179124,
+radeon,P-flat,resident,SP-sprite,B,1,,27051656,
+radeon,P-flat,resident,T-text,B,1,,2134076,
+radeon,P-flat,resident,TB-msdf,B,1,,894148,
+radeon,P-flat,resident,TX-slug,B,1,,480896,
+radeon,P-flat,resident,U-sdf,B,1,,380892,
+radeon,P-flat,resident,U-sdf-cpu,B,1,,380892,
+radeon,P-flat,resident,U-slug,B,1,,128208,
+radeon,P-flat,resident,U-slug-auto,B,1,,165572,
+radeon,P-flat,resident,X-shape,B,1,,3833104,
+radeon,P-flat,width,C-canvas,ms,32,12.22,12.94,14.27
+radeon,P-flat,width,FG-sdf,ms,32,4.365,4.9,5.385
+radeon,P-flat,width,G-msdf,ms,32,5.65,5.9225,6.5325
+radeon,P-flat,width,G-slug,ms,32,5.77,6.205,6.55375
+radeon,P-flat,width,LE-msdf,ms,32,6.0,6.4625,7.02
+radeon,P-flat,width,MU-msdf,ms,32,6.875,7.26,7.7475
+radeon,P-flat,width,SP-sprite,ms,32,33.8175,35.37,37.175
+radeon,P-flat,width,T-text,ms,32,4.16125,4.65,5.505
+radeon,P-flat,width,TB-msdf,ms,32,4.85875,5.1,5.48625
+radeon,P-flat,width,TX-slug,ms,32,32.67375,34.3525,35.7925
+radeon,P-flat,width,U-reflow,ms,32,4.015,4.3325,4.6375
+radeon,P-flat,width,U-sdf,ms,32,5.0025,5.47,6.22125
+radeon,P-flat,width,U-sdf-cpu,ms,32,5.45625,5.885,6.4825
+radeon,P-flat,width,U-slug,ms,32,5.1175,5.48,6.35625
+radeon,P-flat,width,U-slug-auto,ms,32,5.4225,5.875,6.58375
+radeon,P-flat,width,X-shape,ms,32,121.09,129.5225,134.715
+radeon,P-tilt,CPU,C-canvas,ms,8,0.029191,0.036961,0.044559
+radeon,P-tilt,CPU,FG-sdf,ms,8,0.02894,0.032794,0.039038
+radeon,P-tilt,CPU,G-msdf,ms,8,0.394718,0.415343,0.449357
+radeon,P-tilt,CPU,G-slug,ms,8,0.744896,0.74913,0.769136
+radeon,P-tilt,CPU,LE-msdf,ms,8,0.023879,0.027402,0.035784
+radeon,P-tilt,CPU,MU-msdf,ms,8,0.024179,0.037561,0.045208
+radeon,P-tilt,CPU,SP-sprite,ms,8,0.0344,0.036716,0.040882
+radeon,P-tilt,CPU,T-text,ms,8,0.00435,0.004608,0.005392
+radeon,P-tilt,CPU,TB-msdf,ms,8,0.027788,0.034608,0.038468
+radeon,P-tilt,CPU,TX-slug,ms,8,0.021219,0.023578,0.025901
+radeon,P-tilt,CPU,U-sdf,ms,8,0.031201,0.036422,0.043248
+radeon,P-tilt,CPU,U-slug,ms,8,0.018952,0.02663,0.033462
+radeon,P-tilt,CPU,X-shape,ms,8,0.031875,0.039645,0.05242
+radeon,P-tilt,GPU,C-canvas,ms,8,0.487755,0.49801,0.51134
+radeon,P-tilt,GPU,FG-sdf,ms,8,0.375705,0.37759,0.409057
+radeon,P-tilt,GPU,G-msdf,ms,8,0.475345,0.48051,0.530471
+radeon,P-tilt,GPU,G-slug,ms,8,1.13988,1.21771,1.405725
+radeon,P-tilt,GPU,LE-msdf,ms,8,0.157921,0.1632,0.17722
+radeon,P-tilt,GPU,MU-msdf,ms,8,0.273744,0.284297,0.2956
+radeon,P-tilt,GPU,SP-sprite,ms,8,0.627055,0.6398,0.656535
+radeon,P-tilt,GPU,T-text,ms,8,0.46278,0.46997,0.476895
+radeon,P-tilt,GPU,TB-msdf,ms,8,0.21464,0.23903,0.26486
+radeon,P-tilt,GPU,TX-slug,ms,8,0.862455,0.91468,0.948275
+radeon,P-tilt,GPU,U-sdf,ms,8,0.166115,0.17467,0.177475
+radeon,P-tilt,GPU,U-slug,ms,8,0.757545,0.763138,0.98156
+radeon,P-tilt,GPU,X-shape,ms,8,0.42648,0.44959,0.459985
+radeon,P-tilt,draws,C-canvas,calls,1,,1,
+radeon,P-tilt,draws,FG-sdf,calls,1,,2,
+radeon,P-tilt,draws,G-msdf,calls,1,,2,
+radeon,P-tilt,draws,G-slug,calls,1,,2,
+radeon,P-tilt,draws,LE-msdf,calls,1,,1,
+radeon,P-tilt,draws,MU-msdf,calls,1,,1,
+radeon,P-tilt,draws,SP-sprite,calls,1,,1,
+radeon,P-tilt,draws,T-text,calls,1,,1,
+radeon,P-tilt,draws,TB-msdf,calls,1,,2,
+radeon,P-tilt,draws,TX-slug,calls,1,,2,
+radeon,P-tilt,draws,U-sdf,calls,1,,1,
+radeon,P-tilt,draws,U-slug,calls,1,,1,
+radeon,P-tilt,draws,X-shape,calls,1,,1,
+radeon,P-tilt,frame,C-canvas,ms,8,0.949344,0.976336,0.992886
+radeon,P-tilt,frame,FG-sdf,ms,8,0.688799,0.721777,0.7672
+radeon,P-tilt,frame,G-msdf,ms,8,0.788272,0.816936,0.885551
+radeon,P-tilt,frame,G-slug,ms,8,1.286893,1.309902,1.345974
+radeon,P-tilt,frame,LE-msdf,ms,8,0.668186,0.682831,0.720208
+radeon,P-tilt,frame,MU-msdf,ms,8,0.780331,0.797353,0.810509
+radeon,P-tilt,frame,SP-sprite,ms,8,1.102862,1.131716,1.18598
+radeon,P-tilt,frame,T-text,ms,8,0.348817,0.365723,0.386219
+radeon,P-tilt,frame,TB-msdf,ms,8,0.627439,0.688713,0.727788
+radeon,P-tilt,frame,TX-slug,ms,8,1.029038,1.10723,1.139314
+radeon,P-tilt,frame,U-sdf,ms,8,0.732812,0.745294,0.78992
+radeon,P-tilt,frame,U-slug,ms,8,0.870533,0.904853,0.956887
+radeon,P-tilt,frame,X-shape,ms,8,0.880263,1.009424,1.075839
+radeon,P-tilt,peak,C-canvas,B,1,,6565832,
+radeon,P-tilt,peak,FG-sdf,B,1,,4385368,
+radeon,P-tilt,peak,G-msdf,B,1,,1508536,
+radeon,P-tilt,peak,G-slug,B,1,,252424,
+radeon,P-tilt,peak,LE-msdf,B,1,,920280,
+radeon,P-tilt,peak,MU-msdf,B,1,,1179124,
+radeon,P-tilt,peak,SP-sprite,B,1,,27051656,
+radeon,P-tilt,peak,T-text,B,1,,2134076,
+radeon,P-tilt,peak,TB-msdf,B,1,,894148,
+radeon,P-tilt,peak,TX-slug,B,1,,480896,
+radeon,P-tilt,peak,U-sdf,B,1,,380892,
+radeon,P-tilt,peak,U-slug,B,1,,128208,
+radeon,P-tilt,peak,X-shape,B,1,,3833104,
+radeon,P-tilt,resident,C-canvas,B,1,,6565832,
+radeon,P-tilt,resident,FG-sdf,B,1,,4385368,
+radeon,P-tilt,resident,G-msdf,B,1,,1508536,
+radeon,P-tilt,resident,G-slug,B,1,,252424,
+radeon,P-tilt,resident,LE-msdf,B,1,,920280,
+radeon,P-tilt,resident,MU-msdf,B,1,,1179124,
+radeon,P-tilt,resident,SP-sprite,B,1,,27051656,
+radeon,P-tilt,resident,T-text,B,1,,2134076,
+radeon,P-tilt,resident,TB-msdf,B,1,,894148,
+radeon,P-tilt,resident,TX-slug,B,1,,480896,
+radeon,P-tilt,resident,U-sdf,B,1,,380892,
+radeon,P-tilt,resident,U-slug,B,1,,128208,
+radeon,P-tilt,resident,X-shape,B,1,,3833104,

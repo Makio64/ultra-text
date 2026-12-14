@@ -64,8 +64,12 @@ export class SlugText extends DomSlug {
     try {
       let revision = await this.#wf()
       this.#i = true
-      const initial = this.initialize()
-      this.#i = false
+      let initial: Promise<void>
+      try {
+        initial = this.initialize()
+      } finally {
+        this.#i = false
+      }
       await initial
       while (revision !== this.#r) {
         revision = await this.#wf()
@@ -84,13 +88,18 @@ export class SlugText extends DomSlug {
     let revision: number
     do {
       revision = this.#r
-      if (!allFontsLoaded(this.source.ownerDocument)) {
+      const doc = this.source.ownerDocument
+      if (allFontsLoaded(doc)) {
+        await Promise.resolve()
+        this.#a.signal.throwIfAborted()
+        this.options.signal?.throwIfAborted()
+      } else {
         this.source.getBoundingClientRect()
+        await waitForHostFonts(doc, [
+          this.#a.signal,
+          ...(this.options.signal ? [this.options.signal] : []),
+        ])
       }
-      await waitForHostFonts(this.source.ownerDocument, [
-        this.#a.signal,
-        ...(this.options.signal ? [this.options.signal] : []),
-      ])
     } while (revision !== this.#r)
     return revision
   }

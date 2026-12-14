@@ -2,6 +2,7 @@ import type * as RasterModule from '../src/atlas/rasterize.js'
 import {
   BundleGroup,
   DoubleSide,
+  Float32BufferAttribute,
   Group,
   InstancedBufferGeometry,
   Mesh,
@@ -86,11 +87,12 @@ vi.mock('../src/atlas/gpuAtlas.js', () => ({
 import { disposeCpuWorkerPool } from '../src/atlas/cpuWorker.js'
 import * as domAnalytic from '../src/dom/domAnalytic.js'
 import { DomSdf } from '../src/dom/DomSdf.js'
+import { prepareSdfText } from '../src/dom/prepareSdfText.js'
 import * as domTone from '../src/dom/tone.js'
 import { GlyphTextMaterial } from '../src/text/GlyphTextMaterial.js'
 import { SdfTextMaterial } from '../src/text/SdfTextMaterial.js'
 import * as geometryBuilders from '../src/text/rectGeometry.js'
-import * as glyphGeometry from '../src/text/glyphGeometry.js'
+import * as glyphGeometry from '../src/text/glyphUpdates.js'
 import * as decorations from '../src/text/decorations.js'
 import { readyForShaderGeneration } from './helpers/shader-renderer.js'
 
@@ -238,7 +240,7 @@ function windfoilBackend(): WindfoilBackend & {
   }
 }
 
-function textMesh(domSdf: DomSdf): Mesh {
+function textMesh(domSdf: Group): Mesh {
   const content = domSdf.children[0]
   const text =
     content instanceof Mesh
@@ -1911,32 +1913,301 @@ describe('DomSdf', () => {
   })
 })
 
-describe('DomSdf atlas appends', () => {
-  function glyphSlot(character: string): GlyphSlot {
-    return {
-      key: `face\u0000${character}`,
-      character,
-      fontKey: 'face',
-      u0: 0,
-      v0: 0,
-      u1: 0.5,
-      v1: 0.5,
-      planeX0: 0,
-      planeY0: 0,
-      planeX1: 16,
-      planeY1: 32,
-      descent: 0,
-      advance: 16,
+function glyphSlot(character: string): GlyphSlot {
+  return {
+    key: `face\u0000${character}`,
+    character,
+    fontKey: 'face',
+    u0: 0,
+    v0: 0,
+    u1: 0.5,
+    v1: 0.5,
+    planeX0: 0,
+    planeY0: 0,
+    planeX1: 16,
+    planeY1: 32,
+    descent: 0,
+    advance: 16,
+  }
+}
+
+function atlasWith(characters: string): TestAtlas {
+  const result = atlas()
+  for (const character of characters)
+    result.glyphs.set(`face\u0000${character}`, glyphSlot(character))
+  return result
+}
+
+describe('prepareSdfText', () => {
+  it('uses the shared geometry and material directly when creating and cloning a group', async () => {
+    domMocks.snapshot.mockReturnValue(textSnapshot('AB'))
+    const prepared = await prepareSdfText(renderer, document.body, {
+      sharedAtlas: atlasWith('AB'),
+      anchor: 'center',
+      castShadow: false,
+    })
+    // Three assigns consecutive IDs. Mesh.clone() would consume a new ID for
+    // a temporary geometry and material before replacing both in Mesh.copy().
+    const before = new Mesh()
+    const first = prepared.create()
+    const text = textMesh(first)
+    text.visible = false
+    text.position.set(2, 3, 4)
+    text.updateMatrix()
+    const copy = first.clone()
+    const after = new Mesh()
+    expect(after.geometry.id).toBe(before.geometry.id + 1)
+    expect((after.material as Material).id).toBe((before.material as Material).id + 1)
+    const cloned = textMesh(copy)
+    expect(cloned.geometry).toBe(text.geometry)
+    expect(cloned.material).toBe(text.material)
+    expect(cloned.visible).toBe(false)
+    expect(cloned.castShadow).toBe(false)
+    expect(cloned.matrixAutoUpdate).toBe(false)
+    expect(cloned.matrix.equals(text.matrix)).toBe(true)
+    expect(cloned.position.toArray()).toEqual([2, 3, 4])
+    const shallow = first.clone(false)
+    expect(shallow.children).toHaveLength(0)
+    shallow.dispose()
+    first.dispose()
+    copy.dispose()
+    prepared.dispose()
+    for (const marker of [before, after]) {
+      marker.geometry.dispose()
+      ;(marker.material as Material).dispose()
     }
-  }
+  })
 
-  function atlasWith(characters: string): TestAtlas {
-    const result = atlas()
-    for (const character of characters)
-      result.glyphs.set(`face\u0000${character}`, glyphSlot(character))
-    return result
-  }
+  it('captures once, keeps anchor and backgrounds, and shares resources across independent copies', async () => {
+    const source = document.body.appendChild(document.createElement('article'))
+    source.classList.add('sdf-selectable')
+    domMocks.snapshot.mockReturnValue({
+      ...textSnapshot('AB'),
+      rects: [
+        { rect: [0, 0, 240, 120], color: [1, 1, 1, 1], radius: 0, z: 0, receiveShadow: false },
+      ],
+    })
+    const retained = atlasWith('AB')
+    domMocks.rasterize.mockResolvedValue(raster())
+    domMocks.buildAtlas.mockResolvedValue(retained)
+    const prepared = await prepareSdfText(renderer, source, { anchor: 'center', quality: 'high' })
+    expect(source.classList.contains('sdf-selectable')).toBe(true)
+    source.remove()
+    expect(prepared).toMatchObject({
+      width: 240,
+      height: 120,
+      stats: { glyphs: 2, rects: 1, draws: 2 },
+    })
+    const first = prepared.create()
+    const second = prepared.create()
+    expect(first.children[0]!.position.toArray()).toEqual([-120, -60, 0])
+    const a = textMesh(first)
+    const b = textMesh(second)
+    expect(a).not.toBe(b)
+    expect(a.geometry).toBe(b.geometry)
+    expect(a.material).toBe(b.material)
+    first.position.set(1, 2, 3)
+    a.visible = false
+    expect(second.position.toArray()).toEqual([0, 0, 0])
+    expect(b.visible).toBe(true)
+    expect(domMocks.snapshot).toHaveBeenCalledOnce()
+    expect(domMocks.rasterize).toHaveBeenCalledOnce()
+    expect(domMocks.buildAtlas).toHaveBeenCalledOnce()
+    const geometry = vi.spyOn(a.geometry, 'dispose')
+    const material = vi.spyOn(a.material as Material, 'dispose')
+    const onDispose = vi.fn()
+    first.addEventListener('dispose', onDispose)
+    prepared.dispose()
+    prepared.dispose()
+    expect(() => prepared.create()).toThrow(/disposed/)
+    first.dispose()
+    first.dispose()
+    expect(onDispose).toHaveBeenCalledOnce()
+    expect(first.children).toHaveLength(0)
+    expect(textMesh(second)).toBe(b)
+    expect(geometry).not.toHaveBeenCalled()
+    expect(material).not.toHaveBeenCalled()
+    expect(retained.dispose).not.toHaveBeenCalled()
+    second.dispose()
+    second.dispose()
+    expect(geometry).toHaveBeenCalledOnce()
+    expect(material).toHaveBeenCalledOnce()
+    expect(retained.dispose).toHaveBeenCalledOnce()
+  })
 
+  it('retains a caller-owned atlas when the owner outlives the groups', async () => {
+    const sharedAtlas = atlasWith('AB')
+    domMocks.snapshot.mockReturnValue(textSnapshot('AB'))
+    const prepared = await prepareSdfText(renderer, document.body, { sharedAtlas })
+    const instance = prepared.create()
+    const disposeGeometry = vi.spyOn(textMesh(instance).geometry, 'dispose')
+    const copy = instance.clone()
+    instance.dispose()
+    expect(disposeGeometry).not.toHaveBeenCalled()
+    copy.dispose()
+    expect(disposeGeometry).not.toHaveBeenCalled()
+    prepared.dispose()
+    expect(disposeGeometry).toHaveBeenCalledOnce()
+    expect(sharedAtlas.dispose).not.toHaveBeenCalled()
+    expect(domMocks.rasterize).not.toHaveBeenCalled()
+  })
+
+  it('keeps captures independent when a dispose listener retires one owner', async () => {
+    const firstAtlas = atlasWith('A')
+    const secondAtlas = atlasWith('A')
+    domMocks.snapshot.mockReturnValue(textSnapshot('A'))
+    domMocks.rasterize.mockResolvedValue(raster())
+    domMocks.buildAtlas.mockResolvedValueOnce(firstAtlas).mockResolvedValueOnce(secondAtlas)
+    const first = await prepareSdfText(renderer, document.body)
+    const second = await prepareSdfText(renderer, document.body)
+    const group = first.create()
+    const other = second.create()
+    group.addEventListener('dispose', () => {
+      group.dispose()
+      first.dispose()
+      expect(() => group.clone()).toThrow(/disposed/)
+    })
+    group.dispose()
+    expect(firstAtlas.dispose).toHaveBeenCalledOnce()
+    expect(secondAtlas.dispose).not.toHaveBeenCalled()
+    const clone = other.clone()
+    second.dispose()
+    expect(() => other.clone()).toThrow(/disposed/)
+    other.dispose()
+    expect(secondAtlas.dispose).not.toHaveBeenCalled()
+    clone.dispose()
+    expect(secondAtlas.dispose).toHaveBeenCalledOnce()
+  })
+
+  it('releases renderer state on each generated mesh while sharing geometry and preserving foreign children', async () => {
+    const sharedAtlas = atlasWith('ABC')
+    domMocks.snapshot.mockReturnValue(textSnapshot('ABC'))
+    const prepared = await prepareSdfText(renderer, document.body, { sharedAtlas })
+    const first = prepared.create()
+    const mesh = textMesh(first)
+    const foreign = new Mesh()
+    first.add(foreign)
+    const other = first.clone()
+    const meshDispose = vi.fn()
+    const foreignDispose = vi.fn()
+    const geometryDispose = vi.spyOn(mesh.geometry, 'dispose')
+    mesh.addEventListener('dispose', meshDispose)
+    textMesh(other).addEventListener('dispose', meshDispose)
+    foreign.addEventListener('dispose', foreignDispose)
+    const copyForeign = other.children[1]!
+    copyForeign.addEventListener('dispose', foreignDispose)
+    first.dispose()
+    first.dispose()
+    expect(meshDispose).toHaveBeenCalledOnce()
+    expect(first.children).toEqual([foreign])
+    other.dispose()
+    expect(meshDispose).toHaveBeenCalledTimes(2)
+    expect(other.children).toEqual([copyForeign])
+    expect(foreignDispose).not.toHaveBeenCalled()
+    expect(geometryDispose).not.toHaveBeenCalled()
+    prepared.dispose()
+    expect(geometryDispose).toHaveBeenCalledOnce()
+    foreign.geometry.dispose()
+    ;(foreign.material as Material).dispose()
+  })
+
+  it('returns failed clone references even if serialization or a child clone throws', async () => {
+    const retained = atlasWith('A')
+    domMocks.snapshot.mockReturnValue(textSnapshot('A'))
+    domMocks.rasterize.mockResolvedValue(raster())
+    domMocks.buildAtlas.mockResolvedValue(retained)
+    const prepared = await prepareSdfText(renderer, document.body)
+    const original = prepared.create()
+    original.userData['cycle'] = original.userData
+    expect(() => original.clone()).toThrow()
+    original.userData = {}
+    const child = new Group()
+    original.add(child)
+    vi.spyOn(child, 'clone').mockImplementation(() => {
+      throw new Error('child failed')
+    })
+    expect(() => original.clone()).toThrow('child failed')
+    original.dispose()
+    prepared.dispose()
+    expect(retained.dispose).toHaveBeenCalledOnce()
+  })
+
+  it.each(['group', 'mesh'])(
+    'rolls back nested prepared clones when a later child of the %s fails',
+    async (parent) => {
+      const outerAtlas = atlasWith('A')
+      const innerAtlas = atlasWith('A')
+      domMocks.snapshot.mockReturnValue(textSnapshot('A'))
+      domMocks.rasterize.mockResolvedValue(raster())
+      domMocks.buildAtlas.mockResolvedValueOnce(outerAtlas).mockResolvedValueOnce(innerAtlas)
+      const outer = await prepareSdfText(renderer, document.body)
+      const inner = await prepareSdfText(renderer, document.body)
+      const original = outer.create()
+      const nested = inner.create()
+      nested.name = 'nested label'
+      const sibling = new Group()
+      const container = parent === 'group' ? original : textMesh(original)
+      container.add(nested, sibling)
+      vi.spyOn(sibling, 'clone').mockImplementationOnce(() => {
+        throw new Error('sibling failed')
+      })
+      expect(() => original.clone()).toThrow('sibling failed')
+      expect(nested.parent).toBe(container)
+      const successful = original.clone()
+      const nestedClone = successful.getObjectByName(nested.name)!
+      expect(nestedClone).not.toBe(nested)
+      outer.dispose()
+      inner.dispose()
+      original.dispose()
+      successful.dispose()
+      expect(outerAtlas.dispose).toHaveBeenCalledOnce()
+      expect(innerAtlas.dispose).not.toHaveBeenCalled()
+      nested.dispose()
+      expect(innerAtlas.dispose).not.toHaveBeenCalled()
+      nestedClone.dispose()
+      expect(innerAtlas.dispose).toHaveBeenCalledOnce()
+    },
+  )
+
+  it('releases an unused private atlas and respects an abort during capture', async () => {
+    const retained = atlasWith('AB')
+    domMocks.snapshot.mockReturnValue(textSnapshot('AB'))
+    domMocks.rasterize.mockResolvedValue(raster())
+    domMocks.buildAtlas.mockResolvedValue(retained)
+    const prepared = await prepareSdfText(renderer, document.body)
+    prepared.dispose()
+    prepared.dispose()
+    expect(retained.dispose).toHaveBeenCalledOnce()
+
+    const ac = new AbortController()
+    const interrupted = atlasWith('AB')
+    domMocks.buildAtlas.mockImplementation(() => {
+      ac.abort()
+      return Promise.resolve(interrupted)
+    })
+    await expect(
+      prepareSdfText(renderer, document.body, { signal: ac.signal }),
+    ).rejects.toMatchObject({ name: 'AbortError' })
+    expect(interrupted.dispose).toHaveBeenCalledOnce()
+  })
+
+  it.each([
+    { observe: true },
+    { reflowable: true },
+    { motion: { mode: 'slide-up' } },
+    { selectable: true },
+    { renderBundle: true },
+    { textBackend: 'slug' },
+    { onChange: vi.fn() },
+  ])('rejects live options %o before any capture', async (options) => {
+    await expect(prepareSdfText(renderer, document.body, options as never)).rejects.toThrow(
+      /static SDF/,
+    )
+    expect(domMocks.snapshot).not.toHaveBeenCalled()
+  })
+})
+
+describe('DomSdf atlas appends', () => {
   it('skips speculative GPU warmup and requests a CPU-readable raster on a cold Windows GPU', async () => {
     vi.spyOn(navigator, 'platform', 'get').mockReturnValue('Win32')
     const gpu = {
@@ -1971,6 +2242,27 @@ describe('DomSdf atlas appends', () => {
       deferColorBleed: true,
     })
     color.dispose()
+  })
+
+  it('checks the automatic CPU policy when the renderer becomes ready during creation', async () => {
+    vi.spyOn(navigator, 'platform', 'get').mockReturnValue('Win32')
+    const gpu = { initialized: false, backend: {} }
+    const source = document.body.appendChild(document.createElement('article'))
+    source.textContent = 'A'
+    domMocks.snapshot.mockReturnValue(textSnapshot('A'))
+    domMocks.rasterize.mockResolvedValue(raster())
+    domMocks.buildAtlas.mockResolvedValue(atlasWith('A'))
+    domMocks.prepare.mockClear()
+    const pending = DomSdf.create(gpu as WebGPURenderer, source, { observe: false })
+    gpu.initialized = true
+    gpu.backend = {
+      isWebGPUBackend: true,
+      device: { adapterInfo: { vendor: 'amd', architecture: 'rdna-3' } },
+    }
+    const text = await pending
+    expect(domMocks.prepare).not.toHaveBeenCalled()
+    expect(domMocks.rasterize.mock.calls[0]![2]).toMatchObject({ gpuUpload: false })
+    text.dispose()
   })
 
   it('records only the generated HUD and refreshes its commands as the live text changes', async () => {
@@ -2655,6 +2947,27 @@ describe('DomSdf atlas appends', () => {
     expect(domMocks.snapshot).not.toHaveBeenCalled()
     expect(domMocks.rasterize).not.toHaveBeenCalled()
     expect(domMocks.buildAtlas).not.toHaveBeenCalled()
+  })
+
+  it('can warm the GPU early without overriding automatic CPU selection', () => {
+    vi.spyOn(navigator, 'platform', 'get').mockReturnValue('Win32')
+    const backend = {
+      isWebGPUBackend: true,
+      device: { adapterInfo: { vendor: 'amd', architecture: 'rdna-3' } },
+    }
+    const gpu = { initialized: true, backend } as unknown as WebGPURenderer
+    domMocks.prepare.mockClear()
+    DomSdf.prewarmGpu(gpu, { atlasMode: 'auto' })
+    DomSdf.prewarmGpu(gpu, { atlasMode: 'cpu' })
+    expect(domMocks.prepare).not.toHaveBeenCalled()
+    DomSdf.prewarmGpu(gpu, { atlasMode: 'gpu' })
+    DomSdf.prewarmGpu(gpu)
+    DomSdf.prewarmGpu(gpu, { atlasMode: 'auto', quality: 'high' })
+    DomSdf.prewarmGpu(gpu, { atlasMode: 'auto', padding: 16 })
+    expect(domMocks.prepare).toHaveBeenCalledTimes(4)
+    backend.device.adapterInfo.vendor = 'apple'
+    DomSdf.prewarmGpu(gpu, { atlasMode: 'auto' })
+    expect(domMocks.prepare).toHaveBeenCalledTimes(5)
   })
 
   it('skips early GPU warmup on uninitialized or fallback renderers and after abort', () => {
@@ -3907,4 +4220,157 @@ describe('DomSdf atlas appends', () => {
     expect(textContentSpy).not.toHaveBeenCalled()
     domSdf.dispose()
   })
+
+  it('does not trigger an unhandled rejection when preparedWorkerPromise rejects on an aborted rebuild', async () => {
+    const unhandled: unknown[] = []
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason)
+    }
+    process.on('unhandledRejection', onUnhandled)
+    const preparation = vi
+      .spyOn(await import('../src/atlas/cpuAtlas.js'), 'prepareCpuAtlas')
+      .mockImplementation(() => Promise.reject(new Error('worker prepare rejected')))
+
+    try {
+      const source = document.body.appendChild(document.createElement('div'))
+      source.textContent = 'Abort worker prepare'
+      domMocks.snapshot.mockReturnValue(textSnapshot('AB'))
+      const abortCtrl = new AbortController()
+      domMocks.rasterize.mockImplementationOnce(() => {
+        const reason = new DOMException('aborted during rasterize', 'AbortError')
+        abortCtrl.abort(reason)
+        return Promise.reject(reason)
+      })
+
+      await expect(
+        DomSdf.create(renderer, source, {
+          observe: false,
+          atlasMode: 'cpu',
+          signal: abortCtrl.signal,
+        }),
+      ).rejects.toThrow('aborted during rasterize')
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      expect(preparation).toHaveBeenCalledOnce()
+      expect(unhandled).toHaveLength(0)
+    } finally {
+      process.off('unhandledRejection', onUnhandled)
+    }
+  })
+
+  it('disposes stagedExtras if updateSdfContent throws during commit and disposes owned tracedOutlines on DomSdf.dispose()', async () => {
+    const { updateSdfContent } = await import('../src/dom/updateSdfContent.js')
+    const disposeStaged = vi.fn()
+    const staged = {} as never
+    const geom = new InstancedBufferGeometry()
+    geom.setAttribute('sdfRect', new Float32BufferAttribute([0, 0, 10, 10], 4))
+    geom.setAttribute('sdfClip', new Float32BufferAttribute([0, 0, 10, 10], 4))
+    geom.setAttribute('sdfMeta', new Float32BufferAttribute([0, 0, 0, 0], 4))
+    const mesh = {
+      geometry: geom,
+      material: new SdfTextMaterial({
+        atlas: atlasWith('A').texture,
+        atlasWidth: 16,
+        atlasHeight: 16,
+        pxRange: 4,
+        bakeSize: 32,
+        maxSequence: 0,
+        motion: false,
+      }),
+    } as never
+    const ce = {
+      decMesh: () => null,
+      decorationsFit: () => true,
+      prepare: () => Object.assign(staged, { dispose: disposeStaged }),
+      commit: () => {
+        throw new Error('commit failed')
+      },
+    } as never
+    expect(() =>
+      updateSdfContent(
+        {
+          text: mesh,
+          ce,
+          animated: false,
+          omit: false,
+          svg: false,
+          prevSnapshot: textSnapshot('A'),
+          prevBackend: atlasWith('A'),
+          prevAtlasSize: 1,
+          canGeomOnly: true,
+          growable: false,
+          syncUniformDepth: vi.fn(),
+          swapGeometry: vi.fn(),
+        },
+        textSnapshot('A'),
+        atlasWith('A'),
+        { mode: 'none' },
+        null,
+      ),
+    ).toThrow('commit failed')
+    expect(disposeStaged).toHaveBeenCalledOnce()
+    geom.dispose()
+    ;(mesh as { material: { dispose(): void } }).material.dispose()
+
+    const tracedMod = await import('../src/windfoil/tracedOutlines.js')
+    const clearSpy = vi.fn()
+    const disposeSpy = vi.fn()
+    const createTracedSpy = vi.spyOn(tracedMod, 'createTracedOutlineProvider').mockReturnValueOnce({
+      provider: vi.fn(),
+      clear: clearSpy,
+      retain: vi.fn(),
+      dispose: disposeSpy,
+    })
+    try {
+      const source = document.body.appendChild(document.createElement('div'))
+      source.textContent = 'A'
+      domMocks.snapshot.mockReturnValue(textSnapshot('A'))
+      domMocks.rasterize.mockResolvedValue(raster())
+      domMocks.buildAtlas.mockResolvedValue(atlas())
+      domMocks.buildWindfoil.mockResolvedValueOnce(null)
+      const instance = await DomSdf.create(renderer, source, {
+        observe: false,
+        textBackend: 'windfoil',
+        windfoil: { fallback: 'sdf' },
+      })
+      instance.dispose()
+      expect(clearSpy).toHaveBeenCalledOnce()
+      expect(disposeSpy).toHaveBeenCalledOnce()
+      source.remove()
+    } finally {
+      createTracedSpy.mockRestore()
+    }
+  })
+})
+
+it('defers SDF patches until the first edit and replaces content if the chunk is unavailable', async () => {
+  vi.resetModules()
+  const load = vi.fn(() => {
+    throw new Error('optional patcher unavailable')
+  })
+  vi.doMock('../src/dom/updateSdfContent.js', load)
+  const retained = atlasWith('AB')
+  domMocks.snapshot.mockReturnValue(textSnapshot('A'))
+  const { DomSdf: ColdDomSdf } = await import('../src/dom/DomSdf.js')
+  const live = await ColdDomSdf.create(renderer, document.body, {
+    observe: false,
+    sharedAtlas: retained,
+  })
+  try {
+    await vi.dynamicImportSettled()
+    expect(load).not.toHaveBeenCalled()
+    const old = textMesh(live).geometry
+    const dispose = vi.spyOn(old, 'dispose')
+    domMocks.snapshot.mockReturnValue(textSnapshot('BA'))
+    await live.rebuild()
+    expect(load).toHaveBeenCalledOnce()
+    expect(textMesh(live).geometry).not.toBe(old)
+    expect(dispose).toHaveBeenCalledOnce()
+    expect(live.stats.glyphs).toBe(2)
+    expect(domMocks.rasterize).not.toHaveBeenCalled()
+  } finally {
+    live.dispose()
+    retained.dispose()
+    vi.doUnmock('../src/dom/updateSdfContent.js')
+    vi.resetModules()
+  }
 })

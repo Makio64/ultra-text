@@ -346,8 +346,12 @@ function createSlugContent(
       let built: { geometry: InstancedBufferGeometry; maxSequence: number } | null = null
       let stagedExtras: StagedExtras | null = null
       const releaseStaged = (): void => {
-        built?.geometry.dispose()
-        stagedExtras?.dispose()
+        const b = built
+        built = null
+        b?.geometry.dispose()
+        const s = stagedExtras
+        stagedExtras = null
+        s?.dispose()
       }
       try {
         if (!glyphsFit) {
@@ -376,49 +380,53 @@ function createSlugContent(
             drawable,
           )
         }
+
+        if (built) {
+          swapGeometry(text, built.geometry)
+          textMaterial.maxSequence.value = built.maxSequence
+          built = null
+        } else {
+          let updatedMax =
+            canGeomOnly &&
+            prevBackend === nextBackend &&
+            nextBackend.glyphs.size === prevAtlasSize &&
+            canUpdateGeometryOnly(prevSnapshot, nextSnapshot)
+              ? (nextBackend.reflowGeometry?.(g, nextSnapshot, nextStrength, true) ?? null)
+              : null
+          updatedMax ??= nextBackend.updateGeometry(
+            g,
+            nextSnapshot,
+            nextStrength,
+            true,
+            canOmitClip,
+            canOmitMeta,
+          )
+          if (updatedMax === null || (!materialClipped && hasClip(g))) {
+            releaseStaged()
+            if (updatedMax === null && hasClip(g) && g.hasAttribute('sdfMeta')) {
+              throw new Error('DomSlug: buffer mismatch')
+            }
+            return false
+          }
+          textMaterial.maxSequence.value = updatedMax
+        }
+        if (ce) {
+          ce.commit(
+            stagedExtras!,
+            nextSnapshot,
+            text.geometry,
+            animated,
+            liveMotion,
+            textMaterial.maxSequence.value,
+            drawable,
+            swapGeometry,
+          )
+          stagedExtras = null
+        }
       } catch (error) {
         releaseStaged()
         throw error
       }
-
-      if (built) {
-        swapGeometry(text, built.geometry)
-        textMaterial.maxSequence.value = built.maxSequence
-      } else {
-        let updatedMax =
-          canGeomOnly &&
-          prevBackend === nextBackend &&
-          nextBackend.glyphs.size === prevAtlasSize &&
-          canUpdateGeometryOnly(prevSnapshot, nextSnapshot)
-            ? (nextBackend.reflowGeometry?.(g, nextSnapshot, nextStrength, true) ?? null)
-            : null
-        updatedMax ??= nextBackend.updateGeometry(
-          g,
-          nextSnapshot,
-          nextStrength,
-          true,
-          canOmitClip,
-          canOmitMeta,
-        )
-        if (updatedMax === null || (!materialClipped && hasClip(g))) {
-          releaseStaged()
-          if (updatedMax === null && hasClip(g) && g.hasAttribute('sdfMeta')) {
-            throw new Error('DomSlug: buffer mismatch')
-          }
-          return false
-        }
-        textMaterial.maxSequence.value = updatedMax
-      }
-      ce?.commit(
-        stagedExtras!,
-        nextSnapshot,
-        text.geometry,
-        animated,
-        liveMotion,
-        textMaterial.maxSequence.value,
-        drawable,
-        swapGeometry,
-      )
       prevSnapshot = nextSnapshot
       prevBackend = nextBackend
       prevAtlasSize = nextBackend.glyphs.size
@@ -483,7 +491,7 @@ export class DomSlug extends Group {
     this.source = source
     const copy = { ...options }
     for (const key of ['motion', 'slug', 'svg', 'tone'] as const) {
-      if (typeof copy[key] === 'object') {
+      if (copy[key] && typeof copy[key] === 'object') {
         ;(copy as Record<string, unknown>)[key] = Object.freeze({ ...copy[key] })
       }
     }
@@ -640,6 +648,7 @@ export class DomSlug extends Group {
         reflowPromise = import('../text/reflow.js').then((mod) => {
           this.#rm = mod
         })
+        void reflowPromise.catch(() => undefined)
       }
       const customProvider = opts.outlineProvider ?? opts.slug?.outlineProvider
       const preloadTraced: Promise<typeof TracedOutlinesModule | null> | null =
@@ -660,6 +669,7 @@ export class DomSlug extends Group {
 
       const svgPromise =
         opts.svg && !this.#sm ? import('./svgCapture.js').then((m) => (this.#sm = m)) : null
+      void svgPromise?.catch(() => undefined)
 
       const layoutStarted = now()
       const rawSnapshot = withImmutableCapture(() =>
@@ -707,6 +717,7 @@ export class DomSlug extends Group {
               this.#em = mod
             })
           : null
+      void extrasPromise?.catch(() => undefined)
 
       const retained = this.#r
       const canReuseRetainedText =
@@ -849,14 +860,20 @@ export class DomSlug extends Group {
       })
       nextContent = null
       ownsNextRetained = false
-      if (oldContent && oldContent !== activeContent) oldContent.d()
-      if (oldRetained && oldRetained !== nextRetained) oldRetained.dispose()
+      try {
+        if (oldContent && oldContent !== activeContent) oldContent.d()
+      } finally {
+        if (oldRetained && oldRetained !== nextRetained) oldRetained.dispose()
+      }
       const reason: DomTextChangeReason = this.#in ? 'rebuild' : 'init'
       this.#in = true
       this.#oc(reason)
     } catch (error) {
-      nextContent?.d()
-      if (ownsNextRetained) nextRetained?.dispose()
+      try {
+        nextContent?.d()
+      } finally {
+        if (ownsNextRetained) nextRetained?.dispose()
+      }
       throw error
     } finally {
       finished = true
@@ -998,13 +1015,23 @@ export class DomSlug extends Group {
     this.#ro?.disconnect()
     this.#mo?.disconnect()
     this.#uf?.()
-    if (this.#c) {
-      this.remove(this.#c.g)
-      this.#c.d()
+    try {
+      if (this.#c) {
+        this.remove(this.#c.g)
+        this.#c.d()
+      }
+    } finally {
+      try {
+        this.#r?.dispose()
+      } finally {
+        try {
+          this.#pw?.dispose()
+        } finally {
+          this.#to?.clear()
+          this.#to?.dispose?.()
+        }
+      }
     }
-    this.#r?.dispose()
-    this.#pw?.dispose()
-    this.#to?.clear()
     this.#rf =
       this.#pw =
       this.#a =

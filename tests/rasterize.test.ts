@@ -352,6 +352,32 @@ describe('rasterizeGlyphAtlas', () => {
     expect(mixed.glyphs.get('sign')!.v1 * mixed.height).toBeLessThan(top)
   })
 
+  it.each(['context', 'readback'])(
+    'releases the GPU upload and colour probe canvases on %s failure',
+    async (failure) => {
+      const canvases: HTMLCanvasElement[] = []
+      vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation(function (
+        this: HTMLCanvasElement,
+      ) {
+        canvases.push(this)
+        return failure === 'context' && canvases.length === 2 ? null : context
+      } as never)
+      Object.assign(context, {
+        getImageData() {
+          throw new Error('readback failed')
+        },
+      })
+      await expect(
+        rasterizeGlyphAtlas(document, [glyph('😀')], { gpuUpload: true }),
+      ).rejects.toThrow(failure === 'context' ? 'Canvas 2D is unavailable' : 'readback failed')
+      expect(canvases).toHaveLength(2)
+      for (const canvas of canvases) {
+        expect(canvas.isConnected).toBe(false)
+        expect([canvas.width, canvas.height]).toEqual([0, 0])
+      }
+    },
+  )
+
   it('bakes on a canvas that is in the document with font smoothing off, and takes it out', async () => {
     const attached: boolean[] = []
     const canvases = new Set<HTMLCanvasElement>()

@@ -61,59 +61,62 @@ export async function buildCpuSdfAtlas(
 ): Promise<SdfAtlas> {
   const { width, height, pxRange, bakeSize, glyphs, shapeTop } = raster as RasterAtlas & ShapeRows
   const { signal, mipmaps = false, anisotropy = 1, cpuWorker } = options
-  signal?.throwIfAborted()
-  const useWorker = controllerPolicy
-    ? shouldUseCpuWorker(
-        width * height,
-        cpuWorker,
-        Boolean(preparedWorker && preparedWorker.error === undefined),
-      )
-    : cpuWorker !== false && typeof Worker !== 'undefined'
-  const workerImport = useWorker ? loadCpuWorkers() : undefined
   let sdf: Uint8Array | undefined
-  if (workerImport) {
-    let rgba = readPixels(raster)
-    try {
-      const { encodeInWorker } = await workerImport
-      // The worker takes the alpha out of the pixels directly via encodeSdfFromRgba.
-      sdf = await encodeInWorker(
-        rgba,
-        width,
-        height,
-        pxRange,
-        signal,
-        preparedWorker,
-        loadedEncoder,
-      )
-    } catch {
-      signal?.throwIfAborted()
-      // A worker can fail to load under CSP or an older bundler. Its transferred
-      // input may already be detached, so recapture before the synchronous fallback.
-      if (rgba.byteLength === 0) rgba = readPixels(raster)
-    }
+  try {
     signal?.throwIfAborted()
-    if (!sdf) {
-      let encode = loadedEncoder
-      if (!encode) {
-        encode = (await loadCpuEncoder()).encodeSdfFromRgba
+    const useWorker = controllerPolicy
+      ? shouldUseCpuWorker(
+          width * height,
+          cpuWorker,
+          Boolean(preparedWorker && preparedWorker.error === undefined),
+        )
+      : cpuWorker !== false && typeof Worker !== 'undefined'
+    const workerImport = useWorker ? loadCpuWorkers() : undefined
+    if (workerImport) {
+      let rgba = readPixels(raster)
+      try {
+        const { encodeInWorker } = await workerImport
+        // The worker takes the alpha out of the pixels directly via encodeSdfFromRgba.
+        sdf = await encodeInWorker(
+          rgba,
+          width,
+          height,
+          pxRange,
+          signal,
+          preparedWorker,
+          loadedEncoder,
+        )
+      } catch {
         signal?.throwIfAborted()
+        // A worker can fail to load under CSP or an older bundler. Its transferred
+        // input may already be detached, so recapture before the synchronous fallback.
+        if (rgba.byteLength === 0) rgba = readPixels(raster)
       }
-      sdf = encode(rgba, width, height, pxRange)
-    }
-  } else {
-    preparedWorker?.dispose()
-    const pendingEncoder = loadedEncoder ? null : loadCpuEncoder()
-    const slices = takeRasterSlices(raster.canvas)
-    if (slices && slices.top.byteLength + slices.bottom.byteLength === width * height * 4) {
-      const encodeSlices = loadedSliceEncoder ?? (await pendingEncoder!).encodeSdfFromRgbaSlices
       signal?.throwIfAborted()
-      sdf = encodeSlices(slices.top, slices.bottom, width, height, pxRange)
+      if (!sdf) {
+        let encode = loadedEncoder
+        if (!encode) {
+          encode = (await loadCpuEncoder()).encodeSdfFromRgba
+          signal?.throwIfAborted()
+        }
+        sdf = encode(rgba, width, height, pxRange)
+      }
     } else {
-      const rgba = readPixels(raster)
-      const encode = loadedEncoder ?? (await pendingEncoder!).encodeSdfFromRgba
-      signal?.throwIfAborted()
-      sdf = encode(rgba, width, height, pxRange)
+      const pendingEncoder = loadedEncoder ? null : loadCpuEncoder()
+      const slices = takeRasterSlices(raster.canvas)
+      if (slices && slices.top.byteLength + slices.bottom.byteLength === width * height * 4) {
+        const encodeSlices = loadedSliceEncoder ?? (await pendingEncoder!).encodeSdfFromRgbaSlices
+        signal?.throwIfAborted()
+        sdf = encodeSlices(slices.top, slices.bottom, width, height, pxRange)
+      } else {
+        const rgba = readPixels(raster)
+        const encode = loadedEncoder ?? (await pendingEncoder!).encodeSdfFromRgba
+        signal?.throwIfAborted()
+        sdf = encode(rgba, width, height, pxRange)
+      }
     }
+  } finally {
+    preparedWorker?.dispose()
   }
   const texture = new DataTexture(sdf, width, height, RedFormat, UnsignedByteType)
   texture.name = 'ultra-text runtime SDF atlas (CPU EDT)'

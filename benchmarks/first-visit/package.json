@@ -1,0 +1,10 @@
+{
+  "name": "ultra-text-first-visit-benchmark",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "msdf-bmfont-xml": "2.8.0",
+    "pngjs": "7.0.0",
+    "three-blocks": "1.0.0"
+  }
+}

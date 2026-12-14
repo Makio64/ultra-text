@@ -1,0 +1,20 @@
+entry,js_min_B,js_gzip_B,js_brotli_B,wasm_brotli_B
+"ultra-text (DomText + Text, SDF)",189876,74317,65851,0
+ultra-text (full root entry),278312,106420,92393,0
+ultra-text (Slug lazy increment),43900,19155,17486,0
+ultra-text/slug (standalone),148601,61153,54054,0
+ultra-text/vanilla (DomText + Text),127441,50854,45236,0
+ultra-text/slug-vanilla (standalone),119904,49066,43789,0
+troika-three-text (Text),115721,42115,36601,0
+troika-three-text (Text + BatchedText + preloadFont),122642,44296,38646,0
+@pmndrs/glyph (MSDF + Three + shaper Wasm),428453,122145,102514,391843
+@pmndrs/glyph/runtime-bake (MSDF Wasm fallback),428453,122145,102514,862882
+three.js FontLoader + ShapeGeometry (addons + line breaking),6003,1922,1696,0
+CanvasTexture (line breaking only),197,160,134,0
+three-blocks (MSDFText),12915,5051,4498,0
+three-blocks (BatchedMSDFText),15981,5957,5353,0
+three-msdf-text-utils (MSDFTextGeometry + MSDFTextNodeMaterial),55732,12325,10585,0
+lettra (createText + loadFont + loadFontTexture + warmup),10414,4668,4230,0
+"@foxglove/three-text (LabelPool, WebGPU)",12855,4364,3950,0
+three-text (vector Slug + HarfBuzz Wasm),90732,29587,26116,123380
+three-spritetext (SpriteText + line breaking),8985,2918,2635,0

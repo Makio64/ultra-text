@@ -1,0 +1,82 @@
+<!doctype html>
+<meta charset="utf-8" />
+<title>Paragraph resize through GPU completion</title>
+<pre id="results">Running…</pre>
+<script type="module">
+  const arms = [
+    { page: 'ultra', variant: 'reflow' },
+    { page: 'three-blocks', variant: 'msdf' },
+  ]
+  const scenes = [
+    { scene: 'P-flat', width: 600, glyphs: 1000 },
+    { scene: 'P-10k', width: 1520, glyphs: 10000 },
+  ]
+  const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+  const median = (values) => {
+    const sorted = [...values].sort((a, b) => a - b)
+    return (sorted[(sorted.length - 1) >> 1] + sorted[sorted.length >> 1]) / 2
+  }
+
+  async function measure({ page, variant }, { scene, width, glyphs }) {
+    const frame = document.createElement('iframe')
+    frame.width = 1600
+    frame.height = 1200
+    frame.src = '/page/' + page + '.html?' + new URLSearchParams({ scene, variant, state: 'C2' })
+    document.body.append(frame)
+    try {
+      const deadline = performance.now() + 30000
+      while (!frame.contentWindow.bench?.ready) {
+        if (frame.contentWindow.benchFailed || performance.now() > deadline)
+          throw new Error(frame.contentWindow.benchFailed || 'Could not initialize ' + page)
+        await pause(10)
+      }
+      const bench = frame.contentWindow.bench
+      const cold = await bench.cold()
+      const settled = await bench.verifyLastFrame(10)
+      if (cold.glyphs !== glyphs || !settled.complete || !settled.ink?.pixels)
+        throw new Error(page + ' first frame failed verification')
+
+      const samples = []
+      for (let step = 0; step < 64; step++) {
+        const result = await bench.relayout(width + (step < 32 ? step : 63 - step))
+        samples.push(result.ms)
+      }
+      const returned = await bench.matchesReference()
+      await bench.relayout(width + 30)
+      const moved = await bench.matchesReference()
+      if (returned.maxDelta > 2 || !(moved.maxDelta > 2) || bench.gpuErrors.length)
+        throw new Error(page + ' did not render the expected width changes')
+      return { page, scene, msPerFrame: median(samples), samples }
+    } finally {
+      frame.remove()
+    }
+  }
+
+  const output = document.getElementById('results')
+  try {
+    const rows = []
+    for (const scene of scenes) {
+      for (let round = 0; round < 4; round++) {
+        for (const arm of round % 2 ? [...arms].reverse() : arms) {
+          rows.push(await measure(arm, scene))
+        }
+      }
+    }
+    const summary = scenes.flatMap(({ scene }) =>
+      arms.map(({ page }) => ({
+        scene,
+        page,
+        msPerFrame: median(
+          rows.filter((r) => r.scene === scene && r.page === page).map((r) => r.msPerFrame),
+        ),
+      })),
+    )
+    output.textContent = JSON.stringify({ browser: navigator.userAgent, summary, rows }, null, 2)
+    console.log('Paragraph drag ' + JSON.stringify(summary))
+  } catch (error) {
+    output.textContent = error.stack
+    console.error(error)
+  } finally {
+    globalThis.dragBenchmarkDone = true
+  }
+</script>

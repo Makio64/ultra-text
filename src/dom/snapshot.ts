@@ -116,7 +116,10 @@ export const isHidden = (style: CSSStyleDeclaration): boolean => {
 }
 
 /** @internal Border and padding on one side of a box. jsdom reports a medium border where there is none. */
-export const inset = (style: CSSStyleDeclaration, side: 'Left' | 'Right' | 'Top'): number => {
+export const inset = (
+  style: CSSStyleDeclaration,
+  side: 'Left' | 'Right' | 'Top' | 'Bottom',
+): number => {
   const bwRaw = style[`border${side}Width`]
   const pad = style[`padding${side}`]
   let bw = 0
@@ -257,7 +260,8 @@ type WidthTables = readonly [Map<string, number>, Float64Array, Map<number, numb
 /** @internal */
 export const sharedWidthTables = new Map<string, WidthTables>()
 type CanvasFontMetrics = readonly [number, number]
-type SharedReqEntry = readonly [
+/** @internal */
+export type SharedReqEntry = readonly [
   prefix: string,
   asciiReqs: (GlyphRequest | undefined)[],
   extraReqs: Map<string, [GlyphRequest, number]>,
@@ -268,15 +272,18 @@ type FontEntry = readonly [FontStyleSnapshot, string, WidthTables, number, Share
 let nextSnapEpoch = 0
 /** @internal */
 export const allocateSnapEpoch = (): number => ++nextSnapEpoch
-const sharedMetricsByFont = new Map<string, CanvasFontMetrics>()
+/** @internal */
+export const sharedMetricsByFont = new Map<string, CanvasFontMetrics>()
 const sharedFontEntries = new Map<string, FontEntry>()
 /** @internal */
 export const sharedReqCaches = new Map<string, SharedReqEntry>()
+const sharedMonoAdvances = new Map<string, number>()
 const SHARED_MAPS: readonly Map<unknown, unknown>[] = [
   sharedWidthTables,
   sharedMetricsByFont,
   sharedFontEntries,
   sharedReqCaches,
+  sharedMonoAdvances,
 ]
 let cachedTextRuns = new WeakMap<Text, CachedWidthRun>()
 /** @internal */
@@ -334,6 +341,7 @@ type FlatTextCache = [
   boxHeight: number,
   height: number,
   boMask: number,
+  scrollHeight: number,
 ]
 const SYNTH_RECT = { left: 0, top: 0, bottom: 0, width: 0, height: 0 }
 const SYNTH_RECTS = [SYNTH_RECT] as unknown as DOMRectList
@@ -490,36 +498,235 @@ function cappedSet<K, V>(map: Map<K, V>, max: number, key: K, value: V): void {
   map.set(key, value)
 }
 
-function sheetSig(el: Element, collect = true, rules?: CSSRuleList): string | null {
+const COMPLEX_SEL_RE = /[:+~]|\[style\b/i
+
+function walkStyleRules(root: Element, onRule: (r: CSSStyleRule, sel: string) => boolean): boolean {
   try {
-    let sig = ''
-    if (rules) {
+    const sheets = (root.getRootNode() as { styleSheets?: StyleSheetList }).styleSheets
+    if (!sheets?.length) return true
+    const walk = (rules: CSSRuleList): boolean => {
       for (const r of rules) {
-        if (
-          ('selectorText' in r && /[:+~]|\[style\b/i.test((r as CSSStyleRule).selectorText)) ||
-          ('cssRules' in r
-            ? 'start' in r ||
-              sheetSig(el, false, (r as { cssRules: CSSRuleList }).cssRules) === null
-            : 'href' in r)
-        ) {
-          return null
+        if ('selectorText' in r) {
+          const nested = (r as { cssRules?: CSSRuleList | null }).cssRules
+          if (
+            (nested && nested.length > 0) ||
+            !onRule(r as CSSStyleRule, (r as CSSStyleRule).selectorText)
+          ) {
+            return false
+          }
+        } else if ('cssRules' in r) {
+          if ('start' in r || 'end' in r || !walk((r as CSSGroupingRule).cssRules)) return false
+        } else if ('href' in r) {
+          return false
         }
-        if (collect) sig += r.cssText
       }
-      return sig
+      return true
     }
-    const sheets = (el.getRootNode() as { styleSheets?: StyleSheetList }).styleSheets
-    if (!sheets?.length) return ''
     for (const s of sheets) {
-      if (s.disabled) continue
-      const part = sheetSig(el, collect, s.cssRules)
-      if (part === null) return null
-      if (collect) sig += part
+      if (!s.disabled && !walk(s.cssRules)) return false
     }
-    return sig
+    return true
   } catch {
-    return null
+    return false
   }
+}
+
+/** @internal */
+export function sheetSig(el: Element): string | null {
+  let sig = ''
+  return walkStyleRules(el, (r, sel) => {
+    if (COMPLEX_SEL_RE.test(sel)) return false
+    sig += r.cssText
+    return true
+  })
+    ? sig
+    : null
+}
+
+const GUARD_PSEUDO_END_RE =
+  /::(?:before|after|placeholder|selection|backdrop|marker|-webkit-[\w-]+)\s*$/i
+const GUARD_SIMPLE_RE = /^([a-zA-Z*][\w-]*)?((?:[#.][a-zA-Z_-][\w-]*)*)$/
+
+function skipCssBalanced(s: string, start: number): number {
+  const n = s.length
+  const open = s.charCodeAt(start)
+  let quote = open === 34 || open === 39 ? open : 0
+  let paren = open === 40 ? 1 : 0
+  let bracket = open === 91 ? 1 : 0
+  for (let i = start + 1; i < n; i++) {
+    const c = s.charCodeAt(i)
+    if (quote) {
+      if (c === 92) i++
+      else if (c === quote) quote = 0
+    } else if (c === 34 || c === 39) {
+      quote = c
+    } else if (c === 40) {
+      paren++
+    } else if (c === 41) {
+      if (paren === 0) return -1
+      if (--paren === 0 && bracket === 0) return i
+    } else if (c === 91) {
+      bracket++
+    } else if (c === 93) {
+      if (bracket === 0) return -1
+      if (--bracket === 0 && paren === 0) return i
+    }
+  }
+  return -1
+}
+
+function pickCompoundToken(comp: string, skip: Set<string> | null): string | null | undefined {
+  let stripped = ''
+  let last = 0
+  for (let i = 0; i < comp.length; i++) {
+    const c = comp.charCodeAt(i)
+    if (c === 34 || c === 39 || c === 41 || c === 93) return null
+    if (c === 40 || c === 91) {
+      const end = skipCssBalanced(comp, i)
+      if (end < 0) return null
+      stripped += comp.slice(last, i)
+      i = end
+      last = end + 1
+    }
+  }
+  stripped = (last ? stripped + comp.slice(last) : comp).replace(/::?[\w-]+/g, '')
+  const m = GUARD_SIMPLE_RE.exec(stripped)
+  if (!m) return null
+  const clsPart = m[2]
+  if (clsPart) {
+    let i = 0
+    while (i < clsPart.length) {
+      let next = i + 1
+      while (
+        next < clsPart.length &&
+        clsPart.charCodeAt(next) !== 35 &&
+        clsPart.charCodeAt(next) !== 46
+      ) {
+        next++
+      }
+      const tok = clsPart.slice(i, next)
+      if (!skip?.has(tok)) return tok
+      i = next
+    }
+  }
+  const tag = m[1]
+  if (tag && tag !== '*') {
+    const low = tag.toLowerCase()
+    if (!skip?.has(low)) return low
+  }
+  return undefined
+}
+
+function guardOneSelector(
+  rawSel: string,
+  ancTokens: Set<string>,
+  rootIsDoc: boolean,
+  blocked: Set<string>,
+): boolean {
+  const sel = rawSel.trim()
+  if (!sel || !COMPLEX_SEL_RE.test(sel)) return true
+  if (sel === ':root') return !rootIsDoc
+  if (GUARD_PSEUDO_END_RE.test(sel)) return true
+  if (sel.includes('\\')) return false
+  const compounds: string[] = []
+  let start = 0
+  const n = sel.length
+  const skipWs = (j: number): number => {
+    while (j < n && /\s/.test(sel[j]!)) j++
+    return j
+  }
+  for (let i = 0; i < n; i++) {
+    const c = sel.charCodeAt(i)
+    if (c === 41 || c === 93) return false
+    if (c === 34 || c === 39 || c === 40 || c === 91) {
+      i = skipCssBalanced(sel, i)
+      if (i < 0) return false
+      continue
+    }
+    if (c === 62 || c === 43 || c === 126 || c === 32 || c === 9 || c === 10 || c === 13) {
+      const part = sel.slice(start, i)
+      if (!part) return false
+      compounds.push(part)
+      let j = skipWs(i)
+      let comb = 32
+      if (j < n) {
+        const nc = sel.charCodeAt(j)
+        if (nc === 62 || nc === 43 || nc === 126) {
+          comb = nc
+          j = skipWs(j + 1)
+        }
+      }
+      if (j >= n) return false
+      if (comb === 43 || comb === 126) compounds.length = 0
+      start = j
+      i = j - 1
+    }
+  }
+  const tail = sel.slice(start)
+  if (!tail) return false
+  for (let j = compounds.length - 1; j >= 0; j--) {
+    const tok = pickCompoundToken(compounds[j]!, ancTokens)
+    if (tok === null) return false
+    if (tok) {
+      blocked.add(tok)
+      return true
+    }
+  }
+  const tok = pickCompoundToken(tail, null)
+  if (!tok) return false
+  blocked.add(tok)
+  return true
+}
+
+function guardSelectorList(
+  selText: string,
+  ancTokens: Set<string>,
+  rootIsDoc: boolean,
+  blocked: Set<string>,
+): boolean {
+  let start = 0
+  for (let i = 0; i < selText.length; i++) {
+    const c = selText.charCodeAt(i)
+    if (c === 41 || c === 93) return false
+    if (c === 34 || c === 39 || c === 40 || c === 91) {
+      i = skipCssBalanced(selText, i)
+      if (i < 0) return false
+    } else if (c === 44) {
+      if (!guardOneSelector(selText.slice(start, i), ancTokens, rootIsDoc, blocked)) return false
+      start = i + 1
+    }
+  }
+  return guardOneSelector(selText.slice(start), ancTokens, rootIsDoc, blocked)
+}
+
+function buildStyleGuard(root: Element): Set<string> | null {
+  const ancTokens = new Set<string>()
+  for (let anc: Element | null = root; anc; anc = anc.parentElement) {
+    ancTokens.add(anc.localName)
+    if (anc.id) ancTokens.add('#' + anc.id)
+    const cl = anc.classList
+    for (let i = 0, n = cl.length; i < n; i++) ancTokens.add('.' + cl[i]!)
+  }
+  const rootIsDoc = root === root.ownerDocument.documentElement
+  const blocked = new Set<string>()
+  return walkStyleRules(
+    root,
+    (_r, selText) =>
+      !COMPLEX_SEL_RE.test(selText) || guardSelectorList(selText, ancTokens, rootIsDoc, blocked),
+  )
+    ? blocked
+    : null
+}
+
+function isBlockedByGuard(el: Element, blocked: Set<string>): boolean {
+  if (blocked.has(el.localName)) return true
+  const id = el.id
+  if (id && blocked.has('#' + id)) return true
+  const cl = el.classList
+  for (let i = 0, n = cl.length; i < n; i++) {
+    if (blocked.has('.' + cl[i]!)) return true
+  }
+  return false
 }
 
 function measureExpansionBoxes(
@@ -659,7 +866,8 @@ export function offLayoutGrid(
   )
 }
 
-function layoutDescents(
+/** @internal */
+export function layoutDescents(
   context: MetricsContext,
   boxHeights: ReadonlyMap<FontStyleSnapshot, number>,
   scales: readonly number[],
@@ -791,7 +999,7 @@ export type RangeSnapCtx = [
   requests: Map<string, GlyphRequest>,
   paintLines: number[],
   lineTops: number[],
-  textRuns: [FontStyleSnapshot, number, number][],
+  textRuns: [FontStyleSnapshot, number, number, (number | undefined)?][],
   hitRuns: [FontStyleSnapshot, number, number, number | undefined][],
   boxHeights: Map<FontStyleSnapshot, number>,
   grid: LayoutGrid,
@@ -850,7 +1058,8 @@ export const inlineStyleKey = (inline: InlineStyle): string => {
   return (inline[19] = `${inline[6]}|${inline[1].key}|${inline[10]}|${inline[11]}|${inline[16]}|${inline[13]}|${inline[14]}|${c[0]},${c[1]},${c[2]},${c[3]}`)
 }
 
-function makeRangeGlyph(
+/** @internal */
+export function makeRangeGlyph(
   glyphKey: string,
   fontSize: number,
   originX: number,
@@ -886,13 +1095,12 @@ function patchPreviousAdvance(
   previous: MutableGlyph,
   originX: number,
   setDec: boolean,
-  writeAt = -1,
 ): void {
   const nextAdvance = originX - previous.originX
   const setDecWidth = setDec && previous.decorationWidth === undefined
   if (nextAdvance !== previous.advance || setDecWidth) {
     const glyphs = s[14]
-    const endIdx = writeAt >= 0 ? writeAt : glyphs.length
+    const endIdx = glyphs.length
     if (s[27] === endIdx) {
       const copy = { ...previous, advance: nextAdvance } as MutableGlyph
       if (setDecWidth) copy.decorationWidth = previous.advance
@@ -916,7 +1124,6 @@ function pushRangeGlyph(
   curGap: number,
   curForced: boolean,
   isCjkSoft: boolean,
-  writeAt = -1,
 ): void {
   const glyphs = s[14]
   const blockIndex = s[29]
@@ -927,12 +1134,11 @@ function pushRangeGlyph(
   const color = inline[15]
   const z = inline[16]
   const decorations = inline[0]
-  const endIdx = writeAt >= 0 ? writeAt : glyphs.length
-  const previous = glyphs[endIdx - 1]
+  const previous = glyphs[glyphs.length - 1]
   const sameBlock = previous?.block === blockIndex
   const lineChanged = sameBlock && previous.lineBottom !== lineBottom
   if (sameBlock && !lineChanged && previous.shapeGroup === undefined) {
-    patchPreviousAdvance(s, previous, originX, !!(curGap || curAfterSpace || isCjkSoft), writeAt)
+    patchPreviousAdvance(s, previous, originX, !!(curGap || curAfterSpace || isCjkSoft))
   }
   const soft = !sameBlock || isCjkSoft || (curAfterSpace && !(curForced && lineChanged))
   const glyph = makeRangeGlyph(
@@ -960,8 +1166,7 @@ function pushRangeGlyph(
     glyph.decorations = decorations
     glyph.decorationWidth = glyph.advance
   }
-  if (writeAt >= 0) glyphs[writeAt] = glyph
-  else glyphs.push(glyph)
+  glyphs.push(glyph)
 }
 
 let fastLeadKind: 0 | 1 | 2 = 0
@@ -1231,12 +1436,14 @@ function pushTextRun(
   font: FontStyleSnapshot,
   runStart: number,
   boxHeight: number,
+  bo?: number,
 ): void {
   s[53] = boxHeight
   const tr = s[18]
   const prev = tr[tr.length - 1]
-  if (prev?.[0] === font && prev[2] === runStart) prev[2] = s[14].length
-  else tr.push([font, runStart, s[14].length])
+  if (prev?.[0] === font && prev[2] === runStart && prev[3] === bo) prev[2] = s[14].length
+  else
+    tr.push(bo !== undefined ? [font, runStart, s[14].length, bo] : [font, runStart, s[14].length])
   if (!s[20].has(font)) s[20].set(font, boxHeight)
 }
 
@@ -1248,6 +1455,7 @@ export function runFastTextNode(
   textData: string,
   runStart: number,
   useSynth = false,
+  synthScrollH = -1,
 ): boolean {
   const [
     ,
@@ -1351,7 +1559,12 @@ export function runFastTextNode(
     if (wordCount < 0) return false
     if (
       useSynth &&
-      (!fastAllAscii || fastHasConsecSpace || fastHasNewline || fastLeadKind || fastTrailSpace)
+      (!fastAllAscii ||
+        fastHasConsecSpace ||
+        fastHasNewline ||
+        fastLeadKind ||
+        fastTrailSpace ||
+        (synthScrollH >= 0 && s[28].scrollHeight !== synthScrollH))
     )
       return false
     totalChars = fastTotalChars
@@ -1768,6 +1981,968 @@ export function runFastTextNode(
   }
   if (cjk) s[43] = trailSpace ? '' : textData[len - 1]!
   return true
+}
+
+const PRE_MONO_UNSAFE_EXTRA =
+  /[\s\u00ad\u0590-\u08ff\u1100-\u11ff\u200c-\u200f\u202a-\u202e\u2066-\u2069\u2e80-\udfff\uf900-\uffff]|\p{M}|\p{Extended_Pictographic}/u
+const MONO_KERN_PAIRS = ['AV', 'To', 'Wa'] as const
+const MAX_PRE_MONO_LINES = 2048
+
+const pmFragNodes: Text[] = []
+const pmFragStarts: number[] = []
+const pmFragEnds: number[] = []
+const pmFragTexts: string[] = []
+const pmFragInlines: InlineStyle[] = []
+const pmFragRows: number[] = []
+const pmFragX64s: number[] = []
+const pmFragVisStarts: number[] = []
+const pmFragVisEnds: number[] = []
+const pmExtraCodes: number[] = []
+const pmExtraNodes: Text[] = []
+const pmExtraOffs: number[] = []
+const pmExtraRows: number[] = []
+const pmExtraLeftX64s: number[] = []
+const pmExtraRightX64s: number[] = []
+const pmExtraVisited = new Set<number>()
+
+function monoAdvanceOf(
+  layoutFont: string,
+  widths: Map<string, number>,
+  asciiWidths: Float64Array,
+  pairWidths: Map<number, number>,
+  me: MeasureEnv,
+): number {
+  const cached = sharedMonoAdvances.get(layoutFont)
+  if (cached !== undefined) return cached
+  const adv = me[2](layoutFont, widths, asciiWidths, ' ')
+  if (!(adv > 0)) {
+    cappedSet(sharedMonoAdvances, MAX_SHARED_FONT_CACHES, layoutFont, 0)
+    return 0
+  }
+  for (let c = 33; c <= 126; c++) {
+    if (me[2](layoutFont, widths, asciiWidths, SINGLE_CHAR[c]!) !== adv) {
+      cappedSet(sharedMonoAdvances, MAX_SHARED_FONT_CACHES, layoutFont, 0)
+      return 0
+    }
+  }
+  const doubleAdv = adv * 2
+  for (const pair of MONO_KERN_PAIRS) {
+    if (me[3](layoutFont, widths, pairWidths, pair, 1) !== doubleAdv) {
+      cappedSet(sharedMonoAdvances, MAX_SHARED_FONT_CACHES, layoutFont, 0)
+      return 0
+    }
+  }
+  cappedSet(sharedMonoAdvances, MAX_SHARED_FONT_CACHES, layoutFont, adv)
+  return adv
+}
+
+function hasNoPseudoContent(view: Window, el: Element, checkCss: boolean): boolean {
+  if (!checkCss && el.localName !== 'q') return true
+  const before = view.getComputedStyle(el, '::before').content
+  if (before !== 'none' && before !== 'normal' && before !== '') return false
+  const after = view.getComputedStyle(el, '::after').content
+  return after === 'none' || after === 'normal' || after === ''
+}
+
+function hasCleanPreMonoBox(
+  cs: CSSStyleDeclaration,
+  inline: InlineStyle,
+  view: Window,
+  el: Element,
+  checkPseudo: boolean,
+): boolean {
+  return (
+    inline[0].length === 0 &&
+    !inline[17] &&
+    inline[10] === 0 &&
+    inline[11] === 0 &&
+    cs.direction === 'ltr' &&
+    (!cs.transform || cs.transform === 'none') &&
+    (!cs.scale || cs.scale === 'none') &&
+    (!cs.rotate || cs.rotate === 'none') &&
+    (!cs.translate || cs.translate === 'none') &&
+    hasNoPseudoContent(view, el, checkPseudo)
+  )
+}
+
+function isPreMonoInlineStyle(
+  el: HTMLElement,
+  styleOf: (el: Element) => CSSStyleDeclaration,
+  resolveSpanInline: (el: HTMLElement) => InlineStyle | null,
+  view: Window,
+  blockLayoutFont: string,
+  blockFont: FontStyleSnapshot,
+  lineHeightRaw: string,
+  checkPseudo: boolean,
+): InlineStyle | null {
+  const candidate = resolveSpanInline(el)
+  if (candidate?.[6] !== blockLayoutFont || candidate[1] !== blockFont) return null
+  const cs = styleOf(el)
+  if (
+    (cs.display && cs.display !== 'inline') ||
+    (cs.position && cs.position !== 'static') ||
+    (cs.float && cs.float !== 'none') ||
+    inset(cs, 'Left') !== 0 ||
+    inset(cs, 'Right') !== 0 ||
+    (cs.marginLeft && cs.marginLeft !== '0px' && cs.marginLeft !== '0') ||
+    (cs.marginRight && cs.marginRight !== '0px' && cs.marginRight !== '0') ||
+    (cs.verticalAlign && cs.verticalAlign !== 'baseline') ||
+    (cs.whiteSpace && cs.whiteSpace !== 'pre') ||
+    (cs.unicodeBidi && cs.unicodeBidi !== 'normal') ||
+    (cs.lineHeight && cs.lineHeight !== lineHeightRaw && cs.lineHeight !== '0px') ||
+    !hasCleanPreMonoBox(cs, candidate, view, el, checkPseudo)
+  ) {
+    return null
+  }
+  return candidate
+}
+
+interface PreMonoBlockState {
+  disabled: boolean
+  hasFloat: boolean
+  calibrated: boolean
+  lineStartX64: number
+  readonly lineHeight: number
+  readonly lineHeightRaw: string
+  readonly blockInline: InlineStyle
+  readonly adv: number
+  readonly adv64: number
+  readonly spanCache: Map<string, InlineStyle | null> | null
+  readonly extraVerified: Map<number, boolean>
+  readonly checkPseudo: boolean
+  provisionalBoSet: boolean
+  provisionalBo: number | undefined
+  readonly resolveBo: (font: FontStyleSnapshot, boxHeight: number) => number | undefined
+}
+
+function tryPreMonoChunk(
+  s: RangeSnapCtx,
+  pm: PreMonoBlockState,
+  startNode: Node,
+  startX64: number,
+  block: Element,
+  blockRect: DOMRect,
+  insetLeft: number,
+  blockSet: Set<Element> | null,
+  defaultIgnoreAttr: boolean,
+  styleGuard: Set<string> | null,
+  styleOf: (el: Element) => CSSStyleDeclaration,
+  resolveSpanInline: (el: HTMLElement) => InlineStyle | null,
+  view: Window,
+): readonly [nextNode: Node | null, consumedNodes: number, nextX64: number] | null {
+  if (pm.disabled) return null
+  const range = s[13]
+  const me = s[24]
+  const blockInline = pm.blockInline
+  const blockFont = blockInline[1]
+  const blockLayoutFont = blockInline[6]
+  const blockWidths = blockInline[7]
+  const blockAsciiWidths = blockInline[8]
+  const adv = pm.adv
+  const adv64 = pm.adv64
+  const lineH = pm.lineHeight
+  const lineHeightRaw = pm.lineHeightRaw
+  const spanCache = pm.spanCache
+  const extraVerified = pm.extraVerified
+
+  pmExtraCodes.length = 0
+  pmExtraNodes.length = 0
+  pmExtraOffs.length = 0
+  pmExtraRows.length = 0
+  pmExtraLeftX64s.length = 0
+  pmExtraRightX64s.length = 0
+  pmExtraVisited.clear()
+
+  try {
+    let fragCount = 0
+    let row = 0
+    let curX64 = startX64
+    let cur: Node | null = startNode
+    let lastValidNext: Node | null = startNode
+    let lastValidConsumed = 0
+    let lastValidFragCount = 0
+    let lastValidRow = 0
+    let consumed = 0
+    let endsAtLineStart = true
+
+    while (cur) {
+      const nt = cur.nodeType
+      let tn: Text | null = null
+      let inline: InlineStyle | null = null
+      let addConsumed = 1
+      if (nt === 3) {
+        tn = cur as Text
+        inline = blockInline
+      } else if (nt === 1) {
+        const el = cur as HTMLElement
+        if (blockSet && blockSet.size > 1 && blockSet.has(el)) break
+        const fc = el.firstChild
+        if (fc !== null && (fc.nodeType !== 3 || fc.nextSibling !== null)) break
+        let cls = ''
+        const canCache =
+          spanCache &&
+          defaultIgnoreAttr &&
+          el.tagName === 'SPAN' &&
+          (cls = el.className) !== '' &&
+          el.attributes.length === 1
+        let resolved = canCache ? spanCache.get(cls) : undefined
+        if (resolved === undefined) {
+          resolved =
+            styleGuard && isBlockedByGuard(el, styleGuard)
+              ? null
+              : isPreMonoInlineStyle(
+                  el,
+                  styleOf,
+                  resolveSpanInline,
+                  view,
+                  blockLayoutFont,
+                  blockFont,
+                  lineHeightRaw,
+                  pm.checkPseudo,
+                )
+          if (canCache) spanCache.set(cls, resolved)
+        }
+        if (!resolved) break
+        inline = resolved
+        if (fc) {
+          tn = fc as Text
+          addConsumed = 2
+        }
+      } else {
+        break
+      }
+
+      if (tn) {
+        const text = tn.data
+        const len = text.length
+        let nodeOk = true
+        let segStart = 0
+        const savedFragCount = fragCount
+        const savedRow = row
+        const savedX64 = curX64
+        const savedExtraLen = pmExtraCodes.length
+        while (segStart < len) {
+          let nl = text.indexOf('\n', segStart)
+          if (nl < 0) nl = len
+          const segLen = nl - segStart
+          if (segLen > 0) {
+            let visStart = -1
+            let visEnd = -1
+            for (let i = segStart; i < nl; i++) {
+              const c = text.charCodeAt(i)
+              if ((c - 33) >>> 0 < 94) {
+                if (visStart < 0) visStart = i
+                visEnd = i + 1
+                continue
+              }
+              if (c === 32) continue
+              if (c < 32 || c >= 0xd800) {
+                nodeOk = false
+                break
+              }
+              const ev = extraVerified.get(c)
+              if (ev === false) {
+                nodeOk = false
+                break
+              }
+              if (ev === undefined) {
+                const ch = text[i]!
+                if (
+                  PRE_MONO_UNSAFE_EXTRA.test(ch) ||
+                  isEmojiCandidate(ch) ||
+                  me[2](blockLayoutFont, blockWidths, blockAsciiWidths, ch) !== adv
+                ) {
+                  extraVerified.set(c, false)
+                  nodeOk = false
+                  break
+                }
+                if (!pmExtraVisited.has(c)) {
+                  const k = i - segStart
+                  pmExtraVisited.add(c)
+                  pmExtraCodes.push(c)
+                  pmExtraNodes.push(tn)
+                  pmExtraOffs.push(i)
+                  pmExtraRows.push(row)
+                  pmExtraLeftX64s.push(curX64 + Math.floor(adv64 * k))
+                  pmExtraRightX64s.push(curX64 + Math.ceil(adv64 * (k + 1)))
+                }
+              }
+              if (visStart < 0) visStart = i
+              visEnd = i + 1
+            }
+            if (!nodeOk) break
+            pmFragNodes[fragCount] = tn
+            pmFragStarts[fragCount] = segStart
+            pmFragEnds[fragCount] = nl
+            pmFragTexts[fragCount] = text
+            pmFragInlines[fragCount] = inline
+            pmFragRows[fragCount] = row
+            pmFragX64s[fragCount] = curX64
+            pmFragVisStarts[fragCount] = visStart
+            pmFragVisEnds[fragCount] = visEnd
+            fragCount++
+            curX64 += Math.ceil(adv64 * segLen)
+          }
+          if (nl < len) {
+            curX64 = 0
+            row++
+          }
+          segStart = nl + 1
+        }
+        if (!nodeOk) {
+          fragCount = savedFragCount
+          row = savedRow
+          curX64 = savedX64
+          pmExtraCodes.length = savedExtraLen
+          break
+        }
+        endsAtLineStart = curX64 === 0
+      }
+      consumed += addConsumed
+      cur = cur.nextSibling
+      if (endsAtLineStart) {
+        lastValidNext = cur
+        lastValidConsumed = consumed
+        lastValidFragCount = fragCount
+        lastValidRow = row
+        if (row >= MAX_PRE_MONO_LINES) break
+      }
+    }
+
+    // Prefer stopping on a newline boundary so the next chunk resumes at line start.
+    if (!endsAtLineStart && cur !== null) {
+      if (lastValidConsumed === 0) return null
+      fragCount = lastValidFragCount
+      row = lastValidRow
+      consumed = lastValidConsumed
+      cur = lastValidNext
+      endsAtLineStart = true
+      while (pmExtraCodes.length > 0 && pmExtraRows[pmExtraCodes.length - 1]! >= row) {
+        pmExtraCodes.length--
+      }
+    }
+
+    let totalChars = 0
+    let longestVisFrag = -1
+    let longestVisLen = 0
+    let widestVisFrag = -1
+    let widestRight64 = -Infinity
+    let firstVisFrag = -1
+    let lastVisFrag = -1
+    for (let f = 0; f < fragCount; f++) {
+      const fStart = pmFragStarts[f]!
+      const segLen = pmFragEnds[f]! - fStart
+      totalChars += segLen
+      if (pmFragVisStarts[f]! >= 0) {
+        if (firstVisFrag < 0) firstVisFrag = f
+        lastVisFrag = f
+        if (segLen > longestVisLen) {
+          longestVisLen = segLen
+          longestVisFrag = f
+        }
+        const right64 = pmFragX64s[f]! + Math.ceil(adv64 * (pmFragVisEnds[f]! - fStart))
+        if (right64 > widestRight64) {
+          widestRight64 = right64
+          widestVisFrag = f
+        }
+      }
+    }
+
+    if (firstVisFrag < 0 || (totalChars < 6 && fragCount < 2 && row < 1)) {
+      return null
+    }
+    if (!pm.calibrated && consumed === 1 && row < 2) return null
+
+    // Probe 1: first visible character of firstVisFrag
+    const fNode = pmFragNodes[firstVisFrag]!
+    const fStart = pmFragStarts[firstVisFrag]!
+    const fVis = pmFragVisStarts[firstVisFrag]!
+    const fRow = pmFragRows[firstVisFrag]!
+    const fOffInFrag = fVis - fStart
+    const fRelLeft64 = pmFragX64s[firstVisFrag]! + Math.floor(adv64 * fOffInFrag)
+    const fRelRight64 = pmFragX64s[firstVisFrag]! + Math.ceil(adv64 * (fOffInFrag + 1))
+    range.setEnd(fNode, fVis + 1)
+    range.setStart(fNode, fVis)
+    const d0 = range.getBoundingClientRect()
+    if (!(d0.height > 0 && d0.width > 0)) return null
+
+    if (!pm.calibrated) {
+      if (longestVisFrag < 0 || longestVisLen < 2) return null
+      const cNode = pmFragNodes[longestVisFrag]!
+      const cStart = pmFragStarts[longestVisFrag]!
+      const cEnd = pmFragEnds[longestVisFrag]!
+      const cX64 = pmFragX64s[longestVisFrag]!
+      const cLen = cEnd - cStart
+      range.setEnd(cNode, cEnd)
+      range.setStart(cNode, cStart)
+      const cRects = range.getClientRects()
+      if (cRects.length !== 1) return null
+      const cFull = cRects[0]!
+      range.setEnd(cNode, cStart + 2)
+      range.setStart(cNode, cStart + 1)
+      const c1 = range.getBoundingClientRect()
+      const seed = Math.round((blockRect.left + insetLeft) * 64)
+      let matched = NaN
+      for (let d = -3; d <= 3; d++) {
+        const cand = seed + d
+        if (
+          Math.fround((cand + fRelLeft64) / 64) === d0.left &&
+          Math.fround((cand + fRelRight64) / 64) === d0.right &&
+          Math.fround((cand + cX64) / 64) === cFull.left &&
+          Math.fround((cand + cX64 + Math.ceil(adv64 * cLen)) / 64) === cFull.right &&
+          Math.fround((cand + cX64 + Math.floor(adv64)) / 64) === c1.left &&
+          Math.fround((cand + cX64 + Math.ceil(adv64 * 2)) / 64) === c1.right
+        ) {
+          if (!Number.isNaN(matched)) {
+            pm.disabled = true
+            return null
+          }
+          matched = cand
+        }
+      }
+      if (Number.isNaN(matched)) {
+        pm.disabled = true
+        return null
+      }
+      pm.lineStartX64 = matched
+      pm.calibrated = true
+    } else {
+      const lsx = pm.lineStartX64
+      if (
+        Math.fround((lsx + fRelLeft64) / 64) !== d0.left ||
+        Math.fround((lsx + fRelRight64) / 64) !== d0.right
+      ) {
+        return null
+      }
+    }
+
+    const lineStartX64 = pm.lineStartX64
+    const baseTop = d0.top - fRow * lineH
+    const baseBottom = d0.bottom - fRow * lineH
+    const baseHeight = d0.height
+
+    // Probe 2: last visible character of lastVisFrag
+    const checkCharAt = (
+      tn: Text,
+      off: number,
+      rRow: number,
+      relLeft64: number,
+      relRight64: number,
+    ): boolean => {
+      range.setEnd(tn, off + 1)
+      range.setStart(tn, off)
+      const b = range.getBoundingClientRect()
+      return (
+        b.height === baseHeight &&
+        b.top === Math.fround(baseTop + rRow * lineH) &&
+        b.bottom === Math.fround(baseBottom + rRow * lineH) &&
+        b.left === Math.fround((lineStartX64 + relLeft64) / 64) &&
+        b.right === Math.fround((lineStartX64 + relRight64) / 64)
+      )
+    }
+
+    // Probe 2 & 3: last visible character of lastVisFrag and widest visible fragment
+    const probeLast = (fIdx: number): boolean => {
+      const node = pmFragNodes[fIdx]!
+      const visLast = pmFragVisEnds[fIdx]! - 1
+      if (node === fNode && visLast === fVis) return true
+      const off = visLast - pmFragStarts[fIdx]!
+      return checkCharAt(
+        node,
+        visLast,
+        pmFragRows[fIdx]!,
+        pmFragX64s[fIdx]! + Math.floor(adv64 * off),
+        pmFragX64s[fIdx]! + Math.ceil(adv64 * (off + 1)),
+      )
+    }
+    if (
+      !probeLast(lastVisFrag) ||
+      (widestVisFrag >= 0 && widestVisFrag !== lastVisFrag && !probeLast(widestVisFrag))
+    ) {
+      return null
+    }
+
+    // Probe 4: newly encountered non-ASCII characters (1 probe per distinct code point per block)
+    for (let i = 0; i < pmExtraCodes.length; i++) {
+      const code = pmExtraCodes[i]!
+      const ok = checkCharAt(
+        pmExtraNodes[i]!,
+        pmExtraOffs[i]!,
+        pmExtraRows[i]!,
+        pmExtraLeftX64s[i]!,
+        pmExtraRightX64s[i]!,
+      )
+      extraVerified.set(code, ok)
+      if (!ok) return null
+    }
+
+    // Self-verification passed! Emit all glyphs directly via shared emitter.
+    emitPreMonoFrags(
+      s,
+      pm,
+      fragCount,
+      row,
+      lineStartX64,
+      lineH,
+      baseTop,
+      baseBottom,
+      baseHeight,
+      null,
+      firstVisFrag,
+      lastVisFrag,
+    )
+    return [cur, consumed, endsAtLineStart ? 0 : -1] as const
+  } finally {
+    pmFragNodes.length = 0
+    pmFragTexts.length = 0
+    pmFragInlines.length = 0
+    pmExtraNodes.length = 0
+  }
+}
+
+const pmSegTops: number[] = []
+const pmSegBottoms: number[] = []
+const pmSegHeights: number[] = []
+
+function emitPreMonoFrags(
+  s: RangeSnapCtx,
+  pm: PreMonoBlockState,
+  fragCount: number,
+  endRow: number,
+  lineStartX64: number,
+  lineH: number,
+  baseTop: number,
+  baseBottom: number,
+  baseHeight: number,
+  perRowTops: number[] | null,
+  firstVisFrag: number,
+  lastVisFrag: number,
+): void {
+  const [
+    options,
+    snapEpoch,
+    rootLeft,
+    ,
+    rootBottom,
+    invScale,
+    ,
+    ,
+    ,
+    ,
+    measuresBaselines,
+    devScale,
+    ,
+    ,
+    glyphs,
+    ,
+    ,
+    ,
+    ,
+    ,
+    ,
+    grid,
+    ,
+    ,
+    ,
+    st,
+    ,
+    ,
+    ,
+    blockIndex,
+    ,
+    ,
+    ,
+    clip,
+  ] = s
+  const blockInline = pm.blockInline
+  const blockFont = blockInline[1]
+  const fontSize = blockInline[5]
+  const keys = blockInline[2]
+  const asciiKeys = blockInline[3]
+  const asciiEpoch = blockInline[4]
+  const blockSpace = blockInline[12]
+  const adv = pm.adv
+  const adv64 = pm.adv64
+  const advScaled = adv * invScale
+  const cjk = options.cjkLineBreaking !== false
+  const chunkGlyphStart = glyphs.length
+  const reqFn = s[55]
+  const trackGrid = s[54]
+  let afterSpace = s[37]
+  let gap = s[38]
+  let forced = s[39]
+  let hasMarkAnchor = s[41]
+  let prevStr = cjk ? s[43] : ''
+  let prevCode = prevStr ? prevStr.charCodeAt(0) : -1
+  let minLeft = s[49]
+  let maxRight = s[50]
+  let minTop = s[51]
+  let maxBottom = s[52]
+  let lastLineKey = s[42]
+  let lastTop = s[45]
+  let lastBottom = s[46]
+  let lastHeight = s[47]
+  let maxBoxHeight = 0
+
+  const canMissGrid =
+    0.02 + Math.abs(rootLeft) * (devScale < 1 ? 64 * devScale : 64) * INV_2_22 <= 0.51
+  const checkGrid = (): boolean =>
+    !grid[0] || (grid[1] && (!grid[2] || (devScale !== 1 && !grid[3])))
+  let needsGrid = measuresBaselines && canMissGrid && checkGrid()
+  if (!pm.provisionalBoSet && measuresBaselines) {
+    if (needsGrid) {
+      const primeChar = (fIdx: number, charOff: number): void => {
+        const k = charOff - pmFragStarts[fIdx]!
+        const fx64 = lineStartX64 + pmFragX64s[fIdx]!
+        const pL = Math.fround((fx64 + Math.floor(adv64 * k)) / 64)
+        const pR = Math.fround((fx64 + Math.ceil(adv64 * (k + 1))) / 64)
+        trackGrid(pL, pR - pL)
+      }
+      primeChar(firstVisFrag, pmFragVisStarts[firstVisFrag]!)
+      if (lastVisFrag >= 0) primeChar(lastVisFrag, pmFragVisEnds[lastVisFrag]! - 1)
+      needsGrid = checkGrid()
+    }
+    const bh = perRowTops ? pmSegHeights[pmFragRows[firstVisFrag]!]! : baseHeight
+    pm.provisionalBo = pm.resolveBo(blockFont, bh)
+    pm.provisionalBoSet = true
+  }
+  const provisionalBo = pm.provisionalBo as unknown as number
+
+  let curRow = -1
+  let prevFragRow = 0
+  let rowTop = 0
+  let rowBottom = 0
+  let rowHeight = baseHeight
+  let rowLineBottom = 0
+  let rowLineKey = 0
+  let rowSeq = 0
+  let rowGlyphCount = 0
+  let rowMinLeft = 0
+  let rowMaxRight = 0
+  let previous: MutableGlyph | undefined = glyphs[glyphs.length - 1]
+  let sameBlock = previous?.block === blockIndex
+  let hasChunkPrev = false
+  let lineChanged = false
+  const postStats = (): void => {
+    st[3](rowLineKey, rowGlyphCount)
+    if (rowMinLeft < minLeft) minLeft = rowMinLeft
+    if (rowMaxRight > maxRight) maxRight = rowMaxRight
+    if (rowTop < minTop) minTop = rowTop
+    if (rowBottom > maxBottom) maxBottom = rowBottom
+    lastLineKey = rowLineKey
+    lastTop = rowTop
+    lastBottom = rowBottom
+    lastHeight = rowHeight
+  }
+
+  const resetGap = (n: number): void => {
+    gap += blockSpace * n
+    afterSpace = true
+    hasMarkAnchor = false
+    prevCode = -1
+    prevStr = ''
+  }
+
+  for (let f = 0; f < fragCount; f++) {
+    const fRowCur = pmFragRows[f]!
+    let spaceCount = fRowCur - prevFragRow
+    if (spaceCount > 0) prevFragRow = fRowCur
+    const visStart = pmFragVisStarts[f]!
+    const segStart = pmFragStarts[f]!
+    const segEnd = pmFragEnds[f]!
+    spaceCount += visStart < 0 ? segEnd - segStart : visStart - segStart
+    if (spaceCount > 0) resetGap(spaceCount)
+    if (visStart < 0) continue
+    const visEnd = pmFragVisEnds[f]!
+    if (fRowCur !== curRow) {
+      if (rowGlyphCount > 0) postStats()
+      curRow = fRowCur
+      if (perRowTops) {
+        rowTop = perRowTops[curRow]!
+        rowBottom = pmSegBottoms[curRow]!
+        rowHeight = pmSegHeights[curRow]!
+      } else {
+        rowTop = Math.fround(baseTop + curRow * lineH)
+        rowBottom = Math.fround(baseBottom + curRow * lineH)
+        rowHeight = baseHeight
+      }
+      if (rowHeight > maxBoxHeight) maxBoxHeight = rowHeight
+      rowLineBottom = (rootBottom - rowBottom) * invScale
+      rowLineKey = Math.round(rowTop * 4)
+      rowSeq = st[2](rowLineKey)
+      rowGlyphCount = 0
+      lineChanged = sameBlock && previous!.lineBottom !== rowLineBottom
+    }
+    const text = pmFragTexts[f]!
+    const inline = pmFragInlines[f]!
+    const fragX64 = lineStartX64 + pmFragX64s[f]!
+    const color = inline[15]
+    const z = inline[16]
+
+    let nextC = text.charCodeAt(visStart)
+    for (let i = visStart, k = visStart - segStart; i < visEnd; i++, k++) {
+      const c = nextC
+      nextC = i + 1 < visEnd ? text.charCodeAt(i + 1) : 0
+      if (c === 32) {
+        resetGap(1)
+        continue
+      }
+      const pLeft = Math.fround((fragX64 + Math.floor(adv64 * k)) / 64)
+      if (rowGlyphCount === 0) rowMinLeft = pLeft
+
+      const needsEndWidth = nextC <= 32 || needsGrid || (cjk && (c | nextC) >= 0x2e80)
+      let initialAdv = advScaled
+      if (needsEndWidth) {
+        const pRight = Math.fround((fragX64 + Math.ceil(adv64 * (k + 1))) / 64)
+        const pWidth = pRight - pLeft
+        if (i + 1 === visEnd) rowMaxRight = pRight
+        if (needsGrid) {
+          trackGrid(pLeft, pWidth)
+          needsGrid = checkGrid()
+        }
+        initialAdv = (Math.abs(adv - pWidth) < 0.04 ? adv : pWidth) * invScale
+      }
+
+      const key =
+        c < 128 && asciiEpoch && asciiEpoch[c] === snapEpoch
+          ? asciiKeys[c]!
+          : reqFn(blockFont, keys, c < 128 ? SINGLE_CHAR[c]! : text[i]!, asciiKeys)
+      const originX = (pLeft - rootLeft) * invScale
+      const isCjkSoft =
+        cjk &&
+        prevCode >= 0 &&
+        (prevCode | c) >= 0x2e80 &&
+        canBreakCjk(prevStr || String.fromCharCode(prevCode), c < 128 ? SINGLE_CHAR[c]! : text[i]!)
+      if (hasChunkPrev) {
+        if (!lineChanged) {
+          const nextAdv = originX - previous!.originX
+          if ((gap || afterSpace || isCjkSoft) && previous!.decorationWidth === undefined) {
+            previous!.decorationWidth = previous!.advance
+          }
+          previous!.advance = nextAdv
+        }
+      } else if (sameBlock && !lineChanged && previous!.shapeGroup === undefined) {
+        patchPreviousAdvance(s, previous!, originX, !!(gap || afterSpace || isCjkSoft))
+      }
+      const soft = !sameBlock || isCjkSoft || (afterSpace && !(forced && lineChanged))
+      const g: MutableGlyph = {
+        glyphKey: key,
+        fontSize,
+        originX,
+        lineBottom: rowLineBottom,
+        advance: initialAdv,
+        block: blockIndex,
+        breakBefore: soft ? 'soft' : lineChanged ? 'hard' : 'none',
+        clip,
+        color,
+        sequence: rowSeq++,
+        z,
+        baselineOffset: provisionalBo,
+      }
+      if (isCjkSoft) g.gapBefore = 0
+      else if (gap && soft && lineChanged && (hasChunkPrev || previous!.shapeGroup === undefined)) {
+        g.gapBefore = gap
+      }
+      glyphs.push(g)
+      previous = g
+      sameBlock = true
+      hasChunkPrev = true
+      lineChanged = false
+      rowGlyphCount++
+      gap = 0
+      forced = false
+      afterSpace = false
+      hasMarkAnchor = true
+      if (cjk) {
+        prevCode = c
+        prevStr = ''
+      }
+    }
+    const trailSpaces = segEnd - visEnd
+    if (trailSpaces > 0) resetGap(trailSpaces)
+  }
+
+  if (rowGlyphCount > 0) postStats()
+
+  const trailNl = endRow - prevFragRow
+  if (trailNl > 0) resetGap(trailNl)
+
+  s[37] = afterSpace
+  s[38] = gap
+  s[39] = forced
+  s[40] = false
+  s[41] = hasMarkAnchor
+  s[42] = lastLineKey
+  s[43] =
+    prevStr ||
+    (prevCode >= 0 ? (prevCode < 128 ? SINGLE_CHAR[prevCode]! : String.fromCharCode(prevCode)) : '')
+  if (glyphs.length > chunkGlyphStart) {
+    s[44] = true
+    s[45] = lastTop
+    s[46] = lastBottom
+    s[47] = lastHeight
+  }
+  s[48] = false
+  s[49] = minLeft
+  s[50] = maxRight
+  s[51] = minTop
+  s[52] = maxBottom
+  if (measuresBaselines && glyphs.length > chunkGlyphStart && maxBoxHeight > 0) {
+    pushTextRun(s, blockFont, chunkGlyphStart, maxBoxHeight, pm.provisionalBo)
+  }
+}
+
+function tryPreMonoTextNode(
+  s: RangeSnapCtx,
+  pm: PreMonoBlockState,
+  inline: InlineStyle,
+  textNode: Text,
+  textData: string,
+): boolean {
+  const len = textData.length
+  let segCount = 0
+  let visCount = 0
+  let segStart = 0
+  while (segStart <= len) {
+    let nl = textData.indexOf('\n', segStart)
+    if (nl < 0) nl = len
+    let visStart = -1
+    let visEnd = -1
+    for (let i = segStart; i < nl; i++) {
+      const c = textData.charCodeAt(i)
+      if (c < 32 || c >= 127) return false
+      if (c > 32) {
+        if (visStart < 0) visStart = i
+        visEnd = i + 1
+        visCount++
+      }
+    }
+    pmFragStarts[segCount] = segStart
+    pmFragEnds[segCount] = nl
+    pmFragRows[segCount] = segCount
+    pmFragVisStarts[segCount] = visStart
+    pmFragVisEnds[segCount] = visEnd
+    segCount++
+    if (nl === len) break
+    segStart = nl + 1
+  }
+  if (visCount < 4) return false
+
+  const adv64 = pm.adv64
+  const range = s[13]
+  const cands: number[] = []
+
+  let firstVisSeg = -1
+  let lastVisSeg = -1
+  try {
+    for (let seg = 0; seg < segCount; seg++) {
+      const sStart = pmFragStarts[seg]!
+      const sEnd = pmFragEnds[seg]!
+      const vStart = pmFragVisStarts[seg]!
+      if (vStart < 0) continue
+      if (firstVisSeg < 0) firstVisSeg = seg
+      lastVisSeg = seg
+      const vEnd = pmFragVisEnds[seg]!
+      const segLen = sEnd - sStart
+      range.setStart(textNode, sStart)
+      range.setEnd(textNode, sEnd)
+      const rects = range.getClientRects()
+      if (rects.length !== 1) return false
+      const rect = rects[0]!
+      if (!(rect.height > 0 && rect.width > 0)) return false
+
+      cands.length = 0
+      const seed = Math.round(rect.left * 64)
+      const endOff64 = Math.ceil(adv64 * segLen)
+      for (let d = -4; d <= 4; d++) {
+        const cand = seed + d
+        if (
+          Math.fround(cand / 64) === rect.left &&
+          Math.fround((cand + endOff64) / 64) === rect.right
+        ) {
+          cands.push(cand)
+        }
+      }
+      if (cands.length === 0) return false
+
+      const kMin = vStart - sStart
+      const kMax = vEnd - sStart - 1
+      if (segLen >= 2 || cands.length > 1) {
+        const differsAt = (k: number, n: number): boolean => {
+          const c0 = cands[0]!
+          const fl = Math.floor(adv64 * k)
+          const ce = Math.ceil(adv64 * (k + 1))
+          const l0 = Math.fround((c0 + fl) / 64)
+          const r0 = Math.fround((c0 + ce) / 64)
+          for (let m = 1; m < n; m++) {
+            const cm = cands[m]!
+            if (Math.fround((cm + fl) / 64) !== l0 || Math.fround((cm + ce) / 64) !== r0)
+              return true
+          }
+          return false
+        }
+        let probeK = kMin
+        if (cands.length > 1) {
+          for (let k = kMin; k <= kMax; k++) {
+            if (differsAt(k, cands.length)) {
+              probeK = k
+              break
+            }
+          }
+        }
+        range.setStart(textNode, sStart + probeK)
+        range.setEnd(textNode, sStart + probeK + 1)
+        const pb = range.getBoundingClientRect()
+        if (pb.top !== rect.top || pb.bottom !== rect.bottom || pb.height !== rect.height) {
+          return false
+        }
+        const floorK = Math.floor(adv64 * probeK)
+        const ceilK = Math.ceil(adv64 * (probeK + 1))
+        let write = 0
+        for (const cm of cands) {
+          if (
+            Math.fround((cm + floorK) / 64) === pb.left &&
+            Math.fround((cm + ceilK) / 64) === pb.right
+          ) {
+            cands[write++] = cm
+          }
+        }
+        cands.length = write
+        if (write === 0) return false
+        if (write > 1) {
+          for (let k = kMin; k <= kMax; k++) {
+            if (textData.charCodeAt(sStart + k) !== 32 && differsAt(k, write)) return false
+          }
+        }
+      }
+      pmFragTexts[seg] = textData
+      pmFragInlines[seg] = inline
+      pmFragX64s[seg] = cands[0]!
+      pmSegTops[seg] = rect.top
+      pmSegBottoms[seg] = rect.bottom
+      pmSegHeights[seg] = rect.height
+    }
+
+    if (firstVisSeg < 0) return false
+    emitPreMonoFrags(
+      s,
+      pm,
+      segCount,
+      segCount - 1,
+      0,
+      0,
+      0,
+      0,
+      0,
+      pmSegTops,
+      firstVisSeg,
+      lastVisSeg,
+    )
+    return true
+  } finally {
+    pmFragTexts.length = 0
+    pmFragInlines.length = 0
+  }
 }
 
 /** @internal */
@@ -2377,7 +3552,8 @@ export function computeBlockLayout(
   return out
 }
 
-type MeasureEnv = [
+/** @internal */
+export type MeasureEnv = [
   p: () => MetricsContext | null,
   m: (cssFont: string, text: string) => number,
   w: (
@@ -2597,7 +3773,8 @@ export const shapedRequestKey = (
   rotation?: 90 | -90,
 ): string => `${prefix}\u0000${variantId(ch, shaping, rotation)}`
 
-function resolveSharedReq(
+/** @internal */
+export function resolveSharedReq(
   shared: SharedReqEntry,
   font: FontStyleSnapshot,
   snapEpoch: number,
@@ -2757,8 +3934,6 @@ export function collectDomSnapshotSync(
     options.includeRootBackground === false &&
     !pixelSnap &&
     !reshape &&
-    !options.cjkLineBreaking &&
-    !options.rtlReflow &&
     !options.extraGlyphs &&
     !wantCssShadow &&
     !wantCssOutline &&
@@ -2771,6 +3946,12 @@ export function collectDomSnapshotSync(
   let rootSheetSig: string | null | undefined
   const getSheetSig = (): string | null =>
     rootSheetSig !== undefined ? rootSheetSig : (rootSheetSig = sheetSig(root))
+  let styleGuard: Set<string> | null | undefined
+  const getStyleGuard = (): Set<string> | null => {
+    if (styleGuard !== undefined) return styleGuard
+    if (getSheetSig() !== null) return (styleGuard = null)
+    return (styleGuard = buildStyleGuard(root))
+  }
   const fc = lastFlatCache
   const fcSpec = fc?.[1]
   if (
@@ -2848,7 +4029,13 @@ export function collectDomSnapshotSync(
       const rwCss = rootRect.width
       const relLeft = fc[12]
       const absRootLeft = Math.abs(rootLeft)
-      if (wc > 0 && fastAllAscii && !fastHasConsecSpace && !(inl[14] && fastHasNewline)) {
+      if (
+        wc > 0 &&
+        fastAllAscii &&
+        !fastHasConsecSpace &&
+        !fastHasNewline &&
+        (fc[17] < 0 || root.scrollHeight === fc[17])
+      ) {
         for (let pass = 0; ; pass++) {
           const w = sumFastWords(wc, fastWWidth, spaceAdv)
           if (w > 0 && matchLineW(w, rwCss, pass ? 0.5 : 0.04, false, spaceAdv, letterSpacing))
@@ -3001,7 +4188,14 @@ export function collectDomSnapshotSync(
     bounds?: DOMRect, // 17
     hasRb?: boolean, // 18
     nowrap?:
-      readonly [lineRelLeft: number, lineRelTop: number, bh: number, blockH: number] | undefined, // 19
+      | readonly [
+          lineRelLeft: number,
+          lineRelTop: number,
+          bh: number,
+          blockH: number,
+          scrollHeight: number,
+        ]
+      | undefined, // 19
   ]
   const defaultTextAttr = textSelector === DEFAULT_TEXT_SELECTOR
   const defaultIgnoreAttr = ignoreSelector === DEFAULT_IGNORE_SELECTOR
@@ -3062,6 +4256,10 @@ export function collectDomSnapshotSync(
   const realStyles = !('mock' in (getCSFn as object))
   let share = !svg && hasChildElements && realStyles
   const canShare = (): boolean => share && (share = getSheetSig() !== null)
+  const canShareStyle = (): boolean => share && (getSheetSig() !== null || getStyleGuard() !== null)
+  let blocksReady = false
+  let blockMatchList: readonly HTMLElement[] = EMPTY_DECORATION_OWNERS
+  let blockMatchSet: Set<Element> | null = null
   const pathStyles = hasChildElements ? new Map<string, NodeRecord>() : null
   const nodes = hasChildElements ? new Map<Element, NodeRecord>() : null
   let rootRec: NodeRecord | undefined
@@ -3094,7 +4292,7 @@ export function collectDomSnapshotSync(
         (!ls[3] || el.getAttribute(ls[3]) === ls[4])
       ) {
         const stVal = ls[5] ? el.getAttribute('style') : null
-        if ((!ls[5] || (stVal !== null && stripStyleInsets(stVal) === ls[6])) && canShare()) {
+        if ((!ls[5] || (stVal !== null && stripStyleInsets(stVal) === ls[6])) && canShareStyle()) {
           attrFlags = ls[7]
           proto = ls[8]
           styleKey = proto[5]
@@ -3107,8 +4305,10 @@ export function collectDomSnapshotSync(
       let otherVal = ''
       if (!proto) {
         const parentId = parent ? (parent[7] ? parent[7][6]! : parent[6]!) : 0
+        const guard = share && el !== root ? getStyleGuard() : null
+        const guarded = guard !== null && isBlockedByGuard(el, guard)
         styleKey =
-          share && (el === root || parent?.[5] !== undefined)
+          share && !guarded && (el === root || parent?.[5] !== undefined)
             ? `${parentId}>${el.localName}`
             : undefined
         if (attrCount > 0) {
@@ -3133,7 +4333,7 @@ export function collectDomSnapshotSync(
           }
         }
         proto = styleKey ? pathStyles!.get(styleKey) : undefined
-        if (proto !== undefined && !canShare()) {
+        if (proto !== undefined && !canShareStyle()) {
           proto = undefined
           styleKey = undefined
         }
@@ -3145,7 +4345,15 @@ export function collectDomSnapshotSync(
       rec = [
         el,
         parent,
-        hasAttrs && (defaultTextAttr ? (attrFlags & 1) !== 0 : el.matches(textSelector))
+        (
+          defaultTextAttr
+            ? hasAttrs && (attrFlags & 1) !== 0
+            : blocksReady
+              ? blockMatchList.length === 1
+                ? el === blockMatchList[0]
+                : (blockMatchSet?.has(el) ?? false)
+              : hasAttrs && el.matches(textSelector)
+        )
           ? el
           : (parent?.[2] ?? null),
         (parent?.[3] ?? false) ||
@@ -3322,6 +4530,9 @@ export function collectDomSnapshotSync(
   let skippedNested = false
   const hasSkipped = (): boolean => skippedNested
   const blockSet = blocks.length > 1 ? new Set<Element>(blocks) : null
+  blockMatchList = blocks
+  blockMatchSet = blockSet
+  blocksReady = true
   const customWalker =
     blockSet && !isNativeFn((document as { createTreeWalker: object }).createTreeWalker)
   const nestedBlockFilter: NodeFilter | null = customWalker
@@ -3348,7 +4559,7 @@ export function collectDomSnapshotSync(
   // font and whether any glyph edge, taken from the root's, misses the layout grid at CSS or
   // device scale. One pass after the walk turns these into the browser's own baselines; see
   // `layoutDescents`. jsdom has no 2D canvas to measure with and logs an error when asked.
-  const textRuns: [FontStyleSnapshot, number, number][] = []
+  const textRuns: [FontStyleSnapshot, number, number, (number | undefined)?][] = []
   const hitRuns: [FontStyleSnapshot, number, number, number | undefined][] = []
   const pendingTemplates: [Element, CachedBlockTemplate][] = []
   const pendingNodeCaches: [Text, CachedFastTextGlyphs][] = []
@@ -3359,6 +4570,10 @@ export function collectDomSnapshotSync(
     cacheRangeRuns && !pixelSnap
       ? `${rootRect.height}|${rootLeft}|${deviceScale}|${invScale}|${bakeSize}|${cjkBreak}|${rtlReflow}|${textBackend ?? 'sdf'}|${shapesClusters(options)}`
       : ''
+  let boF: FontStyleSnapshot | undefined
+  let boH = -1
+  let boG = -1
+  let boV: number | undefined
   // A layout pixel can only be the device's or the CSS one where every glyph edge is whole
   // on that grid; text laid out at a device scale leaves edges between CSS grid lines.
   const layoutScales = (): number[] => scalesFor(deviceScale, offCssGrid, offDeviceGrid)
@@ -3597,17 +4812,20 @@ export function collectDomSnapshotSync(
     bs: BlockStyle,
     text: string,
     bh: number,
+    linePitch: number,
     g0: GlyphLayout,
     gLast: GlyphLayout,
     relLeft: number,
     blockTop: number,
     blockWidth: number,
     blockHeight: number,
-  ): readonly [number, number, number, number] | undefined => {
+  ): readonly [number, number, number, number, number] | undefined => {
     const es = el.style
     const lx = g0.originX * pixelsPerUnit - relLeft
+    const ws = st.whiteSpace
+    const wraps = ws === '' || ws === 'normal'
     return bh > 0 &&
-      !(es.right || es.bottom || es.width || es.minWidth || es.maxWidth) &&
+      !(es.right || es.bottom || es.width || es.minWidth || es.maxWidth || es.height) &&
       text.charCodeAt(0) > 32 &&
       text.charCodeAt(text.length - 1) > 32 &&
       bs[7] === 'left' &&
@@ -3619,12 +4837,22 @@ export function collectDomSnapshotSync(
       !bs[14] &&
       (bs[5] === '0px' || bs[5] === '0') &&
       st.display === 'block' &&
-      st.whiteSpace === 'nowrap' &&
+      (wraps || ws === 'nowrap') &&
       st.transform === 'none' &&
+      (!st.scale || st.scale === 'none') &&
+      (!st.rotate || st.rotate === 'none') &&
       st.writingMode === 'horizontal-tb' &&
+      (!wraps ||
+        (!bs[4] && inset(st, 'Bottom') === 0 && blockHeight <= Math.max(bh, linePitch) + 1)) &&
       Math.abs(lx) <= 0.5 &&
       Math.abs((gLast.originX + gLast.advance - g0.originX) * pixelsPerUnit - blockWidth) <= 0.5
-      ? [lx, rootBottom - g0.lineBottom * pixelsPerUnit - bh - blockTop, bh, blockHeight]
+      ? [
+          lx,
+          rootBottom - g0.lineBottom * pixelsPerUnit - bh - blockTop,
+          bh,
+          blockHeight,
+          wraps ? el.scrollHeight : -1,
+        ]
       : undefined
   }
   let lastTkInline: InlineStyle | undefined
@@ -3799,7 +5027,7 @@ export function collectDomSnapshotSync(
               glyphs,
               requests,
               measuresBaselines,
-              textRuns,
+              textRuns: textRuns as unknown as (readonly [FontStyleSnapshot, number, number])[],
               includeTextBox,
               trackLayoutGrid,
               boxHeights,
@@ -3896,8 +5124,94 @@ export function collectDomSnapshotSync(
         rs[50] = maxRight
         rs[51] = minTop
         rs[52] = maxBottom
+        const createPreMonoState = (): PreMonoBlockState | null => {
+          if (
+            !nativeBrowser ||
+            !nativeCanvas ||
+            !measuresKerning ||
+            pixelSnap ||
+            reshape ||
+            svg ||
+            rtl ||
+            justified ||
+            blockStyle[14] ||
+            align !== 'left' ||
+            (blockStyle[5] && blockStyle[5] !== '0px' && blockStyle[5] !== '0') ||
+            document.compatMode !== 'CSS1Compat'
+          ) {
+            return null
+          }
+          const rawLh = lineHeightRaw.endsWith('px') ? Number.parseFloat(lineHeightRaw) : 0
+          const lineH =
+            rawLh >= 1 && Math.abs(rawLh * 64 - Math.round(rawLh * 64)) < 1e-6 ? rawLh : 0
+          const blockCs = styleOf(block, blockRec)
+          const blockInline = resolveParent(block, blockRec)[15]
+          const checkPseudo = !realStyles || getSheetSig() === null
+          if (
+            blockCs.whiteSpace !== 'pre' ||
+            (blockCs.unicodeBidi &&
+              blockCs.unicodeBidi !== 'normal' &&
+              blockCs.unicodeBidi !== 'isolate') ||
+            (blockCs.columnCount && blockCs.columnCount !== 'auto') ||
+            (blockCs.columnWidth && blockCs.columnWidth !== 'auto') ||
+            !blockInline ||
+            !blockInline[13] ||
+            blockInline[1].featureSettings !== 'normal' ||
+            blockInline[1].variant !== 'normal' ||
+            !hasCleanPreMonoBox(blockCs, blockInline, view, block, checkPseudo)
+          ) {
+            return null
+          }
+          const adv = monoAdvanceOf(
+            blockInline[6],
+            blockInline[7],
+            blockInline[8],
+            blockInline[9],
+            me,
+          )
+          if (!(adv > 0)) return null
+          return {
+            disabled: false,
+            hasFloat: false,
+            calibrated: false,
+            lineStartX64: 0,
+            lineHeight: lineH,
+            lineHeightRaw,
+            blockInline,
+            adv,
+            adv64: adv * 64,
+            spanCache: canShareStyle() ? new Map() : null,
+            extraVerified: new Map(),
+            checkPseudo,
+            provisionalBoSet: false,
+            provisionalBo: undefined,
+            resolveBo: (font, boxHeight) => {
+              if (!measuresBaselines || grid[0]) return undefined
+              const bh = boxHeights.get(font) ?? boxHeight
+              const gb = (offCssGrid ? 1 : 0) + (offDeviceGrid ? 2 : 0)
+              if (boF === font && boH === bh && boG === gb) return boV
+              const scales = layoutScales()
+              if (scales.length === 0) return undefined
+              const probe = me[0]()
+              if (!probe) return undefined
+              const [descents] = layoutDescents(
+                probe,
+                new Map([[font, bh]]),
+                scales,
+                bakeSize,
+                metricsByFont,
+              )
+              const d = descents.get(font)
+              boF = font
+              boH = bh
+              boG = gb
+              return (boV = d !== undefined ? d * invScale : undefined)
+            },
+          }
+        }
         let synthDone = false
-        if (tmplReady && !svg && !reshape) {
+        const triedTmplFast = tmplReady && !svg && !reshape
+        if (triedTmplFast) {
           const protoNw = blockRec[7]?.[19]
           if (
             protoNw &&
@@ -3916,29 +5230,58 @@ export function collectDomSnapshotSync(
               templateText,
               blockStart,
               true,
+              protoNw[4],
             )
           }
-          if (!synthDone) {
-            st[1]()
-            if (
-              !runFastTextNode(rs, templateInline!, templateTextNode!, templateText, blockStart)
-            ) {
-              runSlowRangeTextNode(
-                rs,
-                templateInline!,
-                templateTextNode!,
-                block,
-                1,
-                templateText,
-                undefined,
-                blockStart,
-              )
-            }
-          }
-        } else {
+        }
+        let fastTmplDone = false
+        if (!synthDone) {
           st[1]()
+          fastTmplDone =
+            triedTmplFast &&
+            runFastTextNode(rs, templateInline!, templateTextNode!, templateText, blockStart)
+        }
+        if (!synthDone && !fastTmplDone) {
+          const pm = !walker ? createPreMonoState() : null
+          const pmGuard = pm && canShareStyle() ? getStyleGuard() : null
+          const pmSpanInline = (el: HTMLElement): InlineStyle | null => {
+            const r = resolveParent(el)
+            return r[2] === block && !r[3] ? r[15]! : null
+          }
+          let lineOffsetX64 = 0
+          let directBlockLineBreak = false
           let node: Node | null = walker ? walker.nextNode() : block.firstChild
           while (node) {
+            if (
+              pm &&
+              !pm.disabled &&
+              pm.lineHeight >= 1 &&
+              lineOffsetX64 >= 0 &&
+              (pm.calibrated || lineOffsetX64 === 0) &&
+              node.parentNode === block
+            ) {
+              const res = tryPreMonoChunk(
+                rs,
+                pm,
+                node,
+                lineOffsetX64,
+                block,
+                blockRect,
+                insetLeft,
+                blockSet,
+                defaultIgnoreAttr,
+                pmGuard,
+                styleOf,
+                pmSpanInline,
+                view,
+              )
+              if (res) {
+                node = res[0]
+                nodeIndex += res[1]
+                lineOffsetX64 = res[2]
+                continue
+              }
+            }
             if (walker && hasSkipped()) {
               skippedNested = false
               rs[41] = false
@@ -3948,6 +5291,25 @@ export function collectDomSnapshotSync(
             const nType = node.nodeType
             if (nType === 1) {
               const element = node as Element
+              if (pm && !pm.hasFloat) {
+                const elRec = nodeOf(element)
+                if (!elRec[3] && !displayNone(element, elRec)) {
+                  const fl = styleOf(element, elRec).float
+                  if (fl && fl !== 'none') {
+                    pm.disabled = true
+                    pm.hasFloat = true
+                  }
+                }
+              }
+              if (node.parentNode === block) {
+                directBlockLineBreak =
+                  (!blockSet?.has(element) &&
+                    !nodeOf(element)[3] &&
+                    !displayNone(element) &&
+                    !isInlineBox(element)) ||
+                  (element.tagName === 'BR' && !displayNone(element))
+                lineOffsetX64 = -1
+              }
               if (!walker && blockSet?.has(element)) {
                 rs[41] = false
                 rs[43] = ''
@@ -4016,18 +5378,57 @@ export function collectDomSnapshotSync(
                   }
 
                   const runStart = glyphs.length
-                  if (shown || !runFastTextNode(rs, inline, textNode, textData, runStart)) {
-                    runSlowRangeTextNode(
-                      rs,
-                      inline,
-                      textNode,
-                      parent,
-                      nodeIndex,
-                      textData,
-                      shown,
-                      runStart,
-                    )
+                  if (
+                    shown ||
+                    triedTmplFast ||
+                    !runFastTextNode(rs, inline, textNode, textData, runStart)
+                  ) {
+                    if (
+                      shown ||
+                      !pm ||
+                      pm.hasFloat ||
+                      inline[6] !== pm.blockInline[6] ||
+                      inline[1] !== pm.blockInline[1] ||
+                      inline[0].length > 0 ||
+                      inline[17] ||
+                      inline[10] !== 0 ||
+                      inline[11] !== 0 ||
+                      textData.length < 4 ||
+                      !(
+                        inline === pm.blockInline ||
+                        inline[13] ||
+                        (parent !== null && !styleOf(parent).whiteSpace)
+                      ) ||
+                      !tryPreMonoTextNode(rs, pm, inline, textNode, textData)
+                    ) {
+                      runSlowRangeTextNode(
+                        rs,
+                        inline,
+                        textNode,
+                        parent,
+                        nodeIndex,
+                        textData,
+                        shown,
+                        runStart,
+                      )
+                    }
                   }
+                }
+              }
+              if (pm && node.parentNode === block && textNode.data.length > 0) {
+                const td = textNode.data
+                const lastNl = td.lastIndexOf('\n')
+                if (lastNl >= 0) {
+                  let allSpaces = true
+                  for (let k = lastNl + 1; k < td.length; k++) {
+                    if (td.charCodeAt(k) !== 32) {
+                      allSpaces = false
+                      break
+                    }
+                  }
+                  lineOffsetX64 = allSpaces ? Math.ceil(pm.adv64 * (td.length - 1 - lastNl)) : -1
+                } else {
+                  lineOffsetX64 = -1
                 }
               }
             }
@@ -4040,6 +5441,10 @@ export function collectDomSnapshotSync(
             } else {
               let back: Node | null = node
               while (back && back !== block) {
+                if (pm && back.parentNode === block && back.nodeType === 1) {
+                  lineOffsetX64 = directBlockLineBreak ? 0 : -1
+                  directBlockLineBreak = false
+                }
                 const sib: Node | null = back.nextSibling
                 if (sib) {
                   node = sib
@@ -4110,6 +5515,7 @@ export function collectDomSnapshotSync(
             blockStyle,
             templateText,
             templateBoxHeight,
+            blockLayouts[blockIndex]!.linePitch,
             glyphs[blockStart]!,
             glyphs[glyphs.length - 1]!,
             relLeft,
@@ -4185,16 +5591,23 @@ export function collectDomSnapshotSync(
         for (const [font, from, to, oldBo] of runs) {
           const descent = descents.get(font)
           const bo = descent !== undefined ? descent * invScale : undefined
-          if (bo === oldBo || (!clone && bo === undefined)) continue
+          if (bo === oldBo || (!clone && bo === undefined && oldBo === undefined)) continue
           for (let index = from; index < to; index++) {
             if (clone)
               glyphs[index] = { ...glyphs[index]!, baselineOffset: bo as unknown as number }
-            else glyphs[index]!.baselineOffset = bo!
+            else glyphs[index]!.baselineOffset = bo as unknown as number
           }
         }
       }
       applyBo(textRuns, false)
       applyBo(hitRuns, true)
+    }
+  } else {
+    for (const [, from, to, oldBo] of textRuns) {
+      if (oldBo === undefined) continue
+      for (let index = from; index < to; index++) {
+        glyphs[index]!.baselineOffset = undefined as unknown as number
+      }
     }
   }
   const cloneForTemplate = !isImmutableCapture()
@@ -4354,6 +5767,7 @@ export function collectDomSnapshotSync(
             bs,
             tmpl[9],
             tmpl[19],
+            tmpl[21].linePitch,
             g0,
             glyphs[glyphs.length - 1]!,
             0,
@@ -4408,6 +5822,7 @@ export function collectDomSnapshotSync(
         nw[2],
         rootRect.height,
         1 << boIdx,
+        nw[4],
       ]
     }
   }

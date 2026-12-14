@@ -20,6 +20,8 @@ export const FIRST_FRAME_MODULES: readonly string[] = [
   'atlas/coldAtlas.js',
   'atlas/gpuAtlas.js',
   'atlas/gpuCommon.js',
+  'atlas/gpuEncode.js',
+  'atlas/gpuUpload.js',
   'atlas/jfaWgslCore.js',
   'atlas/rasterize.js',
   'atlas/vanillaGpuHelpers.js',

@@ -6,6 +6,36 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.6.0] - 2026-12-14
+
+### Added
+
+- `TextBatch` can reuse measured positions for fixed-length counters with `layout: 'tabular'`.
+  Incompatible edits automatically use the default DOM layout.
+- `prepareSdfText` captures static SDF text ahead of time. Copies share geometry, materials
+  and the atlas while keeping independent transforms and lifetimes.
+- `pnpm check:render` checks browser output against fresh captures and an optional baseline.
+  `pnpm check:device` compares two builds directly on a phone using WebGPU and WebGL2.
+- [Browser benchmarks](benchmarks/features/README.md) compare counter edits and first
+  display with 1.5.0, including separate trials for package import and font loading.
+- `DomText.prewarmGpu(renderer, { atlasMode: 'auto' })` skips GPU warmup on devices
+  where a cold CPU atlas may be faster.
+
+### Changed
+
+- Load colour probing, retained glyph edits and GPU patching on demand. The public entry
+  shrank from 81.0 kB to 79.7 kB minified with Brotli. Standard GPU encoding and upload
+  stay in the initial import to avoid extra requests during first draw.
+- Start GPU preparation while string `Text` waits for web fonts. Load Three.js fallback
+  mipmap preparation only when needed.
+- `TextBatch` reuses known glyph colour classifications during full repacks with stable fonts.
+
+### Fixed
+
+- Recheck device preferences if the renderer initializes during the first DOM capture.
+- Release temporary colour canvases when context creation or pixel readback fails.
+- Handle early failures loading reflow, SVG and decoration modules during a rebuild.
+
 ## [1.5.0] - 2026-12-12
 
 ### Added
@@ -429,7 +459,8 @@ First public release, for Three.js r187 (`>=0.187.0 <0.188.0`).
   with typed-array instance packs.
 - Enforced size budgets for the public entry and each optional chunk.
 
-[Unreleased]: https://github.com/Makio64/ultra-text/compare/v1.5.0...HEAD
+[Unreleased]: https://github.com/Makio64/ultra-text/compare/v1.6.0...HEAD
+[1.6.0]: https://github.com/Makio64/ultra-text/releases/tag/v1.6.0
 [1.5.0]: https://github.com/Makio64/ultra-text/releases/tag/v1.5.0
 [1.4.0]: https://github.com/Makio64/ultra-text/releases/tag/v1.4.0
 [1.3.0]: https://www.npmjs.com/package/ultra-text/v/1.3.0

@@ -551,4 +551,142 @@ describe('DomSlug lazy tracedOutlines loading', () => {
     expect(createMaterialSpy.mock.calls[3]?.[0]['clipped']).toBe(true)
     domSlug2.dispose()
   })
+
+  it('swallows failed preload rejections on aborted rebuilds and cleanly disposes tracedOutlines & storage on errors', async () => {
+    const unhandled: unknown[] = []
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason)
+    }
+    process.on('unhandledRejection', onUnhandled)
+    const clearSpy = vi.fn()
+    const disposeTracedSpy = vi.fn()
+    const backendDisposeSpy = vi.fn()
+    const matDisposeSpy = vi.fn()
+
+    vi.resetModules()
+    vi.doMock('../src/text/reflow.js', () => Promise.reject(new Error('reflow preload fail')))
+    vi.doMock('../src/dom/svgCapture.js', () => Promise.reject(new Error('svg preload fail')))
+    vi.doMock('../src/dom/domExtras.js', () => Promise.reject(new Error('extras preload fail')))
+    vi.doMock('../src/windfoil/tracedOutlines.js', () => ({
+      prewarmTraceWorkers: vi.fn(() => ({ dispose: vi.fn() })),
+      createTracedOutlineProvider: vi.fn(() => ({
+        provider: vi.fn(),
+        retain: vi.fn(),
+        clear: clearSpy,
+        dispose: disposeTracedSpy,
+      })),
+    }))
+    vi.doMock('../src/dom/snapshot.js', () => ({
+      collectDomSnapshot: vi.fn(() =>
+        Promise.resolve({
+          width: 100,
+          height: 20,
+          lineCount: 1,
+          atlasSignature: 'sig',
+          requests: [],
+          glyphs: [
+            {
+              glyphKey: 'f\u0000A',
+              fontSize: 16,
+              originX: 0,
+              lineBottom: 0,
+              advance: 10,
+              block: 0,
+              breakBefore: 'none',
+              clip: [-Infinity, -Infinity, Infinity, Infinity],
+              color: [1, 1, 1, 1],
+              sequence: 0,
+              z: 0,
+            },
+          ],
+          blocks: [],
+          rects: [],
+        }),
+      ),
+    }))
+    vi.doMock('../src/slug/standaloneRuntime.js', () => ({
+      APPEND_FAST: Symbol.for('ultraTextSlugAppendFast'),
+      buildStandaloneSlugBackend: vi.fn(() =>
+        Promise.resolve({
+          kind: 'slug',
+          layered: false,
+          glyphs: new Map(),
+          skippedKeys: new Set(),
+          storageBytes: 0,
+          preprocessStats: {},
+          covers: vi.fn(() => true),
+          analyticCovers: vi.fn(() => true),
+          setGlyphEm: vi.fn(),
+          createGeometry: vi.fn(() => ({
+            geometry: new InstancedBufferGeometry(),
+            maxSequence: 0,
+          })),
+          createMaterial: vi.fn(() => ({
+            tone: null,
+            maxSequence: { value: 0 },
+            setTone: vi.fn(() => true),
+            dispose: matDisposeSpy,
+          })),
+          dispose: backendDisposeSpy,
+        }),
+      ),
+    }))
+
+    try {
+      const { DomSlug } = await import('../src/dom/DomSlug.js')
+      const { SlugText } = await import('../src/dom/SlugText.js')
+      const root = document.body.appendChild(document.createElement('div'))
+
+      // Early abort with failing preload imports must leave zero unhandled rejections.
+      const abortCtrl = new AbortController()
+      const p1 = DomSlug.create({} as never, root, {
+        observe: false,
+        reflowable: true,
+        svg: true,
+        signal: abortCtrl.signal,
+      })
+      abortCtrl.abort(new DOMException('stopped early', 'AbortError'))
+      await expect(p1).rejects.toThrow('stopped early')
+      await new Promise((r) => setTimeout(r, 20))
+      expect(unhandled).toHaveLength(0)
+
+      // Disposing DomSlug calls both clear() & dispose() on tracedOutlines and still runs backend.dispose() even when material.dispose() throws.
+      const domSlug = await DomSlug.create({} as never, root, { observe: false })
+      matDisposeSpy.mockImplementationOnce(() => {
+        throw new Error('material dispose boom')
+      })
+      expect(() => domSlug.dispose()).toThrow('material dispose boom')
+      expect(clearSpy).toHaveBeenCalledOnce()
+      expect(disposeTracedSpy).toHaveBeenCalledOnce()
+      expect(backendDisposeSpy).toHaveBeenCalledOnce()
+      root.remove()
+
+      // SlugText skips awaiting pending document.fonts.ready when allFontsLoaded(document) is true.
+      const origFonts = Object.getOwnPropertyDescriptor(document, 'fonts')
+      try {
+        Object.defineProperty(document, 'fonts', {
+          configurable: true,
+          value: Object.assign([], {
+            status: 'loaded' as const,
+            ready: new Promise<void>(() => undefined),
+            load: () => Promise.resolve([]),
+            check: () => true,
+          }),
+        })
+        const st = await SlugText.create('Preloaded', {
+          renderer: {} as never,
+          observe: false,
+        })
+        expect(st.text).toBe('Preloaded')
+        st.dispose()
+      } finally {
+        if (origFonts) Object.defineProperty(document, 'fonts', origFonts)
+      }
+    } finally {
+      process.off('unhandledRejection', onUnhandled)
+      vi.doUnmock('../src/text/reflow.js')
+      vi.doUnmock('../src/dom/svgCapture.js')
+      vi.doUnmock('../src/dom/domExtras.js')
+    }
+  })
 })

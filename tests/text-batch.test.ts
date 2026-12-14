@@ -1,5 +1,6 @@
 import { vec4 } from 'three/tsl'
 import {
+  type BufferAttribute,
   BundleGroup,
   Group,
   InstancedBufferGeometry,
@@ -21,6 +22,7 @@ import type * as BuildAtlasModule from '../src/atlas/buildAtlas.js'
 import * as gpuAtlas from '../src/atlas/gpuAtlas.js'
 import type * as RasterModule from '../src/atlas/rasterize.js'
 import type { RasterizeOptions } from '../src/atlas/rasterize.js'
+import type * as SnapshotModule from '../src/dom/snapshot.js'
 import * as glyphGeometry from '../src/text/glyphGeometry.js'
 import type {
   BuildSdfAtlasOptions,
@@ -59,7 +61,8 @@ const mocks = vi.hoisted(() => ({
   appendGlyphs: vi.fn<typeof AppendAtlasModule.appendGlyphs>(),
 }))
 
-vi.mock('../src/dom/snapshot.js', () => ({
+vi.mock('../src/dom/snapshot.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof SnapshotModule>()),
   collectDomSnapshot: mocks.snapshot,
 }))
 
@@ -194,6 +197,23 @@ function makeRenderer(): WebGPURenderer {
   } as unknown as WebGPURenderer
 }
 
+function digitMetrics(width = (text: string) => text.length * 10) {
+  const context = {
+    font: '',
+    measureText: vi.fn((text: string) => ({ width: width(text) })),
+  }
+  vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(
+    context as unknown as CanvasRenderingContext2D,
+  )
+  return context
+}
+
+const tabular = {
+  layout: 'tabular',
+  extraGlyphs: '0123456789',
+  css: 'font:16px sans-serif',
+} as const
+
 function transformAt(batch: TextBatch, index: number): number[] {
   const attr = batch.mesh.geometry.getAttribute('sdfGroupTransforms') as StorageBufferAttribute
   const arr = attr.array as Float32Array
@@ -240,6 +260,329 @@ afterEach(() => {
 })
 
 describe('TextBatch', () => {
+  it('keeps ordinary DOM measurement by default and validates the layout mode', async () => {
+    const batch = await TextBatch.create(makeRenderer(), [{ text: '12' }], {
+      extraGlyphs: tabular.extraGlyphs,
+    })
+    await batch.setText(0, '34')
+    expect(mocks.snapshot).toHaveBeenCalledTimes(2)
+    batch.dispose()
+    await expect(
+      TextBatch.create(makeRenderer(), [], { layout: 'fixed' as 'tabular' }),
+    ).rejects.toThrow('layout')
+  })
+
+  it('changes tabular glyphs together with no new captures and keeps placement and notification order', async () => {
+    const ctx = digitMetrics()
+    const atlas = makeAtlas(Array.from(tabular.extraGlyphs))
+    atlas.glyphs.set('face\u00009', { ...makeSlot('9'), u0: 0.5 })
+    mocks.buildAtlas.mockResolvedValueOnce(atlas)
+    const onChange = vi.fn()
+    const batch = await TextBatch.create(makeRenderer(), [{ text: '01' }, { text: '34' }], {
+      ...tabular,
+      onChange,
+    })
+    onChange.mockClear()
+    mocks.snapshot.mockClear()
+    const old = batch.mesh.geometry
+    const group = batch.setTexts([
+      [0, '00'],
+      [1, '09'],
+      [0, '91'],
+    ])
+    batch.setPosition(0, 7, 8, 9)
+    await group
+    expect(mocks.snapshot).not.toHaveBeenCalled()
+    expect(ctx.font).toContain('16px')
+    expect(ctx.measureText).toHaveBeenCalledWith('89')
+    expect(batch.mesh.geometry).toBe(old)
+    const uv = old.getAttribute('sdfUvRect')
+    const half = 32768 / 65535 // Normalized Uint16 UVs.
+    expect([0, 1, 2, 3].map((i) => uv.getX(i))).toEqual([half, 0, 0, half])
+    expect(transformAt(batch, 0).slice(0, 3)).toEqual([7, 8, 9])
+    expect(onChange).toHaveBeenCalledExactlyOnceWith(batch, 'setText')
+    ctx.measureText.mockClear()
+    await batch.setText(0, '19')
+    expect(ctx.measureText).not.toHaveBeenCalled()
+    expect(mocks.snapshot).not.toHaveBeenCalled()
+    expect([uv.getX(0), uv.getX(1)]).toEqual([0, half])
+    batch.dispose()
+  })
+
+  it('shares digit coverage within an edit group and checks it again on the next edit', async () => {
+    digitMetrics()
+    const atlas = makeAtlas(Array.from(tabular.extraGlyphs))
+    mocks.buildAtlas.mockResolvedValueOnce(atlas)
+    const batch = await TextBatch.create(makeRenderer(), [{ text: '1' }, { text: '2' }], tabular)
+    const has = vi.spyOn(atlas.glyphs, 'has')
+    mocks.snapshot.mockClear()
+    await batch.setTexts([
+      [0, '3'],
+      [1, '4'],
+    ])
+    expect(has).toHaveBeenCalledTimes(10)
+    expect(mocks.snapshot).not.toHaveBeenCalled()
+    atlas.glyphs.delete('face\u00009')
+    await batch.setText(1, '5')
+    expect(mocks.snapshot).toHaveBeenCalledTimes(1)
+    batch.dispose()
+  })
+
+  it('reuses anchored digit cells without drift and recaptures a mutated tuple once', async () => {
+    digitMetrics()
+    const anchor: [number, number] = [0.25, 0.5]
+    const batch = await TextBatch.create(
+      makeRenderer(),
+      [
+        { text: '1', anchor: 'top-right' },
+        { text: '2', anchor },
+      ],
+      tabular,
+    )
+    const rects = () => Array.from(batch.mesh.geometry.getAttribute('sdfRect').array)
+    const initial = rects()
+    mocks.snapshot.mockClear()
+    for (const text of ['3', '4', '5']) {
+      await batch.setTexts([
+        [0, text],
+        [1, text],
+      ])
+      expect(rects()).toEqual(initial)
+    }
+    expect(mocks.snapshot).not.toHaveBeenCalled()
+    anchor[0] = 1
+    await batch.setText(1, '6')
+    await batch.setText(1, '7')
+    expect(mocks.snapshot).toHaveBeenCalledTimes(1)
+    expect(rects()).toEqual([-10, -18, -5, -10, -10, -8, -5, 0])
+    batch.dispose()
+  })
+
+  it('restores deferred digits before fallback, including mixed groups, failure and additions', async () => {
+    digitMetrics()
+    const onChange = vi.fn()
+    const batch = await TextBatch.create(makeRenderer(), [{ text: '12' }, { text: '34' }], {
+      ...tabular,
+      onChange,
+    })
+    const host = document.querySelector('[data-ultra-text-host]')!
+    onChange.mockImplementationOnce(() => {
+      throw Error('consumer')
+    })
+    await expect(batch.setText(0, '56')).rejects.toThrow('consumer')
+    await batch.setText(1, '78')
+    mocks.snapshot.mockClear().mockImplementationOnce(() => {
+      expect(host.textContent).toBe('56123')
+      throw Error('failed')
+    })
+    await expect(batch.setText(1, '123')).rejects.toThrow('failed')
+    expect(host.textContent).toBe('5678')
+    mocks.snapshot.mockClear()
+    await batch.setTexts([
+      [0, '11'],
+      [1, 'A'],
+    ])
+    expect(mocks.snapshot).toHaveBeenCalledTimes(2)
+    expect(host.textContent).toBe('11A')
+    await batch.setText(0, '33')
+    mocks.snapshot.mockImplementationOnce((el) => {
+      expect(host.textContent).toBe('33A44')
+      return makeSnapshot(el.textContent)
+    })
+    await batch.add({ text: '44' })
+    await batch.setText(2, '66')
+    await batch.remove(2)
+    await batch.setText(1, '')
+    expect(host.textContent).toBe('33')
+    batch.dispose()
+  })
+
+  it.each(['1', '09'])(
+    'falls back for a proportional digit or kerned pair (%s)',
+    async (sample) => {
+      digitMetrics((text) => text.length * 10 - (text === sample ? 1 : 0))
+      const batch = await TextBatch.create(makeRenderer(), [{ text: '88' }], tabular)
+      await batch.setText(0, '09')
+      expect(mocks.snapshot).toHaveBeenCalledTimes(2)
+      batch.dispose()
+    },
+  )
+
+  it('probes each layout size once across distinct snapshots sharing an atlas font', async () => {
+    const ctx = digitMetrics()
+    mocks.snapshot.mockImplementation((el) => {
+      const raw = makeSnapshot(el.textContent)
+      const size = parseFloat(el.style.fontSize)
+      return {
+        ...raw,
+        glyphs: raw.glyphs.map((glyph) => ({ ...glyph, fontSize: size })),
+        requests: raw.requests.map((r) => ({
+          ...r,
+          font: { ...font, size, canvasFont: '96px sans-serif' },
+        })),
+      }
+    })
+    const batch = await TextBatch.create(
+      makeRenderer(),
+      [{ text: '11' }, { text: '12' }, { text: '13', css: { fontSize: 20 } }],
+      { ...tabular, css: { fontFamily: 'sans-serif', fontSize: 16 } },
+    )
+    expect(ctx.font).toContain('20px')
+    expect(ctx.measureText.mock.calls.filter(([text]) => text === '88')).toHaveLength(2)
+    mocks.snapshot.mockClear()
+    await batch.setTexts([
+      [0, '55'],
+      [1, '44'],
+      [2, '33'],
+    ])
+    expect(mocks.snapshot).not.toHaveBeenCalled()
+    batch.dispose()
+  })
+
+  it('recaptures when a loaded font is replaced and retries validation for the new face', async () => {
+    const ctx = digitMetrics()
+    const face = { status: 'unloaded' }
+    const fonts = Object.assign(new Set([face]), { status: 'loaded', ready: Promise.resolve() })
+    Object.defineProperty(document, 'fonts', { configurable: true, value: fonts })
+    const batch = await TextBatch.create(makeRenderer(), [{ text: '10' }], tabular)
+    await batch.setText(0, '20')
+    expect(mocks.snapshot).toHaveBeenCalledTimes(1)
+    fonts.clear()
+    const replacement = { status: 'unloaded' }
+    fonts.add(replacement)
+    ctx.measureText.mockClear()
+    await batch.setText(0, '30')
+    expect(mocks.snapshot).toHaveBeenCalledTimes(2)
+    expect(ctx.measureText).toHaveBeenCalledWith('89')
+    await batch.setText(0, '40')
+    expect(mocks.snapshot).toHaveBeenCalledTimes(2)
+    replacement.status = 'loaded'
+    await batch.setText(0, '50')
+    expect(mocks.snapshot).toHaveBeenCalledTimes(3)
+    batch.dispose()
+  })
+
+  it('recaptures after in-place font descriptor changes without a new loading cycle', async () => {
+    digitMetrics()
+    const face = { status: 'loaded', weight: '400', sizeAdjust: '100%', unicodeRange: 'U+0-FF' }
+    const fonts = Object.assign(new Set([face]), { status: 'loaded', ready: Promise.resolve() })
+    Object.defineProperty(document, 'fonts', { configurable: true, value: fonts })
+    const batch = await TextBatch.create(makeRenderer(), [{ text: '10' }], tabular)
+    mocks.snapshot.mockClear()
+    await batch.setText(0, '20')
+    expect(mocks.snapshot).not.toHaveBeenCalled()
+    face.weight = '700'
+    await batch.setText(0, '30')
+    face.sizeAdjust = '90%'
+    await batch.setText(0, '40')
+    face.unicodeRange = 'U+30-39'
+    await batch.setText(0, '50')
+    expect(mocks.snapshot).toHaveBeenCalledTimes(3)
+    batch.dispose()
+  })
+
+  it('remeasures fixed-size counters when CSS changes the content box, wrapping or display', async () => {
+    digitMetrics()
+    const rules = document.body.appendChild(document.createElement('style'))
+    rules.textContent = [
+      '.inset .counter { box-sizing: border-box; }',
+      '.wrapped .counter { word-break: break-all; }',
+      '.centered .counter { display: flex; justify-content: center; }',
+    ].join('\n')
+    const batch = await TextBatch.create(makeRenderer(), [{ text: '12345' }], {
+      ...tabular,
+      cssClass: 'counter',
+      css: 'font:16px sans-serif; width:38px; height:48px; padding:5px',
+    })
+    const host = document.querySelector('[data-ultra-text-host]')!
+    mocks.snapshot.mockClear()
+    await batch.setText(0, '12346')
+    expect(mocks.snapshot).not.toHaveBeenCalled()
+    host.classList.add('inset')
+    await batch.setText(0, '12347')
+    host.classList.add('wrapped')
+    await batch.setText(0, '12348')
+    host.classList.add('centered')
+    await batch.setText(0, '12349')
+    await batch.setText(0, '12350')
+    expect(mocks.snapshot).toHaveBeenCalledTimes(4)
+    batch.dispose()
+  })
+
+  it.each(['scale: 1.25', 'rotate: 90deg', 'translate: 5px'])(
+    'remeasures counters with an independent CSS transform (%s)',
+    async (declaration) => {
+      digitMetrics()
+      const batch = await TextBatch.create(makeRenderer(), [{ text: '10' }], tabular)
+      const el = document.querySelector<HTMLElement>('[data-ultra-text-host] > div')!
+      mocks.snapshot.mockClear()
+      await batch.setText(0, '20')
+      el.style.cssText += ';' + declaration
+      await batch.setText(0, '30')
+      await batch.setText(0, '40')
+      expect(mocks.snapshot).toHaveBeenCalledTimes(2)
+      batch.dispose()
+    },
+  )
+
+  it('uses ordinary capture if the browser cannot probe the font', async () => {
+    const ctx = digitMetrics()
+    ctx.measureText.mockImplementationOnce(() => {
+      throw Error('unsupported font')
+    })
+    const batch = await TextBatch.create(makeRenderer(), [{ text: '88' }], tabular)
+    await batch.setText(0, '55')
+    expect(mocks.snapshot).toHaveBeenCalledTimes(2)
+    batch.dispose()
+  })
+
+  it('measures the complete group if a style, fonts or glyph coverage changes', async () => {
+    digitMetrics()
+    const partial = await TextBatch.create(makeRenderer(), [{ text: '12' }], { layout: 'tabular' })
+    await partial.setText(0, '21')
+    expect(mocks.snapshot).toHaveBeenCalledTimes(2)
+    partial.dispose()
+    const batch = await TextBatch.create(makeRenderer(), [{ text: '01' }, { text: '12' }], tabular)
+    const host = document.querySelector('[data-ultra-text-host]')!
+    const el = host.children[1] as HTMLElement
+    mocks.snapshot.mockClear()
+    el.style.color = 'red'
+    await batch.setTexts([
+      [0, '66'],
+      [1, '55'],
+    ])
+    expect(mocks.snapshot).toHaveBeenCalledTimes(2)
+    await batch.setText(1, '99')
+    expect(mocks.snapshot).toHaveBeenCalledTimes(2)
+    el.style.letterSpacing = '1px'
+    await batch.setText(1, '11')
+    expect(mocks.snapshot).toHaveBeenCalledTimes(3)
+    Object.defineProperty(document, 'fonts', {
+      configurable: true,
+      value: Object.assign(new Set(), { status: 'loaded', ready: Promise.resolve() }),
+    })
+    await batch.setText(0, '22')
+    expect(mocks.snapshot).toHaveBeenCalledTimes(4)
+    batch.dispose()
+  })
+
+  it('reuses colour classifications only when repacking the same fonts', async () => {
+    const batch = await TextBatch.create(makeRenderer(), [{ text: 'A' }])
+    const atlas = (await mocks.buildAtlas.mock.results[0]!.value) as SdfAtlas
+    await batch.setText(0, 'Ω')
+    expect(mocks.rasterize.mock.calls.at(-1)![2]?.previousAtlas).toBe(atlas)
+    Object.defineProperty(document, 'fonts', {
+      configurable: true,
+      value: Object.assign(new Set(), { status: 'loaded', ready: Promise.resolve() }),
+    })
+    await batch.setText(0, 'Ж')
+    expect(mocks.rasterize.mock.calls.at(-1)![2]?.previousAtlas).toBeUndefined()
+    Object.defineProperty(document, 'fonts', { configurable: true, value: undefined })
+    await batch.setText(0, 'Я')
+    expect(mocks.rasterize.mock.calls.at(-1)![2]?.previousAtlas).toBeUndefined()
+    batch.dispose()
+  })
+
   it('starts GPU preparation before capture, respecting CPU and cold Windows auto choices', async () => {
     const prepare = vi.spyOn(gpuAtlas, 'prepareAtlasPasses').mockImplementation(() => undefined)
     const renderer = makeRenderer()
@@ -1028,5 +1371,575 @@ describe('TextBatch', () => {
     batch.dispose()
     vi.spyOn(renderer, 'setAnimationLoop').mockResolvedValue(undefined)
     void renderer.dispose()
+  })
+
+  it('deduplicates tabular style reads per class/style group and falls back on non-shareable CSS, fontVariantPosition, or animations', async () => {
+    digitMetrics()
+    const origGetCS = window.getComputedStyle.bind(window)
+    const removedStyles = [...document.head.querySelectorAll('style, link[rel="stylesheet"]')]
+    for (const s of removedStyles) s.remove()
+    const benignStyle = document.head.appendChild(document.createElement('style'))
+    benignStyle.textContent = '.tag { font: 16px sans-serif; color: #111; }'
+    let gcsCalls = 0
+    window.getComputedStyle = function (el: Element, pseudo?: string | null) {
+      gcsCalls++
+      return origGetCS(el, pseudo)
+    }
+    let badStyle: HTMLStyleElement | null = null
+    try {
+      const batch = await TextBatch.create(
+        makeRenderer(),
+        [{ text: '10' }, { text: '20' }, { text: '30' }, { text: '40' }, { text: '50' }],
+        tabular,
+      )
+      gcsCalls = 0
+      await batch.setTexts([
+        [0, '11'],
+        [1, '22'],
+        [2, '33'],
+        [3, '44'],
+        [4, '55'],
+      ])
+      expect(gcsCalls).toBe(1)
+
+      badStyle = document.head.appendChild(document.createElement('style'))
+      badStyle.textContent = '[data-ultra-text-host] div:nth-child(99) { opacity: 0.9; }'
+      gcsCalls = 0
+      await batch.setTexts([
+        [0, '12'],
+        [1, '23'],
+        [2, '34'],
+        [3, '45'],
+        [4, '56'],
+      ])
+      expect(gcsCalls).toBe(5)
+      badStyle.remove()
+      badStyle = null
+
+      const origGetAnimations = (document as { getAnimations?: () => Animation[] }).getAnimations
+      Object.defineProperty(document, 'getAnimations', {
+        configurable: true,
+        value: () => [{} as Animation],
+      })
+      try {
+        gcsCalls = 0
+        await batch.setTexts([
+          [0, '13'],
+          [1, '24'],
+          [2, '35'],
+          [3, '46'],
+          [4, '57'],
+        ])
+        expect(gcsCalls).toBe(5)
+      } finally {
+        if (origGetAnimations) {
+          Object.defineProperty(document, 'getAnimations', {
+            configurable: true,
+            value: origGetAnimations,
+          })
+        } else {
+          Reflect.deleteProperty(document, 'getAnimations')
+        }
+      }
+
+      const host = document.querySelector('[data-ultra-text-host]')!
+      const child2 = host.children[2] as HTMLElement
+      benignStyle.textContent = ''
+      child2.className = 'tag'
+      await batch.setTexts([[2, '35']]) // Group 'tag' recaptured once without changing computed styles.
+      gcsCalls = 0
+      await batch.setTexts([
+        [0, '14'],
+        [1, '25'],
+        [2, '36'],
+        [3, '47'],
+        [4, '58'],
+      ])
+      expect(gcsCalls).toBe(2)
+
+      mocks.snapshot.mockClear()
+      child2.style.fontVariantPosition = 'sub'
+      await batch.setText(2, '39')
+      expect(mocks.snapshot).toHaveBeenCalledTimes(1)
+      batch.dispose()
+    } finally {
+      window.getComputedStyle = origGetCS
+      benignStyle.remove()
+      badStyle?.remove()
+      for (const s of removedStyles) document.head.appendChild(s)
+    }
+  })
+
+  it('materializes lazy tabular snapshots across add, remove, motion changes, and atlas repack', async () => {
+    digitMetrics()
+    const atlas = makeAtlas(Array.from('0123456789'))
+    for (let d = 0; d < 10; d++) {
+      atlas.glyphs.set(`face\u0000${d}`, { ...makeSlot(`${d}`), u0: d / 10 })
+    }
+    mocks.buildAtlas.mockResolvedValueOnce(atlas)
+    const batch = await TextBatch.create(
+      makeRenderer(),
+      [{ text: '12' }, { text: '34' }, { text: '56' }],
+      tabular,
+    )
+    const uvX = (glyphIndex: number) =>
+      Math.round(batch.mesh.geometry.getAttribute('sdfUvRect').getX(glyphIndex) * 10)
+
+    mocks.snapshot.mockClear()
+    await batch.setTexts([
+      [0, '98'],
+      [1, '76'],
+    ])
+    expect(mocks.snapshot).not.toHaveBeenCalled()
+    expect([uvX(0), uvX(1), uvX(2), uvX(3)]).toEqual([9, 8, 7, 6])
+
+    await batch.add({ text: '11' })
+    expect([uvX(0), uvX(1), uvX(2), uvX(3), uvX(4), uvX(5), uvX(6), uvX(7)]).toEqual([
+      9, 8, 7, 6, 5, 6, 1, 1,
+    ])
+
+    await batch.setText(2, '43')
+    await batch.remove(3)
+    expect([uvX(0), uvX(1), uvX(2), uvX(3), uvX(4), uvX(5)]).toEqual([9, 8, 7, 6, 4, 3])
+
+    await batch.setText(1, '21')
+    batch.setMotion({ mode: 'slide-up' })
+    expect([uvX(0), uvX(1), uvX(2), uvX(3), uvX(4), uvX(5)]).toEqual([9, 8, 2, 1, 4, 3])
+
+    batch.setMotion({ mode: 'none' })
+    await batch.setText(0, '05')
+    const repackedAtlas = makeAtlas(Array.from('0123456789Ω'))
+    for (let d = 0; d < 10; d++) {
+      repackedAtlas.glyphs.set(`face\u0000${d}`, { ...makeSlot(`${d}`), u0: d / 10 })
+    }
+    mocks.buildAtlas.mockResolvedValueOnce(repackedAtlas)
+    await batch.setText(2, 'Ω')
+    expect([uvX(0), uvX(1), uvX(2), uvX(3), uvX(4)]).toEqual([0, 5, 2, 1, 0])
+    batch.dispose()
+  })
+
+  it('patches only changed digit attributes without touching sdfColor and recovers after onChange throw', async () => {
+    digitMetrics()
+    const atlas = makeAtlas(Array.from('0123456789'))
+    for (let d = 0; d < 10; d++) {
+      atlas.glyphs.set(`face\u0000${d}`, { ...makeSlot(`${d}`), u0: d / 10 })
+    }
+    mocks.buildAtlas.mockResolvedValueOnce(atlas)
+    const onChange = vi.fn()
+    const batch = await TextBatch.create(makeRenderer(), [{ text: '12' }], {
+      ...tabular,
+      onChange,
+    })
+    const geom = batch.mesh.geometry
+    const uvAttr = geom.getAttribute('sdfUvRect') as BufferAttribute
+    const colorAttr = geom.getAttribute('sdfColor') as BufferAttribute
+    uvAttr.clearUpdateRanges()
+    colorAttr.clearUpdateRanges()
+    const colorVersionBefore = colorAttr.version
+
+    await batch.setText(0, '19')
+    expect(uvAttr.updateRanges).toEqual([{ start: 4, count: 4 }])
+    expect(colorAttr.updateRanges).toEqual([])
+    expect(colorAttr.version).toBe(colorVersionBefore)
+
+    onChange.mockImplementationOnce(() => {
+      throw Error('listener')
+    })
+    await expect(batch.setText(0, '18')).rejects.toThrow('listener')
+    await batch.setText(0, '28')
+    expect(Math.round(uvAttr.getX(0) * 10)).toBe(2)
+    expect(Math.round(uvAttr.getX(1) * 10)).toBe(8)
+    batch.dispose()
+  })
+
+  it('uses CPU raster and skips provisional hook on cold Windows auto, while using GPU upload when forced', async () => {
+    vi.spyOn(navigator, 'platform', 'get').mockReturnValue('Win32')
+    const renderer = makeRenderer()
+    Object.assign(renderer.backend, {
+      device: { adapterInfo: { vendor: 'nvidia', architecture: 'blackwell' } },
+    })
+
+    const autoBatch = await TextBatch.create(renderer, [{ text: 'AB' }], { atlasMode: 'auto' })
+    expect(mocks.rasterize.mock.calls[0]![2]).toMatchObject({ gpuUpload: false })
+    expect(mocks.buildAtlas.mock.calls[0]![3]).toBeUndefined()
+    autoBatch.dispose()
+
+    const gpuBatch = await TextBatch.create(renderer, [{ text: 'AB' }], { atlasMode: 'gpu' })
+    expect(mocks.rasterize.mock.calls[1]![2]).toMatchObject({
+      gpuUpload: true,
+      deferColorBleed: true,
+    })
+    const gpuHook = mocks.buildAtlas.mock.calls[1]![3]
+    expect(typeof gpuHook?.stage).toBe('function')
+    expect(typeof gpuHook?.rollback).toBe('function')
+    gpuBatch.dispose()
+  })
+
+  it('invalidates the tabular fast path when text-decoration: underline is added dynamically', async () => {
+    digitMetrics()
+    const batch = await TextBatch.create(makeRenderer(), [{ text: '10' }, { text: '20' }], tabular)
+    const host = document.querySelector('[data-ultra-text-host]')!
+    const el0 = host.children[0] as HTMLElement
+    mocks.snapshot.mockClear()
+
+    await batch.setText(0, '11')
+    expect(mocks.snapshot).not.toHaveBeenCalled()
+
+    el0.style.textDecorationLine = 'underline'
+    el0.style.textDecoration = 'underline'
+    await batch.setText(0, '12')
+    expect(mocks.snapshot).toHaveBeenCalledTimes(1)
+    batch.dispose()
+  })
+
+  it('reuses tabular prototypes on create for identical numeric rects, collects all digits without extraGlyphs, and falls back on mismatches', async () => {
+    digitMetrics()
+    const origGetCS = window.getComputedStyle.bind(window)
+    const removedStyles = [...document.head.querySelectorAll('style, link[rel="stylesheet"]')]
+    for (const s of removedStyles) s.remove()
+    window.getComputedStyle = function (el: Element, pseudo?: string | null) {
+      return origGetCS(el, pseudo)
+    }
+    const rectSpy = vi
+      .spyOn(HTMLElement.prototype, 'getBoundingClientRect')
+      .mockImplementation(() => ({
+        left: 0,
+        top: 0,
+        right: 50,
+        bottom: 20,
+        width: 50,
+        height: 20,
+        x: 0,
+        y: 0,
+        toJSON: () => ({}),
+      }))
+    let nthStyle: HTMLStyleElement | null = null
+    mocks.snapshot.mockImplementation((el) => {
+      const text = el.textContent
+      return { ...makeSnapshot(text, Math.max(text.length * 10, 10), 20), unclipped: true }
+    })
+    try {
+      const batch = await TextBatch.create(
+        makeRenderer(),
+        [{ text: '10' }, { text: '23' }, { text: '45' }],
+        { layout: 'tabular', css: 'font:16px sans-serif' },
+      )
+      expect(mocks.snapshot).toHaveBeenCalledTimes(1)
+      const requestedChars = new Set(mocks.rasterize.mock.calls[0]![1].map((r) => r.character))
+      expect(['0', '1', '2', '3', '4', '5'].every((d) => requestedChars.has(d))).toBe(true)
+      expect(requestedChars.has('6')).toBe(false)
+      batch.dispose()
+
+      // When initial numeric items already cover 0..9, subsequent tabular edits stay allocation-free even without extraGlyphs.
+      mocks.snapshot.mockClear()
+      const fullDigits = await TextBatch.create(
+        makeRenderer(),
+        [{ text: '10' }, { text: '23' }, { text: '45' }, { text: '67' }, { text: '89' }],
+        { layout: 'tabular', css: 'font:16px sans-serif' },
+      )
+      expect(mocks.snapshot).toHaveBeenCalledTimes(1)
+      mocks.snapshot.mockClear()
+      await fullDigits.setTexts([
+        [0, '41'],
+        [1, '02'],
+        [2, '35'],
+      ])
+      expect(mocks.snapshot).not.toHaveBeenCalled()
+      fullDigits.dispose()
+
+      // Different length, different inline CSS, and different rect width/left all trigger fresh captures.
+      rectSpy.mockImplementation(function (this: HTMLElement) {
+        const t = this.textContent
+        const l = t === '11' ? 4 : 0
+        const w = t === '12' ? 60 : 50
+        return {
+          left: l,
+          top: 0,
+          right: l + w,
+          bottom: 20,
+          width: w,
+          height: 20,
+          x: l,
+          y: 0,
+          toJSON: () => ({}),
+        }
+      })
+      mocks.snapshot.mockClear()
+      const mixed = await TextBatch.create(
+        makeRenderer(),
+        [
+          { text: '10' },
+          { text: '11' }, // diff left -> fallback capture
+          { text: '12' }, // diff width -> fallback capture
+          { text: '123' }, // diff length -> fallback capture
+          { text: '45', css: { color: 'red' } }, // diff style -> fallback capture
+        ],
+        { layout: 'tabular', css: 'font:16px sans-serif' },
+      )
+      expect(mocks.snapshot).toHaveBeenCalledTimes(5)
+      mixed.dispose()
+
+      // :nth-child rule disables prototype sharing across all siblings.
+      nthStyle = document.head.appendChild(document.createElement('style'))
+      nthStyle.textContent = '[data-ultra-text-host] div:nth-child(2) { color: red; }'
+      rectSpy.mockReturnValue({
+        left: 0,
+        top: 0,
+        right: 50,
+        bottom: 20,
+        width: 50,
+        height: 20,
+        x: 0,
+        y: 0,
+        toJSON: () => ({}),
+      })
+      mocks.snapshot.mockClear()
+      const guarded = await TextBatch.create(
+        makeRenderer(),
+        [{ text: '10' }, { text: '23' }, { text: '45' }],
+        { layout: 'tabular', css: 'font:16px sans-serif' },
+      )
+      expect(mocks.snapshot).toHaveBeenCalledTimes(3)
+      guarded.dispose()
+    } finally {
+      window.getComputedStyle = origGetCS
+      nthStyle?.remove()
+      for (const s of removedStyles) document.head.appendChild(s)
+    }
+  })
+
+  it('mutates Text.data in place on fallback setTexts, clears empty text, and rolls back on failure', async () => {
+    const batch = await TextBatch.create(makeRenderer(), [{ text: 'Hello' }, { text: 'World' }])
+    const host = document.querySelector('[data-ultra-text-host]')!
+    const el0 = host.children[0] as HTMLElement
+    const el1 = host.children[1] as HTMLElement
+    const node0 = el0.firstChild
+    expect(node0).toBeInstanceOf(Text)
+
+    await batch.setTexts([
+      [0, 'Updated'],
+      [1, ''],
+    ])
+    expect(el0.firstChild).toBe(node0)
+    expect((node0 as Text).data).toBe('Updated')
+    expect(el1.textContent).toBe('')
+
+    mocks.snapshot.mockImplementationOnce(() => {
+      throw Error('capture boom')
+    })
+    await expect(
+      batch.setTexts([
+        [0, 'Broken'],
+        [1, 'Again'],
+      ]),
+    ).rejects.toThrow('capture boom')
+    expect(el0.firstChild).toBe(node0)
+    expect(el0.textContent).toBe('Updated')
+    expect(el1.textContent).toBe('')
+    batch.dispose()
+  })
+
+  it('falls back to full repack when appendAtlas fails to load and asks for it once', async () => {
+    let loads = 0
+    vi.doMock('../src/atlas/appendAtlas.js', () => {
+      loads++
+      throw new TypeError('Failed to fetch dynamically imported module')
+    })
+    try {
+      const batch = await TextBatch.create(makeRenderer(), [{ text: 'A' }])
+      await batch.setText(0, 'AΩ')
+      expect(loads).toBe(1)
+      expect(mocks.buildAtlas).toHaveBeenCalledTimes(2)
+
+      await batch.setText(0, 'AΨ')
+      expect(loads).toBe(1)
+      expect(mocks.buildAtlas).toHaveBeenCalledTimes(3)
+      expect(mocks.appendGlyphs).not.toHaveBeenCalled()
+      batch.dispose()
+    } finally {
+      vi.doMock('../src/atlas/appendAtlas.js', () => ({ appendGlyphs: mocks.appendGlyphs }))
+    }
+  })
+
+  it('removes external AbortSignal listeners on dispose and when onChange throws during init', async () => {
+    const controller = new AbortController()
+    const addSpy = vi.spyOn(controller.signal, 'addEventListener')
+    const removeSpy = vi.spyOn(controller.signal, 'removeEventListener')
+
+    const batch = await TextBatch.create(makeRenderer(), [{ text: 'A' }], {
+      signal: controller.signal,
+    })
+    expect(addSpy.mock.calls.length).toBeGreaterThanOrEqual(2)
+
+    batch.dispose()
+    expect(removeSpy).toHaveBeenCalledTimes(addSpy.mock.calls.length)
+    for (const [type, listener] of addSpy.mock.calls) {
+      expect(removeSpy).toHaveBeenCalledWith(type, listener)
+    }
+    expect(() => controller.abort(new Error('late abort'))).not.toThrow()
+
+    const queuedCtrl = new AbortController()
+    const queuedBatch = await TextBatch.create(makeRenderer(), [{ text: 'A' }], {
+      signal: queuedCtrl.signal,
+    })
+    queuedCtrl.abort(new Error('aborted live'))
+    await expect(queuedBatch.setText(0, 'B')).rejects.toThrow('aborted live')
+    queuedBatch.dispose()
+
+    const failCtrl = new AbortController()
+    const failAdd = vi.spyOn(failCtrl.signal, 'addEventListener')
+    const failRemove = vi.spyOn(failCtrl.signal, 'removeEventListener')
+    await expect(
+      TextBatch.create(makeRenderer(), [{ text: 'A' }], {
+        signal: failCtrl.signal,
+        onChange: (_b, reason) => {
+          if (reason === 'init') throw Error('init boom')
+        },
+      }),
+    ).rejects.toThrow('init boom')
+    expect(failRemove).toHaveBeenCalledTimes(failAdd.mock.calls.length)
+    for (const [type, listener] of failAdd.mock.calls) {
+      expect(failRemove).toHaveBeenCalledWith(type, listener)
+    }
+  })
+
+  it('clones homogeneous elements accurately across empty strings, literal HTML, and per-item overrides', async () => {
+    const cloneSpy = vi.spyOn(HTMLElement.prototype, 'cloneNode')
+    const batch = await TextBatch.create(
+      makeRenderer(),
+      [
+        { text: '' },
+        { text: '<b>12</b>' },
+        { text: 'Custom', css: { color: 'red' }, cssClass: 'extra' },
+      ],
+      { css: { fontSize: '18px' }, cssClass: 'base' },
+    )
+    const host = document.querySelector('[data-ultra-text-host]')!
+    const [el0, el1, el2] = Array.from(host.children) as HTMLDivElement[]
+    expect(cloneSpy).toHaveBeenCalled()
+    expect(el0!.hasAttribute('data-text-block')).toBe(true)
+    expect(el0!.className).toBe('base')
+    expect(el0!.style.fontSize).toBe('18px')
+    expect(el0!.textContent).toBe('')
+    expect(el0!.firstChild).toBeNull()
+
+    expect(el1!.className).toBe('base')
+    expect(el1!.style.fontSize).toBe('18px')
+    expect(el1!.textContent).toBe('<b>12</b>')
+    expect(el1!.children.length).toBe(0)
+
+    expect(el2!.className).toBe('base extra')
+    expect(el2!.style.fontSize).toBe('18px')
+    expect(el2!.style.color).toBe('red')
+    expect(el2!.textContent).toBe('Custom')
+    batch.dispose()
+  })
+
+  it('preserves tabularDigits across add() so subsequent edits materialize cleanly on remove()', async () => {
+    digitMetrics()
+    const atlas = makeAtlas(Array.from('0123456789'))
+    for (let d = 0; d < 10; d++) {
+      atlas.glyphs.set(`face\u0000${d}`, { ...makeSlot(`${d}`), u0: d / 10 })
+    }
+    mocks.buildAtlas.mockResolvedValueOnce(atlas)
+    mocks.snapshot.mockImplementation((el) => {
+      const text = el.textContent
+      return { ...makeSnapshot(text, Math.max(text.length * 10, 10), 20), unclipped: true }
+    })
+    const batch = await TextBatch.create(makeRenderer(), [{ text: '10' }], tabular)
+    const addedIdx = await batch.add({ text: '42', position: [5, 6, 0] })
+    expect(addedIdx).toBe(1)
+
+    mocks.snapshot.mockClear()
+    await batch.setText(addedIdx, '97')
+    expect(mocks.snapshot).not.toHaveBeenCalled()
+    expect(transformAt(batch, addedIdx).slice(0, 3)).toEqual([5, 6, 0])
+
+    // Materialize dirty tabular slots by removing item 0; item 1 must retain '97', not revert to '42'.
+    await batch.remove(0)
+    const uvAttr = batch.mesh.geometry.getAttribute('sdfUvRect') as BufferAttribute
+    expect([Math.round(uvAttr.getX(0) * 10), Math.round(uvAttr.getX(1) * 10)]).toEqual([9, 7])
+    batch.dispose()
+  })
+
+  it('skips awaiting document.fonts.ready when allFontsLoaded is true and awaits it when any face is loading', async () => {
+    const atlas = makeAtlas(['A', 'B', 'C', 'D', 'E', 'F'])
+    mocks.buildAtlas.mockResolvedValueOnce(atlas)
+    mocks.snapshot.mockImplementation((el) => makeSnapshot(el.textContent))
+
+    let faceStatus: FontFaceLoadStatus = 'loaded'
+    let readyAwaited = 0
+    const fakeReady = {
+      then(onFulfilled?: () => void) {
+        readyAwaited++
+        return Promise.resolve().then(onFulfilled)
+      },
+    }
+    const fakeFonts = {
+      status: 'loaded' as FontFaceSetLoadStatus,
+      ready: fakeReady,
+      load() {
+        return Promise.resolve([])
+      },
+      check() {
+        return true
+      },
+      [Symbol.iterator]: function* () {
+        yield { status: faceStatus }
+      },
+    }
+    const prevFonts = Object.getOwnPropertyDescriptor(document, 'fonts')
+    Object.defineProperty(document, 'fonts', { configurable: true, value: fakeFonts })
+
+    try {
+      const batch = await TextBatch.create(makeRenderer(), [{ text: 'AB' }, { text: 'CD' }])
+      await batch.setTexts([
+        [0, 'EF'],
+        [1, 'BA'],
+      ])
+      await batch.add({ text: 'DF' })
+      expect(readyAwaited).toBe(0)
+
+      faceStatus = 'loading'
+      await batch.setTexts([
+        [0, 'AC'],
+        [1, 'BD'],
+      ])
+      expect(readyAwaited).toBe(1)
+
+      await batch.add({ text: 'AE' })
+      expect(readyAwaited).toBe(2)
+      batch.dispose()
+    } finally {
+      if (prevFonts) Object.defineProperty(document, 'fonts', prevFonts)
+      else Object.defineProperty(document, 'fonts', { configurable: true, value: undefined })
+    }
+  })
+
+  it('falls back to ordinary capture cleanly if loading tabular helpers fails', async () => {
+    vi.resetModules()
+    vi.doMock('../src/dom/tabular.js', () => {
+      throw new TypeError('Failed to fetch tabular module')
+    })
+    try {
+      const { TextBatch: FreshTextBatch } = await import('../src/dom/TextBatch.js')
+      const batch = await FreshTextBatch.create(
+        makeRenderer(),
+        [{ text: '10' }, { text: '20' }],
+        tabular,
+      )
+      expect(batch.count).toBe(2)
+      expect(mocks.snapshot).toHaveBeenCalledTimes(2)
+
+      await batch.setTexts([
+        [0, '30'],
+        [1, '40'],
+      ])
+      expect(mocks.snapshot).toHaveBeenCalledTimes(4)
+      batch.dispose()
+    } finally {
+      vi.doUnmock('../src/dom/tabular.js')
+      vi.resetModules()
+    }
   })
 })

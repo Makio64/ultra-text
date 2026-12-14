@@ -11,7 +11,7 @@ vi.mock('../src/atlas/cpuAtlas.js', () => ({
   buildCpuSdfAtlas: atlasMocks.cpu,
 }))
 
-vi.mock('../src/atlas/gpuAtlas.js', () => ({
+vi.mock('../src/atlas/gpuEncode.js', () => ({
   buildGpuSdfAtlas: atlasMocks.gpu,
 }))
 
@@ -418,5 +418,26 @@ describe('colour atlas ownership', () => {
     expect(lateRollback).toHaveBeenCalledOnce()
     expect(lateBase.dispose).toHaveBeenCalledOnce()
     expect(lateStaged?.colorLayer).toBeDefined()
+  })
+
+  it('disposes a prepared CPU worker if the signal aborts while awaiting preparation', async () => {
+    const controller = new AbortController()
+    const dispose = vi.fn()
+    const workerPromise = Promise.resolve().then(() => {
+      controller.abort(new DOMException('aborted while preparing', 'AbortError'))
+      return { error: undefined, take: vi.fn(), dispose }
+    })
+
+    await expect(
+      buildSdfAtlas(
+        renderer,
+        raster,
+        { mode: 'cpu', signal: controller.signal },
+        undefined,
+        workerPromise as never,
+      ),
+    ).rejects.toThrow('aborted while preparing')
+    expect(dispose).toHaveBeenCalledOnce()
+    expect(atlasMocks.cpu).not.toHaveBeenCalled()
   })
 })

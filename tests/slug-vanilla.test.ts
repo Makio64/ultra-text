@@ -857,4 +857,124 @@ describe('VanillaDomSlug and VanillaSlugText lifecycle', () => {
       fonts.restore()
     }
   })
+
+  it('avoids writes after dispose in slugAtlasAppenders, handles aborted extras preload, and disposes tracedOutlines', async () => {
+    const unhandled: unknown[] = []
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason)
+    }
+    process.on('unhandledRejection', onUnhandled)
+
+    // 1. Async append resolving after dispose returns false cleanly without calling queue.writeBuffer.
+    const { device } = makeFakeDevice()
+    const writeSpy = vi.spyOn(device.queue, 'writeBuffer')
+    let step = 0
+    let resolveD!: () => void
+    const reqSnap = (chars: string[]) => makeSnapshot(chars)
+    domMocks.snapshot.mockImplementation(() => reqSnap(step === 0 ? ['A'] : ['A', 'B']))
+    const outlineProvider = vi.fn((req: GlyphRequest) => {
+      const quad = [
+        0, 0, 5, 0, 10, 0, 10, 0, 10, 5, 10, 10, 10, 10, 5, 10, 0, 10, 0, 10, 0, 5, 0, 0,
+      ]
+      if (req.character === 'A') {
+        return {
+          unitsPerEm: 1000,
+          ascent: 800,
+          descent: -200,
+          bbox: [0, 0, 10, 10] as [number, number, number, number],
+          quadratics: quad,
+        }
+      }
+      return new Promise<{
+        unitsPerEm: number
+        ascent: number
+        descent: number
+        bbox: [number, number, number, number]
+        quadratics: number[]
+      }>((resolve) => {
+        resolveD = () =>
+          resolve({
+            unitsPerEm: 1000,
+            ascent: 800,
+            descent: -200,
+            bbox: [0, 0, 10, 10],
+            quadratics: quad,
+          })
+      })
+    })
+    const el = document.body.appendChild(document.createElement('div'))
+    try {
+      const inst = await VanillaDomSlug.create(el, device, { observe: false, outlineProvider })
+      const writesBefore = writeSpy.mock.calls.length
+      step = 1
+      const rebuildPromise = inst.rebuild()
+      await vi.waitFor(() => {
+        expect(typeof resolveD).toBe('function')
+      })
+      inst.dispose()
+      resolveD()
+      await expect(rebuildPromise).rejects.toThrow()
+      expect(writeSpy).toHaveBeenCalledTimes(writesBefore)
+    } finally {
+      el.remove()
+    }
+
+    // 2. VanillaDomSlug.dispose() calls dispose() on owned tracedOutlines & aborted extras preload causes zero unhandled rejections.
+    vi.resetModules()
+    const clearSpy = vi.fn()
+    const disposeSpy = vi.fn()
+    vi.doMock('../src/windfoil/tracedOutlines.js', () => ({
+      prewarmTraceWorkers: vi.fn(() => ({ dispose: vi.fn() })),
+      createTracedOutlineProvider: vi.fn(() => ({
+        provider: vi.fn(() => ({
+          unitsPerEm: 1000,
+          ascent: 800,
+          descent: -200,
+          bbox: [0, 0, 10, 10],
+          quadratics: [
+            0, 0, 5, 0, 10, 0, 10, 0, 10, 5, 10, 10, 10, 10, 5, 10, 0, 10, 0, 10, 0, 5, 0, 0,
+          ],
+        })),
+        retain: vi.fn(),
+        clear: clearSpy,
+        dispose: disposeSpy,
+      })),
+    }))
+    const el2 = document.body.appendChild(document.createElement('div'))
+    try {
+      const { VanillaDomSlug: IsoDomSlug } = await import('../src/slug/vanillaCore.js')
+      vi.doMock('../src/atlas/vanillaExtras.js', () => Promise.reject(new Error('extras failed')))
+      domMocks.snapshot.mockReturnValue(makeSnapshot(['A']))
+      await expect(
+        IsoDomSlug.create(el2, device, {
+          observe: false,
+          outlineProvider: () => Promise.reject(new Error('provider fail')),
+        }),
+      ).rejects.toThrow('provider fail')
+      await new Promise((r) => setTimeout(r, 20))
+      expect(unhandled).toHaveLength(0)
+
+      vi.doUnmock('../src/atlas/vanillaExtras.js')
+      const baseSnap = makeSnapshot(['A'])
+      domMocks.snapshot.mockReturnValue({
+        ...baseSnap,
+        rects: [],
+        glyphs: baseSnap.glyphs.map((g) => {
+          const copy = { ...g }
+          delete copy.decorations
+          return copy
+        }),
+      })
+      const live = await IsoDomSlug.create(el2, device, { observe: false })
+      live.dispose()
+      expect(clearSpy).toHaveBeenCalledOnce()
+      expect(disposeSpy).toHaveBeenCalledOnce()
+    } finally {
+      process.off('unhandledRejection', onUnhandled)
+      el2.remove()
+      vi.doUnmock('../src/windfoil/tracedOutlines.js')
+      vi.doUnmock('../src/atlas/vanillaExtras.js')
+      vi.resetModules()
+    }
+  })
 })

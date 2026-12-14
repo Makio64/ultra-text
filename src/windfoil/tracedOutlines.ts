@@ -20,7 +20,10 @@ import type { PrecomputedSlugBands } from '../slug/preprocessCore.js'
 
 let outlineModPromise: Promise<typeof OutlineMod> | null = null
 const loadOutlineMod = (): Promise<typeof OutlineMod> =>
-  (outlineModPromise ??= import('./trace/outline.js'))
+  (outlineModPromise ??= import('./trace/outline.js').catch((error: unknown) => {
+    outlineModPromise = null
+    throw error
+  }))
 import {
   prepareTraceWorker,
   traceSheetInWorker,

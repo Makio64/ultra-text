@@ -280,11 +280,13 @@ export async function buildStandaloneSlugBackend(
         } = partitionResolvedOutlines(deltaResolved)
         checkMissing(deltaMissing)
         if (nonNull.length === 0) {
+          if (disposed) return false
           for (const item of deltaMissing) skippedKeys.add(item.request.key)
           return true
         }
         const writeDelta = (): boolean => {
           throwIfAborted(appendSignal)
+          if (disposed) return false
           let delta: ReturnType<typeof preprocessSlugGlyphsBatch>
           try {
             delta = runPreprocess(nonNull, appendSignal, usedCurves, usedRows)
@@ -404,8 +406,8 @@ export async function buildStandaloneSlugBackend(
           { omitUnclipped, omitZeroMeta },
         )
       },
-      append(nextRequests, appendSignal) {
-        return Promise.resolve(appendSync(nextRequests, appendSignal))
+      async append(nextRequests, appendSignal) {
+        return appendSync(nextRequests, appendSignal)
       },
       [APPEND_FAST]: appendSync,
       setGlyphEm(value) {
@@ -423,14 +425,20 @@ export async function buildStandaloneSlugBackend(
       dispose() {
         if (disposed) return
         disposed = true
-        retained.dispose()
-        colorResources?.dispose()
+        try {
+          retained.dispose()
+        } finally {
+          colorResources?.dispose()
+        }
       },
     }
     return backend
   } catch (error) {
-    coverage?.dispose()
-    colorResources?.dispose()
+    try {
+      coverage?.dispose()
+    } finally {
+      colorResources?.dispose()
+    }
     throw error
   }
 }

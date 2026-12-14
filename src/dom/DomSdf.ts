@@ -21,6 +21,8 @@ import {
   isColorCandidate,
   prewarmColorGlyphs,
   rasterizeGlyphAtlas,
+  sdfAtlasCovers,
+  sdfStorageBytes,
   type RasterizeOptions,
 } from '../atlas/rasterize.js'
 import { isAnimatedMotion, type GlyphTextMaterial } from '../text/GlyphTextMaterial.js'
@@ -28,18 +30,15 @@ import { SdfTextMaterial } from '../text/SdfTextMaterial.js'
 import {
   createGlyphGeometry,
   ensureGlyphMotionAttributes,
-  glyphContentFits,
-  updateGlyphContent,
-  updateGlyphGeometry,
-  updateIncrementalGlyphContent,
+  forgetGlyphLayout,
 } from '../text/glyphGeometry.js'
 import {
-  constantDepth,
   hasDecorations,
   isDomSnapshot,
   needsRunMotion,
   UNIFORM_DEPTH,
 } from '../text/geometryUtils.js'
+import type * as SdfUpdates from './updateSdfContent.js'
 import type * as ReflowModule from '../text/directReflow.js'
 import type { ReflowState } from '../text/reflow.js'
 import type { ResolvedTextTone } from '../text/tone.js'
@@ -63,7 +62,7 @@ import type * as TracedOutlinesModule from '../windfoil/tracedOutlines.js'
 import type { PrewarmedTraceWorkers, TracedOutlines } from '../windfoil/tracedOutlines.js'
 import type { AnalyticBuildCallbacks, AnalyticContentBundle } from './domAnalytic.js'
 import type * as DomAnalyticModule from './domAnalytic.js'
-import type { ContentExtrasController, StagedExtras } from './domExtras.js'
+import type { ContentExtrasController } from './domExtras.js'
 import type * as DomExtrasModule from './domExtras.js'
 import type * as SvgCaptureModule from './svgCapture.js'
 import {
@@ -107,27 +106,19 @@ function isWindfoilBackend(backend: RetainedTextBackend): backend is WindfoilBac
 const loadTraced = (): Promise<typeof TracedOutlinesModule> =>
   import('../windfoil/tracedOutlines.js')
 
-function sdfStorageBytes(atlas: SdfAtlas, mipmaps: boolean): number {
-  const count = (w: number, h: number, bpp: number): number =>
-    w * h * bpp + (mipmaps && (w > 1 || h > 1) ? count(w >> 1 || 1, h >> 1 || 1, bpp) : 0)
-  return (
-    count(atlas.width, atlas.height, 1) +
-    (atlas.colorLayer ? count(atlas.width, atlas.colorLayer.height, 4) : 0)
-  )
-}
+// Plain first frames need only the glyph packer. Edits and reflow load the
+// buffer patcher once. A failed import must not poison future rebuilds.
+let sdfUpdates: typeof SdfUpdates | undefined
 
-interface ContentBundle {
+interface ContentBundle extends ReflowModule.ReflowContent {
   readonly g: Group | Mesh
-  readonly m: GlyphTextMaterial
-  readonly tg: InstancedBufferGeometry
-  readonly a: boolean
   sm(change: SdfMotionOptions, live: SdfMotionOptions): void
   st(tone: ResolvedTextTone | null): boolean
   ud(snapshot: DomLayoutSnapshot, backend: SdfAtlas, motion: SdfMotionOptions): void
-  rg(geometry: InstancedBufferGeometry): void
   readonly rf?: undefined
   readonly cs?: undefined
   u(
+    updates: typeof SdfUpdates,
     snapshot: DomLayoutSnapshot,
     backend: SdfAtlas,
     motion: SdfMotionOptions,
@@ -135,7 +126,7 @@ interface ContentBundle {
     patch?: SnapshotIncrementalPatch | null,
     patchMatches?: typeof SnapshotIncrementalModule.patchMatchesPrevSnapshot,
   ): boolean
-  d(): void
+  readonly d: () => void
 }
 
 /** Trailing debounce for attribute-only mutations (CSS transitions fire per frame). */
@@ -170,7 +161,12 @@ const NOOP_PREWARM = {
   dispose: () => undefined,
 }
 
-function estimateAtlasTexels(source: HTMLElement, bakeSize: number, padding: number): number {
+/** @internal Atlas size hint for pipeline preparation before font metrics are available. */
+export function estimateAtlasTexels(
+  source: HTMLElement,
+  bakeSize: number,
+  padding: number,
+): number {
   asciiSeen.fill(0)
   let unique = 0
   let remaining = 2048
@@ -242,45 +238,19 @@ function sameEffect(a: unknown, b: unknown): boolean {
   )
 }
 
-function canUpdateGeometryOnly(
-  prevSnapshot: DomLayoutSnapshot | null,
-  nextSnapshot: DomLayoutSnapshot,
-  prevBackend: SdfAtlas | null,
-  nextBackend: SdfAtlas,
-  prevAtlasSize: number,
-): boolean {
-  if (
-    prevSnapshot === null ||
-    prevBackend !== nextBackend ||
-    nextBackend.bakeSize !== prevBackend.bakeSize ||
-    nextBackend.glyphs.size !== prevAtlasSize
-  ) {
-    return false
-  }
-  const prevGlyphs = prevSnapshot.glyphs
-  const nextGlyphs = nextSnapshot.glyphs
-  const len = nextGlyphs.length
-  if (prevGlyphs.length !== len) return false
-  for (let i = 0; i < len; i++) {
-    const g = nextGlyphs[i]!
-    const pg = prevGlyphs[i]!
-    if (g === pg) continue
-    if (
-      g.glyphKey !== pg.glyphKey ||
-      g.fontSize !== pg.fontSize ||
-      g.baselineOffset !== pg.baselineOffset ||
-      g.z !== pg.z ||
-      g.switchEm !== pg.switchEm
-    ) {
-      return false
+// Prepared text retains just this function and the generated objects, so its
+// lifetime never keeps the editable bundle's DOM snapshot or caches alive.
+function meshDisposer(meshes: Mesh[], group: Group | null): () => void {
+  return () => {
+    if (!meshes.length) return
+    for (const mesh of meshes) {
+      mesh.geometry.dispose()
+      for (const material of Array.isArray(mesh.material) ? mesh.material : [mesh.material])
+        material.dispose()
     }
-    const c1 = g.color
-    const c2 = pg.color
-    if (c1 !== c2 && (c1[0] !== c2[0] || c1[1] !== c2[1] || c1[2] !== c2[2] || c1[3] !== c2[3])) {
-      return false
-    }
+    meshes.length = 0
+    group?.clear()
   }
-  return true
 }
 
 function createContent(
@@ -371,15 +341,7 @@ function createContent(
   syncUniformDepth(glyphGeometry)
 
   const ownedMeshes: Mesh[] = [text]
-  const disposeMeshes = (): void => {
-    for (const mesh of ownedMeshes) {
-      mesh.geometry.dispose()
-      for (const material of Array.isArray(mesh.material) ? mesh.material : [mesh.material])
-        material.dispose()
-    }
-    ownedMeshes.length = 0
-    group?.clear()
-  }
+  const disposeMeshes = meshDisposer(ownedMeshes, group)
   const glyphDrawable = (retained: SdfAtlas, key: string): boolean => retained.glyphs.has(key)
   let ce: ContentExtrasController | null = null
   try {
@@ -412,7 +374,6 @@ function createContent(
     return current && next ? current.fits(next) : !current && !next
   }
 
-  let disposed = false
   return {
     g: group ?? text,
     get m(): GlyphTextMaterial {
@@ -480,6 +441,7 @@ function createContent(
       syncUniformDepth(geometry)
     },
     u(
+      updates: typeof SdfUpdates,
       nextSnapshot: DomLayoutSnapshot,
       nextBackend: SdfAtlas,
       liveMotion: SdfMotionOptions,
@@ -503,165 +465,35 @@ function createContent(
       ) {
         return false
       }
-      const strength = liveMotion.strength ?? 18
-      const hasValidPatch = patch != null && patchMatches?.(patch, prevSnapshot) === true
-      const sameAtlasLayout =
-        nextBackend === prevBackend ||
-        (nextBackend.texture === prevBackend.texture &&
-          nextBackend.bakeSize === prevBackend.bakeSize &&
-          nextBackend.width === prevBackend.width &&
-          nextBackend.height === prevBackend.height)
-      const runInc = (p: SnapshotIncrementalPatch) =>
-        updateIncrementalGlyphContent(text.geometry, {
-          snapshot: nextSnapshot,
-          atlas: nextBackend,
-          motionPadding: strength,
-          ...p,
-        })
-      const runGeom = () =>
-        updateGlyphGeometry(text.geometry, nextSnapshot, nextBackend, strength, undefined, true)
-      const drawable = (key: string): boolean => glyphDrawable(nextBackend, key)
-      let stagedExtras: StagedExtras | null = null
-      let colorOnly = false
-      let maxSequence: number | null =
-        hasValidPatch &&
-        sameAtlasLayout &&
-        (!ce ||
-          (nextSnapshot.rects === prevSnapshot.rects &&
-            !ce.decMesh() &&
-            !hasDecorations(nextSnapshot)))
-          ? patch.geometryOnly && canGeomOnly
-            ? runGeom()
-            : runInc(patch)
-          : null
-      if (maxSequence !== null) {
-        colorOnly = Boolean(
-          (patch as SnapshotIncrementalPatch & { readonly colorOnly?: boolean }).colorOnly,
-        )
-      } else {
-        const decorationsFit = ce ? ce.decorationsFit(nextSnapshot, drawable) : true
-        const hasClipAttr = text.geometry.hasAttribute('sdfClip')
-        const hasMetaAttr = text.geometry.hasAttribute('sdfMeta')
-        const resolvedConstZ =
-          !hasMetaAttr && !animated && !options.vertex
-            ? hasValidPatch
-              ? patch.constZ
-              : constantDepth(nextSnapshot.glyphs)
-            : undefined
-        const attrsCompatible =
-          (hasClipAttr || (!animated && !options.vertex)) &&
-          (hasMetaAttr || (!animated && !options.vertex && resolvedConstZ !== null))
-        const geomOpts = geometryOptions()
-        const skipDrawable = !nextSnapshot.textShaping && !options.svg
-        const cap =
-          (text.geometry.getAttribute('sdfRect') as { count?: number } | undefined)?.count ?? 0
-        const oversizedAllDrawable =
-          skipDrawable &&
-          nextSnapshot.glyphs.length > cap &&
-          nextSnapshot.requests.every((r) => drawable(r.key))
-        const glyphsFit =
-          attrsCompatible &&
-          decorationsFit &&
-          !oversizedAllDrawable &&
-          glyphContentFits(
-            text.geometry,
-            nextSnapshot,
-            nextBackend,
-            undefined,
-            skipDrawable,
-            geomOpts,
-          )
-        let built: { geometry: InstancedBufferGeometry; maxSequence: number } | null = null
-        const releaseStaged = (): void => {
-          built?.geometry.dispose()
-          stagedExtras?.dispose()
-        }
-        try {
-          if (!glyphsFit) {
-            if (nextSnapshot.glyphs.length > cap) growable = true
-            const createOpts = geometryOptions()
-            built = createGlyphGeometry(
-              nextSnapshot,
-              nextBackend,
-              strength,
-              undefined,
-              resolvedConstZ !== undefined ? { ...createOpts, constZ: resolvedConstZ } : createOpts,
-            )
-          }
-          if (ce) {
-            stagedExtras = ce.prepare(
-              nextSnapshot,
-              built?.geometry ?? text.geometry,
-              animated,
-              liveMotion,
-              built?.maxSequence ?? textMaterial.maxSequence.value,
-              decorationsFit,
-              drawable,
-            )
-          }
-        } catch (error) {
-          releaseStaged()
-          throw error
-        }
-        if (built) {
-          swapGeometry(text, built.geometry)
-          maxSequence = built.maxSequence
-        } else {
-          maxSequence = hasValidPatch && sameAtlasLayout ? runInc(patch) : null
-          if (maxSequence === null) {
-            const geometryOnly =
-              canGeomOnly &&
-              canUpdateGeometryOnly(
-                prevSnapshot,
-                nextSnapshot,
-                prevBackend,
-                nextBackend,
-                prevAtlasSize,
-              )
-            maxSequence = geometryOnly ? runGeom() : null
-          }
-          maxSequence ??= updateGlyphContent(
-            text.geometry,
-            nextSnapshot,
-            nextBackend,
-            strength,
-            undefined,
-            true,
-          )
-          if (maxSequence === null) {
-            releaseStaged()
-            throw new Error('DomSdf: glyph buffers changed during the update')
-          }
-        }
-      }
-      if (!colorOnly) {
-        textMaterial.maxSequence.value = maxSequence
-        syncUniformDepth(text.geometry)
-        canGeomOnly = true
-      }
-      if (stagedExtras) {
-        ce!.commit(
-          stagedExtras,
-          nextSnapshot,
-          text.geometry,
+      const result = updates.updateSdfContent(
+        {
+          text,
+          ce,
           animated,
-          liveMotion,
-          textMaterial.maxSequence.value,
-          drawable,
+          omit: !animated && !options.vertex,
+          svg: !!options.svg,
+          prevSnapshot,
+          prevBackend,
+          prevAtlasSize,
+          canGeomOnly,
+          growable,
+          syncUniformDepth,
           swapGeometry,
-        )
-      }
+        },
+        nextSnapshot,
+        nextBackend,
+        liveMotion,
+        patch && patchMatches?.(patch, prevSnapshot) ? patch : null,
+      )
+      growable = result.growable
+      canGeomOnly = result.canGeomOnly
       prevSnapshot = nextSnapshot
       prevBackend = nextBackend
       prevAtlasSize = nextBackend.glyphs.size
       if (nextTone !== undefined) setTone(nextTone)
       return true
     },
-    d(): void {
-      if (disposed) return
-      disposed = true
-      disposeMeshes()
-    },
+    d: disposeMeshes,
   }
 }
 
@@ -680,25 +512,6 @@ function hasOpaqueRootBackdrop(doc: Document, style: CSSStyleDeclaration): boole
 
 function rootToneModelSignature(style: CSSStyleDeclaration): string {
   return `${style.getPropertyValue('-webkit-font-smoothing')}|${style.getPropertyValue('-moz-osx-font-smoothing')}|${style.getPropertyValue('text-rendering')}`
-}
-
-function sdfAtlasCovers(
-  atlas: SdfAtlas,
-  requests: DomLayoutSnapshot['requests'],
-  colorGlyphs: DomSdfOptions['colorGlyphs'],
-): boolean {
-  let bitmap: boolean | undefined
-  if (colorGlyphs === 'none') {
-    bitmap = requests.some((request) => request.shape?.bitmap)
-  }
-  return requests.every((request) => {
-    const slot = atlas.glyphs.get(request.key)
-    return (
-      slot !== undefined &&
-      !(colorGlyphs === 'none' && bitmap && !request.shape && slot.color) &&
-      (!isColorCandidate(request, colorGlyphs) || slot.color !== undefined)
-    )
-  })
 }
 
 function countFallbackGlyphStats(
@@ -724,6 +537,9 @@ function countFallbackGlyphStats(
   }
   return [nonShapes, shapes, colorGlyphs, 0, 0]
 }
+
+/** @internal Transfer the static SDF meshes and owned atlas to prepareSdfText. */
+export const takeSdfContent = Symbol()
 
 export class DomSdf extends Group {
   readonly renderer: WebGPURenderer
@@ -829,11 +645,14 @@ export class DomSdf extends Group {
   /**
    * Starts preparing the live SDF atlas pipelines on an initialized WebGPU renderer.
    * Call after `await renderer.init()` so compilation can overlap font loading and scene setup.
+   * Pass `atlasMode: 'auto'` to skip preparation where a cold CPU atlas may be faster.
    * Atlas creation on the same device reuses the matching pending or completed pipelines.
    */
   static prewarmGpu(
     renderer: WebGPURenderer,
     options: {
+      /** Defaults to explicit GPU preparation. CPU mode skips preparation. */
+      readonly atlasMode?: DomSdfOptions['atlasMode']
       readonly padding?: number
       readonly quality?: SdfTextQuality
       /** Approximate area of the first glyph atlas, in texels. Defaults to 512 × 512. */
@@ -843,8 +662,11 @@ export class DomSdf extends Group {
   ): void {
     if (
       options.signal?.aborted ||
+      options.atlasMode === 'cpu' ||
       !renderer.initialized ||
-      (renderer.backend as { isWebGPUBackend?: boolean } | undefined)?.isWebGPUBackend !== true
+      (renderer.backend as { isWebGPUBackend?: boolean } | undefined)?.isWebGPUBackend !== true ||
+      (options.atlasMode === 'auto' &&
+        prefersColdCpu(renderer, 'auto', options.quality === 'high', options.padding ?? 12))
     ) {
       return
     }
@@ -1047,55 +869,31 @@ export class DomSdf extends Group {
     const retained = this.#r
     const content = this.#c
     const started = now()
-    let rw: number
-    let rh: number
-    let rl: number
+    let result: ReflowModule.ReflowSize
     if (content.rf) {
-      let res
       try {
-        res = content.rf(this.snapshot, width, this.#m, rm, this.#rf)
+        const analytic = content.rf(this.snapshot, width, this.#m, rm, this.#rf)
+        this.#rf = analytic.state
+        result = analytic
       } catch (error) {
         this.#rf = null
         throw error
       }
-      this.#rf = res.state
-      ;[rw, rh, rl] = [res.width, res.height, res.lines]
     } else {
-      const sdfAtlas = retained as SdfAtlas
-      const strength = this.#m.strength ?? 18
-      const runs = rm.ensureReflowRuns(
+      const atlas = retained as SdfAtlas
+      const reflowed = rm.reflowSdfContent(
+        content,
         this.snapshot,
+        width,
+        atlas,
+        this.#m.strength ?? 18,
+        !this.options.vertex,
         (this.#rf ??= rm.createReflowState(this.snapshot)),
       )
-      const direct = rm.reflowGlyphGeometryDirect(
-        content.tg,
-        this.snapshot,
-        sdfAtlas,
-        width,
-        strength,
-        runs,
-      )
-      if (direct) {
-        content.m.maxSequence.value = direct.maxSequence
-        content.ud(this.snapshot, sdfAtlas, this.#m)
-        ;[rw, rh, rl] = [direct.width, direct.height, direct.lines]
-      } else {
-        const reflowed = rm.reflowSnapshotWithState(this.snapshot, width, this.#rf)
-        let maxSequence = updateGlyphGeometry(content.tg, reflowed, sdfAtlas, strength)
-        if (maxSequence === null) {
-          const omit = !content.a && !this.options.vertex
-          const built = createGlyphGeometry(reflowed, sdfAtlas, strength, undefined, {
-            omitUnclipped: omit,
-            omitZeroMeta: omit,
-          })
-          content.rg(built.geometry)
-          maxSequence = built.maxSequence
-        }
-        content.m.maxSequence.value = maxSequence
-        content.ud(reflowed, sdfAtlas, this.#m)
-        ;[rw, rh, rl] = [reflowed.width, reflowed.height, reflowed.lineCount]
-      }
+      content.ud(reflowed.snapshot ?? this.snapshot, atlas, this.#m)
+      result = reflowed
     }
+    const { width: rw, height: rh, lines: rl } = result
     this.#cm = false
     this.#ps = null
     this.#w = rw
@@ -1222,14 +1020,23 @@ export class DomSdf extends Group {
       const autoKnowsSlug = mayAutoAnalytic && isWebGpu()
       const mayBuildSdf = requestedBackend === 'sdf' || mayAutoAnalytic || explicitSdfNeeds
       const prewarm = mayBuildSdf && !this.#r && !initialSharedAtlas
-      const prewarmCpu = prewarm && cpuUpload()
+      // Do not cache the automatic choice before renderer.init() supplies the device.
+      const prewarmCpu = prewarm && (opts.atlasMode === 'cpu' || (isWebGpu() && cpuUpload()))
       if (prewarmCpu) preparedWorkerPromise = prepareCpuAtlas(opts.cpuWorker, estimate())
+      const pendingUpdates =
+        this.#r && !isWindfoilBackend(this.#r) && !sdfUpdates
+          ? import('./updateSdfContent.js').then((mod) => (sdfUpdates = mod)).catch(() => null)
+          : null
       const pretextPromise =
         opts.layoutEngine === 'pretext' ? import('./pretextLayout.js').catch(() => null) : null
       if (opts.reflowable === true && !this.#rm) {
         reflowPromise = import('../text/directReflow.js').then((mod) => {
           this.#rm = mod
+          sdfUpdates ??= mod.sdfUpdates
         })
+        // Observe speculative imports now in case the build exits before their awaits.
+        // Await the original promises so a required import still fails the build.
+        void reflowPromise.catch(() => undefined)
       }
 
       // The atlas passes' compile is the longest pole of a cold build, so it starts before the
@@ -1322,9 +1129,11 @@ export class DomSdf extends Group {
       if (backendKind !== 'sdf') startAnalyticPreload(backendKind, analytic)
       const svgPromise: Promise<unknown> | null =
         opts.svg && !this.#sm ? import('./svgCapture.js').then((m) => (this.#sm = m)) : null
+      void svgPromise?.catch(() => undefined)
 
-      if (pretextPromise) {
-        await pretextPromise
+      if (pretextPromise || pendingUpdates) {
+        if (pretextPromise) await pretextPromise
+        if (pendingUpdates) await pendingUpdates
         guard()
       }
 
@@ -1397,6 +1206,7 @@ export class DomSdf extends Group {
               this.#em = mod
             })
           : null
+      void extrasPromise?.catch(() => undefined)
       const ensureLazyMods = async (): Promise<void> => {
         if (!extrasPromise) return
         const p = extrasPromise
@@ -1645,7 +1455,16 @@ export class DomSdf extends Group {
           const updatedInPlace =
             !effectsChanged &&
             (canReuseRetainedText || appended) &&
-            (sdfBundle?.u(snapshot, nextRetained, this.#m, tone, activePatch, patchMatchesPrev) ??
+            sdfUpdates &&
+            (sdfBundle?.u(
+              sdfUpdates,
+              snapshot,
+              nextRetained,
+              this.#m,
+              tone,
+              activePatch,
+              patchMatchesPrev,
+            ) ??
               false)
           if (!updatedInPlace) {
             this.#gg ||= Boolean(
@@ -1725,7 +1544,10 @@ export class DomSdf extends Group {
       finished = true
       cleanupTracePrewarm()
       controller.signal.removeEventListener('abort', cleanupTracePrewarm)
-      void preparedWorkerPromise?.then((worker) => worker?.dispose())
+      void preparedWorkerPromise?.then(
+        (worker) => worker?.dispose(),
+        () => undefined,
+      )
       externalSignal?.removeEventListener('abort', forwardAbort)
       if (this.#a === controller) this.#a = null
     }
@@ -2272,6 +2094,16 @@ export class DomSdf extends Group {
     if (this.options.svg) this.#sm?.observeSvgUses(observer, this.source, options)
   }
 
+  /** @internal Only used after a successful one-shot SDF capture. */
+  [takeSdfContent]() {
+    const { g, d, tg } = this.#c as ContentBundle
+    forgetGlyphLayout(tg)
+    const atlas = this.#o ? this.#r : null
+    this.#c = null
+    this.#o = false
+    return { root: g, disposeMeshes: d, atlas }
+  }
+
   override dispose(): void {
     if (this.#d) return
     this.#d = true
@@ -2292,6 +2124,7 @@ export class DomSdf extends Group {
     }
     if (this.#o) this.#r?.dispose()
     this.#to?.clear()
+    this.#to?.dispose?.()
     this.#rf = null
     this.#a =
       this.#ro =
@@ -2318,7 +2151,7 @@ export class DomSdf extends Group {
     this.#mx = NaN
     this.#as = ''
     this.#st = EMPTY_STATS
-    this.source.classList.remove('sdf-selectable')
+    if (this.options.selectable) this.source.classList.remove('sdf-selectable')
     this.clear()
     super.dispose()
   }

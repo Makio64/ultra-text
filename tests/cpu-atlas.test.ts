@@ -368,4 +368,66 @@ describe('buildCpuSdfAtlas', () => {
       else delete (globalThis as unknown as { ImageData?: unknown }).ImageData
     }
   })
+
+  it('disposes preparedWorker on early abort, readPixels throw, and worker module load failure', async () => {
+    const earlyAbort = new AbortController()
+    earlyAbort.abort(new DOMException('aborted before encode', 'AbortError'))
+    const earlyPrepared = { error: undefined, take: vi.fn(), dispose: vi.fn() }
+    await expect(
+      buildCpuSdfAtlas(
+        rasterWithAlpha([0, 255, 0]),
+        { signal: earlyAbort.signal },
+        earlyPrepared as never,
+      ),
+    ).rejects.toThrow('aborted before encode')
+    expect(earlyPrepared.dispose).toHaveBeenCalledOnce()
+
+    // Throw inside readPixels after worker usage check passes.
+    vi.stubGlobal(
+      'Worker',
+      vi.fn(() => undefined),
+    )
+    const badCanvas = document.createElement('canvas')
+    badCanvas.width = 4
+    badCanvas.height = 1
+    vi.spyOn(badCanvas, 'getContext').mockReturnValue({
+      getImageData: () => {
+        throw new Error('readPixels failure')
+      },
+    } as unknown as CanvasRenderingContext2D)
+    const badRaster: RasterAtlas = {
+      canvas: badCanvas,
+      width: 4,
+      height: 1,
+      bakeSize: 32,
+      pxRange: 4,
+      glyphs: new Map(),
+    }
+    const readFailPrepared = { error: undefined, take: vi.fn(), dispose: vi.fn() }
+    try {
+      await expect(
+        buildCpuSdfAtlas(badRaster, { cpuWorker: true }, readFailPrepared as never),
+      ).rejects.toThrow('readPixels failure')
+      expect(readFailPrepared.dispose).toHaveBeenCalledOnce()
+
+      // Worker module import failure falls back to sync encoder and still disposes preparedWorker.
+      vi.resetModules()
+      vi.doMock('../src/atlas/cpuWorker.js', () =>
+        Promise.reject(new Error('worker module blocked')),
+      )
+      const freshCpuAtlas = await import('../src/atlas/cpuAtlas.js')
+      const fallbackPrepared = { error: undefined, take: vi.fn(), dispose: vi.fn() }
+      const built = await freshCpuAtlas.buildCpuSdfAtlas(
+        rasterWithAlpha([0, 0, 255, 255, 0]),
+        { cpuWorker: true },
+        fallbackPrepared,
+      )
+      expect(fallbackPrepared.dispose).toHaveBeenCalledOnce()
+      built.dispose()
+    } finally {
+      vi.doUnmock('../src/atlas/cpuWorker.js')
+      vi.resetModules()
+      vi.unstubAllGlobals()
+    }
+  })
 })

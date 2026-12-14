@@ -44,16 +44,15 @@ vi.mock('../src/atlas/rasterize.js', async (importOriginal) => {
 })
 
 import { gpuAtlasDevices } from '../src/atlas/coldAtlas.js'
+import { registerDeferredColorBleed, TILED_MAX_TEXELS } from '../src/atlas/gpuCommon.js'
 import {
   destroyDeviceGpuPool,
   getDeviceGpuPool,
   getGpuPoolStats,
   POOL_RING_BYTES,
   poolSizeClass,
-  registerDeferredColorBleed,
-  TILED_MAX_TEXELS,
   trimDeviceGpuPool,
-} from '../src/atlas/gpuCommon.js'
+} from '../src/atlas/gpuUpload.js'
 import {
   canUseSpdMips,
   encodeSpdMipmapChain,
@@ -1170,8 +1169,8 @@ describe('VanillaDomText and VanillaText lifecycle', () => {
     })
     try {
       const { buildVanillaGpuSdfAtlas } = await import('../src/atlas/vanillaCore.js')
-      const { registerDeferredColorBleed, destroyDeviceGpuPool } =
-        await import('../src/atlas/gpuCommon.js')
+      const { registerDeferredColorBleed } = await import('../src/atlas/gpuCommon.js')
+      const { destroyDeviceGpuPool } = await import('../src/atlas/gpuUpload.js')
       const base = makeRaster(true)
       const data = base.colorBand!.data
       const applyCpu = vi.fn()
@@ -1509,5 +1508,93 @@ describe('VanillaDomText and VanillaText lifecycle', () => {
     expect(failingRaster.canvas.width).toBe(0)
     expect(failingRaster.canvas.height).toBe(0)
     brokenEl.remove()
+  })
+
+  it('disposes preparedWorker on aborts/errors, swallows failed preloads on abort, and removes element on VanillaText cssClass throw', async () => {
+    // 1. buildVanillaCpuSdfAtlas & buildVanillaSdfAtlas dispose preparedWorker on pre-aborted signals and aborted gpuMipmaps import.
+    const abortCtrl = new AbortController()
+    abortCtrl.abort(new DOMException('stopped early', 'AbortError'))
+    const worker1 = { error: undefined, take: vi.fn(), dispose: vi.fn() }
+    await expect(
+      buildVanillaCpuSdfAtlas(makeRaster(false), { signal: abortCtrl.signal }, worker1),
+    ).rejects.toThrow('stopped early')
+    expect(worker1.dispose).toHaveBeenCalledOnce()
+
+    const worker2 = { error: undefined, take: vi.fn(), dispose: vi.fn() }
+    await expect(
+      buildVanillaSdfAtlas(null, makeRaster(false), { signal: abortCtrl.signal }, worker2),
+    ).rejects.toThrow('stopped early')
+    expect(worker2.dispose).toHaveBeenCalledOnce()
+
+    // Abort during gpuMipmaps import before createTexture.
+    const { device, textures } = makeMockGpuDevice()
+    const abortMips = new AbortController()
+    vi.resetModules()
+    vi.doMock('../src/atlas/gpuMipmaps.js', async (orig) => {
+      abortMips.abort(new DOMException('mip abort', 'AbortError'))
+      return orig()
+    })
+    try {
+      const { buildVanillaCpuSdfAtlas: IsoCpu } = await import('../src/atlas/vanillaCpuAtlas.js')
+      await expect(
+        IsoCpu(makeRaster(false), {
+          cpuWorker: false,
+          device,
+          mipmaps: true,
+          signal: abortMips.signal,
+        }),
+      ).rejects.toThrow('mip abort')
+      expect(textures).toHaveLength(0)
+    } finally {
+      vi.doUnmock('../src/atlas/gpuMipmaps.js')
+      vi.resetModules()
+    }
+
+    // 2. VanillaDomText.rebuild() produces 0 unhandledRejection when reflow/extras fail during an aborted rebuild.
+    const unhandled: unknown[] = []
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason)
+    }
+    process.on('unhandledRejection', onUnhandled)
+    vi.resetModules()
+    vi.doMock('../src/text/reflow.js', () => Promise.reject(new Error('reflow chunk fail')))
+    vi.doMock('../src/atlas/vanillaExtras.js', () => Promise.reject(new Error('extras chunk fail')))
+    vi.doMock('../src/dom/snapshot.js', () => ({ collectDomSnapshot: domMocks.snapshot }))
+    vi.doMock('../src/atlas/rasterize.js', async (orig) => ({
+      ...(await orig<typeof RasterModule>()),
+      rasterizeGlyphAtlas: domMocks.rasterize,
+    }))
+    const abortedEl = document.body.appendChild(document.createElement('div'))
+    try {
+      const { VanillaDomText: IsoVanillaDom } = await import('../src/atlas/vanillaCore.js')
+      domMocks.snapshot.mockReturnValue(makeSnapshot('AB', 200))
+      const ac2 = new AbortController()
+      const p2 = IsoVanillaDom.create(abortedEl, null, {
+        observe: false,
+        reflowable: true,
+        cpuWorker: false,
+        signal: ac2.signal,
+      })
+      ac2.abort(new DOMException('vanilla aborted', 'AbortError'))
+      await expect(p2).rejects.toMatchObject({ name: 'AbortError' })
+      await new Promise((r) => setTimeout(r, 20))
+      expect(unhandled).toHaveLength(0)
+    } finally {
+      process.off('unhandledRejection', onUnhandled)
+      abortedEl.remove()
+      vi.doUnmock('../src/text/reflow.js')
+      vi.doUnmock('../src/atlas/vanillaExtras.js')
+      vi.resetModules()
+    }
+
+    // 3. VanillaText removes its owned DOM element if cssClass processing throws synchronously.
+    const childrenBefore = document.body.children.length
+    const badClass = {
+      get bad() {
+        throw new Error('bad cssClass getter')
+      },
+    } as unknown as Record<string, boolean>
+    expect(() => new VanillaText('Fail', { cssClass: badClass })).toThrow('bad cssClass getter')
+    expect(document.body.children).toHaveLength(childrenBefore)
   })
 })

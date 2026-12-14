@@ -1,0 +1,92 @@
+// Build first. Optionally compare against a second package on the same browser, GPU and fonts:
+// pnpm check:render --baseline /path/to/ultra-text/dist
+import assert from 'node:assert/strict'
+import { resolve } from 'node:path'
+import { dist, imports, renderAssets } from './render-assets.js'
+import { parseArgs } from 'node:util'
+import { chromium } from 'playwright-core'
+
+const {
+  values: { baseline, software = false },
+} = parseArgs({
+  options: { baseline: { type: 'string' }, software: { type: 'boolean' } },
+})
+// Each version gets its own page and Three.js caches. Serve only the built ESM graph and the
+// bundled test font over an intercepted localhost origin, without a server or external assets.
+async function capture(browser, build, viewport, deviceScaleFactor, fallback) {
+  const asset = renderAssets(build)
+  const page = await browser.newPage({ viewport, deviceScaleFactor })
+  const errors = []
+  page.on('pageerror', (error) => errors.push(error.message))
+  page.on('console', (message) => {
+    if (message.type() === 'error') errors.push(message.text())
+  })
+  page.on('requestfailed', (request) => errors.push(`Failed to load ${request.url()}`))
+  await page.route('**/*', (route) => {
+    const { pathname } = new URL(route.request().url())
+    if (pathname === '/') {
+      return route.fulfill({
+        contentType: 'text/html',
+        body: `<!doctype html><meta charset="utf-8"><script type="importmap">${JSON.stringify({ imports })}</script>`,
+      })
+    }
+    const path = asset(pathname.slice(1))
+    if (!path) return route.abort()
+    return route.fulfill({ path })
+  })
+
+  try {
+    await page.goto('http://localhost/')
+    const result = await page.evaluate(
+      async ({ webgl, current }) => {
+        const { checkRender } = await import('/fixture.js')
+        return checkRender(webgl, current)
+      },
+      { webgl: fallback, current: build === dist },
+    )
+    if (!fallback) {
+      assert.equal(
+        result.software,
+        software,
+        'Unexpected WebGPU adapter. Use --software for SwiftShader.',
+      )
+    }
+    assert.deepEqual(errors, [])
+    const mode = fallback ? 'WebGL2' : result.adapter
+    console.log(
+      `${mode} ${viewport.width}px @${deviceScaleFactor}x · ${Object.keys(result.frames).length} frames · ${build}`,
+    )
+    return result
+  } finally {
+    await page.close()
+  }
+}
+
+const browser = await chromium.launch({
+  channel: 'chrome',
+  args: software
+    ? [
+        '--use-angle=swiftshader',
+        '--use-webgpu-adapter=swiftshader',
+        '--enable-unsafe-webgpu',
+        '--enable-unsafe-swiftshader',
+      ]
+    : [],
+})
+try {
+  console.log(`Chrome ${browser.version()}`)
+  for (const [width, dpr, fallback] of [
+    [640, 1, false],
+    [360, 2, false],
+    [360, 1, true],
+  ]) {
+    const options = [{ width, height: 300 }, dpr, fallback]
+    const actual = await capture(browser, dist, ...options)
+    if (baseline) {
+      const reference = await capture(browser, resolve(baseline), ...options)
+      assert.deepEqual(actual, reference)
+    }
+  }
+} finally {
+  await browser.close()
+}

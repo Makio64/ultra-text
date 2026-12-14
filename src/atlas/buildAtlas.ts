@@ -1,10 +1,92 @@
 import type { WebGPURenderer } from 'three/webgpu'
 
-import type { BuildSdfAtlasOptions, RasterAtlas, SdfAtlas } from '../types.js'
+import { isColorCandidate } from '../dom/fontCanvas.js'
+import type {
+  BuildSdfAtlasOptions,
+  GlyphRequest,
+  RasterAtlas,
+  SdfAtlas,
+  TextBatchOptions,
+} from '../types.js'
 import { prefersColdCpu } from './coldAtlas.js'
 import type { PreparedCpuWorker } from './cpuWorker.js'
-import { buildGpuSdfAtlas, prepareAtlasPasses } from './gpuAtlas.js'
+import { prepareAtlasPasses } from './gpuAtlas.js'
 import { peekDeferredColorBleed, TILED_MAX_TEXELS } from './gpuCommon.js'
+// Keep the first GPU atlas in the static graph. A deferred import stalls first draw on mobile.
+import { buildGpuSdfAtlas } from './gpuEncode.js'
+import type { RasterizeOptions } from './rasterize.js'
+
+function prefersColdBatchCpu(
+  renderer: WebGPURenderer,
+  mode: BuildSdfAtlasOptions['mode'],
+  mipmaps: boolean,
+  padding: number,
+  estimatedTexels: number,
+): boolean {
+  return estimatedTexels <= TILED_MAX_TEXELS && prefersColdCpu(renderer, mode, mipmaps, padding)
+}
+
+/** @internal Resolves batch rasterization and atlas build options using cold-CPU policy. */
+export function planBatchAtlasOptions(
+  renderer: WebGPURenderer,
+  requests: readonly GlyphRequest[],
+  options: Readonly<TextBatchOptions>,
+  signal: AbortSignal,
+  appendable: RasterizeOptions['appendable'],
+  previousAtlas?: SdfAtlas,
+): readonly [
+  isGpuUpload: boolean,
+  rasterOptions: RasterizeOptions,
+  atlasOptions: BuildSdfAtlasOptions,
+] {
+  const isWebGpu =
+    renderer.initialized &&
+    (renderer.backend as { readonly isWebGPUBackend?: boolean } | undefined)?.isWebGPUBackend ===
+      true
+  const padding = options.padding ?? 12
+  const bakeSize = options.bakeSize ?? 96
+  const estimatedTexels =
+    requests.length *
+    Math.ceil(bakeSize * 0.55 + padding * 2) *
+    Math.ceil(bakeSize * 0.8 + padding * 2)
+  const hasColorOrShape = requests.some(
+    (r) => Boolean(r.shape) || isColorCandidate(r, options.colorGlyphs),
+  )
+  const cpuRaster =
+    options.atlasMode === 'cpu' ||
+    (!hasColorOrShape &&
+      prefersColdBatchCpu(
+        renderer,
+        options.atlasMode,
+        options.quality === 'high',
+        padding,
+        estimatedTexels,
+      ))
+  const isGpuUpload = !cpuRaster && isWebGpu
+  const rasterOptions: RasterizeOptions = {
+    signal,
+    previousAtlas,
+    ...(options.quality !== 'high' ? { trimSideBearings: true } : {}),
+    appendable,
+    ...(isGpuUpload
+      ? { gpuUpload: true, deferColorBleed: true }
+      : cpuRaster
+        ? { gpuUpload: false }
+        : {}),
+    ...(options.colorGlyphs !== undefined ? { colorGlyphs: options.colorGlyphs } : {}),
+    ...(options.bakeSize !== undefined ? { bakeSize: options.bakeSize } : {}),
+    ...(options.padding !== undefined ? { padding: options.padding } : {}),
+    ...(options.maxAtlasSize !== undefined ? { maxAtlasSize: options.maxAtlasSize } : {}),
+  }
+  const atlasOptions: BuildSdfAtlasOptions = {
+    signal,
+    mipmaps: options.quality === 'high',
+    anisotropy: options.quality === 'high' ? 4 : 1,
+    ...(options.atlasMode === undefined ? {} : { mode: options.atlasMode }),
+    ...(options.cpuWorker === undefined ? {} : { cpuWorker: options.cpuWorker }),
+  }
+  return [isGpuUpload, rasterOptions, atlasOptions]
+}
 
 function retainAtlas(atlas: SdfAtlas, signal?: AbortSignal): SdfAtlas {
   if (signal?.aborted) {
@@ -140,7 +222,10 @@ export async function buildSdfAtlas(
   const buildCpu = async (useWorkerPolicy = controllerPolicy): Promise<SdfAtlas> => {
     const { buildCpuSdfAtlas } = await import('./cpuAtlas.js')
     const worker = preparedWorker ? await preparedWorker : undefined
-    options.signal?.throwIfAborted()
+    if (options.signal?.aborted) {
+      worker?.dispose()
+      options.signal.throwIfAborted()
+    }
     return retainAtlas(
       await (worker || useWorkerPolicy
         ? buildCpuSdfAtlas(raster, options, worker ?? undefined, useWorkerPolicy)

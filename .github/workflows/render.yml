@@ -1,0 +1,36 @@
+name: Render parity
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  chromium:
+    name: Browser rendering (SwiftShader)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+      # Exercise shaders and texture uploads in Chrome on GitHub's CPU-only runner.
+      # Time performance separately on a hardware adapter.
+      - name: Fetch the published rendering baseline
+        run: |
+          mkdir -p reports/baseline
+          cd reports/baseline
+          curl -fsSL --retry 3 https://registry.npmjs.org/ultra-text/-/ultra-text-1.5.0.tgz -o baseline.tgz
+          echo "4448cdc2e3a509f873eea29abd13d8c31f7655563df90c03bcd78f4a89a978c1  baseline.tgz" | sha256sum --check
+          tar xzf baseline.tgz package/dist
+      - run: pnpm check:render --software --baseline reports/baseline/package/dist

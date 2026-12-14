@@ -25,8 +25,9 @@ import {
 } from '../src/dom/snapshotIncremental.js'
 import { snapshotsEqual } from '../src/dom/snapshotsEqual.js'
 import { DomSdf } from '../src/dom/DomSdf.js'
-import * as glyphGeometryModule from '../src/text/glyphGeometry.js'
-import { createGlyphGeometry, updateGlyphContent } from '../src/text/glyphGeometry.js'
+import * as glyphGeometryModule from '../src/text/glyphUpdates.js'
+import { createGlyphGeometry } from '../src/text/glyphGeometry.js'
+import { updateGlyphContent } from '../src/text/glyphUpdates.js'
 import { reflowSnapshot } from '../src/text/reflow.js'
 import {
   Mesh,
@@ -8508,6 +8509,686 @@ describe('dom-reader capture optimizations', () => {
     } finally {
       env.restore()
       root.remove()
+    }
+  })
+
+  it('measures preformatted monospace lines in runs while retaining fractional Range positions', () => {
+    const advance = 7.82666015625
+    const env = installNativeEnv((text) => ({ width: text.length * advance }))
+    const root = document.body.appendChild(document.createElement('pre'))
+    const start = -345528
+    const offset = 70.4375 + 1 / 64
+    root.style.cssText = 'font: 13px/20px monospace; white-space: pre; direction: ltr'
+    root.textContent = 'WebGPU  bindings\n  function render()'
+    setBox(root, { left: start, top: 0, width: 768, height: 40 })
+    const createRange = document.createRange.bind(document)
+    const split = root.textContent.indexOf('\n')
+    let reads = 0
+    let fragmented = false
+    vi.spyOn(document, 'createRange').mockImplementation(() => {
+      const range = createRange()
+      const read = () => {
+        reads++
+        const row = range.startOffset > split ? 1 : 0
+        const first = row ? split + 1 : 0
+        const x = start + (row ? 0 : offset)
+        const left = Math.fround(x + Math.floor((range.startOffset - first) * advance * 64) / 64)
+        const right = Math.fround(x + Math.ceil((range.endOffset - first) * advance * 64) / 64)
+        return domRect({ left, top: row * 20, width: right - left, height: 16 })
+      }
+      Object.defineProperties(range, {
+        getClientRects: { value: () => (fragmented ? [read(), read()] : [read()]) },
+        getBoundingClientRect: { value: read },
+      })
+      return range
+    })
+    try {
+      const capture = (ws: string) => {
+        const copy = root.cloneNode(true) as HTMLElement
+        root.after(copy)
+        copy.style.whiteSpace = ws
+        setBox(copy, { left: start, top: 0, width: 768, height: 40 })
+        reads = 0
+        return collectDomSnapshot(copy, { includeRootBackground: false })
+      }
+      const reference = capture('pre-wrap')
+      expect(reads).toBe(reference.glyphs.length)
+      expect(reference.glyphs.length).toBeGreaterThan(25)
+      expect(capture('pre')).toEqual(reference)
+      expect(reads).toBeLessThanOrEqual(4)
+      fragmented = true
+      expect(capture('pre')).toEqual(reference)
+      expect(reads).toBeGreaterThanOrEqual(reference.glyphs.length)
+    } finally {
+      env.restore()
+    }
+  })
+
+  it('hits runFastTextNode, lastFlatCache, and protoNw for white-space: normal single-line text while rejecting edge cases and preserving pre-wrap parity', () => {
+    const env = installNativeEnv()
+    const origGetCS = window.getComputedStyle.bind(window)
+    const origCreateRange = document.createRange.bind(document)
+    const removedStyles = [...document.head.querySelectorAll('style, link[rel="stylesheet"]')]
+    for (const s of removedStyles) s.remove()
+
+    let computedCalls = 0
+    let rangeCalls = 0
+    let rangeBoxCalls = 0
+    let clientRectLines = 1
+    window.getComputedStyle = function (el: Element, pseudo?: string | null) {
+      computedCalls++
+      return origGetCS(el, pseudo)
+    }
+    document.createRange = function () {
+      rangeCalls++
+      const range = origCreateRange()
+      Object.defineProperty(range, 'getClientRects', {
+        configurable: true,
+        value: () => {
+          const p = (range.startContainer as Text).parentElement!
+          const b = p.getBoundingClientRect()
+          return Array.from({ length: clientRectLines }, (_, i) =>
+            domRect({ left: b.left, top: b.top + 2 + i * 20, width: b.width, height: 16 }),
+          )
+        },
+      })
+      Object.defineProperty(range, 'getBoundingClientRect', {
+        configurable: true,
+        value: () => {
+          rangeBoxCalls++
+          const p = (range.startContainer as Text).parentElement!
+          const b = p.getBoundingClientRect()
+          return domRect({
+            left: b.left + range.startOffset * 10,
+            top: b.top + 2,
+            width: 10,
+            height: 16,
+          })
+        },
+      })
+      return range
+    }
+
+    const host = document.body.appendChild(document.createElement('div'))
+    try {
+      const opts = { includeRootBackground: false } as const
+      const makeLabel = (text: string, width = text.length * 10, height = 20, ws = 'normal') => {
+        const el = host.appendChild(document.createElement('div'))
+        el.setAttribute('data-text-block', '')
+        el.style.display = 'block'
+        el.style.whiteSpace = ws
+        el.style.fontFamily = 'sans-serif'
+        el.style.fontSize = '16px'
+        el.style.lineHeight = '20px'
+        el.textContent = text
+        setBox(el, { left: 0, top: 0, width, height })
+        Object.defineProperty(el, 'scrollHeight', { configurable: true, value: height })
+        return el
+      }
+
+      const l0 = makeLabel('00123')
+      const l1 = makeLabel('45678')
+      const l2 = makeLabel('12 34')
+      withImmutableCapture(() => collectDomSnapshot(l0, opts))
+      computedCalls = 0
+      rangeCalls = 0
+      const snap1 = withImmutableCapture(() => collectDomSnapshot(l1, opts))
+      const snap2 = withImmutableCapture(() => collectDomSnapshot(l2, opts))
+      expect(snap1.glyphs.map((g) => g.glyphKey.at(-1)).join('')).toBe('45678')
+      expect(snap2.glyphs.map((g) => g.glyphKey.at(-1)).join('')).toBe('1234')
+      expect(computedCalls).toBe(0)
+      expect(rangeCalls).toBe(0)
+
+      // Edge cases that must miss lastFlatCache / runFastTextNode rather than corrupt layout:
+      const overflowEl = makeLabel('ab cd', 50, 20)
+      Object.defineProperty(overflowEl, 'scrollHeight', { configurable: true, value: 40 })
+      computedCalls = 0
+      withImmutableCapture(() => collectDomSnapshot(overflowEl, opts))
+      expect(computedCalls).toBeGreaterThan(0)
+
+      const scaled = makeLabel('99999')
+      scaled.style.scale = '0.9'
+      rangeCalls = 0
+      withImmutableCapture(() => collectDomSnapshot(scaled, opts))
+      expect(rangeCalls).toBeGreaterThan(0)
+
+      const breakAll = makeLabel('88888', 50, 20)
+      breakAll.style.wordBreak = 'break-all'
+      Object.defineProperty(breakAll, 'scrollHeight', { configurable: true, value: 40 })
+      computedCalls = 0
+      rangeCalls = 0
+      clientRectLines = 2
+      withImmutableCapture(() => collectDomSnapshot(breakAll, opts))
+      expect(computedCalls).toBeGreaterThan(0)
+      expect(rangeCalls).toBeGreaterThan(0)
+
+      const wrapWord = makeLabel('77777', 50, 40)
+      wrapWord.style.overflowWrap = 'break-word'
+      Object.defineProperty(wrapWord, 'scrollHeight', { configurable: true, value: 40 })
+      computedCalls = 0
+      rangeCalls = 0
+      withImmutableCapture(() => collectDomSnapshot(wrapWord, opts))
+      expect(computedCalls).toBeGreaterThan(0)
+      expect(rangeCalls).toBeGreaterThan(0)
+
+      const wrapped = makeLabel('wrap line', 90, 40)
+      Object.defineProperty(wrapped, 'scrollHeight', { configurable: true, value: 40 })
+      rangeCalls = 0
+      withImmutableCapture(() => collectDomSnapshot(wrapped, opts))
+      expect(rangeCalls).toBeGreaterThan(0)
+      clientRectLines = 1
+
+      // white-space: pre-wrap keeps Range quantization on the slow path for 1.5.0 parity.
+      const preWrap = makeLabel('12345', 50, 20, 'pre-wrap')
+      rangeBoxCalls = 0
+      withImmutableCapture(() => collectDomSnapshot(preWrap, opts))
+      expect(rangeBoxCalls).toBeGreaterThan(0)
+
+      // Multi-block protoNw under default white-space: normal skips Range calls on siblings 1..3.
+      const hud = document.body.appendChild(document.createElement('section'))
+      hud.style.cssText = 'position:fixed;inset:0;font:16px sans-serif;line-height:20px;color:#111'
+      setBox(hud, { left: 0, top: 0, width: 400, height: 200 })
+      for (let i = 0; i < 4; i++) {
+        const tag = hud.appendChild(document.createElement('div'))
+        tag.setAttribute('data-text-block', '')
+        tag.style.cssText = `position:absolute;left:${i * 80}px;top:0px`
+        tag.textContent = `0001${i}`
+        setBox(tag, { left: i * 80, top: 0, width: 50, height: 20 })
+        Object.defineProperty(tag, 'scrollHeight', { configurable: true, value: 20 })
+      }
+      rangeCalls = 0
+      const hudSnap = withImmutableCapture(() => collectDomSnapshot(hud, opts))
+      expect(hudSnap.blocks).toHaveLength(4)
+      expect(rangeCalls).toBe(1) // Only sibling 0 touches Range; siblings 1..3 use protoNw.
+      hud.remove()
+    } finally {
+      window.getComputedStyle = origGetCS
+      document.createRange = origCreateRange
+      host.remove()
+      env.restore()
+      for (const s of removedStyles) document.head.appendChild(s)
+    }
+  })
+
+  it('accelerates multi-span preformatted monospace chunks across lines, indent gaps, and non-ASCII runes', () => {
+    const adv = 7.82666015625
+    const adv64 = adv * 64
+    const env = installNativeEnv((text) => ({ width: Array.from(text).length * adv }))
+    const createRange = document.createRange.bind(document)
+    const startX = -345528
+    const startX64 = Math.round((startX + 1 / 64) * 64)
+    let activePre: HTMLElement | null = null
+    let reads = 0
+
+    const posOf = (container: Node, offset: number) => {
+      const walker = document.createTreeWalker(activePre!, NodeFilter.SHOW_TEXT)
+      let row = 0
+      let fragX64 = 0
+      let cur = walker.nextNode() as Text | null
+      while (cur) {
+        const text = cur.data
+        let segStart = 0
+        while (segStart <= text.length) {
+          let nl = text.indexOf('\n', segStart)
+          if (nl < 0) nl = text.length
+          const segLen = nl - segStart
+          if (cur === container && offset <= nl) {
+            return { row, fragX64, k: offset - segStart }
+          }
+          if (segLen > 0) fragX64 += Math.ceil(adv64 * segLen)
+          if (nl === text.length) break
+          row++
+          fragX64 = 0
+          segStart = nl + 1
+        }
+        cur = walker.nextNode() as Text | null
+      }
+      return { row, fragX64, k: 0 }
+    }
+
+    const rangeSpy = vi.spyOn(document, 'createRange').mockImplementation(() => {
+      const range = createRange()
+      const read = () => {
+        reads++
+        const a = posOf(range.startContainer, range.startOffset)
+        const b = posOf(range.endContainer, range.endOffset)
+        const left = Math.fround((startX64 + a.fragX64 + Math.floor(adv64 * a.k)) / 64)
+        const right = Math.fround((startX64 + b.fragX64 + Math.ceil(adv64 * b.k)) / 64)
+        return domRect({ left, top: a.row * 20, width: right - left, height: 16 })
+      }
+      Object.defineProperties(range, {
+        getClientRects: {
+          value: () => {
+            const a = posOf(range.startContainer, range.startOffset)
+            const b = posOf(range.endContainer, range.endOffset)
+            if (a.row !== b.row) {
+              reads++
+              return [read(), read()]
+            }
+            return [read()]
+          },
+        },
+        getBoundingClientRect: { value: read },
+      })
+      return range
+    })
+
+    const host = document.body.appendChild(document.createElement('div'))
+    try {
+      const buildPre = (withNonAscii: boolean, whiteSpace: string) => {
+        const pre = host.appendChild(document.createElement('pre'))
+        pre.style.cssText = `font-family: monospace; font-size: 13px; line-height: 20px; white-space: ${whiteSpace}; direction: ltr`
+        const s0 = pre.appendChild(document.createElement('span'))
+        s0.className = 'k'
+        s0.style.whiteSpace = whiteSpace
+        s0.textContent = 'export'
+        pre.appendChild(document.createTextNode(' const alpha = '))
+        const s1 = pre.appendChild(document.createElement('span'))
+        s1.className = 'n'
+        s1.style.whiteSpace = whiteSpace
+        s1.textContent = '1024'
+        pre.appendChild(document.createTextNode(';\n  '))
+        const s2 = pre.appendChild(document.createElement('span'))
+        s2.className = 'k'
+        s2.style.whiteSpace = whiteSpace
+        s2.textContent = withNonAscii ? '▎ return ·' : 'return'
+        pre.appendChild(document.createTextNode(' alpha '))
+        const s3 = pre.appendChild(document.createElement('span'))
+        s3.className = 's'
+        s3.style.whiteSpace = whiteSpace
+        s3.textContent = withNonAscii ? "'ok · bar ▎';" : "'ok';"
+        pre.appendChild(
+          document.createTextNode('\n  // next line\n  const beta = alpha + 1;\n  return beta;'),
+        )
+        setBox(pre, { left: startX, top: 0, width: 900, height: 100 })
+        return pre
+      }
+
+      const asciiPreWrap = buildPre(false, 'pre-wrap')
+      activePre = asciiPreWrap
+      reads = 0
+      const asciiRef = collectDomSnapshot(asciiPreWrap, { includeRootBackground: false })
+      expect(reads).toBeGreaterThan(50)
+
+      const asciiPre = buildPre(false, 'pre')
+      activePre = asciiPre
+      reads = 0
+      const asciiFast = collectDomSnapshot(asciiPre, { includeRootBackground: false })
+      expect(asciiFast).toEqual(asciiRef)
+      expect(reads).toBeLessThanOrEqual(6)
+
+      const unicodePreWrap = buildPre(true, 'pre-wrap')
+      activePre = unicodePreWrap
+      reads = 0
+      const unicodeRef = collectDomSnapshot(unicodePreWrap, { includeRootBackground: false })
+
+      const unicodePre = buildPre(true, 'pre')
+      activePre = unicodePre
+      reads = 0
+      const unicodeFast = collectDomSnapshot(unicodePre, { includeRootBackground: false })
+      expect(unicodeFast).toEqual(unicodeRef)
+      // Calibration + end/widest probes plus 1 verify read per distinct non-ASCII rune (▎, ·).
+      expect(reads).toBeLessThanOrEqual(8)
+      expect(reads).toBeLessThan(unicodeRef.glyphs.length / 4)
+    } finally {
+      rangeSpy.mockRestore()
+      host.remove()
+      env.restore()
+    }
+  })
+
+  it('falls back cleanly from preformatted monospace paths on layout/style edge cases', () => {
+    const adv = 7.82666015625
+    let wideW = false
+    const env = installNativeEnv((text) => ({
+      width: wideW && text.includes('W') ? text.length * adv + 3 : Array.from(text).length * adv,
+    }))
+    const origCreateRange = document.createRange.bind(document)
+    let activePre: HTMLElement | null = null
+    let reads = 0
+    let jitter = 0
+
+    const posOf = (container: Node, offset: number) => {
+      const walker = document.createTreeWalker(activePre!, NodeFilter.SHOW_TEXT)
+      let row = 0
+      let col = 0
+      let cur = walker.nextNode() as Text | null
+      while (cur) {
+        const text = cur.data
+        const limit = cur === container ? offset : text.length
+        for (let i = 0; i < limit; i++) {
+          if (text.charCodeAt(i) === 10) {
+            row++
+            col = 0
+          } else {
+            col++
+          }
+        }
+        if (cur === container) return { row, col }
+        cur = walker.nextNode() as Text | null
+      }
+      return { row, col }
+    }
+
+    const rangeSpy = vi.spyOn(document, 'createRange').mockImplementation(() => {
+      const range = origCreateRange()
+      const read = () => {
+        reads++
+        const a = posOf(range.startContainer, range.startOffset)
+        const b = posOf(range.endContainer, range.endOffset)
+        const left = Math.fround(Math.floor(a.col * adv * 64) / 64) + jitter
+        const right = Math.fround(Math.ceil(b.col * adv * 64) / 64) + jitter
+        return domRect({ left, top: a.row * 20, width: right - left, height: 16 })
+      }
+      Object.defineProperties(range, {
+        getClientRects: { value: () => [read()] },
+        getBoundingClientRect: { value: read },
+      })
+      return range
+    })
+
+    const host = document.body.appendChild(document.createElement('div'))
+    try {
+      const makePre = (ws: string, extraCss = '') => {
+        const pre = host.appendChild(document.createElement('pre'))
+        pre.style.cssText = `font-family: monospace; font-size: 13px; line-height: 20px; white-space: ${ws}; direction: ltr; ${extraCss}`
+        setBox(pre, { left: 0, top: 0, width: 700, height: 100 })
+        return pre
+      }
+
+      const assertSlowFallback = (populate: (pre: HTMLElement) => void, extraCss = '') => {
+        const preWrap = makePre('pre-wrap', extraCss)
+        populate(preWrap)
+        activePre = preWrap
+        reads = 0
+        const ref = collectDomSnapshot(preWrap, { includeRootBackground: false })
+
+        const pre = makePre('pre', extraCss)
+        populate(pre)
+        activePre = pre
+        reads = 0
+        const got = collectDomSnapshot(pre, { includeRootBackground: false })
+        expect(got).toEqual(ref)
+        expect(reads).toBeGreaterThanOrEqual(ref.glyphs.length)
+      }
+
+      // 1. column-count: 2
+      assertSlowFallback((pre) => {
+        pre.textContent = 'line one aaaa\nline two bbbb\nline three cc'
+      }, 'column-count: 2')
+
+      // 2. Tab character inside lines
+      assertSlowFallback((pre) => {
+        pre.textContent = 'let\ta = 1;\nlet\tb = 2;\nreturn a + b;'
+      })
+
+      // 3. Non-monospace fallback glyph width (distinct font size avoids sharedMonoAdvances cache hit)
+      wideW = true
+      assertSlowFallback((pre) => {
+        pre.style.fontSize = '15px'
+        pre.textContent = 'Word one\nLine two\nLine three\nLine four'
+      })
+      wideW = false
+
+      // 4. Inline padding with small spans (< 4 chars per span so tryPreMonoTextNode also skips)
+      assertSlowFallback((pre) => {
+        for (let r = 0; r < 4; r++) {
+          const sp = pre.appendChild(document.createElement('span'))
+          sp.style.whiteSpace = pre.style.whiteSpace
+          sp.style.paddingLeft = '8px'
+          sp.textContent = `a${r}`
+          pre.appendChild(document.createTextNode('\n'))
+        }
+      })
+
+      // 5. CSS float inside block
+      assertSlowFallback((pre) => {
+        const fl = pre.appendChild(document.createElement('span'))
+        fl.style.whiteSpace = pre.style.whiteSpace
+        fl.style.float = 'left'
+        fl.textContent = 'flt'
+        pre.appendChild(document.createTextNode('\nline two\nline three\nline four'))
+      })
+
+      // 6. Non-Blink rounding (sub-1/64 px shift)
+      jitter = 0.005
+      assertSlowFallback((pre) => {
+        pre.textContent = 'const x = 1;\nconst y = 2;\nconst z = 3;'
+      })
+      jitter = 0
+
+      // 7. ::before content: "x" via spied getComputedStyle
+      const origGetCS = window.getComputedStyle.bind(window)
+      const csSpy = vi.spyOn(window, 'getComputedStyle').mockImplementation((el, pseudo) => {
+        const base = origGetCS(el)
+        if (pseudo === '::before' || pseudo === '::after') {
+          const content =
+            pseudo === '::before' && el.classList.contains('has-before') ? '"x"' : 'none'
+          return new Proxy(base, {
+            get: (t, k) => {
+              if (k === 'content') return content
+              const v = Reflect.get(t, k, t) as unknown
+              return typeof v === 'function' ? (v as (...a: unknown[]) => unknown).bind(t) : v
+            },
+          })
+        }
+        return base
+      })
+      try {
+        assertSlowFallback((pre) => {
+          pre.classList.add('has-before')
+          pre.textContent = 'first line\nsecond line\nthird line'
+        })
+      } finally {
+        csSpy.mockRestore()
+      }
+    } finally {
+      rangeSpy.mockRestore()
+      host.remove()
+      env.restore()
+    }
+  })
+
+  it('guards complex stylesheet selectors selectively in StyleGuard before falling back', () => {
+    const env = installNativeEnv()
+    const origGetCS = window.getComputedStyle.bind(window)
+    const origCreateRange = document.createRange.bind(document)
+    const removedStyles = [...document.head.querySelectorAll('style, link[rel="stylesheet"]')]
+    for (const s of removedStyles) s.remove()
+
+    let csCalls = 0
+    window.getComputedStyle = (el: Element, pseudo?: string | null) => {
+      csCalls++
+      return origGetCS(el, pseudo)
+    }
+    const rangeSpy = vi.spyOn(document, 'createRange').mockImplementation(() => {
+      const range = origCreateRange()
+      const read = () => domRect({ left: 0, top: 0, width: 10, height: 16 })
+      Object.defineProperties(range, {
+        getClientRects: { value: () => [read()] },
+        getBoundingClientRect: { value: read },
+      })
+      return range
+    })
+
+    const host = document.body.appendChild(document.createElement('div'))
+    const styleEl = document.head.appendChild(document.createElement('style'))
+    try {
+      const renderSample = (safeCount: number, btnCount: number) => {
+        host.textContent = ''
+        const root = host.appendChild(document.createElement('div'))
+        root.style.cssText = 'font: 16px/20px sans-serif'
+        setBox(root, { left: 0, top: 0, width: 600, height: 200 })
+        for (let i = 0; i < safeCount; i++) {
+          const safe = root.appendChild(document.createElement('span'))
+          safe.className = 'safe'
+          safe.textContent = `s${i}`
+          setBox(safe, { left: i * 40, top: 0, width: 30, height: 20 })
+        }
+        for (let i = 0; i < btnCount; i++) {
+          const btn = root.appendChild(document.createElement('span'))
+          btn.className = 'btn'
+          btn.textContent = `b${i}`
+          setBox(btn, { left: i * 40, top: 20, width: 30, height: 20 })
+        }
+        for (const cls of ['card', 'row', 'a', 'b']) {
+          for (let i = 0; i < 2; i++) {
+            const el = root.appendChild(document.createElement('span'))
+            el.className = cls
+            el.textContent = cls
+            setBox(el, { left: i * 40, top: 40, width: 30, height: 20 })
+          }
+        }
+        return collectDomSnapshot(root, { includeRootBackground: false })
+      }
+
+      // Guardable selectors: :root (subtree != documentElement), :hover, ::before, :has(~), :first-child, +
+      host.className = 'host'
+      styleEl.textContent = [
+        ':root { --k: 1; }',
+        '.btn:hover { color: red; }',
+        '.safe::before { content: "x"; }',
+        '.card:has(~ .other) { color: blue; }',
+        '.row:first-child { color: purple; }',
+        '.a + .b { color: orange; }',
+        '.outside + .host > .btn:hover { color: teal; }',
+        '.outside + .miss > .safe:hover { color: pink; }',
+      ].join('\n')
+      csCalls = 0
+      const baseSnap = renderSample(6, 2)
+      expect(baseSnap.glyphs.length).toBeGreaterThan(20)
+      const baseCalls = csCalls
+
+      // Adding 4 more unblocked .safe spans shares style (0 extra getComputedStyle calls).
+      csCalls = 0
+      renderSample(10, 2)
+      const moreSafeCalls = csCalls
+      expect(moreSafeCalls).toBe(baseCalls)
+
+      // Adding 4 more blocked .btn spans does NOT share style (increases getComputedStyle calls).
+      csCalls = 0
+      renderSample(6, 6)
+      const moreBtnCalls = csCalls
+      expect(moreBtnCalls).toBeGreaterThan(baseCalls)
+
+      // Compare against completely unguarded (:is(...)) stylesheet — forces per-element getComputedStyle.
+      styleEl.textContent = ':is(.a, .b) { color: green; }'
+      csCalls = 0
+      renderSample(6, 2)
+      const unguardedIsCalls = csCalls
+      expect(baseCalls).toBeLessThan(unguardedIsCalls)
+
+      // Nested CSS rules also return null from buildStyleGuard cleanly.
+      const prevSheetsDesc = Object.getOwnPropertyDescriptor(document, 'styleSheets')
+      Object.defineProperty(document, 'styleSheets', {
+        configurable: true,
+        value: [
+          {
+            disabled: false,
+            cssRules: [{ selectorText: '.safe', cssRules: [{ selectorText: '.inner:hover' }] }],
+          },
+        ],
+      })
+      try {
+        csCalls = 0
+        renderSample(6, 2)
+        expect(baseCalls).toBeLessThan(csCalls)
+      } finally {
+        if (prevSheetsDesc) Object.defineProperty(document, 'styleSheets', prevSheetsDesc)
+        else Reflect.deleteProperty(document, 'styleSheets')
+      }
+    } finally {
+      rangeSpy.mockRestore()
+      window.getComputedStyle = origGetCS
+      styleEl.remove()
+      host.remove()
+      env.restore()
+      for (const s of removedStyles) document.head.appendChild(s)
+    }
+  })
+
+  it('preserves line counts and buffer parity across preformatted chunk, fast multi-line, and single-node fallback', () => {
+    const adv = 8
+    const env = installNativeEnv((text) => ({ width: text.length * adv }))
+    const host = document.body.appendChild(document.createElement('div'))
+    host.style.cssText = 'font: 16px/20px sans-serif'
+    setBox(host, { left: 0, top: 0, width: 600, height: 300 })
+
+    const makeBlocks = (ws: string) => {
+      host.textContent = ''
+      const preMulti = host.appendChild(document.createElement('pre'))
+      preMulti.setAttribute('data-text-block', '')
+      preMulti.style.cssText = `font: 13px/20px monospace; white-space: ${ws}; direction: ltr`
+      preMulti.textContent = '\n  abc   \ndef  \n   \nxyz1'
+      setBox(preMulti, { left: 10, top: 0, width: 400, height: 100 })
+
+      const fastMulti = host.appendChild(document.createElement('div'))
+      fastMulti.setAttribute('data-text-block', '')
+      fastMulti.style.cssText = `font: 16px/20px sans-serif; white-space: ${ws}; direction: ltr`
+      fastMulti.textContent = 'alpha\nbeta'
+      setBox(fastMulti, { left: 10, top: 110, width: 400, height: 40 })
+
+      const preSingle = host.appendChild(document.createElement('pre'))
+      preSingle.setAttribute('data-text-block', '')
+      preSingle.style.cssText = `font: 13px/20px monospace; white-space: ${ws}; direction: ltr`
+      preSingle.textContent = 'mono  line'
+      setBox(preSingle, { left: 10, top: 160, width: 400, height: 20 })
+    }
+
+    const createRange = document.createRange.bind(document)
+    let reads = 0
+    vi.spyOn(document, 'createRange').mockImplementation(() => {
+      const range = createRange()
+      const read = () => {
+        reads++
+        const tn = range.startContainer as Text
+        const el = tn.parentElement!
+        const box = el.getBoundingClientRect()
+        const text = tn.data
+        const prefix = text.slice(0, range.startOffset)
+        const linesBefore = prefix.split('\n')
+        const row = linesBefore.length - 1
+        const startCol = linesBefore[row]!.length
+        const segLines = text.slice(range.startOffset, range.endOffset).split('\n')
+        const makeRect = (r: number, sc: number, len: number) =>
+          domRect({
+            left: Math.fround(box.left + (sc * adv * 64) / 64),
+            top: box.top + r * 20,
+            width: Math.fround((len * adv * 64) / 64),
+            height: 16,
+          })
+        if (segLines.length > 1) {
+          const out: DOMRect[] = []
+          for (let li = 0; li < segLines.length; li++) {
+            const lineStr = segLines[li]!
+            const sc = li === 0 ? startCol : 0
+            if (lineStr.length > 0) out.push(makeRect(row + li, sc, lineStr.length))
+          }
+          return out.length ? out : [makeRect(row, startCol, 0)]
+        }
+        return [makeRect(row, startCol, Math.max(0, range.endOffset - range.startOffset))]
+      }
+      Object.defineProperties(range, {
+        getClientRects: { value: read },
+        getBoundingClientRect: { value: () => read()[0]! },
+      })
+      return range
+    })
+
+    try {
+      makeBlocks('pre-wrap')
+      const reference = collectDomSnapshot(host, { includeRootBackground: false })
+      expect(reference.lineCount).toBe(6)
+
+      makeBlocks('pre')
+      reads = 0
+      const optimized = collectDomSnapshot(host, { includeRootBackground: false })
+      expect(optimized.lineCount).toBe(reference.lineCount)
+      expect(optimized.glyphs).toEqual(reference.glyphs)
+      expect(reads).toBeLessThan(reference.glyphs.length)
+    } finally {
+      host.remove()
+      env.restore()
     }
   })
 })

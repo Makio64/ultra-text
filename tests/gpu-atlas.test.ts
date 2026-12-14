@@ -14,29 +14,27 @@ import { encodeColorBand } from '../src/atlas/colorGlyphs.js'
 import { createColorLayer } from '../src/atlas/colorTexture.js'
 import { buildSdfAtlas } from '../src/atlas/buildAtlas.js'
 import { COLOR_BLEED_WGSL, encodeGpuColorBleed } from '../src/atlas/gpuColorBleed.js'
-import {
-  buildGpuSdfAtlas,
-  encodeGpuAtlasPatch,
-  encodeGpuSdf,
-  encodeGpuSdfPatch,
-  prepareAtlasDevicePasses,
-  prepareAtlasPasses,
-} from '../src/atlas/gpuAtlas.js'
+import { clearDeviceMipPipelines, prepareMipPipelineAsync } from '../src/atlas/gpuMipmaps.js'
+import { buildGpuSdfAtlas, encodeGpuSdf } from '../src/atlas/gpuEncode.js'
+import { encodeGpuAtlasPatch, encodeGpuSdfPatch } from '../src/atlas/gpuPatch.js'
+import { prepareAtlasDevicePasses, prepareAtlasPasses } from '../src/atlas/gpuAtlas.js'
 import {
   canUseGpuColorBleed,
+  getJfaDeviceCache,
+  openErrorScopes,
+  registerDeferredColorBleed,
+  selectAtlasMode,
+} from '../src/atlas/gpuCommon.js'
+import {
   createGpuPool,
   destroyDeviceGpuPool,
   getDeviceGpuPool,
   getGpuPoolStats,
-  getJfaDeviceCache,
-  openErrorScopes,
   POOL_IDLE_TRIM_MS,
   POOL_RING_BYTES,
   poolSizeClass,
-  registerDeferredColorBleed,
-  selectAtlasMode,
   trimDeviceGpuPool,
-} from '../src/atlas/gpuCommon.js'
+} from '../src/atlas/gpuUpload.js'
 import { buildTier1JfaWgsl, buildTiled12StripWgsl } from '../src/atlas/jfaWgslCore.js'
 import { buildFallbackJfaWgsl as buildJfaWgsl } from '../src/atlas/jfaWgslFallback.js'
 import type { ShapeRows } from '../src/atlas/rasterize.js'
@@ -1975,7 +1973,7 @@ describe('atlas GPU resource pool and explicit layouts', () => {
     expect(h.device.pushErrorScope).toHaveBeenCalledTimes(3)
     expect(h.device.popErrorScope).toHaveBeenCalledTimes(3)
 
-    const { generateAtlasMips } = await import('../src/atlas/gpuAtlas.js')
+    const { generateAtlasMips } = await import('../src/atlas/gpuEncode.js')
     await generateAtlasMips(h.renderer, atlas.texture)
     expect(h.device.pushErrorScope).toHaveBeenCalledTimes(3)
     expect(h.device.popErrorScope).toHaveBeenCalledTimes(3)
@@ -3611,5 +3609,239 @@ describe('gpuColorBleed full-band shader and headroom dispatch', () => {
         [10, 1],
       ],
     })
+  })
+})
+
+describe('Wave 4 GPU atlas resource-leak and correctness fixes', () => {
+  it('destroys allocated colour texture when encodeGpuColorBleed throws in mipmap encoding', () => {
+    const h = rendererHarness()
+    const encoder = h.device.createCommandEncoder() as never
+    const pool = createGpuPool(h.device)
+    const transient: { destroy(): void }[] = []
+    const white = new Uint8ClampedArray(4 * 4 * 4)
+    const black = new Uint8ClampedArray(4 * 4 * 4)
+    const bleed = {
+      white,
+      black,
+      width: 4,
+      height: 4,
+      pxRange: 2,
+      bandTop: 0,
+      data: new Uint8Array(4 * 4 * 4),
+      applyCpu: () => undefined,
+    }
+    const mipMod = {
+      encodeMipmapChain: () => {
+        throw new Error('mip encode boom')
+      },
+    }
+
+    expect(() =>
+      encodeGpuColorBleed(h.device as never, encoder, bleed, pool, transient, mipMod as never),
+    ).toThrow('mip encode boom')
+
+    const srgbTex = h.textures.find((t) => t.format === 'rgba8unorm-srgb')
+    expect(srgbTex?.destroy).toHaveBeenCalledOnce()
+    for (const r of transient) r.destroy()
+    destroyDeviceGpuPool(h.device)
+  })
+
+  it('destroys extraTransient resources when finish throws inside encodeGpuSdf', async () => {
+    const h = rendererHarness()
+    const extraDestroy = vi.fn()
+    const extra = [{ destroy: extraDestroy }]
+
+    await expect(
+      encodeGpuSdf(
+        h.device as never,
+        raster(8, 8),
+        1,
+        () => {
+          throw new Error('finish callback boom')
+        },
+        undefined,
+        extra,
+      ),
+    ).rejects.toThrow('finish callback boom')
+
+    expect(extraDestroy).toHaveBeenCalledOnce()
+    expect(extra).toEqual([])
+    expect(getGpuPoolStats(h.device)?.live).toBe(0)
+    destroyDeviceGpuPool(h.device)
+  })
+
+  it('returns false when encodeGpuAtlasPatch falls back to CPU colour upload without queue.writeTexture or when generateAtlasMips rejects', async () => {
+    const hNoWrite = rendererHarness()
+    hNoWrite.device.limits = { ...hNoWrite.device.limits, maxStorageBuffersInFragmentStage: 1 }
+    delete (hNoWrite.device.queue as { writeTexture?: unknown }).writeTexture
+    const targetNoWrite = {
+      sourceTexture: { mipLevelCount: 1, destroy: vi.fn() },
+    } as never
+    const colorPatch = {
+      target: { mipLevelCount: 1 } as never,
+      white: new Uint8ClampedArray(16),
+      black: new Uint8ClampedArray(16),
+      width: 2,
+      height: 2,
+      pxRange: 4,
+      bandTop: 0,
+      colorPatchTop: 0,
+      runs: [{ x: 0, y: 0, top: 0, width: 2, height: 2 }],
+      encodeCpu: () => new Uint8Array(16),
+    }
+
+    const okWithoutWrite = await encodeGpuAtlasPatch(
+      hNoWrite.renderer,
+      targetNoWrite,
+      raster(16, 16),
+      16,
+      16,
+      [{ x: 0, y: 0, top: 0, width: 8, height: 8 }],
+      new AbortController().signal,
+      colorPatch,
+    )
+    expect(okWithoutWrite).toBe(false)
+    destroyDeviceGpuPool(hNoWrite.device)
+
+    const hMipFail = rendererHarness()
+    hMipFail.generateMipmaps.mockImplementationOnce(() => {
+      throw new Error('mip regen fail')
+    })
+    const targetMipFail = {
+      sourceTexture: { mipLevelCount: 2, destroy: vi.fn() },
+    } as never
+
+    const okAfterMipFail = await encodeGpuAtlasPatch(
+      hMipFail.renderer,
+      targetMipFail,
+      raster(16, 16),
+      16,
+      16,
+      [{ x: 0, y: 0, top: 0, width: 8, height: 8 }],
+      new AbortController().signal,
+    )
+    expect(okAfterMipFail).toBe(false)
+    destroyDeviceGpuPool(hMipFail.device)
+  })
+
+  it('isolates oversized uniform allocations from ringBuffers and destroys both on discardRing', () => {
+    const h = rendererHarness()
+    const pool = createGpuPool(h.device)
+    const oversized = pool.ringAlloc(POOL_RING_BYTES + 256, 4)
+    const normal = pool.ringAlloc(64, 4)
+
+    expect(oversized.offset).toBe(0)
+    expect(normal.offset).toBe(0)
+    expect(normal.buffer).not.toBe(oversized.buffer)
+    expect(h.buffers).toHaveLength(2)
+
+    pool.discardRing()
+    expect(h.buffers[0]!.destroy).toHaveBeenCalledOnce()
+    expect(h.buffers[1]!.destroy).toHaveBeenCalledOnce()
+    destroyDeviceGpuPool(h.device)
+  })
+
+  it('clears the pending promise cache on fulfillment in prepareMipPipelineAsync', async () => {
+    const h = rendererHarness()
+    const createRenderPipelineAsync = vi
+      .fn()
+      .mockResolvedValueOnce(undefined)
+      .mockResolvedValueOnce({ label: 'mip-pipeline' })
+    Object.assign(h.device, {
+      createRenderPipelineAsync,
+      createSampler: vi.fn(() => ({})),
+      createBindGroupLayout: vi.fn(() => ({})),
+      createPipelineLayout: vi.fn(() => ({})),
+    })
+
+    await prepareMipPipelineAsync(h.device, 'r8unorm')
+    await prepareMipPipelineAsync(h.device, 'r8unorm')
+    expect(createRenderPipelineAsync).toHaveBeenCalledTimes(2)
+
+    // Subsequent call sees cached pipeline immediately without calling createRenderPipelineAsync again
+    await prepareMipPipelineAsync(h.device, 'r8unorm')
+    expect(createRenderPipelineAsync).toHaveBeenCalledTimes(2)
+    clearDeviceMipPipelines(h.device as unknown as Parameters<typeof clearDeviceMipPipelines>[0])
+  })
+
+  it('throws AbortError in appendGlyphs when aborted during encodeGpuAtlasPatch', async () => {
+    const h = rendererHarness()
+    const mockCtx = {
+      font: '',
+      fontKerning: 'auto',
+      fontStretch: 'normal',
+      fontVariantCaps: 'normal',
+      textAlign: 'start',
+      textBaseline: 'alphabetic',
+      fillStyle: '',
+      globalCompositeOperation: 'source-over',
+      clearRect: vi.fn(),
+      fillRect: vi.fn(),
+      fillText: vi.fn(),
+      drawImage: vi.fn(),
+      save: vi.fn(),
+      restore: vi.fn(),
+      resetTransform: vi.fn(),
+      scale: vi.fn(),
+      translate: vi.fn(),
+      setTransform: vi.fn(),
+      beginPath: vi.fn(),
+      rect: vi.fn(),
+      clip: vi.fn(),
+      getImageData: vi.fn((_x: number, _y: number, width: number, height: number) => ({
+        data: new Uint8ClampedArray(Math.max(1, width) * Math.max(1, height) * 4),
+      })),
+      measureText: vi.fn(() => ({
+        width: 30,
+        actualBoundingBoxLeft: 0,
+        actualBoundingBoxRight: 30,
+        actualBoundingBoxAscent: 30,
+        actualBoundingBoxDescent: 10,
+        fontBoundingBoxAscent: 40,
+        fontBoundingBoxDescent: 10,
+      })),
+    } as unknown as CanvasRenderingContext2D
+    const spy = vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(mockCtx)
+    try {
+      const { rasterizeGlyphAtlas } = await import('../src/atlas/rasterize.js')
+      const { buildSdfAtlas } = await import('../src/atlas/buildAtlas.js')
+      const req = (character: string) => ({
+        key: `face\u0000${character}`,
+        character,
+        font: {
+          key: 'face',
+          canvasFont: '400 48px sans-serif',
+          family: 'sans-serif',
+          weight: '400',
+          style: 'normal',
+          stretch: '100%',
+          variant: 'normal',
+          kerning: 'auto',
+          featureSettings: 'normal',
+          variationSettings: 'normal',
+          opticalSizing: 'auto',
+          size: 48,
+        },
+      })
+      const baseRaster = await rasterizeGlyphAtlas(document, [req('A')], {
+        padding: 12,
+        appendable: 'headroom',
+        gpuUpload: true,
+      })
+      const liveAtlas = await buildSdfAtlas(h.renderer, baseRaster, { mode: 'gpu' })
+      const controller = new AbortController()
+      h.device.queue.submit.mockImplementationOnce(() => {
+        controller.abort()
+      })
+
+      await expect(
+        appendGlyphs(h.renderer, document, liveAtlas, [req('A'), req('B')], {}, controller.signal),
+      ).rejects.toMatchObject({ name: 'AbortError' })
+
+      liveAtlas.dispose()
+      destroyDeviceGpuPool(h.device)
+    } finally {
+      spy.mockRestore()
+    }
   })
 })

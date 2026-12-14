@@ -132,8 +132,10 @@ scene.add(copy)
 
 ## Runtime updates & shared atlases
 
-- Leave `atlasMode: 'auto'` and GPU prewarming off for ordinary live text. If deliberately
-  preparing GPU encoding, call `DomText.prewarmGpu(renderer)` after renderer initialization.
+- Keep `atlasMode: 'auto'` for ordinary live text. To overlap setup with a font request,
+  call `DomText.prewarmGpu(renderer, { atlasMode: 'auto' })` after renderer initialization.
+  This skips devices that may prefer a cold CPU atlas. Omitting the options explicitly
+  prepares GPU encoding. String `Text` already prepares SDF while waiting for web fonts.
 - For a string, `label.text = message`, `label.setCss(css)` and `label.setClass(classes)`
   replace the respective content, inline style and classes. `Text` owns its clipped HTML source.
   When using `new Text(message, options)`, await `label.ready`. `Text.create` already waits.
@@ -148,6 +150,27 @@ scene.add(copy)
   `{ atlas: true }` on the root entry or `{ outlines: true }` on `DomSlug`.
 - Lower-level SDF stages (`collectDomSnapshot`, `rasterizeGlyphAtlas`, `buildSdfAtlas`, `createGlyphGeometry`, `SdfTextMaterial`, `createRectGeometry`, `createRectMaterial`, `reflowSnapshot`) let multiple meshes share one `SdfAtlas`; pass `sharedAtlas` (matching `quality` and `colorGlyphs` mode) and dispose `sharedAtlas` only after every consumer has been disposed.
 - Many texts sharing an atlas and material can draw in 1 call via `createBatchedGlyphGeometry(snapshots, atlas, placements, motionPadding?)` (with `BatchedGlyphPlacement`: `{ position?, quaternion?, scale? }`); update individual placements in place with `updateBatchedGlyphPlacement(geometry, index, placement)`, bulk-write unit-identity `(x, y, z)` triples in one storage buffer upload with `updateBatchedGlyphPositions(geometry, positions, startIndexOrIndices?, count?)` (pass a numeric start index for contiguous writes or an `ArrayLike<number>` of indices for scattered writes, resetting any prior scale/rotation on affected texts), and recompute bounds with `refitBatchedGlyphBounds(geometry)`.
+
+## Preparing static SDF text
+
+Use `prepareSdfText` when the source layout and fonts are ready before a transition. Each
+group shares read-only geometry, materials and an atlas with its siblings. Prepare again for
+new styles or content. If the camera, scene lighting and environment are ready, you can
+call `await renderer.compileAsync(title, camera, scene)` before adding the group to the
+scene to move shader compilation earlier. Use `DomText.create` for live updates and reflow.
+
+```ts
+import { prepareSdfText } from 'ultra-text'
+
+const prepared = await prepareSdfText(renderer, source)
+const title = prepared.create()
+scene.add(title)
+prepared.dispose() // Existing groups stay usable.
+
+// On teardown
+title.removeFromParent()
+title.dispose()
+```
 
 ## `TextBatch`, GPU `billboard`, and `sizeAttenuation`
 
@@ -184,6 +207,7 @@ and `batch.dispose()`.
   - `batch.setVisible(index, visible)` (O(1) visibility toggle via `sdfGroupTransforms` scale)
   - `batch.refitBounds()` / `batch.setMotion(options)`
 - **Serialized async content operations**:
+  - Use `await batch.setTexts([[0, '00042'], [1, '01920']])` for one queued group and one notification. For fixed-length ASCII counters with equal digit advances, set `layout: 'tabular'` and `extraGlyphs: '0123456789'` at creation. Changes that need fresh measurements automatically use DOM layout.
   - `await batch.setText(index, text)` captures only that item's DOM node, lazily appends unseen glyphs into the live `SdfAtlas` when space fits (or rebuilds on overflow/new fonts), and updates the batched geometry without losing other items or transforms.
   - `await batch.add(item)` appends a new `TextBatchItem` and returns its stable item index.
   - `await batch.remove(index)` removes an item and rebuilds the compact batch geometry.

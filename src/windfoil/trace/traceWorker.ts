@@ -164,8 +164,8 @@ export function prepareTraceWorker(onIdle?: () => void): PreparedTraceWorker | n
     ;(idleTimer as { unref?: () => void }).unref?.()
     worker.onerror = (event) => {
       event.preventDefault()
-      clearIdle()
       earlyError = new Error(event.message || WORKER_FAILED)
+      dispose()
     }
     return {
       get error() {
@@ -291,7 +291,10 @@ export function traceSheetInWorker(
   signal?: AbortSignal,
   prepared?: PreparedTraceWorker | null,
 ): Promise<TraceWorkerGlyphResult[]> {
-  signal?.throwIfAborted()
+  if (signal?.aborted) {
+    prepared?.dispose()
+    signal.throwIfAborted()
+  }
   if (prepared?.error !== undefined) {
     const earlyError = prepared.error
     prepared.dispose()
@@ -299,7 +302,10 @@ export function traceSheetInWorker(
   }
   const owned = prepared?.take() ?? null
   const ctor = typeof Worker !== 'undefined' ? Worker : null
-  if (!ctor && !owned) return Promise.reject(new Error('Worker is unavailable'))
+  if (!ctor && !owned) {
+    prepared?.dispose()
+    return Promise.reject(new Error('Worker is unavailable'))
+  }
   const pooled = owned ?? takeWarm()
   return new Promise((resolve, reject) => {
     let worker: Worker

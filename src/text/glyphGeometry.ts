@@ -10,7 +10,6 @@ import { atlasRootOf } from '../dom/markup.js'
 import {
   attrOf,
   byte,
-  constantDepth,
   flushAttributeUpdate,
   instanceAttribute,
   isDomSnapshot,
@@ -25,12 +24,14 @@ import {
 import type {
   BatchedGlyphPlacement,
   DomLayoutSnapshot,
+  DomSdfOptions,
   GlyphLayout,
+  GlyphRequest,
   GlyphSlot,
   SdfAtlas,
 } from '../types.js'
 
-const prevBatchCache = new WeakMap<
+export const prevBatchCache = new WeakMap<
   InstancedBufferGeometry,
   readonly [readonly GlyphLayout[], ReadonlyMap<string, unknown>, number, number]
 >()
@@ -56,10 +57,7 @@ const canFastPack = (u: Uint16Array, t: Uint16Array, c: Uint8Array): boolean =>
 const isUnitId = (t: Float32Array, at: number): boolean =>
   t[at + 3] === 1 && t[at + 4] === 0 && t[at + 5] === 0 && t[at + 6] === 0 && t[at + 7] === 1
 
-const badAttr = (a: InstancedBufferAttribute | undefined, size: number, cap: number): boolean =>
-  a !== undefined && (a.itemSize !== size || a.count !== cap)
-
-interface ReflowGeomCache {
+export interface ReflowGeomCache {
   lw?: {
     readonly snapshot: DomLayoutSnapshot
     readonly rect: InstancedBufferAttribute
@@ -85,7 +83,15 @@ interface ReflowGeomCache {
   readonly z1: number
 }
 
-const reflowGeomCache = new WeakMap<InstancedBufferGeometry, ReflowGeomCache>()
+export const reflowGeomCache = new WeakMap<InstancedBufferGeometry, ReflowGeomCache>()
+
+// A static copy shares geometry indefinitely. Drop cached glyph arrays so
+// the DOM styles keyed by those arrays can be collected with the source.
+/** @internal */
+export function forgetGlyphLayout(geometry: InstancedBufferGeometry): void {
+  prevBatchCache.delete(geometry)
+  reflowGeomCache.delete(geometry)
+}
 
 const clamp16 = (v: number): number => Math.min(65535, Math.max(0, v))
 
@@ -119,11 +125,20 @@ function packSlot(slot: GlyphSlot): PackedSlot {
   return packed
 }
 
-const batchSummary: [number, number, number, number, number, number, number] = [0, 0, 0, 0, 0, 0, 0]
-const headroomGeometries = /* @__PURE__ */ new WeakMap<InstancedBufferGeometry, true>()
+export const batchSummary: [number, number, number, number, number, number, number] = [
+  0, 0, 0, 0, 0, 0, 0,
+]
+export const headroomGeometries = /* @__PURE__ */ new WeakMap<InstancedBufferGeometry, true>()
 
-const dirtyBounds = /* @__PURE__ */ new Int32Array(14)
+export const dirtyBounds = /* @__PURE__ */ new Int32Array(14)
 let dirtyAttrs: (InstancedBufferAttribute | undefined)[] | undefined
+
+export function trackGlyphEdits(
+  attributes: (InstancedBufferAttribute | undefined)[] | undefined,
+): void {
+  dirtyAttrs = attributes
+  dirtyBounds.fill(-1)
+}
 
 function markDirty(dirty: Int32Array, slot: number, o: number, len: number): void {
   const end = dirty[slot + 1]!
@@ -140,23 +155,20 @@ function markDirty(dirty: Int32Array, slot: number, o: number, len: number): voi
   dirty[slot + 1] = o + len
 }
 
-function flushDirty(): void {
+export function flushDirty(): void {
   for (let i = 0; i < dirtyAttrs!.length; i++) {
     flushAttributeUpdate(dirtyAttrs![i], dirtyBounds[i * 2]!, dirtyBounds[i * 2 + 1]!)
   }
   dirtyAttrs = undefined
 }
 
-function minRetainedCount(geometry: InstancedBufferGeometry, capacity: number): number {
-  return headroomGeometries.has(geometry)
-    ? capacity <= 128
-      ? 0
-      : capacity >> 1
-    : capacity - (capacity >> 2)
+export type DepthGeometry = InstancedBufferGeometry & {
+  [UNIFORM_DEPTH]?: number
 }
 
-type DepthGeometry = InstancedBufferGeometry & {
-  [UNIFORM_DEPTH]?: number
+/** @internal Reads the locked uniform depth metadata on a glyph geometry, if present. */
+export function uniformDepthOf(geometry: InstancedBufferGeometry): number | null {
+  return (geometry as DepthGeometry)[UNIFORM_DEPTH] ?? null
 }
 
 export interface GlyphGeometryOptions {
@@ -185,44 +197,7 @@ export interface GlyphGeometryOptions {
   readonly headroom?: boolean
 }
 
-function isGlyphOutsideClip(
-  glyph: GlyphLayout,
-  slot: GlyphSlot,
-  invBakeSize: number,
-  shaped: boolean,
-): boolean {
-  const scale = glyph.fontSize * invBakeSize
-  const scaleX = shaped && slot.advance > 0 ? glyph.advance / slot.advance : scale
-  const baseline = glyph.lineBottom + (glyph.baselineOffset ?? slot.descent * scale)
-  const ox = glyph.originX
-  const clip = glyph.clip
-  return (
-    ox + slot.planeX0 * scaleX < clip[0] ||
-    baseline + slot.planeY0 * scale < clip[1] ||
-    ox + slot.planeX1 * scaleX > clip[2] ||
-    baseline + slot.planeY1 * scale > clip[3]
-  )
-}
-
-function hasClippedGlyph(snapshot: DomLayoutSnapshot, atlas: SdfAtlas): boolean {
-  if (isUnclippedSnapshot(snapshot)) return false
-  const glyphs = snapshot.glyphs
-  const shaped = snapshot.textShaping === 'browser'
-  const invBakeSize = 1 / atlas.bakeSize
-  const atlasGlyphs = atlas.glyphs
-  let prevKey: string | undefined
-  let prevSlot: GlyphSlot | undefined
-  for (let i = 0, total = glyphs.length; i < total; i++) {
-    const glyph = glyphs[i]!
-    const gKey = glyph.glyphKey
-    const slot =
-      gKey === prevKey ? prevSlot : ((prevKey = gKey), (prevSlot = atlasGlyphs.get(gKey)))
-    if (slot && isGlyphOutsideClip(glyph, slot, invBakeSize, shaped)) return true
-  }
-  return false
-}
-
-function writeDirty4(
+export function writeDirty4(
   arr: Float32Array | Uint16Array | Uint8Array,
   o: number,
   a: number,
@@ -411,7 +386,7 @@ function writeClipAndMeta(
   }
 }
 
-function writeGlyphBatch(
+export function writeGlyphBatch(
   snapshot: DomLayoutSnapshot,
   atlas: SdfAtlas,
   rects: Float32Array,
@@ -936,784 +911,10 @@ export function ensureGlyphMotionAttributes(
     geometry.setAttribute('sdfMeta', new InstancedBufferAttribute(metadata, metaItemSize))
     Reflect.deleteProperty(geometry, UNIFORM_DEPTH)
   }
-  prevBatchCache.delete(geometry)
-  reflowGeomCache.delete(geometry)
+  forgetGlyphLayout(geometry)
   return true
 }
 
-function buildReflowGeomCache(
-  snapshot: DomLayoutSnapshot,
-  atlas: SdfAtlas,
-  atlasRoot: ReadonlyMap<string, unknown>,
-  instanceCount: number,
-  hasClip: boolean,
-  metaItemSize: number,
-  constZ: number | null,
-): ReflowGeomCache | undefined {
-  const glyphs = snapshot.glyphs
-  const offsets = new Float64Array(instanceCount * 4)
-  const origX = new Float64Array(instanceCount)
-  const invBakeSize = 1 / atlas.bakeSize
-  const atlasGlyphs = atlas.glyphs
-  let prevKey: string | undefined
-  let prevSlot: GlyphSlot | undefined
-  let minZ = 0
-  let maxZ = 0
-  for (let i = 0; i < instanceCount; i++) {
-    const glyph = glyphs[i]!
-    const gKey = glyph.glyphKey
-    const slot =
-      gKey === prevKey ? prevSlot : ((prevKey = gKey), (prevSlot = atlasGlyphs.get(gKey)))
-    if (!slot) return undefined
-    const scale = glyph.fontSize * invBakeSize
-    const baseOff = glyph.baselineOffset ?? slot.descent * scale
-    const off = i * 4
-    origX[i] = glyph.originX
-    offsets[off] = slot.planeX0 * scale
-    offsets[off + 1] = slot.planeY0 * scale + baseOff
-    offsets[off + 2] = slot.planeX1 * scale
-    offsets[off + 3] = slot.planeY1 * scale + baseOff
-    const z = glyph.z
-    if (z < minZ) minZ = z
-    if (z > maxZ) maxZ = z
-  }
-  return {
-    gl: glyphs,
-    rq: snapshot.requests,
-    bk: snapshot.blocks,
-    ar: atlasRoot,
-    bs: atlas.bakeSize,
-    ic: instanceCount,
-    hc: hasClip,
-    mi: metaItemSize,
-    rm: false,
-    cz: constZ,
-    of: offsets,
-    ox: origX,
-    z0: minZ,
-    z1: maxZ,
-  }
-}
-
-function ensureReflowGeomCache(
-  geometry: InstancedBufferGeometry,
-  snapshot: DomLayoutSnapshot,
-  atlas: SdfAtlas,
-  atlasRoot: ReadonlyMap<string, unknown>,
-  instanceCount: number,
-  hasClip: boolean,
-  metaItemSize: number,
-  nextZ: number | null | undefined,
-  sameGlyphMetrics = false,
-): ReflowGeomCache | undefined {
-  let cached = reflowGeomCache.get(geometry)
-  if (
-    !cached ||
-    (!sameGlyphMetrics && (cached.rq !== snapshot.requests || cached.bk !== snapshot.blocks)) ||
-    cached.ar !== atlasRoot ||
-    cached.bs !== atlas.bakeSize ||
-    cached.ic !== instanceCount ||
-    cached.hc !== hasClip ||
-    cached.mi !== metaItemSize ||
-    cached.rm ||
-    (nextZ === undefined
-      ? cached.gl !== snapshot.glyphs || cached.cz === null
-      : cached.cz !== nextZ)
-  ) {
-    const resolvedZ = nextZ === undefined ? constantDepth(snapshot.glyphs) : nextZ
-    if (nextZ === undefined && resolvedZ === null) return undefined
-    cached = buildReflowGeomCache(
-      snapshot,
-      atlas,
-      atlasRoot,
-      instanceCount,
-      hasClip,
-      metaItemSize,
-      resolvedZ,
-    )
-    if (cached) reflowGeomCache.set(geometry, cached)
-    else reflowGeomCache.delete(geometry)
-  }
-  return cached
-}
-
-/** @internal */
-export function getDirectReflowTarget(
-  geometry: InstancedBufferGeometry,
-  snapshot: DomLayoutSnapshot,
-  atlas: SdfAtlas,
-): {
-  readonly rectAttribute: InstancedBufferAttribute & { array: Float32Array }
-  readonly clipAttribute: (InstancedBufferAttribute & { array: Float32Array }) | undefined
-  readonly metaAttribute: (InstancedBufferAttribute & { array: Float32Array }) | undefined
-  readonly metaItemSize: number
-  readonly cache: ReflowGeomCache
-} | null {
-  const glyphs = snapshot.glyphs
-  const instanceCount = geometry.instanceCount
-  if (
-    instanceCount === 0 ||
-    glyphs.length !== instanceCount ||
-    snapshot.textShaping === 'browser' ||
-    snapshot.snapGrid ||
-    !isUnclippedSnapshot(snapshot)
-  ) {
-    return null
-  }
-  const rectAttribute = attrOf<Float32Array>(geometry, 'sdfRect')
-  if (rectAttribute?.itemSize !== 4 || rectAttribute.count < instanceCount) return null
-  if (attrOf(geometry, 'sdfRunMotion')) return null
-  const capacity = rectAttribute.count
-  const clipAttribute = attrOf<Float32Array>(geometry, 'sdfClip')
-  if (clipAttribute && (clipAttribute.itemSize !== 4 || clipAttribute.count !== capacity))
-    return null
-  const metaAttribute = attrOf<Float32Array>(geometry, 'sdfMeta')
-  const metaItemSize = metaAttribute ? metaAttribute.itemSize : 0
-  if (
-    metaAttribute
-      ? (metaItemSize !== 2 && metaItemSize !== 3) || metaAttribute.count !== capacity
-      : metaSize(snapshot) !== 2
-  ) {
-    return null
-  }
-  const previous = reflowGeomCache.get(geometry)
-  const nextZ = metaAttribute
-    ? null
-    : previous?.lw?.snapshot === snapshot
-      ? previous.cz
-      : constantDepth(glyphs)
-  if (!metaAttribute && nextZ === null) return null
-  const cached = ensureReflowGeomCache(
-    geometry,
-    snapshot,
-    atlas,
-    atlasRootOf(atlas.glyphs),
-    instanceCount,
-    !!clipAttribute,
-    metaItemSize,
-    nextZ,
-  )
-  return cached
-    ? { rectAttribute, clipAttribute, metaAttribute, metaItemSize, cache: cached }
-    : null
-}
-
-/** @internal */
-export function finishDirectReflow(
-  geometry: InstancedBufferGeometry,
-  rectAttribute: InstancedBufferAttribute & { array: Float32Array },
-  rStart: number,
-  rEnd: number,
-  constZ: number | null,
-  width: number,
-  height: number,
-  motionPadding: number,
-  minZ: number,
-  maxZ: number,
-  clipAttribute?: InstancedBufferAttribute & { array: Float32Array },
-  cStart = 0,
-  cEnd = -1,
-  metaAttribute?: InstancedBufferAttribute & { array: Float32Array },
-  mStart = 0,
-  mEnd = -1,
-): void {
-  prevBatchCache.delete(geometry)
-  if (constZ !== null) (geometry as DepthGeometry)[UNIFORM_DEPTH] = constZ
-  flushAttributeUpdate(rectAttribute, rStart, rEnd)
-  flushAttributeUpdate(clipAttribute, cStart, cEnd)
-  flushAttributeUpdate(metaAttribute, mStart, mEnd)
-  setBounds(geometry, width, height, motionPadding, minZ, maxZ)
-}
-
-export function updateGlyphGeometry(
-  geometry: InstancedBufferGeometry,
-  snapshot: DomLayoutSnapshot,
-  atlas: SdfAtlas,
-  motionPadding: number,
-  motionOrdinals?: Float32Array,
-  sameGlyphMetrics = false,
-): number | null {
-  const instanceCount = geometry.instanceCount
-  const glyphs = snapshot.glyphs
-  if (glyphs.length < instanceCount) return null
-  const rectAttribute = attrOf<Float32Array>(geometry, 'sdfRect')
-  const clipAttribute = attrOf<Float32Array>(geometry, 'sdfClip')
-  const metaAttribute = attrOf<Float32Array>(geometry, 'sdfMeta')
-  const runAttribute = attrOf<Float32Array>(geometry, 'sdfRunMotion')
-  if (rectAttribute?.itemSize !== 4 || rectAttribute.count < instanceCount) {
-    return null
-  }
-  const capacity = rectAttribute.count
-  if (
-    badAttr(clipAttribute, 4, capacity) ||
-    (metaAttribute
-      ? (metaAttribute.itemSize !== 2 && metaAttribute.itemSize !== 3) ||
-        metaAttribute.count !== capacity
-      : metaSize(snapshot) !== 2) ||
-    badAttr(runAttribute, 3, capacity)
-  ) {
-    return null
-  }
-  const nextZ = metaAttribute ? null : constantDepth(glyphs)
-  if (!metaAttribute && nextZ === null) return null
-  if (!clipAttribute && hasClippedGlyph(snapshot, atlas)) return null
-
-  if (
-    glyphs.length === instanceCount &&
-    (sameGlyphMetrics || !isDomSnapshot(snapshot)) &&
-    snapshot.textShaping !== 'browser' &&
-    !runAttribute &&
-    !motionOrdinals
-  ) {
-    const metaItemSize = metaAttribute ? metaAttribute.itemSize : 0
-    const cached = ensureReflowGeomCache(
-      geometry,
-      snapshot,
-      atlas,
-      atlasRootOf(atlas.glyphs),
-      instanceCount,
-      clipAttribute !== undefined,
-      metaItemSize,
-      nextZ,
-      sameGlyphMetrics,
-    )
-    if (cached) {
-      const offsets = cached.of
-      const rects = rectAttribute.array
-      const clips = clipAttribute ? clipAttribute.array : null
-      const metadata = metaAttribute ? metaAttribute.array : null
-      dirtyBounds[0] = dirtyBounds[2] = 0
-      dirtyBounds[1] = dirtyBounds[3] = -1
-      let mStart = 0
-      let mEnd = -1
-      let maxSequence = 0
-      let prevClip: GlyphLayout['clip'] | undefined
-      let fc0 = 0
-      let fc1 = 0
-      let fc2 = 0
-      let fc3 = 0
-
-      for (let i = 0; i < instanceCount; i++) {
-        const glyph = glyphs[i]!
-        const off = i * 4
-        const ox = glyph.originX
-        const lb = glyph.lineBottom
-        writeDirty4(
-          rects,
-          off,
-          Math.fround(ox + offsets[off]!),
-          Math.fround(lb + offsets[off + 1]!),
-          Math.fround(ox + offsets[off + 2]!),
-          Math.fround(lb + offsets[off + 3]!),
-          dirtyBounds,
-          0,
-        )
-        if (clips) {
-          const clip = glyph.clip
-          if (clip !== prevClip) {
-            prevClip = clip
-            fc0 = Math.fround(clip[0])
-            fc1 = Math.fround(clip[1])
-            fc2 = Math.fround(clip[2])
-            fc3 = Math.fround(clip[3])
-          }
-          writeDirty4(clips, off, fc0, fc1, fc2, fc3, dirtyBounds, 2)
-        }
-        const seq = glyph.sequence
-        if (metadata) {
-          const mOff = i * metaItemSize
-          const m0 = Math.fround(seq)
-          if (metadata[mOff] !== m0) {
-            metadata[mOff] = m0
-            if (mEnd < 0) mStart = mOff
-            mEnd = mOff + 1
-          }
-        }
-        if (seq > maxSequence) maxSequence = seq
-      }
-      finishDirectReflow(
-        geometry,
-        rectAttribute,
-        dirtyBounds[0],
-        dirtyBounds[1],
-        metaAttribute ? null : nextZ,
-        snapshot.width,
-        snapshot.height,
-        motionPadding,
-        cached.z0,
-        cached.z1,
-        clipAttribute,
-        dirtyBounds[2],
-        dirtyBounds[3],
-        metaAttribute,
-        mStart,
-        mEnd,
-      )
-      return maxSequence
-    }
-  }
-
-  return commitGlyphUpdate(
-    geometry,
-    snapshot,
-    atlas,
-    motionPadding,
-    motionOrdinals,
-    rectAttribute,
-    clipAttribute,
-    metaAttribute,
-    runAttribute,
-    undefined,
-    undefined,
-    undefined,
-    instanceCount,
-    nextZ,
-  )
-}
-
-function commitGlyphUpdate(
-  geometry: InstancedBufferGeometry,
-  snapshot: DomLayoutSnapshot,
-  atlas: SdfAtlas,
-  motionPadding: number,
-  motionOrdinals: Float32Array | undefined,
-  rectAttribute: InstancedBufferAttribute & { array: Float32Array },
-  clipAttribute: (InstancedBufferAttribute & { array: Float32Array }) | undefined,
-  metaAttribute: (InstancedBufferAttribute & { array: Float32Array }) | undefined,
-  runAttribute: (InstancedBufferAttribute & { array: Float32Array }) | undefined,
-  uvAttribute: (InstancedBufferAttribute & { array: Uint16Array }) | undefined,
-  trimAttribute: (InstancedBufferAttribute & { array: Uint16Array }) | undefined,
-  colorAttribute: (InstancedBufferAttribute & { array: Uint8Array }) | undefined,
-  maxCount: number,
-  nextZ: number | null,
-  allowResize = false,
-): number | null {
-  reflowGeomCache.delete(geometry)
-  dirtyAttrs = [
-    rectAttribute,
-    clipAttribute,
-    metaAttribute,
-    uvAttribute,
-    colorAttribute,
-    trimAttribute,
-    runAttribute,
-  ]
-  dirtyBounds.fill(-1)
-  const ok = writeGlyphBatch(
-    snapshot,
-    atlas,
-    rectAttribute.array,
-    clipAttribute ? clipAttribute.array : null,
-    metaAttribute ? metaAttribute.array : null,
-    metaAttribute ? metaAttribute.itemSize : 2,
-    runAttribute ? runAttribute.array : null,
-    motionOrdinals,
-    uvAttribute?.array,
-    trimAttribute ? trimAttribute.array : null,
-    colorAttribute?.array,
-    maxCount,
-    dirtyBounds,
-    geometry,
-  )
-  if (!ok || (!allowResize && batchSummary[0] !== maxCount)) {
-    dirtyAttrs = undefined
-    prevBatchCache.delete(geometry)
-    reflowGeomCache.delete(geometry)
-    return null
-  }
-  if (allowResize) geometry.instanceCount = batchSummary[0]
-  if (!metaAttribute) (geometry as DepthGeometry)[UNIFORM_DEPTH] = nextZ!
-  flushDirty()
-  setBounds(
-    geometry,
-    snapshot.width,
-    snapshot.height,
-    motionPadding,
-    batchSummary[2],
-    batchSummary[3],
-  )
-  return batchSummary[1]
-}
-
-/** @internal Localized edit descriptor for incremental glyph buffer updates. */
-export interface IncrementalGlyphPatch {
-  readonly snapshot: DomLayoutSnapshot
-  readonly atlas: SdfAtlas
-  readonly motionPadding: number
-  readonly dirtyStart: number
-  readonly dirtyOldEnd: number
-  readonly dirtyNewEnd: number
-  readonly dirtyRanges?: readonly number[] | undefined
-  readonly prevCount: number
-  readonly newCount: number
-  readonly constZ?: number | null
-  readonly maxSequence?: number
-  readonly minZ?: number
-  readonly maxZ?: number
-  readonly colorOnly?: boolean
-}
-
-/**
- * @internal Updates only `[dirtyStart, dirtyNewEnd)` glyphs in place, shifting any unchanged
- * trailing instances via `TypedArray.prototype.copyWithin` when `dirtyNewEnd !== dirtyOldEnd`.
- * Returns the updated `maxSequence`, or `null` when the geometry must fall back to a full update
- * or reallocation (capacity exceeded, >25% shrink, missing atlas slot, run motion, or added clip/meta).
- */
-export function updateIncrementalGlyphContent(
-  geometry: InstancedBufferGeometry,
-  patch: IncrementalGlyphPatch,
-): number | null {
-  const {
-    snapshot,
-    atlas,
-    motionPadding,
-    dirtyStart,
-    dirtyOldEnd,
-    dirtyNewEnd,
-    prevCount,
-    newCount,
-  } = patch
-  const glyphs = snapshot.glyphs
-  const delta = dirtyNewEnd - dirtyOldEnd
-  if (
-    dirtyStart < 0 ||
-    dirtyOldEnd < dirtyStart ||
-    dirtyNewEnd < dirtyStart ||
-    prevCount !== geometry.instanceCount ||
-    dirtyOldEnd > prevCount ||
-    newCount !== prevCount + delta ||
-    glyphs.length !== newCount
-  ) {
-    return null
-  }
-  const rectAttribute = attrOf<Float32Array>(geometry, 'sdfRect')
-  if (rectAttribute?.itemSize !== 4) return null
-  const capacity = rectAttribute.count
-  const minCount = minRetainedCount(geometry, capacity)
-  if (newCount > capacity || (newCount < prevCount && newCount < minCount)) return null
-
-  const uvAttribute = attrOf<Uint16Array>(geometry, 'sdfUvRect')
-  const colorAttribute = attrOf<Uint8Array>(geometry, 'sdfColor')
-  if (
-    uvAttribute?.itemSize !== 4 ||
-    uvAttribute.count !== capacity ||
-    colorAttribute?.itemSize !== 4 ||
-    colorAttribute.count !== capacity
-  ) {
-    return null
-  }
-  const ranges = patch.dirtyRanges ?? [dirtyStart, dirtyNewEnd]
-  if (patch.colorOnly && delta === 0) {
-    const colors = colorAttribute.array
-    dirtyBounds.fill(-1)
-    dirtyAttrs = [colorAttribute]
-    for (let j = 0; j < ranges.length; j += 2) {
-      for (let i = ranges[j]!; i < ranges[j + 1]!; i++) {
-        const c = glyphs[i]!.color
-        writeDirty4(colors, i * 4, byte(c[0]), byte(c[1]), byte(c[2]), byte(c[3]), dirtyBounds, 0)
-      }
-    }
-    flushDirty()
-    const prev = prevBatchCache.get(geometry)
-    if (prev && isDomSnapshot(snapshot)) {
-      prevBatchCache.set(geometry, [glyphs, prev[1], prev[2], prev[3]])
-    }
-    return patch.maxSequence ?? 0
-  }
-  const clipAttribute = attrOf<Float32Array>(geometry, 'sdfClip')
-  const metaAttribute = attrOf<Float32Array>(geometry, 'sdfMeta')
-  const runAttribute = attrOf<Float32Array>(geometry, 'sdfRunMotion')
-  const trimAttribute = attrOf<Uint16Array>(geometry, 'sdfTrim')
-  const expectedMeta = metaSize(snapshot)
-  if (
-    badAttr(clipAttribute, 4, capacity) ||
-    (metaAttribute ? badAttr(metaAttribute, expectedMeta, capacity) : expectedMeta !== 2) ||
-    runAttribute ||
-    needsRunMotion(snapshot) ||
-    badAttr(trimAttribute, 4, capacity)
-  ) {
-    return null
-  }
-
-  let nextZ: number | null = null
-  if (!metaAttribute) {
-    if (patch.constZ !== undefined) {
-      if (patch.constZ === null) return null
-      nextZ = patch.constZ
-    } else if (newCount === 0) {
-      nextZ = 0
-    } else if (patch.dirtyRanges || dirtyStart > 0 || dirtyOldEnd < prevCount) {
-      const prevZ = (geometry as DepthGeometry)[UNIFORM_DEPTH]
-      if (prevZ === undefined) return null
-      nextZ = prevZ
-    } else {
-      nextZ = glyphs[dirtyStart]!.z
-    }
-  }
-
-  // Preflight all dirty ranges before mutating any buffers so fallback leaves geometry untouched.
-  const atlasGlyphs = atlas.glyphs
-  const trustUnclipped = !clipAttribute && isUnclippedSnapshot(snapshot)
-  const checkClip = !clipAttribute && !trustUnclipped
-  const shaped = snapshot.textShaping === 'browser'
-  const invBakeSize = 1 / atlas.bakeSize
-  let prevKey: string | undefined
-  let prevSlot: GlyphSlot | undefined
-  for (let j = 0; j < ranges.length; j += 2) {
-    for (let i = ranges[j]!; i < ranges[j + 1]!; i++) {
-      const glyph = glyphs[i]!
-      if (!metaAttribute && glyph.z !== nextZ) return null
-      const gKey = glyph.glyphKey
-      const slot =
-        gKey === prevKey ? prevSlot : ((prevKey = gKey), (prevSlot = atlasGlyphs.get(gKey)))
-      if (!slot) return null
-      if (checkClip && isGlyphOutsideClip(glyph, slot, invBakeSize, shaped)) return null
-    }
-  }
-
-  let maxSequence = patch.maxSequence ?? 0
-  let minZ = patch.minZ ?? (metaAttribute ? 0 : nextZ!)
-  let maxZ = patch.maxZ ?? (metaAttribute ? 0 : nextZ!)
-  const needSeq = patch.maxSequence === undefined
-  const needZ =
-    metaAttribute !== undefined && (patch.minZ === undefined || patch.maxZ === undefined)
-  if (needSeq || needZ) {
-    for (let i = 0; i < newCount; i++) {
-      const g = glyphs[i]!
-      if (needSeq && g.sequence > maxSequence) maxSequence = g.sequence
-      if (needZ) {
-        if (g.z < minZ) minZ = g.z
-        if (g.z > maxZ) maxZ = g.z
-      }
-    }
-  }
-
-  reflowGeomCache.delete(geometry)
-  const rects = rectAttribute.array
-  const uvRects = uvAttribute.array
-  const colors = colorAttribute.array
-  const clips = clipAttribute ? clipAttribute.array : null
-  const metadata = metaAttribute ? metaAttribute.array : null
-  const trims = trimAttribute ? trimAttribute.array : null
-
-  if (delta !== 0) {
-    if (dirtyOldEnd < prevCount) {
-      for (const a of [rects, uvRects, colors, clips, trims]) {
-        a?.copyWithin(dirtyNewEnd * 4, dirtyOldEnd * 4, prevCount * 4)
-      }
-      metadata?.copyWithin(
-        dirtyNewEnd * expectedMeta,
-        dirtyOldEnd * expectedMeta,
-        prevCount * expectedMeta,
-      )
-    }
-    writeGlyphBatch(
-      snapshot,
-      atlas,
-      rects,
-      clips,
-      metadata,
-      expectedMeta,
-      null,
-      undefined,
-      uvRects,
-      trims,
-      colors,
-      capacity,
-      null,
-      null,
-      dirtyStart,
-      dirtyStart,
-      dirtyNewEnd,
-    )
-    geometry.instanceCount = newCount
-    for (const a of [rectAttribute, clipAttribute, uvAttribute, colorAttribute, trimAttribute]) {
-      flushAttributeUpdate(a, dirtyStart * 4, newCount * 4)
-    }
-    flushAttributeUpdate(metaAttribute, dirtyStart * expectedMeta, newCount * expectedMeta)
-  } else {
-    dirtyAttrs = [
-      rectAttribute,
-      clipAttribute,
-      metaAttribute,
-      uvAttribute,
-      colorAttribute,
-      trimAttribute,
-    ]
-    dirtyBounds.fill(-1)
-    for (let j = 0; j < ranges.length; j += 2) {
-      writeGlyphBatch(
-        snapshot,
-        atlas,
-        rects,
-        clips,
-        metadata,
-        expectedMeta,
-        null,
-        undefined,
-        uvRects,
-        trims,
-        colors,
-        capacity,
-        dirtyBounds,
-        geometry,
-        ranges[j],
-        ranges[j],
-        ranges[j + 1],
-      )
-    }
-    flushDirty()
-  }
-
-  if (!metaAttribute) (geometry as DepthGeometry)[UNIFORM_DEPTH] = nextZ!
-  if (isDomSnapshot(snapshot)) {
-    const flags =
-      (shaped ? 1 : 0) |
-      (expectedMeta << 2) |
-      (clipAttribute ? 0 : 16) |
-      (metaAttribute ? 0 : 32) |
-      (trimAttribute ? 64 : 0)
-    prevBatchCache.set(geometry, [glyphs, atlasRootOf(atlasGlyphs), atlas.bakeSize, flags])
-  } else {
-    prevBatchCache.delete(geometry)
-  }
-
-  const box = geometry.boundingBox
-  if (
-    !box ||
-    !geometry.boundingSphere ||
-    box.min.x !== -motionPadding ||
-    box.min.y !== -motionPadding ||
-    box.min.z !== minZ - motionPadding ||
-    box.max.x !== snapshot.width + motionPadding ||
-    box.max.y !== snapshot.height + motionPadding ||
-    box.max.z !== maxZ + motionPadding
-  ) {
-    setBounds(geometry, snapshot.width, snapshot.height, motionPadding, minZ, maxZ)
-  }
-  return maxSequence
-}
-
-function drawableGlyphCountFits(
-  geometry: InstancedBufferGeometry,
-  snapshot: DomLayoutSnapshot,
-  atlas: SdfAtlas,
-  minCount: number,
-  maxCount: number,
-): boolean {
-  let count = 0
-  const glyphs = snapshot.glyphs
-  const total = glyphs.length
-  const atlasGlyphs = atlas.glyphs
-  const prev = isDomSnapshot(snapshot) ? prevBatchCache.get(geometry) : undefined
-  const prevGlyphs = prev?.[1] === atlasRootOf(atlasGlyphs) ? prev[0] : undefined
-  const prevLen = prevGlyphs ? prevGlyphs.length : 0
-  let prevKey: string | undefined
-  let prevHas = false
-  for (let i = 0; i < total; i++) {
-    const glyph = glyphs[i]!
-    if (i < prevLen && glyph === prevGlyphs![i]) {
-      if (++count > maxCount) return false
-      continue
-    }
-    const key = glyph.glyphKey
-    const has = key === prevKey ? prevHas : ((prevKey = key), (prevHas = atlasGlyphs.has(key)))
-    if (has && ++count > maxCount) return false
-  }
-  return count >= minCount
-}
-
-export function glyphContentFits(
-  geometry: InstancedBufferGeometry,
-  snapshot: DomLayoutSnapshot,
-  atlas: SdfAtlas,
-  motionOrdinals?: Float32Array,
-  skipDrawableCheck?: boolean,
-  options?: GlyphGeometryOptions,
-): boolean {
-  const rectAttribute = attrOf<Float32Array>(geometry, 'sdfRect')
-  if (rectAttribute?.itemSize !== 4) return false
-  const capacity = rectAttribute.count
-  const minCount = minRetainedCount(geometry, capacity)
-  if (snapshot.glyphs.length < minCount) return false
-  if (
-    !instanceAttribute(geometry, 'sdfUvRect', 4, capacity) ||
-    !instanceAttribute(geometry, 'sdfColor', 4, capacity)
-  ) {
-    return false
-  }
-  const hasClip = attrOf(geometry, 'sdfClip') !== undefined
-  if (hasClip) {
-    if (!instanceAttribute(geometry, 'sdfClip', 4, capacity)) return false
-  } else if (options?.omitUnclipped === false || hasClippedGlyph(snapshot, atlas)) {
-    return false
-  }
-  const expectedMeta = metaSize(snapshot)
-  const hasMeta = attrOf(geometry, 'sdfMeta') !== undefined
-  if (hasMeta) {
-    if (!instanceAttribute(geometry, 'sdfMeta', expectedMeta, capacity)) return false
-  } else if (
-    options?.omitZeroMeta === false ||
-    expectedMeta !== 2 ||
-    constantDepth(snapshot.glyphs) === null
-  ) {
-    return false
-  }
-  const run = attrOf(geometry, 'sdfRunMotion')
-  const wantsRun = needsRunMotion(snapshot) || !!motionOrdinals
-  const trim = attrOf(geometry, 'sdfTrim')
-  const trimFits = trim === undefined || instanceAttribute(geometry, 'sdfTrim', 4, capacity)
-  const layoutFits = wantsRun
-    ? run?.itemSize === 3 &&
-      run.count === capacity &&
-      (options?.allowTrimWithRunMotion ? trimFits : trim === undefined)
-    : run === undefined && trimFits
-  return (
-    layoutFits &&
-    (Boolean(
-      skipDrawableCheck && snapshot.glyphs.length >= minCount && snapshot.glyphs.length <= capacity,
-    ) ||
-      drawableGlyphCountFits(geometry, snapshot, atlas, minCount, capacity))
-  )
-}
-
-export function updateGlyphContent(
-  geometry: InstancedBufferGeometry,
-  snapshot: DomLayoutSnapshot,
-  atlas: SdfAtlas,
-  motionPadding: number,
-  motionOrdinals?: Float32Array,
-  checked?: boolean,
-  options?: GlyphGeometryOptions,
-): number | null {
-  if (!checked && !glyphContentFits(geometry, snapshot, atlas, motionOrdinals, false, options)) {
-    return null
-  }
-  const rectAttribute = attrOf<Float32Array>(geometry, 'sdfRect')!
-  const uvAttribute = attrOf<Uint16Array>(geometry, 'sdfUvRect')!
-  const clipAttribute = attrOf<Float32Array>(geometry, 'sdfClip')
-  const colorAttribute = attrOf<Uint8Array>(geometry, 'sdfColor')!
-  const metaAttribute = attrOf<Float32Array>(geometry, 'sdfMeta')
-  const nextZ = metaAttribute ? null : constantDepth(snapshot.glyphs)
-  if (!metaAttribute && (metaSize(snapshot) !== 2 || nextZ === null)) return null
-  return commitGlyphUpdate(
-    geometry,
-    snapshot,
-    atlas,
-    motionPadding,
-    motionOrdinals,
-    rectAttribute,
-    clipAttribute,
-    metaAttribute,
-    attrOf<Float32Array>(geometry, 'sdfRunMotion'),
-    uvAttribute,
-    attrOf<Uint16Array>(geometry, 'sdfTrim'),
-    colorAttribute,
-    rectAttribute.count,
-    nextZ,
-    true,
-  )
-}
 interface BatchedData {
   readonly n: number
   readonly r: Int32Array
@@ -1724,8 +925,8 @@ interface BatchedData {
   readonly ur: { start: number; count: number }[]
   readonly u0: { start: number; count: number }
   readonly ne: boolean
-  readonly mw: number
-  readonly mh: number
+  mw: number
+  mh: number
   readonly lz: number
   readonly hz: number
   ui: boolean
@@ -1744,6 +945,10 @@ interface BatchedData {
   s3: number
   s4: number
   s5: number
+  uv32?: Uint32Array
+  tr32?: Uint32Array
+  tabOk?: WeakSet<DomLayoutSnapshot>
+  flatOk?: WeakSet<DomLayoutSnapshot>
 }
 
 const BATCHED_DATA = Symbol('ultraBatchedGlyphData')
@@ -2511,15 +1716,38 @@ export function refitBatchedGlyphBounds(geometry: InstancedBufferGeometry): bool
   return true
 }
 
-/**
- * Reuse a static batch only if its ranges, bounds and shader attributes stay valid.
- * Pack into scratch first so a late mismatch never leaves half an edit on the GPU.
- */
-export function patchBatchedGlyphs(
+const MAX_PATCH_SCRATCH = 65536
+let patchScratchCap = 0
+let patchRects: Float32Array | undefined
+let patchUvs: Uint16Array | undefined
+let patchTrims: Uint16Array | undefined
+let patchColors: Uint8Array | undefined
+
+function borrowPatchScratch(count: number) {
+  if (count > MAX_PATCH_SCRATCH) {
+    return allocateGlyphArrays(count, true, null, false)
+  }
+  if (count > patchScratchCap) {
+    let cap = patchScratchCap || 256
+    while (cap < count) cap *= 2
+    patchScratchCap = Math.min(cap, MAX_PATCH_SCRATCH)
+    patchRects = new Float32Array(patchScratchCap * 4)
+    patchUvs = new Uint16Array(patchScratchCap * 4)
+    patchTrims = new Uint16Array(patchScratchCap * 4)
+    patchColors = new Uint8Array(patchScratchCap * 4)
+  }
+  const n = count * 4
+  return {
+    rects: patchRects!.subarray(0, n),
+    uvRects: patchUvs!.subarray(0, n),
+    trims: patchTrims!.subarray(0, n),
+    colors: patchColors!.subarray(0, n),
+  }
+}
+
+function staticPatchTarget(
   geometry: BatchedGeometry,
-  atlas: SdfAtlas,
-  edits: readonly { readonly index: number; readonly snapshot: DomLayoutSnapshot }[],
-): boolean {
+): { readonly data: BatchedData; readonly depth: number } | null {
   const data = geometry[BATCHED_DATA]
   const depth = (geometry as DepthGeometry)[UNIFORM_DEPTH]
   const fits = (name: string, type: typeof Float32Array | typeof Uint16Array | typeof Uint8Array) =>
@@ -2538,12 +1766,28 @@ export function patchBatchedGlyphs(
     !fits('sdfTrim', Uint16Array) ||
     !fits('sdfColor', Uint8Array)
   )
-    return false
+    return null
+  return { data, depth }
+}
+
+/**
+ * @internal Reuse a static batch only if its ranges, bounds and shader attributes stay valid.
+ * Pack into scratch first so a late mismatch never leaves half an edit on the GPU.
+ */
+export function patchBatchedGlyphs(
+  geometry: BatchedGeometry,
+  atlas: SdfAtlas,
+  edits: readonly { readonly index: number; readonly snapshot: DomLayoutSnapshot }[],
+): boolean {
+  const target = staticPatchTarget(geometry)
+  if (!target) return false
+  const { data, depth } = target
 
   const ranges = data.r
   let count = 0
-  const snapshots: DomLayoutSnapshot[] = []
-  for (const { index, snapshot } of edits) {
+  const snapshots = new Array<DomLayoutSnapshot>(edits.length)
+  for (let i = 0; i < edits.length; i++) {
+    const { index, snapshot } = edits[i]!
     const b = index * 4
     if (
       Math.fround(snapshot.width) !== data.b[b] ||
@@ -2554,28 +1798,41 @@ export function patchBatchedGlyphs(
       needsRunMotion(snapshot)
     )
       return false
-    snapshots.push(snapshot)
+    snapshots[i] = snapshot
     count += snapshot.glyphs.length
   }
-  const { rects, uvRects, trims, colors } = allocateGlyphArrays(count, true, null, false)
+  const { rects, uvRects, trims, colors } = borrowPatchScratch(count)
   if (!trims || !canFastPack(uvRects, trims, colors)) return false
   writeFastPackedGlyphs(snapshots, atlas, rects, uvRects, trims, colors)
   if (batchSummary[0] !== count || batchSummary[4] || batchSummary[5] !== depth || batchSummary[6])
     return false
 
   // Align writes to whole glyphs, including packed u8 and u16 attributes.
-  function scatter(key: string, src: Float32Array | Uint16Array | Uint8Array): void {
+  function scatter(
+    key: string,
+    src: Float32Array | Uint16Array | Uint8Array,
+    elemPerU32: 0 | 2 | 4,
+  ): void {
     const attr = attrOf(geometry, key)!
-    const dst = attr.array
+    const rawDst = attr.array
+    const use32 =
+      Boolean(elemPerU32) &&
+      IS_LITTLE_ENDIAN &&
+      ((rawDst.byteOffset | rawDst.byteLength | src.byteOffset) & 3) === 0
+    const dst = use32
+      ? new Uint32Array(rawDst.buffer, rawDst.byteOffset, rawDst.byteLength >>> 2)
+      : rawDst
+    const s = use32 ? new Uint32Array(src.buffer, src.byteOffset, src.byteLength >>> 2) : src
+    const shift = use32 ? (elemPerU32 === 4 ? 0 : 1) : 2
     let offset = 0,
       lo = Infinity,
       hi = 0
     for (const { index } of edits) {
-      const start = ranges[index * 2]! * 4,
-        end = ranges[index * 2 + 1]! * 4
+      const start = ranges[index * 2]! << shift
+      const end = ranges[index * 2 + 1]! << shift
       for (let p = start; p < end; p++, offset++) {
-        if (dst[p] !== src[offset]) {
-          dst[p] = src[offset]!
+        if (dst[p] !== s[offset]) {
+          dst[p] = s[offset]!
           if (p < lo) lo = p
           if (p >= hi) hi = p + 1
         }
@@ -2583,16 +1840,493 @@ export function patchBatchedGlyphs(
       // The uploader coalesces nearby edits and caps its queue at eight ranges.
       // Keep distant labels separate for small groups without flooding dense updates.
       if (hi && edits.length <= 8) {
-        flushAttributeUpdate(attr, lo & ~3, (hi + 3) & ~3)
+        flushAttributeUpdate(attr, (lo << (2 - shift)) & ~3, ((hi << (2 - shift)) + 3) & ~3)
         lo = Infinity
         hi = 0
       }
     }
-    if (hi) flushAttributeUpdate(attr, lo & ~3, (hi + 3) & ~3)
+    if (hi) flushAttributeUpdate(attr, (lo << (2 - shift)) & ~3, ((hi << (2 - shift)) + 3) & ~3)
   }
-  scatter('sdfRect', rects)
-  scatter('sdfUvRect', uvRects)
-  scatter('sdfTrim', trims)
-  scatter('sdfColor', colors)
+  scatter('sdfRect', rects, 0)
+  scatter('sdfUvRect', uvRects, 2)
+  scatter('sdfTrim', trims, 2)
+  scatter('sdfColor', colors, 4)
   return true
+}
+
+interface StaticBatchedPatchTarget {
+  readonly data: BatchedData
+  readonly depth: number
+  readonly rectAttr: InstancedBufferAttribute
+  readonly uvAttr: InstancedBufferAttribute
+  readonly trimAttr: InstancedBufferAttribute
+  readonly rects: Float32Array
+  readonly uv32: Uint32Array
+  readonly tr32: Uint32Array
+}
+
+function getStaticBatchedPatchTarget(geometry: BatchedGeometry): StaticBatchedPatchTarget | null {
+  const target = staticPatchTarget(geometry)
+  if (!target) return null
+  const rectAttr = attrOf(geometry, 'sdfRect')!
+  const uvAttr = attrOf(geometry, 'sdfUvRect')!
+  const trimAttr = attrOf(geometry, 'sdfTrim')!
+  const rects = rectAttr.array as Float32Array
+  const rawUv = uvAttr.array as Uint16Array
+  const rawTrim = trimAttr.array as Uint16Array
+  if (!IS_LITTLE_ENDIAN || ((rawUv.byteOffset | rawTrim.byteOffset) & 3) !== 0) return null
+  const { data, depth } = target
+  const uv32 =
+    data.uv32?.buffer === rawUv.buffer
+      ? data.uv32
+      : (data.uv32 = new Uint32Array(rawUv.buffer, rawUv.byteOffset, rawUv.byteLength >>> 2))
+  const tr32 =
+    data.tr32?.buffer === rawTrim.buffer
+      ? data.tr32
+      : (data.tr32 = new Uint32Array(rawTrim.buffer, rawTrim.byteOffset, rawTrim.byteLength >>> 2))
+  return { data, depth, rectAttr, uvAttr, trimAttr, rects, uv32, tr32 }
+}
+
+function flushBatchedGlyphRange(
+  target: Pick<StaticBatchedPatchTarget, 'rectAttr' | 'uvAttr' | 'trimAttr'>,
+  loIdx: number,
+  hiIdx: number,
+): void {
+  const from = loIdx << 2
+  const to = hiIdx << 2
+  flushAttributeUpdate(target.rectAttr, from, to)
+  flushAttributeUpdate(target.uvAttr, from, to)
+  flushAttributeUpdate(target.trimAttr, from, to)
+}
+
+/** @internal */
+export interface TabularPatchSlot {
+  readonly snapshot: DomLayoutSnapshot
+  readonly tabularText: string
+}
+
+/**
+ * @internal Directly patches `sdfRect`, `sdfUvRect`, and `sdfTrim` in-place for validated
+ * fixed-grid numeric edits, skipping unchanged digits and `sdfColor` with zero allocations.
+ */
+export function patchTabularBatchedGlyphs(
+  geometry: BatchedGeometry,
+  atlas: SdfAtlas,
+  slots: readonly TabularPatchSlot[],
+  indices: readonly number[],
+  texts: readonly string[],
+  digitsList: readonly (readonly GlyphRequest[])[],
+): boolean {
+  const count = indices.length
+  if (count === 0) return staticPatchTarget(geometry) !== null
+  const target = getStaticBatchedPatchTarget(geometry)
+  if (!target) return false
+  const { data, depth, rects, uv32, tr32 } = target
+  const ranges = data.r
+  const atlasGlyphs = atlas.glyphs
+  const invBakeSize = 1 / atlas.bakeSize
+  const tabOk = (data.tabOk ??= new WeakSet())
+
+  let lastDigits: readonly GlyphRequest[] | undefined
+  let lastTable: PackedSlot[] | undefined
+  let tableMap: Map<readonly GlyphRequest[], PackedSlot[]> | undefined
+  const getTable = (digits: readonly GlyphRequest[]): PackedSlot[] | null => {
+    if (digits === lastDigits) return lastTable!
+    let table = tableMap?.get(digits)
+    if (!table) {
+      table = new Array<PackedSlot>(10)
+      for (let d = 0; d < 10; d++) {
+        const raw = atlasGlyphs.get(digits[d]!.key)
+        if (!raw) return null
+        table[d] = packSlot(raw)
+      }
+      if (lastDigits) (tableMap ??= new Map([[lastDigits, lastTable!]])).set(digits, table)
+    }
+    lastDigits = digits
+    lastTable = table
+    return table
+  }
+
+  for (let i = 0; i < count; i++) {
+    const index = indices[i]!
+    const text = texts[i]!
+    const slotItem = slots[index]!
+    const snapshot = slotItem.snapshot
+    const prevText = slotItem.tabularText
+    const digits = digitsList[i]!
+    const start = ranges[index * 2]!
+    const end = ranges[index * 2 + 1]!
+    const glyphs = snapshot.glyphs
+    const len = text.length
+    if (len !== end - start || len !== glyphs.length || prevText.length !== len) return false
+    const table = getTable(digits)
+    if (!table) return false
+    if (tabOk.has(snapshot)) continue
+    const b = index * 4
+    if (
+      Math.fround(snapshot.width) !== data.b[b] ||
+      Math.fround(snapshot.height) !== data.b[b + 1] ||
+      snapshot.textShaping === 'browser' ||
+      metaSize(snapshot) === 3 ||
+      needsRunMotion(snapshot)
+    )
+      return false
+    const trustUnclipped = isUnclippedSnapshot(snapshot)
+    for (let j = 0; j < len; j++) {
+      const glyph = glyphs[j]!
+      if (glyph.z !== depth) return false
+      if (!trustUnclipped) {
+        const slot = table[text.charCodeAt(j) - 48]!
+        const scale = glyph.fontSize * invBakeSize
+        const baseline = glyph.lineBottom + (glyph.baselineOffset ?? slot.d * scale)
+        const ox = glyph.originX
+        const clip = glyph.clip
+        if (
+          ox + slot.x0 * scale < clip[0] ||
+          baseline + slot.y0 * scale < clip[1] ||
+          ox + slot.x1 * scale > clip[2] ||
+          baseline + slot.y1 * scale > clip[3]
+        )
+          return false
+      }
+    }
+    if (trustUnclipped) tabOk.add(snapshot)
+  }
+
+  let lastScaleDigits: readonly GlyphRequest[] | undefined
+  let lastScaleSize = -1
+  let lastScaled: Float64Array | undefined
+  let scaledMap: Map<readonly GlyphRequest[], Map<number, Float64Array>> | undefined
+  const getScaled = (
+    digits: readonly GlyphRequest[],
+    table: PackedSlot[],
+    fontSize: number,
+  ): Float64Array => {
+    if (digits === lastScaleDigits && fontSize === lastScaleSize) return lastScaled!
+    let bySize = scaledMap?.get(digits)
+    let arr = bySize?.get(fontSize)
+    if (!arr) {
+      arr = new Float64Array(40)
+      const scale = fontSize * invBakeSize
+      for (let d = 0; d < 10; d++) {
+        const s = table[d]!
+        const d4 = d << 2
+        arr[d4] = s.x0 * scale
+        arr[d4 + 1] = s.y0 * scale
+        arr[d4 + 2] = s.x1 * scale
+        arr[d4 + 3] = s.y1 * scale
+      }
+      if (lastScaleDigits) {
+        scaledMap ??= new Map<readonly GlyphRequest[], Map<number, Float64Array>>([
+          [lastScaleDigits, new Map<number, Float64Array>([[lastScaleSize, lastScaled!]])],
+        ])
+        bySize ??= scaledMap.get(digits)
+        if (!bySize) scaledMap.set(digits, (bySize = new Map<number, Float64Array>()))
+        bySize.set(fontSize, arr)
+      }
+    }
+    lastScaleDigits = digits
+    lastScaleSize = fontSize
+    lastScaled = arr
+    return arr
+  }
+
+  let lo = Infinity
+  let hi = 0
+  for (let i = 0; i < count; i++) {
+    const index = indices[i]!
+    const text = texts[i]!
+    const slotItem = slots[index]!
+    const prevText = slotItem.tabularText
+    const digits = digitsList[i]!
+    const table = getTable(digits)!
+    const start = ranges[index * 2]!
+    const glyphs = slotItem.snapshot.glyphs
+    const g0 = glyphs[0]!
+    const fs0 = g0.fontSize
+    const lb0 = g0.lineBottom
+    const bo0 = g0.baselineOffset
+    const hasBo0 = bo0 !== undefined
+    const base0 = hasBo0 ? lb0 + bo0 : 0
+    const scaled0 = getScaled(digits, table, fs0)
+    const len = text.length
+    for (let j = 0; j < len; j++) {
+      const d = text.charCodeAt(j) - 48
+      if (prevText.charCodeAt(j) - 48 === d) continue
+      const slot = table[d]!
+      const glyph = glyphs[j]!
+      const gFs = glyph.fontSize
+      let sc = scaled0
+      let base = base0
+      if (!hasBo0 || gFs !== fs0 || glyph.lineBottom !== lb0 || glyph.baselineOffset !== bo0) {
+        sc = gFs === fs0 ? scaled0 : getScaled(digits, table, gFs)
+        base = glyph.lineBottom + (glyph.baselineOffset ?? slot.d * (gFs * invBakeSize))
+      }
+      const d4 = d << 2
+      const ox = glyph.originX
+      const idx = start + j
+      const o = idx << 2
+      rects[o] = ox + sc[d4]!
+      rects[o + 1] = base + sc[d4 + 1]!
+      rects[o + 2] = ox + sc[d4 + 2]!
+      rects[o + 3] = base + sc[d4 + 3]!
+      const i2 = idx << 1
+      uv32[i2] = slot.u0
+      uv32[i2 + 1] = slot.u1
+      tr32[i2] = slot.t0
+      tr32[i2 + 1] = slot.t1
+      if (idx < lo) lo = idx
+      if (idx >= hi) hi = idx + 1
+    }
+    if (hi > lo && count <= 8) {
+      flushBatchedGlyphRange(target, lo, hi)
+      lo = Infinity
+      hi = 0
+    }
+  }
+  if (hi > lo) flushBatchedGlyphRange(target, lo, hi)
+  return true
+}
+
+/** @internal Static `q64` group descriptors consumed by `patchFlatBatchedGlyphs`. */
+export interface FlatBatchGroupDesc {
+  readonly z: number
+  readonly color: readonly [number, number, number, number]
+  readonly prefix: string
+  readonly fontSize: number
+  readonly invScale: number
+  readonly boxBottomOff: number
+  readonly asciiWidths: Float64Array
+  readonly bos: readonly (number | undefined)[]
+}
+
+/** @internal Deferred snapshot state tuple for zero-snapshot static GPU patching. */
+export type FlatBatchPatchState<G extends FlatBatchGroupDesc = FlatBatchGroupDesc> = [
+  group: G,
+  text: string,
+  rootBottom: number,
+  rw: number,
+  rh: number,
+  boIdx: number,
+]
+
+/** @internal Slot shape accepted by `patchFlatBatchedGlyphs`. */
+export interface FlatBatchPatchSlot<G extends FlatBatchGroupDesc = FlatBatchGroupDesc> {
+  readonly snapshot: DomLayoutSnapshot
+  dirty: boolean
+  flatState?: FlatBatchPatchState<G> | undefined
+}
+
+interface FlatAtlasSlotCache {
+  atlas: SdfAtlas
+  size: number
+  mode: DomSdfOptions['colorGlyphs']
+  slots: (PackedSlot | null | undefined)[]
+  scaled: Float64Array
+}
+
+const flatSlotCaches = /* @__PURE__ */ new WeakMap<FlatBatchGroupDesc, FlatAtlasSlotCache>()
+
+const sameRgba = (
+  a: readonly [number, number, number, number],
+  b: readonly [number, number, number, number],
+): boolean => a === b || (a[0] === b[0] && a[1] === b[1] && a[2] === b[2] && a[3] === b[3])
+
+/**
+ * @internal Directly patches static batched GPU glyph buffers (`sdfRect`, `sdfUvRect`,
+ * `sdfTrim`, and `boxes`) in-place for validated `q64` ASCII runs without building
+ * intermediate `DomLayoutSnapshot` objects, returning newly marked dirty slot count or `-1`.
+ */
+export function patchFlatBatchedGlyphs<G extends FlatBatchGroupDesc>(
+  geometry: BatchedGeometry,
+  atlas: SdfAtlas,
+  colorGlyphs: DomSdfOptions['colorGlyphs'],
+  slots: readonly FlatBatchPatchSlot<G>[],
+  indices: readonly number[],
+  texts: readonly string[],
+  metrics: Float64Array,
+  bottoms: Float64Array,
+  boIndices: Uint8Array,
+  groups: readonly G[],
+): number {
+  const count = indices.length
+  if (count === 0 || colorGlyphs === 'all') return -1
+  const target = getStaticBatchedPatchTarget(geometry)
+  if (!target) return -1
+  const { data, depth, rects, uv32, tr32 } = target
+  const ranges = data.r
+  const boxes = data.b
+  const flatOk = (data.flatOk ??= new WeakSet())
+  const atlasGlyphs = atlas.glyphs
+  const atlasSize = atlasGlyphs.size
+  const invBakeSize = 1 / atlas.bakeSize
+
+  let lastGroup: G | undefined
+  let cache: FlatAtlasSlotCache | undefined
+  let fontScale = 0
+  const cacheList = new Array<FlatAtlasSlotCache>(count)
+
+  // Phase 1: validate every slot, glyph range, depth/clip/color, and atlas entry before mutating.
+  for (let i = 0; i < count; i++) {
+    const idx = indices[i]!
+    const text = texts[i]!
+    const len = text.length
+    const group = groups[i]!
+    if (len === 0 || group.z !== depth || len !== ranges[idx * 2 + 1]! - ranges[idx * 2]!) {
+      return -1
+    }
+    const slot = slots[idx]!
+    if (slot.dirty) {
+      if (!slot.flatState || !sameRgba(slot.flatState[0].color, group.color)) return -1
+    } else {
+      const snap = slot.snapshot
+      const glyphs = snap.glyphs
+      if (glyphs.length !== len || !sameRgba(glyphs[0]!.color, group.color)) return -1
+      if (!flatOk.has(snap)) {
+        if (
+          snap.textShaping === 'browser' ||
+          metaSize(snap) === 3 ||
+          needsRunMotion(snap) ||
+          !isUnclippedSnapshot(snap)
+        ) {
+          return -1
+        }
+        const c0 = glyphs[0]!.color
+        for (let j = 0; j < len; j++) {
+          if (glyphs[j]!.z !== depth || !sameRgba(glyphs[j]!.color, c0)) return -1
+        }
+        flatOk.add(snap)
+      }
+    }
+
+    if (group !== lastGroup) {
+      let c = flatSlotCaches.get(group)
+      if (!c) {
+        c = {
+          atlas,
+          size: atlasSize,
+          mode: colorGlyphs,
+          slots: new Array<PackedSlot | null | undefined>(128),
+          scaled: new Float64Array(512),
+        }
+        flatSlotCaches.set(group, c)
+      } else if (c.atlas !== atlas || c.size !== atlasSize || c.mode !== colorGlyphs) {
+        c.atlas = atlas
+        c.size = atlasSize
+        c.mode = colorGlyphs
+        c.slots.fill(undefined)
+      }
+      cache = c
+      fontScale = group.fontSize * group.invScale * invBakeSize
+      lastGroup = group
+    }
+    cacheList[i] = cache!
+
+    const { slots: aSlots, scaled: aScaled } = cache!
+    const prefix = group.prefix
+    for (let j = 0; j < len; j++) {
+      const c = text.charCodeAt(j)
+      let ps = aSlots[c]
+      if (ps === undefined) {
+        const raw = atlasGlyphs.get(`${prefix}\u0000${String.fromCharCode(c)}`)
+        if (!raw || raw.color !== undefined) {
+          aSlots[c] = null
+          return -1
+        }
+        ps = packSlot(raw)
+        aSlots[c] = ps
+        const c4 = c << 2
+        aScaled[c4] = ps.x0 * fontScale
+        aScaled[c4 + 1] = ps.y0 * fontScale
+        aScaled[c4 + 2] = ps.x1 * fontScale
+        aScaled[c4 + 3] = ps.y1 * fontScale
+      } else if (ps === null) {
+        return -1
+      }
+    }
+  }
+
+  // Phase 2: all checks passed — commit bounds, packed GPU quads, and deferred slot state.
+  let boundsChanged = false
+  let newlyDirty = 0
+  let lo = Infinity
+  let hi = 0
+  for (let i = 0; i < count; i++) {
+    const idx = indices[i]!
+    const text = texts[i]!
+    const len = text.length
+    const group = groups[i]!
+    const m4 = i << 2
+    const rw = metrics[m4]!
+    const rh = metrics[m4 + 1]!
+    const dx = metrics[m4 + 2]!
+    const dy = metrics[m4 + 3]!
+    const b = idx << 2
+    const fw = Math.fround(rw)
+    const fh = Math.fround(rh)
+    if (fw !== boxes[b] || fh !== boxes[b + 1]) {
+      boxes[b] = fw
+      boxes[b + 1] = fh
+      if (fw > data.mw) data.mw = fw
+      if (fh > data.mh) data.mh = fh
+      boundsChanged = true
+    }
+    const { invScale, boxBottomOff, asciiWidths, fontSize, bos } = group
+    const lb = boxBottomOff * invScale + dy
+    const boIdx = boIndices[i]!
+    const bo = bos[boIdx]
+    const hasBo = bo !== undefined
+    const base0 = hasBo ? lb + bo : 0
+    const scale = fontSize * invScale * invBakeSize
+    const { slots: aSlots, scaled: aScaled } = cacheList[i]!
+    const start = ranges[idx * 2]!
+    let pen = 0
+
+    for (let j = 0; j < len; j++) {
+      const c = text.charCodeAt(j)
+      const ps = aSlots[c]!
+      const ox = (Math.floor(pen * 64) / 64) * invScale + dx
+      const base = hasBo ? base0 : lb + ps.d * scale
+      const c4 = c << 2
+      const gIdx = start + j
+      const o = gIdx << 2
+      rects[o] = ox + aScaled[c4]!
+      rects[o + 1] = base + aScaled[c4 + 1]!
+      rects[o + 2] = ox + aScaled[c4 + 2]!
+      rects[o + 3] = base + aScaled[c4 + 3]!
+      const i2 = gIdx << 1
+      uv32[i2] = ps.u0
+      uv32[i2 + 1] = ps.u1
+      tr32[i2] = ps.t0
+      tr32[i2 + 1] = ps.t1
+      if (gIdx < lo) lo = gIdx
+      if (gIdx >= hi) hi = gIdx + 1
+      pen += asciiWidths[c]!
+    }
+    const slot = slots[idx]!
+    const st = slot.flatState
+    const rootBottom = bottoms[i]!
+    if (st) {
+      st[0] = group
+      st[1] = text
+      st[2] = rootBottom
+      st[3] = rw
+      st[4] = rh
+      st[5] = boIdx
+    } else {
+      slot.flatState = [group, text, rootBottom, rw, rh, boIdx]
+    }
+    if (!slot.dirty) {
+      slot.dirty = true
+      newlyDirty++
+    }
+    if (hi > lo && count <= 8) {
+      flushBatchedGlyphRange(target, lo, hi)
+      lo = Infinity
+      hi = 0
+    }
+  }
+  if (hi > lo) flushBatchedGlyphRange(target, lo, hi)
+  if (boundsChanged) refitBatchedGlyphBounds(geometry)
+  return newlyDirty
 }

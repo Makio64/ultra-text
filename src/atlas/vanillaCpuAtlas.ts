@@ -48,58 +48,62 @@ export async function buildVanillaCpuSdfAtlas(
   /** @internal */
   controllerPolicy = false,
 ): Promise<VanillaSdfAtlas> {
-  options.signal?.throwIfAborted()
-  const useWorker = controllerPolicy
-    ? shouldUseCpuWorker(
-        raster.width * raster.height,
-        options.cpuWorker,
-        Boolean(preparedWorker && preparedWorker.error === undefined),
-      )
-    : options.cpuWorker !== false && typeof Worker !== 'undefined'
-  const workerImport = useWorker ? import('./cpuWorker.js') : undefined
   let sdf: Uint8Array | undefined
-  if (workerImport) {
-    let rgba = readRasterPixels(raster)
-    try {
-      const { encodeInWorker } = await workerImport
-      sdf = await encodeInWorker(
-        rgba,
-        raster.width,
-        raster.height,
-        raster.pxRange,
-        options.signal,
-        preparedWorker,
-      )
-    } catch {
-      options.signal?.throwIfAborted()
-      if (rgba.byteLength === 0) rgba = readRasterPixels(raster)
-    }
+  try {
     options.signal?.throwIfAborted()
-    if (!sdf) {
-      let encode = loadedVanillaEncoder
-      if (!encode) {
-        encode = (await loadVanillaCpuEncoder()).encodeSdfFromRgba
+    const useWorker = controllerPolicy
+      ? shouldUseCpuWorker(
+          raster.width * raster.height,
+          options.cpuWorker,
+          Boolean(preparedWorker && preparedWorker.error === undefined),
+        )
+      : options.cpuWorker !== false && typeof Worker !== 'undefined'
+    const workerImport = useWorker ? import('./cpuWorker.js') : undefined
+    if (workerImport) {
+      let rgba = readRasterPixels(raster)
+      try {
+        const { encodeInWorker } = await workerImport
+        sdf = await encodeInWorker(
+          rgba,
+          raster.width,
+          raster.height,
+          raster.pxRange,
+          options.signal,
+          preparedWorker,
+        )
+      } catch {
         options.signal?.throwIfAborted()
+        if (rgba.byteLength === 0) rgba = readRasterPixels(raster)
       }
-      sdf = encode(rgba, raster.width, raster.height, raster.pxRange)
-    }
-  } else {
-    preparedWorker?.dispose()
-    const slices = takeRasterSlices(raster.canvas)
-    if (
-      slices &&
-      slices.top.byteLength + slices.bottom.byteLength === raster.width * raster.height * 4
-    ) {
-      const encodeSlices =
-        loadedVanillaSliceEncoder ?? (await loadVanillaCpuEncoder()).encodeSdfFromRgbaSlices
       options.signal?.throwIfAborted()
-      sdf = encodeSlices(slices.top, slices.bottom, raster.width, raster.height, raster.pxRange)
+      if (!sdf) {
+        let encode = loadedVanillaEncoder
+        if (!encode) {
+          encode = (await loadVanillaCpuEncoder()).encodeSdfFromRgba
+          options.signal?.throwIfAborted()
+        }
+        sdf = encode(rgba, raster.width, raster.height, raster.pxRange)
+      }
     } else {
-      const rgba = readRasterPixels(raster)
-      const encode = loadedVanillaEncoder ?? (await loadVanillaCpuEncoder()).encodeSdfFromRgba
-      options.signal?.throwIfAborted()
-      sdf = encode(rgba, raster.width, raster.height, raster.pxRange)
+      preparedWorker?.dispose()
+      const slices = takeRasterSlices(raster.canvas)
+      if (
+        slices &&
+        slices.top.byteLength + slices.bottom.byteLength === raster.width * raster.height * 4
+      ) {
+        const encodeSlices =
+          loadedVanillaSliceEncoder ?? (await loadVanillaCpuEncoder()).encodeSdfFromRgbaSlices
+        options.signal?.throwIfAborted()
+        sdf = encodeSlices(slices.top, slices.bottom, raster.width, raster.height, raster.pxRange)
+      } else {
+        const rgba = readRasterPixels(raster)
+        const encode = loadedVanillaEncoder ?? (await loadVanillaCpuEncoder()).encodeSdfFromRgba
+        options.signal?.throwIfAborted()
+        sdf = encode(rgba, raster.width, raster.height, raster.pxRange)
+      }
     }
+  } finally {
+    preparedWorker?.dispose()
   }
 
   const device = resolveGpuDevice(options.device)
@@ -111,13 +115,17 @@ export async function buildVanillaCpuSdfAtlas(
   function dispose(): void {
     if (disposed) return
     disposed = true
-    colorLayer?.gpuTexture?.destroy()
-    gpuTexture?.destroy()
+    try {
+      colorLayer?.gpuTexture?.destroy()
+    } finally {
+      gpuTexture?.destroy()
+    }
   }
 
   try {
     if (device) {
       const mipMod = mipmaps ? await import('./gpuMipmaps.js') : undefined
+      options.signal?.throwIfAborted()
       gpuTexture = uploadAtlasTexture(device, raster.width, raster.height, sdf, 'r8unorm', mipMod)
       if (raster.colorBand) {
         colorLayer = createGpuColorLayer(device, raster.width, raster.colorBand, mipMod)

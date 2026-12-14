@@ -809,4 +809,68 @@ describe('buildWindfoilBackend', () => {
       expect(disposeEarly).toHaveBeenCalledTimes(1)
     })
   })
+
+  it('handles failed color chunk preloads without unhandled rejections and aborts append safely after dispose', async () => {
+    const unhandled: unknown[] = []
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason)
+    }
+    process.on('unhandledRejection', onUnhandled)
+    vi.resetModules()
+    vi.doMock('../src/windfoil/color.js', () => Promise.reject(new Error('color chunk failed')))
+    try {
+      const { buildWindfoilBackend: buildIsolated } = await import('../src/windfoil/runtime.js')
+      const reqMissing: GlyphRequest = { key: 'test-font\u0000M', character: 'M', font }
+      const colorOutline: WindfoilGlyphOutline = {
+        ...rectangleOutline,
+        layers: [
+          {
+            quadratics: rectangleOutline.quadratics,
+            paint: { type: 'solid', color: [1, 0, 0, 1] },
+          },
+        ],
+      }
+      await expect(
+        buildIsolated(
+          rendererHarness().renderer,
+          [request(), reqMissing],
+          {
+            outlineProvider: (req) => (req.key === reqMissing.key ? null : colorOutline),
+            fallback: 'sdf-glyphs',
+          },
+          new AbortController().signal,
+          { build: () => Promise.reject(new Error('companion failed')) },
+        ),
+      ).rejects.toThrow('companion failed')
+      await new Promise((r) => setTimeout(r, 20))
+      expect(unhandled).toHaveLength(0)
+    } finally {
+      process.off('unhandledRejection', onUnhandled)
+      vi.doUnmock('../src/windfoil/color.js')
+      vi.resetModules()
+    }
+
+    let resolveAppend!: (outline: WindfoilGlyphOutline) => void
+    const reqA = request('test-font\u0000A', 'A')
+    const reqB = request('test-font\u0000B', 'B')
+    const backend = await buildWindfoilBackend(
+      rendererHarness().renderer,
+      [reqA],
+      {
+        outlineProvider: (req) =>
+          req.key === reqA.key
+            ? rectangleOutline
+            : new Promise<WindfoilGlyphOutline>((resolve) => {
+                resolveAppend = resolve
+              }),
+      },
+      new AbortController().signal,
+      { build: vi.fn(), headroom: true },
+    )
+    const pending = backend!.append!([reqB], new AbortController().signal)
+    backend!.dispose()
+    resolveAppend(rectangleOutline)
+    await expect(pending).resolves.toBe(false)
+    expect(backend!.covers(reqB.key)).toBe(false)
+  })
 })

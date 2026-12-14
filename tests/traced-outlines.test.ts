@@ -1605,4 +1605,38 @@ describe('outline trace worker pool & sharding', () => {
         Object.defineProperty(HTMLCanvasElement.prototype, 'getContext', originalDesc)
     }
   })
+
+  it('terminates an idle prepared trace worker on onerror and disposes prepared on pre-abort', () => {
+    FakeTraceWorker.instances = []
+    vi.stubGlobal('Worker', FakeTraceWorker)
+    try {
+      const prepared = prepareTraceWorker()!
+      const idleWorker = FakeTraceWorker.instances[0]!
+      idleWorker.onerror!(new ErrorEvent('error', { message: 'trace worker died' }))
+      expect(idleWorker.terminate).toHaveBeenCalledOnce()
+      expect(prepared.error).toBeInstanceOf(Error)
+      expect(prepared.take()).toBeNull()
+
+      const preAborted = prepareTraceWorker()!
+      const secondWorker = FakeTraceWorker.instances[1]!
+      const ctrl = new AbortController()
+      ctrl.abort(new DOMException('aborted trace', 'AbortError'))
+      expect(() =>
+        traceSheetInWorker(
+          {
+            rgba: new Uint8ClampedArray(16),
+            rowStride: 8,
+            tolerance: 0.25,
+            tiles: [],
+          },
+          ctrl.signal,
+          preAborted,
+        ),
+      ).toThrow('aborted trace')
+      expect(secondWorker.terminate).toHaveBeenCalledOnce()
+    } finally {
+      disposeTraceWorkerPool()
+      vi.unstubAllGlobals()
+    }
+  })
 })

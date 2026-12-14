@@ -131,6 +131,49 @@ afterEach(() => {
 })
 
 describe('Text', () => {
+  it('starts GPU preparation while host fonts load and cancels pending work on disposal', async () => {
+    const fonts = deferred<unknown>()
+    Object.assign(setFonts(fonts.promise), { status: 'loading' })
+    const warm = vi.spyOn(DomSdf, 'prewarmGpu')
+    const text = new Text('Hello', { renderer, observe: false, quality: 'high', padding: 8 })
+    try {
+      expect(domMocks.snapshot).not.toHaveBeenCalled()
+      expect(warm.mock.calls[0]?.[1]?.signal?.aborted).toBe(false)
+      expect(warm).toHaveBeenCalledWith(
+        renderer,
+        expect.objectContaining({
+          atlasMode: 'auto',
+          quality: 'high',
+          padding: 8,
+        }),
+      )
+    } finally {
+      text.dispose()
+      fonts.resolve(undefined)
+      await expect(text.ready).rejects.toMatchObject({ name: 'AbortError' })
+    }
+    expect(warm.mock.calls[0]![1]?.signal?.aborted).toBe(true)
+  })
+
+  it('leaves shared, analytic and CPU text alone while fonts load', async () => {
+    const fonts = deferred<unknown>()
+    Object.assign(setFonts(fonts.promise), { status: 'loading' })
+    const warm = vi.spyOn(DomSdf, 'prewarmGpu')
+    const sharedAtlas = atlas()
+    const texts = [
+      new Text('Hello', { renderer, sharedAtlas }),
+      new Text('Hello', { renderer, atlasMode: 'cpu' }),
+      new Text('Hello', { renderer, textBackend: 'slug' }),
+    ]
+    for (const text of texts) text.dispose()
+    fonts.resolve(undefined)
+    await Promise.all(
+      texts.map((text) => expect(text.ready).rejects.toMatchObject({ name: 'AbortError' })),
+    )
+    expect(warm).not.toHaveBeenCalled()
+    sharedAtlas.dispose()
+  })
+
   it('builds literal text through the retained DomSdf API with a connected owned source', async () => {
     const text = new Text('<strong>Hello</strong>\nworld', { renderer, observe: false })
     const source = text.source
@@ -708,6 +751,63 @@ describe('Text', () => {
       text.dispose()
     } finally {
       rectSpy.mockRestore()
+    }
+  })
+
+  it('continues initializing Text if DomSdf.prewarmGpu throws synchronously while fonts load', async () => {
+    const fonts = deferred<unknown>()
+    Object.assign(setFonts(fonts.promise), { status: 'loading' })
+    const warm = vi.spyOn(DomSdf, 'prewarmGpu').mockImplementation(() => {
+      throw new Error('prewarm unsupported')
+    })
+    const text = new Text('Fallback', { renderer, observe: false })
+    expect(warm).toHaveBeenCalledTimes(1)
+    fonts.resolve(undefined)
+    await expect(text.ready).resolves.toBe(text)
+    expect(domMocks.snapshot).toHaveBeenCalledTimes(1)
+    text.dispose()
+  })
+
+  it('skips awaiting document.fonts.ready when allFontsLoaded is true while keeping synchronous text coalescing', async () => {
+    const pendingFontsReady = new Promise<void>(() => undefined)
+    Object.defineProperty(document, 'fonts', {
+      configurable: true,
+      value: Object.assign([], {
+        status: 'loaded' as const,
+        ready: pendingFontsReady,
+        load: () => Promise.resolve([]),
+        check: () => true,
+      }),
+    })
+    const seen: string[] = []
+    domMocks.snapshot.mockImplementation((el) => {
+      seen.push(el.textContent)
+      return snapshot()
+    })
+
+    const text = new Text('Initial', { renderer, observe: false })
+    text.text = 'Updated synchronously'
+    await expect(text.ready).resolves.toBe(text)
+    expect(seen).toEqual(['Updated synchronously'])
+    text.dispose()
+
+    const created = await Text.create('Instant preloaded', { renderer, observe: false })
+    expect(created.text).toBe('Instant preloaded')
+    created.dispose()
+  })
+
+  it('resets initializing guard if initialize() throws synchronously', async () => {
+    const initSpy = vi
+      .spyOn(DomSdf.prototype as unknown as { initialize(): Promise<void> }, 'initialize')
+      .mockImplementationOnce(() => {
+        throw new Error('sync init fail')
+      })
+    try {
+      const text = new Text('SyncFail', { renderer, observe: false })
+      await expect(text.ready).rejects.toThrow('sync init fail')
+      await expect(text.rebuild()).rejects.toThrow('sync init fail')
+    } finally {
+      initSpy.mockRestore()
     }
   })
 })

@@ -454,4 +454,16 @@ describe('Windfoil shapes handle', () => {
     expect(h.init).not.toHaveBeenCalled()
     handle.dispose()
   })
+
+  it('ignores setMotion() calls after dispose()', async () => {
+    const h = rendererHarness()
+    const handle = await buildWindfoilShapes(h.renderer, { box: outline }, [instance], {
+      motion: { enabled: true, mode: 'scale' },
+    })
+    const mat = handle.mesh.material as unknown as { setMotion(motion: unknown): void }
+    const matSpy = vi.spyOn(mat, 'setMotion')
+    handle.dispose()
+    expect(handle.setMotion({ mode: 'slide-up' })).toBe(handle)
+    expect(matSpy).not.toHaveBeenCalled()
+  })
 })

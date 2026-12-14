@@ -934,6 +934,49 @@ export interface DomSdfOptions {
   onError?: (error: unknown) => void
 }
 
+/**
+ * One-shot SDF capture. The prepared text can be placed repeatedly, but does
+ * not observe its source, animate, rebuild, reflow or supply a DOM overlay.
+ */
+export type PrepareSdfTextOptions = Omit<
+  DomSdfOptions,
+  | 'textBackend'
+  | 'windfoil'
+  | 'slug'
+  | 'motion'
+  | 'renderBundle'
+  | 'observe'
+  | 'reflowable'
+  | 'selectable'
+  | 'onChange'
+  | 'onError'
+> & {
+  readonly textBackend?: 'sdf'
+  readonly observe?: false
+  readonly reflowable?: false
+  readonly selectable?: false
+  readonly renderBundle?: false
+}
+
+/** A static SDF capture for the renderer used during preparation. */
+export interface PreparedSdfText {
+  readonly width: number
+  readonly height: number
+  /** Costs and counts for the original capture. */
+  readonly stats: Readonly<DomSdfStats>
+  /**
+   * Make an independent scene group without recapturing or rebuilding. Treat
+   * the shared material, atlas and geometry as read-only. Dispose each group
+   * when finished with it.
+   */
+  create(): Group
+  /**
+   * Stop accepting new copies. Owned resources are released once this owner
+   * and all copies are disposed. A supplied sharedAtlas stays caller-owned.
+   */
+  dispose(): void
+}
+
 export interface BuildSdfAtlasOptions {
   /** Use a module Worker for CPU encoding, falling back when unavailable. Defaults to `true`. */
   cpuWorker?: boolean
@@ -1278,6 +1321,12 @@ export interface TextBatchItem extends BatchedGlyphPlacement {
 
 /** Configuration for `TextBatch.create()`. */
 export interface TextBatchOptions {
+  /**
+   * Defaults to 'dom'. With 'tabular', equal-length, single-line ASCII counters can reuse
+   * their captured positions when all ten digits have equal advances and are in the atlas
+   * (use extraGlyphs: '0123456789'). Other edits use ordinary DOM capture.
+   */
+  layout?: 'dom' | 'tabular' | undefined
   /** Inline declarations applied to items. Numeric lengths use px; unitless properties keep plain numbers. */
   css?: TextCss | undefined
   /** Classes from loaded CSS applied to items alongside any per-item classes. */

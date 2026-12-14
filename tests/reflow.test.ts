@@ -11,7 +11,8 @@ import {
 } from '../src/dom/markup.js'
 import { reflowGlyphGeometryDirect } from '../src/text/directReflow.js'
 import { UNIFORM_DEPTH } from '../src/text/geometryUtils.js'
-import { createGlyphGeometry, updateGlyphGeometry } from '../src/text/glyphGeometry.js'
+import { createGlyphGeometry } from '../src/text/glyphGeometry.js'
+import { updateGlyphGeometry } from '../src/text/glyphUpdates.js'
 import {
   createReflowState,
   ensureReflowRuns,
@@ -263,8 +264,7 @@ describe('reflowSnapshot', () => {
   it('drives directReflow on default animated geometry with sdfClip and sdfMeta and skips unchanged clip/meta uploads', async () => {
     const { SNAPSHOT_FLAG_UNCLIPPED, markUnclippedSnapshot, snapshotFlags } =
       await import('../src/dom/markup.js')
-    const { createGlyphGeometry, getDirectReflowTarget } =
-      await import('../src/text/glyphGeometry.js')
+    const { getDirectReflowTarget } = await import('../src/text/glyphUpdates.js')
     const { ensureReflowRuns, reflowGlyphGeometryDirect } =
       await import('../src/text/directReflow.js')
     const captured = capture(['alpha', 'beta', 'gamma', 'delta'], 200)
@@ -367,8 +367,6 @@ describe('reflowSnapshot', () => {
 
   it('reuses ReflowGeomCache on DOM snapshots when sameGlyphMetrics holds across resizes', async () => {
     const { SNAPSHOT_FLAG_IMMUTABLE_DOM, snapshotFlags } = await import('../src/dom/markup.js')
-    const { createGlyphGeometry, updateGlyphGeometry } =
-      await import('../src/text/glyphGeometry.js')
     const base = capture(['alpha', 'beta', 'gamma'], 200)
     const domBase: DomLayoutSnapshot = {
       ...base,

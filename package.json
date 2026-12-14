@@ -1,6 +1,6 @@
 {
   "name": "ultra-text",
-  "version": "1.5.0",
+  "version": "1.6.0",
   "description": "Real HTML & CSS rendered as live 3D WebGPU text in 1 draw call (SDF & analytic Slug) for Three.js TSL, R3F, TresJS, and vanilla WebGPU.",
   "keywords": [
     "three",
@@ -93,6 +93,8 @@
     "publint": "publint",
     "attw": "attw --pack . --profile esm-only",
     "pack:check": "pnpm pack --dry-run",
+    "check:device": "node scripts/render-device.js",
+    "check:render": "node scripts/render.js",
     "check:examples": "node scripts/check-examples.js",
     "package:check": "pnpm run build && pnpm run check:examples && pnpm run size && pnpm run publint && pnpm run attw && pnpm run pack:check",
     "compat:three": "node scripts/check-three-compat.js",
@@ -123,6 +125,7 @@
     "eslint-config-prettier": "^10.1.9",
     "globals": "^17.15.0",
     "jsdom": "^30.0.1",
+    "playwright-core": "1.65.2",
     "prettier": "^3.10.2",
     "publint": "^0.3.25",
     "size-limit": "^13.0.3",
@@ -136,10 +139,11 @@
     {
       "name": "public entry",
       "path": "dist/index.js",
-      "limit": "82 kB",
+      "limit": "80 kB",
       "ignore": [
         "three",
         "@chenglou/pretext",
+        "./dist/dom/domExtras.js",
         "./dist/atlas/cpuAtlas.js",
         "./dist/dom/browserShaping.js",
         "./dist/dom/cssEffects.js",
@@ -147,9 +151,11 @@
         "./dist/windfoil/runtime.js",
         "./dist/slug/runtime.js",
         "./dist/atlas/colorGlyphs.js",
+        "./dist/atlas/colorRaster.js",
         "./dist/atlas/colorTexture.js",
         "./dist/atlas/gpuColorBleed.js",
         "./dist/atlas/gpuMipmaps.js",
+        "./dist/atlas/threeMips.js",
         "./dist/atlas/jfaWgslFallback.js",
         "./dist/windfoil/shapes.js",
         "./dist/windfoil/svg/convert.js",
@@ -167,7 +173,8 @@
         "./dist/dom/snapshotIncremental.js",
         "./dist/dom/TextBatch.js",
         "./dist/text/directReflow.js",
-        "./dist/windfoil/tracedOutlines.js"
+        "./dist/windfoil/tracedOutlines.js",
+        "./dist/dom/updateSdfContent.js"
       ]
     },
     {
@@ -195,6 +202,7 @@
         "./dist/dom/cssEffects.js",
         "./dist/dom/pretextLayout.js",
         "./dist/atlas/colorGlyphs.js",
+        "./dist/atlas/colorRaster.js",
         "./dist/atlas/gpuColorBleed.js",
         "./dist/atlas/gpuMipmaps.js",
         "./dist/atlas/jfaWgslFallback.js",
@@ -207,10 +215,11 @@
     {
       "name": "slug entry (Three.js)",
       "path": "dist/slug.js",
-      "limit": "75 kB",
+      "limit": "78 kB",
       "ignore": [
         "three",
         "@chenglou/pretext",
+        "./dist/dom/domExtras.js",
         "./dist/dom/browserShaping.js",
         "./dist/dom/cssEffects.js",
         "./dist/dom/pretextLayout.js",
@@ -243,6 +252,14 @@
         "./dist/windfoil/svg/pathConverter.js",
         "./dist/windfoil/emoji.js",
         "./dist/windfoil/emojiMetrics.js"
+      ]
+    },
+    {
+      "name": "optional DOM extras",
+      "path": "dist/dom/domExtras.js",
+      "limit": "12 kB",
+      "ignore": [
+        "three"
       ]
     },
     {
@@ -296,6 +313,24 @@
       ]
     },
     {
+      "name": "optional Three.js mipmap warmup",
+      "path": "dist/atlas/threeMips.js",
+      "limit": "1 kB"
+    },
+    {
+      "name": "GPU atlas encoder",
+      "path": "dist/atlas/gpuEncode.js",
+      "limit": "5.5 kB",
+      "ignore": [
+        "three",
+        "./dist/atlas/gpuAtlas.js",
+        "./dist/atlas/gpuMipmaps.js",
+        "./dist/atlas/gpuColorBleed.js",
+        "./dist/atlas/jfaWgslFallback.js",
+        "./dist/atlas/gpuCommon.js"
+      ]
+    },
+    {
       "name": "optional CPU fallback",
       "path": "dist/atlas/cpuAtlas.js",
       "limit": "10 kB",
@@ -307,6 +342,17 @@
       "name": "CPU worker asset",
       "path": "dist/assets/cpuSdf.worker-*.js",
       "limit": "10 kB"
+    },
+    {
+      "name": "optional colour rasterization",
+      "path": "dist/atlas/colorRaster.js",
+      "limit": "3 kB",
+      "ignore": [
+        "./dist/atlas/rasterize.js",
+        "./dist/atlas/gpuCommon.js",
+        "./dist/atlas/colorGlyphs.js",
+        "./dist/dom/clusters.js"
+      ]
     },
     {
       "name": "optional colour glyphs",
@@ -379,7 +425,8 @@
         "./dist/text/geometry.js",
         "./dist/text/SdfTextMaterial.js",
         "./dist/text/decorations.js",
-        "./dist/text/geometryUtils.js"
+        "./dist/text/geometryUtils.js",
+        "./dist/dom/updateSdfContent.js"
       ]
     },
     {
@@ -447,9 +494,20 @@
       "ignore": [
         "three",
         "./dist/atlas/rasterize.js",
-        "./dist/atlas/gpuAtlas.js",
+        "./dist/atlas/gpuPatch.js",
         "./dist/atlas/colorGlyphs.js",
         "./dist/dom/browserShaping.js"
+      ]
+    },
+    {
+      "name": "optional GPU atlas patching",
+      "path": "dist/atlas/gpuPatch.js",
+      "limit": "1.5 kB",
+      "ignore": [
+        "./dist/atlas/gpuAtlas.js",
+        "./dist/atlas/gpuEncode.js",
+        "./dist/atlas/gpuUpload.js",
+        "./dist/atlas/gpuCommon.js"
       ]
     },
     {
@@ -485,7 +543,20 @@
       "limit": "8 kB",
       "ignore": [
         "three",
-        "./dist/text/reflow.js"
+        "./dist/text/reflow.js",
+        "./dist/dom/updateSdfContent.js",
+        "./dist/text/glyphUpdates.js"
+      ]
+    },
+    {
+      "name": "optional glyph updates",
+      "path": "dist/dom/updateSdfContent.js",
+      "limit": "5.5 kB",
+      "ignore": [
+        "three",
+        "./dist/text/glyphGeometry.js",
+        "./dist/text/geometryUtils.js",
+        "./dist/dom/markup.js"
       ]
     }
   ]

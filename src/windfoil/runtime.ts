@@ -315,6 +315,7 @@ export async function buildWindfoilBackend(
       throw new Error(`DomSdf: Windfoil requires ${needFragStorage} fragment storage buffers`)
     }
     const colorPromise = wantsColor ? import('./color.js') : null
+    void colorPromise?.catch(() => undefined)
     let companionResource: { atlas: SdfAtlas; dispose(): void } | null = null
     if ((missing.length || companionReqs.length) && companionBuilder) {
       const canReuseEarly =
@@ -397,6 +398,7 @@ export async function buildWindfoilBackend(
         sizeSwitch?.layout(snapshot, glyphEm) ?? snapshot
       let geometryLayered = layered,
         disposed = false
+      const isDisposed = (): boolean => disposed
       const retained = coverage
       return {
         kind: 'windfoil',
@@ -542,6 +544,7 @@ export async function buildWindfoilBackend(
             return false
           }
           throwIfAborted(appendSignal)
+          if (isDisposed()) return false
           retained.writeCurves(usedCurves, delta.curves)
           retained.writeRows(usedRows, delta.rows)
           usedCurves += delta.curves.length
@@ -569,15 +572,27 @@ export async function buildWindfoilBackend(
         dispose() {
           if (disposed) return
           disposed = true
-          retained.dispose()
-          colorResources?.dispose()
-          companionResource?.dispose()
+          try {
+            retained.dispose()
+          } finally {
+            try {
+              colorResources?.dispose()
+            } finally {
+              companionResource?.dispose()
+            }
+          }
         },
       }
     } catch (error) {
-      coverage?.dispose()
-      colorResources?.dispose()
-      companionResource?.dispose()
+      try {
+        coverage?.dispose()
+      } finally {
+        try {
+          colorResources?.dispose()
+        } finally {
+          companionResource?.dispose()
+        }
+      }
       throw error
     }
   } catch (error) {

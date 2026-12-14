@@ -812,8 +812,8 @@ describe('batched glyph geometry', () => {
   })
 
   it('updates sdfColor exclusively on colorOnly and ref-skips untouched delta=0 spans in updateIncrementalGlyphContent', async () => {
-    const { createGlyphGeometry, updateIncrementalGlyphContent } =
-      await import('../src/text/glyphGeometry.js')
+    const { createGlyphGeometry } = await import('../src/text/glyphGeometry.js')
+    const { updateIncrementalGlyphContent } = await import('../src/text/glyphUpdates.js')
 
     const baseGlyphs = Array.from({ length: 120 }, (_, i) => ({
       ...glyph(i * 12, i),

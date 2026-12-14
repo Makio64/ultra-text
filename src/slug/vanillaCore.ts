@@ -450,6 +450,7 @@ async function buildVanillaSlugAtlasInternal(
     })
   } catch (error) {
     ownedTracer?.clear()
+    ownedTracer?.dispose?.()
     ownedTracer = null
     throw error
   }
@@ -495,15 +496,23 @@ async function buildVanillaSlugAtlasInternal(
         fullRows.byteLength,
       )
     } catch (error) {
-      curvesBuffer?.destroy()
-      rowsBuffer?.destroy()
-      ownedTracer?.clear()
-      ownedTracer = null
+      try {
+        curvesBuffer?.destroy()
+      } finally {
+        try {
+          rowsBuffer?.destroy()
+        } finally {
+          ownedTracer?.clear()
+          ownedTracer?.dispose?.()
+          ownedTracer = null
+        }
+      }
       throw error
     }
   }
 
   let disposed = false
+  const isDisposed = (): boolean => disposed
   const atlas: VanillaSlugAtlas = {
     get curves() {
       return withHeadroom ? fullCurves.subarray(0, usedCurves) : fullCurves
@@ -528,10 +537,17 @@ async function buildVanillaSlugAtlasInternal(
     dispose(): void {
       if (disposed) return
       disposed = true
-      curvesBuffer?.destroy()
-      rowsBuffer?.destroy()
-      ownedTracer?.clear()
-      ownedTracer = null
+      try {
+        curvesBuffer?.destroy()
+      } finally {
+        try {
+          rowsBuffer?.destroy()
+        } finally {
+          ownedTracer?.clear()
+          ownedTracer?.dispose?.()
+          ownedTracer = null
+        }
+      }
     },
   }
 
@@ -555,6 +571,7 @@ async function buildVanillaSlugAtlasInternal(
       )
       const { missing: deltaMissing, nonNull } = splitResolvedOutlines(deltaResolved, missingMode)
       if (nonNull.length === 0) {
+        if (isDisposed()) return false
         for (const item of deltaMissing) skippedKeys.add(item.request.key)
         return true
       }
@@ -594,6 +611,7 @@ async function buildVanillaSlugAtlasInternal(
         return false
       }
       appendSignal.throwIfAborted()
+      if (isDisposed()) return false
       if (delta.curves.length > 0) {
         fullCurves.set(delta.curves, usedCurves)
         dev.queue.writeBuffer(curvesBuffer, usedCurves * 4, delta.curves)
@@ -2302,6 +2320,7 @@ export class VanillaDomSlug {
               this.#dm = mod
             })
           : undefined
+      void extrasPromise?.catch(() => undefined)
       const atlasStart = nowMs()
       if (canUseSharedAtlas && sharedAtlas) {
         nextAtlas = sharedAtlas
@@ -2507,17 +2526,24 @@ export class VanillaDomSlug {
     this.#mo = null
     this.#uf?.()
     this.#uf = null
-    this.#to?.clear()
-    this.#to = null
-    this.#pw?.dispose()
+    try {
+      this.#pw?.dispose()
+    } finally {
+      try {
+        this.#to?.clear()
+        this.#to?.dispose?.()
+      } finally {
+        const currentAtlas = this.#a as VanillaSlugAtlas | undefined
+        if (currentAtlas && this.#o) {
+          currentAtlas.dispose()
+        }
+      }
+    }
     this.#pw = null
+    this.#to = null
     if (this.#sel) {
       this.element.classList.remove('sdf-selectable')
       this.#sel = false
-    }
-    const currentAtlas = this.#a as VanillaSlugAtlas | undefined
-    if (currentAtlas && this.#o) {
-      currentAtlas.dispose()
     }
     this.#s = null
     this.#rs = null
