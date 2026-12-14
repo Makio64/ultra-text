@@ -172,6 +172,79 @@ title.removeFromParent()
 title.dispose()
 ```
 
+## Large preformatted DOM capture
+
+Since `1.6.0`, the `range` engine accelerates uniform monospace `<pre>` blocks with self-verifying
+`1/64 px` grid chunking (up to `2,048` lines per probe set) and CSS `StyleGuard` per-class style
+caching. It calibrates the block's `1/64 px` line-start coordinate once, probes only boundary
+characters (first visible char, last visible char, widest visible fragment, and one probe per newly
+encountered non-ASCII code point per block), and emits intermediate glyphs on the exact `1/64 px`
+grid. If any probe disagrees, it falls back transparently to exact per-glyph `Range` measurement
+for bit-identical output; mixed headings or non-uniform spans inside the same `<pre>` fall back
+only for that span and resume chunking at the next newline.
+
+To keep large code walls, logs, or tables on this fast path:
+
+- **Single-pass Blink layout**: measure the character advance on an **empty** `<pre>` with a small
+  probe span (`'0'.repeat(100)`), set final `pre.style.width` and off-screen position (`left` /
+  `clip-path`) **before** assigning `pre.innerHTML` so the browser runs one layout instead of two
+  before `DomText.create()`.
+- **Qualifying block CSS**: use `white-space: pre` (not `pre-wrap`), a fixed-width monospace font
+  (equal printable ASCII advances, no kerning), horizontal LTR (`direction: ltr`),
+  `text-align: left` (not `justify`), zero `text-indent`, exact `1/64 px`-aligned pixel
+  `line-height` (such as `19.5px` or `20px`), no CSS multi-column (`column-count: auto`,
+  `column-width: auto`), no floats, no `letter-spacing`, `word-spacing`, `text-transform`,
+  `text-decoration`, `font-variant`, `font-feature-settings`, CSS transforms, or `::before` /
+  `::after` content, and neither `pixelSnap: true` nor `svg: true` on that block. To fold text
+  into columns, rings, or curved 3D surfaces without breaking the fast path, capture one tall
+  `white-space: pre` column and fold coordinates in a TSL `vertex` hook.
+- **Flat single-`class` token spans (`spanCache` + `StyleGuard`)**: for syntax highlighting, emit
+  direct-child `<span class="tok-...">text</span>` elements whose only attribute is `class` and
+  whose only child is a single text node, changing only `color` or `opacity` (keeping the block's
+  font, `line-height`, `display: inline`, `position: static`, `vertical-align: baseline`, and zero
+  horizontal padding, margin, border, or transforms). Avoid per-token `style="..."`, extra
+  `data-*` attributes, or nested spans, and avoid positional/sibling CSS selectors
+  (`:nth-child`, `+`, `~`, `[style]`) or `@import` / cross-origin stylesheets targeting those
+  spans so `StyleGuard` keeps the per-class style cache active.
+- **Skip unused capture & observer work**: pass `rectSelector: ':not(*)'` and
+  `includeRootBackground: false` for pure-text blocks with no CSS background boxes, and
+  `observe: false` when content is static or animated in TSL `vertex` / `fill` hooks (calling
+  `await copy.rebuild()` explicitly if content changes).
+
+```ts
+import { DomText } from 'ultra-text'
+
+// Measure advance on an empty <pre> and size it before setting innerHTML (one layout pass).
+const pre = document.createElement('pre')
+pre.setAttribute('data-text-block', '')
+pre.style.cssText = 'white-space:pre;font:13px/19.5px Menlo,monospace;margin:0'
+source.append(pre)
+await document.fonts.ready
+
+const probe = document.createElement('span')
+probe.textContent = '0'.repeat(100)
+probe.style.cssText = 'display:inline-block;white-space:pre'
+pre.append(probe)
+const ch = probe.getBoundingClientRect().width / 100
+probe.remove()
+
+pre.style.width = `${Math.ceil(ch * 96)}px`
+pre.innerHTML = '<span class="kw">const</span> x = 42;\n' // flat single-class <span> tokens
+
+const codeWall = await DomText.create(renderer, source, {
+  rectSelector: ':not(*)',
+  includeRootBackground: false,
+  observe: false,
+})
+scene.add(codeWall)
+```
+
+Measured on Apple M3 Max in Chrome `158.0.8127.108` WebGPU on the Cathedral of Code replay
+(`1,001,975` glyphs across `39,780` rows in one `<pre>`), `ultra-text 1.5.0` vs `1.6.0`:
+`layoutReadMs` dropped `1,935.1 → 177.6 ms` (`10.9×`), `Range` box reads `996,023 → 10,520`
+(`94.7×` fewer), `getComputedStyle` calls `64,742 → 115` (`563×` fewer), and total
+`DomText.create` `2,077.8 → 330.8 ms` (`6.3×`) with `8/8` GPU attributes SHA-256 bit-identical.
+
 ## `TextBatch`, GPU `billboard`, and `sizeAttenuation`
 
 `TextBatch` from `ultra-text` draws independently positioned labels in one call. The batched geometry requires WebGPU storage buffers. Use individual `Text` objects on WebGL2.

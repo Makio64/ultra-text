@@ -618,6 +618,21 @@ Both engines record browser baseline rounding (`baselineOffset` from rounded des
 metrics/scratch caches within a capture. Compare `stats.layoutReadMs` with the same source
 and fonts to choose an engine for your workload.
 
+For large `white-space: pre` monospace blocks (`1.6.0+`), `range` also uses self-verifying
+`1/64 px` grid chunking and CSS `StyleGuard` per-class span caching, falling back transparently to
+exact per-glyph `Range` measurement whenever a probe or style rule disagrees (so output stays
+bit-identical). To stay on this fast path on large code or log trees, measure character width and
+set container `width` / position before assigning `innerHTML`, keep exact pixel `line-height` (no
+CSS multi-column — fold in a vertex shader instead), emit flat direct-child
+`<span class="...">text</span>` tokens (no per-token `style`/`data-*` or positional/sibling CSS
+selectors), and pass `rectSelector: ':not(*)'`, `includeRootBackground: false`, and
+`observe: false` when static or shader-driven. On an Apple M3 Max in Chrome `158.0.8127.108`
+WebGPU (Cathedral of Code replay, `1,001,975` glyphs across `39,780` rows in one `<pre>`),
+`layoutReadMs` dropped from `1,935.1 ms` (`1.5.0`) to `177.6 ms` (`1.6.0`, `10.9×`), with
+`94.7×` fewer `Range` box reads (`996,023 → 10,520`), `563×` fewer `getComputedStyle` calls
+(`64,742 → 115`), total `DomText.create` `2,077.8 → 330.8 ms` (`6.3×`), and `8/8` GPU
+attributes SHA-256 bit-identical.
+
 ### Language support
 
 Text is drawn as the browser shapes it, by default and with no bundled shaper or fonts:

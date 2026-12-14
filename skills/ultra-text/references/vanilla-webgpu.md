@@ -128,6 +128,12 @@ and call `layer.dispose()` at teardown.
   animation and schedules frames. Calling `setMotion()` alone won't animate the built-in shader.
 - With `reflowable: true`, use `text.reflow(cssWidth / pixelsPerUnit)` for horizontal
   rewrapping. The default scale is 1. Dispose controllers and any resources you created.
+- `collectDomSnapshot`, `DomText.create`, and `DomSlug.create` share the `1.6.0` preformatted
+  monospace fast path: size the `<pre>` before setting `innerHTML`, use `white-space: pre` +
+  exact `1/64 px`-aligned pixel `line-height` (no CSS multi-column) + flat single-`class`
+  `<span>` tokens (no per-token `style`/`data-*` or positional/sibling selectors), and pass
+  `rectSelector: ':not(*)'`, `includeRootBackground: false`, and `observe: false` on large static
+  or shader-driven trees (details in [three-tsl.md](./three-tsl.md#large-preformatted-dom-capture)).
 
 ## TypeGPU
 

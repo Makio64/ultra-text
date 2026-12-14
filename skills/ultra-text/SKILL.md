@@ -83,6 +83,12 @@ scene.add(copy)
 - Edit the source or assign `label.text`. Changes are observed by default. Use
   `await copy.rebuild()` after external stylesheet edits or with `observe: false`.
   Keep capture and rebuild out of the render loop.
+- For large preformatted or syntax-highlighted DOMs (thousands of lines/spans), measure and size
+  the container before setting `innerHTML`, use `white-space: pre`, exact pixel `line-height`,
+  flat single-`class` `<span>` tokens (no per-token `style` or extra attributes), and
+  `rectSelector: ':not(*)'`, `includeRootBackground: false`, `observe: false` when static or
+  shader-driven. See [Three.js and TSL](./references/three-tsl.md) and
+  [vanilla](./references/vanilla-webgpu.md).
 - `copy.reflow(4)` rewraps at 400 CSS px with the example's scale. Width is in **local units**
   (`cssWidth / pixelsPerUnit`). Z and motion strength are unscaled. Set the CSS width too if
   it must persist across rebuilds. Use a DOM rebuild for vertical or browser-shaped runs.
