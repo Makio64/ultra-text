@@ -2,7 +2,7 @@
 
 # Three.js & TSL Reference (`ultra-text` and `ultra-text/slug`)
 
-Use one Three.js r187 instance and import nodes from `three/tsl`. For an existing
+Use one Three.js instance (r187 or later) and import nodes from `three/tsl`. For an existing
 scene, reuse its camera and renderer. For a new browser app, this setup frames the
 origin with 1 local unit per CSS pixel. Combine it with **one** example below.
 The DOM examples expect a connected, measurable `source` element.

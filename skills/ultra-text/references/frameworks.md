@@ -4,7 +4,7 @@
 
 Choose the starter that matches the app's installed framework. Copy the files into the app
 beside the example component and keep the [MIT notice](https://ultra-text.makio.io/integrations/LICENSE).
-They import `ultra-text` and use one shared Three.js r187 installation. There are no
+They import `ultra-text` and use one shared Three.js installation (r187 or later). There are no
 `ultra-text/r3f` or `ultra-text/tres` package exports.
 
 | Framework         | Files                                                                                                                                                                     | Renderer setup                                                                                              |

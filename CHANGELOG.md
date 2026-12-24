@@ -6,12 +6,14 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.7.0] - 2026-12-25
+
 ### Added
 
-- Three.js r188 is supported beside r187: the peer range is `>=0.187.0 <0.189.0`. r188 dropped the
-  count argument of TSL `storage()`; batched group transforms and the Windfoil buffers now go
-  through one helper (`src/text/storageNode.ts`) that works on both. Checked with the type
-  build, the compatibility tests and the SDF shader tests against `three@0.188.0`
+- Three.js r187 and later: the peer range is now `>=0.187.0`, and r188 is tested beside r187.
+  r188 dropped the count argument of TSL `storage()`; batched group transforms and the Windfoil
+  buffers now go through one helper (`src/text/storageNode.ts`) that works on both. Checked with
+  the type build, the compatibility tests and the SDF shader tests against `three@0.188.0`
   (`THREE_COMPAT_DIR=… pnpm compat:three`); development and the render checks still run on r187.
 
 ### Fixed
@@ -471,7 +473,8 @@ First public release, for Three.js r187 (`>=0.187.0 <0.188.0`).
   with typed-array instance packs.
 - Enforced size budgets for the public entry and each optional chunk.
 
-[Unreleased]: https://github.com/Makio64/ultra-text/compare/v1.6.0...HEAD
+[Unreleased]: https://github.com/Makio64/ultra-text/compare/v1.7.0...HEAD
+[1.7.0]: https://github.com/Makio64/ultra-text/releases/tag/v1.7.0
 [1.6.0]: https://github.com/Makio64/ultra-text/releases/tag/v1.6.0
 [1.5.0]: https://github.com/Makio64/ultra-text/releases/tag/v1.5.0
 [1.4.0]: https://github.com/Makio64/ultra-text/releases/tag/v1.4.0

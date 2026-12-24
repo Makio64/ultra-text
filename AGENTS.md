@@ -13,7 +13,8 @@ below cover work on the library itself.
 - pnpm 12.3.4, pinned in `package.json`
 - TypeScript 7 in strict ESM mode, with the TypeScript 6 API compatibility package for ESLint
 - Three.js r187 (`0.187.0` in development) through `three/webgpu` and `three/tsl`; the peer
-  range is `>=0.187.0 <0.189.0` (r188 is checked with `THREE_COMPAT_DIR=<a three@0.188> pnpm compat:three`)
+  range is `>=0.187.0` (a later release is checked with
+  `THREE_COMPAT_DIR=<its three folder> pnpm compat:three`; r188 passes)
 - Vitest with jsdom for unit tests
 
 Install with:
@@ -54,8 +55,8 @@ pnpm install --frozen-lockfile
 
 - Preserve `.js` suffixes in TypeScript relative imports; emitted ESM depends on them.
 - Keep public runtime exports and type exports routed through the relevant `index.ts` files.
-- Do not casually widen the Three.js peer range. WebGPU and TSL APIs move between minors.
-  Test against the release the range declares.
+- The Three.js peer range is open from r187. WebGPU and TSL APIs move between minors: run
+  `pnpm compat:three` against each new release and fix what it shows.
 - Use `three/webgpu` and `three/tsl`; the classic `WebGLRenderer` is unsupported.
 - Keep the expensive DOM read, glyph rasterization, and geometry construction out of the
   steady-state render path.

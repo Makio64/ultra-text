@@ -25,8 +25,8 @@ Read only the reference for the chosen stack.
 
 ## Setup
 
-- Three.js apps use `npm install ultra-text three@0.187` and, for TypeScript,
-  `npm install -D @types/three@0.187`. Keep one Three.js r187 instance. Use
+- Three.js apps use `npm install ultra-text three` (r187 or later) and, for TypeScript,
+  `npm install -D @types/three` of the same minor. Keep one Three.js instance. Use
   `WebGPURenderer` from `three/webgpu` and nodes from `three/tsl`. Classic `WebGLRenderer`
   is unsupported. The renderer's WebGL2 fallback handles ordinary SDF text.
   Batching and pure Slug require WebGPU.
