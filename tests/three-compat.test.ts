@@ -549,13 +549,13 @@ describe('Three.js compatibility boundary', () => {
     expect(converted).toBeInstanceOf(Node)
   })
 
-  it('keeps package.json peerDependencies.three pinned to >=0.187.0 <0.188.0', () => {
+  it('keeps package.json peerDependencies.three pinned to >=0.187.0 <0.189.0', () => {
     const pkg = JSON.parse(readFileSync(resolve(process.cwd(), 'package.json'), 'utf8')) as {
       peerDependencies?: Record<string, string>
       peerDependenciesMeta?: Record<string, { optional?: boolean }>
       scripts?: Record<string, string>
     }
-    expect(pkg.peerDependencies?.['three']).toBe('>=0.187.0 <0.188.0')
+    expect(pkg.peerDependencies?.['three']).toBe('>=0.187.0 <0.189.0')
     expect(pkg.peerDependenciesMeta?.['three']?.optional).toBe(true)
     expect(pkg.scripts?.['compat:three']).toBe('node scripts/check-three-compat.js')
   })

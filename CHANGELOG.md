@@ -6,6 +6,14 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Three.js r188 is supported beside r187: the peer range is `>=0.187.0 <0.189.0`. r188 dropped the
+  count argument of TSL `storage()`; batched group transforms and the Windfoil buffers now go
+  through one helper (`src/text/storageNode.ts`) that works on both. Checked with the type
+  build, the compatibility tests and the SDF shader tests against `three@0.188.0`
+  (`THREE_COMPAT_DIR=… pnpm compat:three`); development and the render checks still run on r187.
+
 ### Fixed
 
 - Locked internal off-screen DOM capture hosts (`Text`, `SlugText`, `TextBatch`, `ultra-text/vanilla` `Text` in `src/dom/textHost.ts`, `src/dom/TextBatch.ts`, and `src/atlas/vanillaCore.ts`) with `-webkit-text-size-adjust: none; -moz-text-size-adjust: none; text-size-adjust: none` so mobile TextAutosizer never inflates string-API captures, and documented mobile `text-size-adjust`, integer pixel `line-height`, measured capture-height normalization, and `renderer.getPixelRatio()` rules across `AGENTS.md`, `README.md`, and `skills/ultra-text/`.

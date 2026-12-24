@@ -32,7 +32,6 @@ import {
   setCurrentStack,
   stack,
   step,
-  storage,
   smoothstep,
   texture,
   time,
@@ -44,6 +43,8 @@ import {
   vec4,
   viewportSize,
 } from 'three/tsl'
+
+import { attributeStorage } from './storageNode.js'
 
 import type {
   SdfColorLayer,
@@ -910,7 +911,7 @@ export class SdfTextMaterial extends GlyphTextMaterial {
       if (!this.#sg) {
         const placeholder = new StorageBufferAttribute(new Float32Array(8), 4)
         let lastGeom: GlyphGeometry | undefined
-        const node: StorageBufferNode<'vec4'> = storage(placeholder, 'vec4', placeholder.count)
+        const node: StorageBufferNode<'vec4'> = attributeStorage(placeholder, 'vec4')
           .toReadOnly()
           .setName('sdfGroupTransforms')
           .onObjectUpdate(({ object }) => {

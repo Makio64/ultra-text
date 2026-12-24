@@ -6,7 +6,7 @@ const { default: Bindings } = (await import(/* @vite-ignore */ bindingsModule)) 
   default: new (
     backend: { renderer: Renderer },
     nodes: null,
-    textures: null,
+    textures: object,
     attributes: null,
     pipelines: object,
     info: Renderer['info'],
@@ -23,10 +23,11 @@ const { default: Bindings } = (await import(/* @vite-ignore */ bindingsModule)) 
  * `Bindings` that `init()` would, wired to the renderer instead of a device, so the builder runs
  * three's own shared-group path: it sorts each group's uniforms by node id, which fixes their
  * order in the generated struct, as in a running app. Only bind-group bookkeeping is involved,
- * so nothing here can draw; `init()` would replace it, and `dispose()` skips it.
+ * so nothing here can draw (r188 also hangs itself on the textures component, hence the empty
+ * object); `init()` would replace it, and `dispose()` skips it.
  */
 export function readyForShaderGeneration<T extends Renderer>(renderer: T): T {
   const internals = renderer as unknown as { _bindings: object | null }
-  internals._bindings ??= new Bindings({ renderer }, null, null, null, {}, renderer.info)
+  internals._bindings ??= new Bindings({ renderer }, null, {}, null, {}, renderer.info)
   return renderer
 }

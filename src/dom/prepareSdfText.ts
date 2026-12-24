@@ -59,7 +59,8 @@ function release(capture: Capture): void {
 // copy Three's object state, recording ownership in the same traversal.
 function duplicate(source: Object3D, owned: Object3D[], generated?: Object3D[]): Object3D {
   if (generated && !generated.includes(source)) return source.clone()
-  const copy = source instanceof Mesh ? new Mesh(source.geometry, source.material) : new Group()
+  const copy: Object3D =
+    source instanceof Mesh ? new Mesh(source.geometry, source.material) : new Group()
   copy.copy(source, false)
   owned.push(copy)
   for (const child of source.children) copy.add(duplicate(child, owned, generated))

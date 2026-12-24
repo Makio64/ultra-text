@@ -44,7 +44,7 @@ retained `THREE.Group` (or packed typed arrays from `ultra-text/vanilla`).
 
 ## Install
 
-For Three.js, React Three Fiber or TresJS, keep a single copy of Three.js r187.
+For Three.js, React Three Fiber or TresJS, keep a single copy of Three.js r187 or r188.
 
 ```sh
 npm install ultra-text three@0.187
@@ -83,7 +83,7 @@ See also [llms.txt](https://ultra-text.makio.io/llms.txt) and the
 
 - ESM only (`require()` unsupported), Canvas 2D, font-loading APIs, `Range`, and
   `ResizeObserver`/`MutationObserver` (unless `observe: false`).
-- Three.js r187 (`>=0.187.0 <0.188.0`) with `WebGPURenderer` (classic `WebGLRenderer` is
+- Three.js r187 or r188 (`>=0.187.0 <0.189.0`) with `WebGPURenderer` (classic `WebGLRenderer` is
   unsupported). Three-free engines use `ultra-text/vanilla` or `ultra-text/slug-vanilla` (`three`
   optional).
 - `atlasMode: 'auto'` falls back to CPU EDT on WebGL2 or unsupported GPU limits (verified across

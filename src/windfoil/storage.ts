@@ -4,7 +4,7 @@ import {
   type StorageBufferNode,
   type WebGPURenderer,
 } from 'three/webgpu'
-import { storage } from 'three/tsl'
+import { attributeStorage } from '../text/storageNode.js'
 import type {
   DomSdfOptions,
   GlyphRequest,
@@ -217,12 +217,10 @@ function createRetainedCurveStorage<T extends 'vec2' | 'vec4'>(
       new StorageBufferAttribute(curvesData, curveComponents),
       new StorageBufferAttribute(rowsData, 1),
     )
-    const curves = storage(attributes[0]!, curveType, attributes[0]!.count)
+    const curves = attributeStorage(attributes[0]!, curveType)
       .toReadOnly()
       .setName('ultraWindfoilCurves')
-    const rows = storage(attributes[1]!, 'uint', attributes[1]!.count)
-      .toReadOnly()
-      .setName('ultraWindfoilRows')
+    const rows = attributeStorage(attributes[1]!, 'uint').toReadOnly().setName('ultraWindfoilRows')
     const bufs: [Float32Array, Uint32Array] = [curvesData, rowsData]
     const write = <A extends Float32Array | Uint32Array>(
       dst: A,

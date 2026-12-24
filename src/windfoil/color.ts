@@ -4,7 +4,7 @@ import {
   type StorageBufferNode,
   type WebGPURenderer,
 } from 'three/webgpu'
-import { storage } from 'three/tsl'
+import { attributeStorage } from '../text/storageNode.js'
 import type { WindfoilOptions } from '../types.js'
 import type {
   WindfoilGlyphHeader,
@@ -148,7 +148,7 @@ export function buildWindfoilColorResources(
   const allocate = (data: Uint32Array, name: string): StorageBufferNode<'uint'> => {
     const attribute = new StorageBufferAttribute(data.length ? data : new Uint32Array(1), 1)
     attributes.push(attribute)
-    return storage(attribute, 'uint', attribute.count).toReadOnly().setName(name)
+    return attributeStorage(attribute, 'uint').toReadOnly().setName(name)
   }
   try {
     const paints = allocate(packed.paints, 'ultraWindfoilPaints'),

@@ -39,7 +39,6 @@ import {
   positionGeometry,
   positionLocal,
   sin,
-  storage,
   time,
   uint,
   uniform,
@@ -50,6 +49,8 @@ import {
   vec4,
   viewportSize,
 } from 'three/tsl'
+
+import { attributeStorage } from './storageNode.js'
 
 import type {
   SdfAnimationMode,
@@ -658,7 +659,7 @@ export class GlyphTextMaterial extends MeshBasicNodeMaterial {
         }
         if (!groupTransformsNode) {
           placeholderTransforms = new StorageBufferAttribute(new Float32Array(8), 4)
-          groupTransformsNode = storage(placeholderTransforms, 'vec4', placeholderTransforms.count)
+          groupTransformsNode = attributeStorage(placeholderTransforms, 'vec4')
             .toReadOnly()
             .setName('sdfGroupTransforms')
             .onObjectUpdate(({ object }) => {

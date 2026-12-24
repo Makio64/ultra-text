@@ -13,7 +13,7 @@ below cover work on the library itself.
 - pnpm 12.3.4, pinned in `package.json`
 - TypeScript 7 in strict ESM mode, with the TypeScript 6 API compatibility package for ESLint
 - Three.js r187 (`0.187.0` in development) through `three/webgpu` and `three/tsl`; the peer
-  range is `>=0.187.0 <0.188.0`
+  range is `>=0.187.0 <0.189.0` (r188 is checked with `THREE_COMPAT_DIR=<a three@0.188> pnpm compat:three`)
 - Vitest with jsdom for unit tests
 
 Install with:
