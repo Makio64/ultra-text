@@ -138,6 +138,7 @@ export function flushAttributeUpdate(
   attribute: BufferAttribute | InterleavedBuffer | undefined,
   dirtyStart: number,
   dirtyEnd: number,
+  pooled?: { start: number; count: number },
 ): void {
   // Version zero can already be on the GPU. Preserve the first dirty span as well as
   // subsequent ones when several edits happen between draws.
@@ -156,6 +157,9 @@ export function flushAttributeUpdate(
   }
   const ranges = attribute.updateRanges
   const gap = attribute.array instanceof Uint8Array ? 1024 : 256
+  // Reuse the batch's own range only when it is the sole pending upload.
+  let range =
+    ranges.length === 0 || (ranges.length === 1 && ranges[0] === pooled) ? pooled : undefined
   let full = callerUpdated && ranges.length === 0
   for (let i = ranges.length - 1; !full && i >= 0; i--) {
     const r = ranges[i]!
@@ -164,10 +168,17 @@ export function flushAttributeUpdate(
     else if (r.start <= end + gap && start <= re + gap) {
       if (r.start < start) start = r.start
       if (re > end) end = re
+      if (range) break
       ranges.splice(i, 1)
+    } else {
+      range = undefined
     }
   }
-  if (full) {
+  if (range) {
+    range.start = full ? 0 : start
+    range.count = full ? attribute.array.length : end - start
+    ranges[0] = range
+  } else if (full) {
     ranges.length = 0
     attribute.addUpdateRange(0, attribute.array.length)
   } else {

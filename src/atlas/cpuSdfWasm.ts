@@ -6,7 +6,7 @@
  * contiguous 4-byte output stores, and `f32x4` quantization with exact `f64` boundary guards
  * to stay 0-diff against the JS encoder in `cpuSdf.ts`. Compiles lazily (or via
  * `prewarmCpuSdfWasm()`) and falls back cleanly to JS if WebAssembly or WASM SIMD is
- * unavailable, blocked by CSP, `maxRadius > 64`, or exceeds 64 MiB.
+ * unavailable, blocked by CSP, `maxRadius > 64`, or one strip exceeds 64 MiB.
  */
 
 type AlphaPixels = Uint8Array | Uint8ClampedArray
@@ -124,6 +124,7 @@ function runEncodeSdfWasm(
   stride: 1 | 4,
   outYStart: number,
   outYEnd: number,
+  target?: Uint8Array,
 ): Uint8Array | null {
   if (!hasWebAssemblySupport()) return null
   const mod = getModule()
@@ -138,6 +139,37 @@ function runEncodeSdfWasm(
   const effStartY = outYStart > searchHalo ? outYStart - searchHalo : 0
   const effEndY = outYEnd + searchHalo < height ? outYEnd + searchHalo : height
   const effH = effEndY - effStartY
+  // Bound the SIMD workspace for large synchronous bakes. One page covers alignment,
+  // seed costs and up to 2 * maxRadius extra scratch rows (80 bytes each).
+  const rowBytes = width * stride
+  const bytesPerRow = rowBytes + width + distStride * 4 + 80
+  const maxRows = Math.floor((RETAIN_WASM_BYTES - PAGE_BYTES) / bytesPerRow)
+  if (effH > maxRows && maxRows >= 4 * searchHalo) {
+    // Target 6 MiB of output rows and leave at least half the budget for both
+    // halos. Each recursive call then fits in a single pass.
+    const rows = Math.max(2 * searchHalo, maxRows >> 2)
+    const result = new Uint8Array(width * (outYEnd - outYStart))
+    for (let y = outYStart; y < outYEnd; y += rows) {
+      const end = Math.min(y + rows, outYEnd)
+      const top = Math.max(y - searchHalo, 0)
+      const bottom = Math.min(end + searchHalo, height)
+      const from = top * rowBytes
+      const to = bottom * rowBytes
+      const encoded = runEncodeSdfWasm(
+        first.subarray(from, to),
+        second?.subarray(Math.max(0, from - first.byteLength), Math.max(0, to - first.byteLength)),
+        width,
+        bottom - top,
+        pxRange,
+        stride,
+        y - top,
+        end - top,
+        result.subarray((y - outYStart) * width, (end - outYStart) * width),
+      )
+      if (!encoded) return null
+    }
+    return result
+  }
   const rowCap = (Math.min(height, effH + 2 * maxRadius) + 3) & ~3
   const outLen = width * (outYEnd - outYStart)
 
@@ -147,6 +179,8 @@ function runEncodeSdfWasm(
       : first
   const firstBytes = srcFirst.byteLength
   const secondBytes = second ? second.byteLength : 0
+  // Reject oversized rows before the pointer alignment below narrows offsets to i32.
+  if (firstBytes + secondBytes + outLen + distStride * effH * 4 > MAX_WASM_BYTES) return null
   const pixelsPtr = 1024
   const outPtr = (pixelsPtr + firstBytes + secondBytes + 15) & ~15
   const rowPtr = (outPtr + outLen + 15) & ~15
@@ -181,7 +215,8 @@ function runEncodeSdfWasm(
     clampSqDist,
     scale255,
   )
-  const out = mem.slice(outPtr, outPtr + outLen)
+  const out = target ?? mem.slice(outPtr, outPtr + outLen)
+  if (target) target.set(mem.subarray(outPtr, outPtr + outLen))
   if (wasmMemory.buffer.byteLength > RETAIN_WASM_BYTES) {
     wasmMemory = null
     wasmEncodeFn = null
@@ -191,7 +226,7 @@ function runEncodeSdfWasm(
 
 /**
  * Runs the 2D SDF encoder in WebAssembly SIMD for `skipEmptyRows` little-endian inputs.
- * Returns `null` when WebAssembly or WASM SIMD is unavailable, blocked by CSP, or exceeds 64 MiB.
+ * Returns `null` when WebAssembly or WASM SIMD is unavailable, blocked by CSP, or one strip exceeds 64 MiB.
  */
 export function encodeSdfWasm(
   pixels: AlphaPixels,

@@ -6,6 +6,16 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- Large CPU SDF bakes use overlapping strips to keep the WebAssembly SIMD encoder
+  within its workspace limit, including when the full mask would exceed 64 MiB.
+- Repeated DOM captures reuse cached grapheme clusters. Resizing retained SDF text
+  reuses uniform depth across alignments and paragraphs.
+- `TextBatch` skips redundant text node writes and coalesces adjacent placement
+  uploads in place.
+- Slug and Windfoil validate and copy outline bounding boxes in one pass.
+
 ## [1.7.0] - 2026-12-25
 
 ### Added

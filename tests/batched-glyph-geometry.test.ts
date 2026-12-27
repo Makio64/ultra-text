@@ -574,7 +574,8 @@ describe('batched glyph geometry', () => {
     ])
     const transforms = geometry.getAttribute('sdfGroupTransforms') as StorageBufferAttribute
 
-    // Frame 1: first update allocates/pushes the pooled range object, second coalesces in place.
+    // Adjacent moves extend the batch's own range in place, without removing and replacing it.
+    const splice = vi.spyOn(transforms.updateRanges, 'splice')
     expect(updateBatchedGlyphPlacement(geometry, 1, { position: [30, 0, 0] })).toBe(true)
     expect(transforms.updateRanges).toHaveLength(1)
     const pooledRange = transforms.updateRanges[0]!
@@ -586,6 +587,8 @@ describe('batched glyph geometry', () => {
     expect(transforms.updateRanges[0]).toBe(pooledRange)
     expect(pooledRange).toEqual({ start: 0, count: 11 })
     expect(transforms.version).toBe(2)
+    expect(splice).not.toHaveBeenCalled()
+    splice.mockRestore()
 
     // Frame 2 after WebGPUBackend.updateAttribute clears updateRanges: same object reference is reused!
     transforms.clearUpdateRanges()
@@ -606,8 +609,10 @@ describe('batched glyph geometry', () => {
     // External caller pushes a custom updateRange: safely coalesces, then returns to pooled object next frame.
     transforms.clearUpdateRanges()
     transforms.addUpdateRange(0, 4)
+    const external = transforms.updateRanges[0]!
     expect(updateBatchedGlyphPlacement(geometry, 1, { position: [45, 0, 0] })).toBe(true)
     expect(transforms.updateRanges).toEqual([{ start: 0, count: 11 }])
+    expect(external).toEqual({ start: 0, count: 4 })
 
     transforms.clearUpdateRanges()
     expect(updateBatchedGlyphPlacement(geometry, 0, { position: [6, 0, 0] })).toBe(true)

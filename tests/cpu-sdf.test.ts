@@ -6,6 +6,7 @@ import {
   encodeSdfFromRgbaSlices,
   prewarmCpuSdfWasm,
 } from '../src/atlas/cpuSdf.js'
+import { encodeSdfWasm, encodeSdfWasmSlices } from '../src/atlas/cpuSdfWasm.js'
 
 function at(values: Uint8Array, index: number): number {
   const value = values[index]
@@ -579,7 +580,46 @@ describe('encodeSdfFromAlpha', () => {
     }
   })
 
-  it('releases >24 MiB WASM linear memory after huge atlases and handles subsequent encodes', () => {
+  it('keeps oversized RGBA masks in SIMD across strip boundaries and split inputs', () => {
+    // A single pass would exceed the 64 MiB linear memory limit. The moving edge
+    // and gaps exercise distances to ink on both sides of every strip boundary.
+    const width = 2048
+    const height = 3712
+    const rgba = new Uint8ClampedArray(width * height * 4)
+    for (let y = 0; y < height; y++) {
+      if (y % 9 < 3) continue
+      const x = y % (width - 8)
+      const offset = (y * width + x) * 4
+      rgba[offset + 3] = 170
+      rgba[offset + 7] = 255
+    }
+    const range = 12.5
+    const result = encodeSdfWasm(rgba, width, height, range, 4, 0, height)
+    expect(result).not.toBeNull()
+    const split = width * height * 2 + 3
+    const sliced = encodeSdfWasmSlices(
+      rgba.subarray(0, split),
+      rgba.subarray(split),
+      width,
+      height,
+      range,
+      11,
+      height - 17,
+    )
+    expect(sliced).not.toBeNull()
+    vi.stubGlobal('WebAssembly', undefined)
+    try {
+      const reference = encodeSdfFromRgba(rgba, width, height, range)
+      expect(result!.length).toBe(reference.length)
+      expect(result!.every((value, i) => value === reference[i])).toBe(true)
+      expect(sliced!.length).toBe(width * (height - 28))
+      expect(sliced!.every((value, i) => value === reference[width * 11 + i])).toBe(true)
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('handles a small encode after a large atlas', () => {
     const width = 1800
     const height = 1800
     const rgba = new Uint8ClampedArray(width * height * 4)
@@ -588,7 +628,6 @@ describe('encodeSdfFromAlpha', () => {
     expect(hugeOut[900 * width + 900]).toBeGreaterThan(128)
     expect(hugeOut[0]).toBe(0)
 
-    // Subsequent normal encode re-instantiates cleanly
     const small = new Uint8ClampedArray(8 * 8 * 4)
     small[(4 * 8 + 4) * 4 + 3] = 255
     const smallOut = encodeSdfFromRgba(small, 8, 8, 8)

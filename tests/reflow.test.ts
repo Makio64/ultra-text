@@ -1228,10 +1228,14 @@ describe('reflowSnapshot alignment', () => {
 
     for (const align of ['left', 'center', 'right', 'justify'] as const) {
       const base = capture(['ab', 'cde', 'fg', '\nhi', 'jklm', 'no'], 160)
+      let depthReads = 0
       const glyphs: GlyphLayout[] = base.glyphs.map((g) => ({
         ...g,
         glyphKey: `face\u0000${g.glyphKey.slice(-1)}`,
-        z: 1.5,
+        get z() {
+          depthReads++
+          return 1.5
+        },
       }))
       const snap: DomLayoutSnapshot = {
         ...base,
@@ -1272,8 +1276,10 @@ describe('reflowSnapshot alignment', () => {
         const expectedMaxSeq = updateGlyphGeometry(refGeom, reflowed, atlas, 6)
         expect(expectedMaxSeq).not.toBeNull()
 
+        depthReads = 0
         const direct = reflowGlyphGeometryDirect(dirGeom, snap, atlas, width, 6, runs)
         expect(direct).not.toBeNull()
+        if (width !== 70) expect(depthReads).toBe(0)
 
         expect(direct!.width).toBe(reflowed.width)
         expect(direct!.height).toBeCloseTo(reflowed.height, 12)

@@ -91,6 +91,18 @@ describe('Windfoil quadratic preprocessing', () => {
     expect(reads).toBe(1)
   })
 
+  it('reads each bounding box coordinate once and retains the validated copy', () => {
+    const box: [number, number, number, number] = [0, 0, 10, 10]
+    let reads = 0
+    Object.defineProperty(box, 0, { get: () => reads++ })
+    const result = preprocessWindfoilGlyphs([
+      source('font:A', outline(Float32Array.from(rectangle()), box)),
+    ])
+    box[2] = 20
+    expect(reads).toBe(1)
+    expect(result.glyphs.get('font:A')?.bbox).toEqual([0, 0, 10, 10])
+  })
+
   it('splits at distinct x/y extrema into chained xy-monotone pieces', () => {
     const quadratic = [0, 0, 4, 6, 2, -2] as const
     const pieces = splitQuadraticIntoMonotonePieces(quadratic)

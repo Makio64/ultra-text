@@ -902,6 +902,27 @@ describe('TextBatch', () => {
     await expect(batch.setTexts([])).rejects.toThrow('disposed')
   })
 
+  it('recaptures unchanged labels without rewriting their text nodes', async () => {
+    const onChange = vi.fn()
+    const batch = await TextBatch.create(makeRenderer(), [{ text: 'A' }, { text: 'B' }], {
+      onChange,
+    })
+    const host = document.querySelector('[data-ultra-text-host]')!
+    const write = vi.spyOn(CharacterData.prototype, 'data', 'set')
+    mocks.snapshot.mockClear()
+    onChange.mockClear()
+    await batch.setTexts([
+      [0, 'B'],
+      [1, 'A'],
+      [0, 'A'],
+    ])
+    expect(host.textContent).toBe('AA')
+    expect(write).toHaveBeenCalledOnce()
+    expect(mocks.snapshot).toHaveBeenCalledTimes(2)
+    expect(onChange).toHaveBeenCalledExactlyOnceWith(batch, 'setText')
+    batch.dispose()
+  })
+
   it('validates the queued batch before writing and restores every item on capture failure', async () => {
     const batch = await TextBatch.create(makeRenderer(), [
       { text: 'A' },

@@ -213,12 +213,9 @@ export function getDirectReflowTarget(
   ) {
     return null
   }
-  const previous = reflowGeomCache.get(geometry)
-  const nextZ = metaAttribute
-    ? null
-    : previous?.lw?.snapshot === snapshot
-      ? previous.cz
-      : constantDepth(glyphs)
+  // Let the geometry cache resolve depth once per immutable glyph array, even
+  // when alignment or multiple paragraphs prevent reusing line breaks.
+  const nextZ = metaAttribute ? null : isDomSnapshot(snapshot) ? undefined : constantDepth(glyphs)
   if (!metaAttribute && nextZ === null) return null
   const cached = ensureReflowGeomCache(
     geometry,

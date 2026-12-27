@@ -3029,25 +3029,28 @@ export function runSlowRangeTextNode(
   let prevRects: Float64Array | undefined
   let prevDelta = 0
   let suffixStart = Infinity
-  let emojiText = isEmojiCandidate(textData)
   const shape = shapesClusters(options)
-  let clusters = glyphClusters(textData, shape)
-  let rawString = typeof clusters === 'string'
+  let styleKey: string | undefined
+  let prevHit: CachedWidthRun | undefined
   // Direction, language and spacing of the node's shaped clusters, read once it has one.
   let shaping: TextShaping | undefined
   if (cacheRangeRuns && !shown) {
     const canScroll = blockStyle[0] !== 'visible' || blockStyle[1] !== 'visible'
     s[31] ??= `${relBlockRect[2]}|${canScroll ? s[28].scrollLeft : 0}|${canScroll ? s[28].scrollTop : 0}|${blockStyleKey(blockStyle)}`
-    const styleKey = `${nodeIndex}|${s[31]}|${inline[18]}${shape ? '' : '|1'}`
-    const prevHit = cachedTextRuns.get(textNode)
+    styleKey = `${nodeIndex}|${s[31]}|${inline[18]}${shape ? '' : '|1'}`
+    prevHit = cachedTextRuns.get(textNode)
     if (prevHit?.[0] === styleKey && prevHit[1] === textData && sameBox(relBlockRect, prevHit[3])) {
       hit = prevHit
-      emojiText = prevHit[4]
-      clusters = prevHit[6]
-      rawString = prevHit[5]
+    }
+  }
+  const emojiText = hit?.[4] ?? isEmojiCandidate(textData)
+  const clusters = hit?.[6] ?? glyphClusters(textData, shape)
+  const rawString = typeof clusters === 'string'
+  if (styleKey !== undefined) {
+    if (hit) {
       canSync = true
       synced = s[40]
-      syncSource = prevHit[2]
+      syncSource = hit[2]
     } else {
       s[40] = false
       if (

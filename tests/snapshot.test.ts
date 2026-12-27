@@ -2825,6 +2825,16 @@ describe('emoji cluster capture', () => {
       const snapped = collectDomSnapshot(root, { includeRootBackground: false, pixelSnap: true })
       expect(snapped.snapGrid).toBeDefined()
       expect(snapped.glyphs[0]!.snap).toBeDefined()
+
+      // Snapped text uses cached Range runs even when the whole block cannot be reused.
+      const segment = vi.spyOn(Intl.Segmenter.prototype, 'segment')
+      const options = { includeRootBackground: false, pixelSnap: true }
+      expect(collectDomSnapshot(root, options)).toEqual(snapped)
+      expect(segment).not.toHaveBeenCalled()
+      blockB.firstChild!.nodeValue = 're\u0301sume\u0301'
+      const changed = collectDomSnapshot(root, options)
+      expect(segment).toHaveBeenCalled()
+      expect(changed.requests.map((r) => r.character)).toContain('e\u0301')
     } finally {
       Reflect.deleteProperty(window, 'OffscreenCanvas')
       if (originalCanvas2D)

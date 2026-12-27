@@ -244,6 +244,7 @@ function setElementText(el: HTMLElement, text: string): string {
   if (fc !== null && fc === el.lastChild && fc.nodeType === 3) {
     const tn = fc as Text
     const prev = tn.data
+    if (prev === text) return prev
     if (text.length > 0) tn.data = text
     else el.textContent = ''
     return prev

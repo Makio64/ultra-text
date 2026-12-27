@@ -922,7 +922,6 @@ interface BatchedData {
   readonly p: number
   readonly t: StorageBufferAttribute & { array: Float32Array }
   readonly ta: Float32Array
-  readonly ur: { start: number; count: number }[]
   readonly u0: { start: number; count: number }
   readonly ne: boolean
   mw: number
@@ -1208,14 +1207,7 @@ function setBatchedBounds(geometry: InstancedBufferGeometry, data: BatchedData):
 }
 
 function flushStorageUpdate(data: BatchedData, start: number, count = 8): void {
-  const ranges = data.ur
-  const range = data.u0
-  const reuse = ranges.length === 0 || (ranges.length === 1 && ranges[0] === range)
-  flushAttributeUpdate(data.t, start, start + count)
-  if (reuse && ranges.length === 1) {
-    Object.assign(range, ranges[0])
-    ranges[0] = range
-  }
+  flushAttributeUpdate(data.t, start, start + count, data.u0)
 }
 
 /**
@@ -1401,7 +1393,6 @@ export function createBatchedGlyphGeometry(
     p: motionPadding,
     t: transformBuffer,
     ta: transforms,
-    ur: transformBuffer.updateRanges,
     u0: { start: 0, count: 0 },
     ne: allNonEmpty,
     mw: maxLocalW,

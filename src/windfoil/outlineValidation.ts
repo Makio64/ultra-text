@@ -156,12 +156,11 @@ export function readFlatCoordinates(value: unknown, label: string): ArrayLike<nu
 }
 
 export function readBox(value: unknown, label: string): WindfoilBoundingBox {
-  const v =
-    Array.isArray(value) && value.length === 4
-      ? (readFlatCoordinates(value, label) as WindfoilBoundingBox)
-      : (readFlatNumbers(value, label, 4) as unknown as WindfoilBoundingBox)
+  // Copy and validate the four values once. Keep ordinary box arrays out of the
+  // hot coordinate loop used for typed curve buffers.
+  const v = readFlatNumbers(value, label, 4) as WindfoilBoundingBox
   if (v[0] > v[2] || v[1] > v[3]) {
     throw new RangeError(`${label} minima must not exceed its maxima`)
   }
-  return Array.isArray(value) ? [v[0], v[1], v[2], v[3]] : v
+  return v
 }
