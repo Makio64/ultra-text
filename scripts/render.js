@@ -7,14 +7,18 @@ import { parseArgs } from 'node:util'
 import { chromium } from 'playwright-core'
 
 const {
-  values: { baseline, software = false },
+  values: { baseline, 'baseline-three': baselineThree, software = false },
 } = parseArgs({
-  options: { baseline: { type: 'string' }, software: { type: 'boolean' } },
+  options: {
+    baseline: { type: 'string' },
+    'baseline-three': { type: 'string' },
+    software: { type: 'boolean' },
+  },
 })
 // Each version gets its own page and Three.js caches. Serve only the built ESM graph and the
 // bundled test font over an intercepted localhost origin, without a server or external assets.
-async function capture(browser, build, viewport, deviceScaleFactor, fallback) {
-  const asset = renderAssets(build)
+async function capture(browser, build, viewport, deviceScaleFactor, fallback, three) {
+  const asset = renderAssets(build, three)
   const page = await browser.newPage({ viewport, deviceScaleFactor })
   const errors = []
   page.on('pageerror', (error) => errors.push(error.message))
@@ -87,7 +91,12 @@ try {
     const options = [{ width, height: 300 }, dpr, fallback]
     const actual = await capture(browser, dist, ...options)
     if (baseline) {
-      const reference = await capture(browser, resolve(baseline), ...options)
+      const reference = await capture(
+        browser,
+        resolve(baseline),
+        ...options,
+        baselineThree && resolve(baselineThree, 'build'),
+      )
       assert.deepEqual(actual, reference)
     }
   }

@@ -11,7 +11,8 @@ import {
   type Material,
   type Node,
 } from 'three/webgpu'
-import { renderGroup, storage, vec4, wgslFn } from 'three/tsl'
+import { renderGroup, vec4, wgslFn } from 'three/tsl'
+import { attributeStorage } from '../src/text/storageNode.js'
 import {
   BoundStorageNode,
   createWindfoilCoverage,
@@ -206,7 +207,7 @@ describe('Windfoil shader graphs', () => {
   it('pins the default analytic shader and omits the layered attribute', async () => {
     const shader = await generate(false)
     expect(shader.attributes).not.toContain('windfoilLayer')
-    // Pins are of three r187's spelling: its shared `let`s and typed literals, same computation.
+    // Three r188 inlines single-use temporaries and changes varying locations.
     // Re-pinned when the flat varyings took `either` vertex, their only change.
     // Re-pinned, with the tone-less and shadow-mask pins below, when plain outlines took the
     // evaluator layered ones already had: x mirrored by the walk's direction, one piece
@@ -239,7 +240,7 @@ describe('Windfoil shader graphs', () => {
       createHash('sha256')
         .update(shader.vertex + '\0' + shader.fragment)
         .digest('hex'),
-    ).toBe('dfea760bddac992dd4fedf79f2a57db489ee59213d522b65bb096aff641b8066')
+    ).toBe('cef80e1a2aa4dc70abf2bdd89be780a930cb2c7043250e7e88ab9fe674bf4a85')
     // Depth-writing passes retain early discard before evaluating coverage.
     const depthShader = await generate(
       false,
@@ -259,7 +260,7 @@ describe('Windfoil shader graphs', () => {
       createHash('sha256')
         .update(depthShader.vertex + '\0' + depthShader.fragment)
         .digest('hex'),
-    ).toBe('8f6deaa2beaa090be7207abbad518b0e22078b0d200420a894f015cf80db6dca')
+    ).toBe('e317319b062a8e0dec5f86b3baf82a55a403f58ec0ca30c1ef12b3d4ef7efb50')
   })
   it('adds just one layer attribute and evaluates gradients with integer storage indices', async () => {
     const shader = await generate(true)
@@ -484,7 +485,7 @@ describe('Windfoil shader graphs', () => {
       createHash('sha256')
         .update(shader.vertex + '\0' + shader.fragment)
         .digest('hex'),
-    ).toBe('f0f5e05348f3a1c4f6e62f00b006028ff343e804623c9aafab0f1a76f5c705f8')
+    ).toBe('4944b560a09b9a0a4b8075d55a2855417f4f9c2bde55e069607b13dae5dad9fa')
     const depthShader = await generate(
       false,
       'layers',
@@ -500,7 +501,7 @@ describe('Windfoil shader graphs', () => {
       createHash('sha256')
         .update(depthShader.vertex + '\0' + depthShader.fragment)
         .digest('hex'),
-    ).toBe('9e0d0c08e731c5084b926db44fd56bf7412066133b46d6466e36c1df19fb6caa')
+    ).toBe('a98461d017223d22653c904a3b690a35c120f247fcd0e7a17bb67273d36f1c1f')
     expect(shader.vertex + shader.fragment).not.toContain('vUltraTextTone')
   })
   it('tones text ink by default and never in a shadow mask', async () => {
@@ -678,7 +679,7 @@ describe('Windfoil shader graphs', () => {
       createHash('sha256')
         .update(shadow.vertex + '\0' + shadow.fragment)
         .digest('hex'),
-    ).toBe('acbe8bdd2f95824197506c0e3f41885588a625b5b2a61a62667087dd4359108d')
+    ).toBe('42dd8053b5909640cfc88c2690e519150e49f3830bc126705ea332ca6e9b4bbc')
   })
 
   it('omits vUltraTextLocal, vUltraTextClip, and insideClip branch when clipped is false', async () => {
@@ -806,8 +807,8 @@ describe('Windfoil shader graphs', () => {
       2,
     )
     const vec2Rows = new StorageBufferAttribute(new Uint32Array([0, 1, 0, 0, 0, 0]), 1)
-    const curvesNode = storage(vec2Curves, 'vec2', vec2Curves.count).toReadOnly()
-    const rowsNode = storage(vec2Rows, 'uint', vec2Rows.count).toReadOnly()
+    const curvesNode = attributeStorage(vec2Curves, 'vec2').toReadOnly()
+    const rowsNode = attributeStorage(vec2Rows, 'uint').toReadOnly()
     const vec2Mat = new WindfoilMaterial({ curves: curvesNode, rows: rowsNode, motion: false })
     const vec2Built = build(vec2Mat)
     expect(vec2Built.fragmentShader).toContain('array< vec2<f32> >')

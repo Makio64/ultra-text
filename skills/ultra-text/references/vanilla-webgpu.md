@@ -10,7 +10,7 @@ They return data controllers. There is no scene graph, `anchor` or `textBackend`
 TypeScript 7 includes WebGPU in the DOM library. The examples cast native WebGPU objects
 at the boundary to the package's structural interfaces. The shared declarations reference
 Three.js types. In projects without those types, use `skipLibCheck: true` or install
-`@types/three@0.187` as a development dependency for full declaration checks.
+`@types/three@0.188` as a development dependency for full declaration checks.
 
 ## SDF atlas and instance data
 

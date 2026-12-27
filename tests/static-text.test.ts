@@ -13,9 +13,9 @@ import {
   type Material,
   type NodeMaterial,
 } from 'three/webgpu'
-import { storage } from 'three/tsl'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { attributeStorage } from '../src/text/storageNode.js'
 import { createRectMaterial } from '../src/text/RectMaterial.js'
 import { isAnimatedMotion } from '../src/text/GlyphTextMaterial.js'
 import { SdfTextMaterial, type SdfTextMaterialOptions } from '../src/text/SdfTextMaterial.js'
@@ -91,8 +91,8 @@ function windfoilStorage() {
   const curves = new StorageBufferAttribute(new Float32Array(12), 2)
   const rows = new StorageBufferAttribute(new Uint32Array([0, 1, 0, 0, 0, 0]), 1)
   return {
-    curves: storage(curves, 'vec2', curves.count).toReadOnly(),
-    rows: storage(rows, 'uint', rows.count).toReadOnly(),
+    curves: attributeStorage(curves, 'vec2').toReadOnly(),
+    rows: attributeStorage(rows, 'uint').toReadOnly(),
   }
 }
 

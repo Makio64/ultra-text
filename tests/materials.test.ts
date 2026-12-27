@@ -201,9 +201,10 @@ describe('TSL materials', () => {
     expect(material.positionNode).toBeTruthy()
     expect(material.maskNode).toBeTruthy()
     expect(material.maskShadowNode).toBeTruthy()
+    // Count both comparisons (coverage and ink alpha). Three r188 visits their shared uniform once.
     let shadowCutoffReferences = 0
     material.maskShadowNode!.traverse((node) => {
-      if (node === material.shadowCutoff) shadowCutoffReferences++
+      if (node.getChildren().includes(material.shadowCutoff)) shadowCutoffReferences++
     })
     expect(shadowCutoffReferences).toBe(2)
     // The toned coverage is read several times; a lookup is one node however often it is.
@@ -312,7 +313,7 @@ describe('TSL materials', () => {
     expect(twin.threshold).not.toBe(material.threshold)
     let twinThresholdReferences = 0
     twin.maskShadowNode!.traverse((node) => {
-      if (node === twin.shadowCutoff) twinThresholdReferences++
+      if (node.getChildren().includes(twin.shadowCutoff)) twinThresholdReferences++
       // The twin's graph must never reach back into the source's uniforms.
       expect(node).not.toBe(material.shadowCutoff)
     })

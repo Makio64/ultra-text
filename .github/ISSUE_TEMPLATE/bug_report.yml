@@ -20,7 +20,7 @@ body:
     id: three-version
     attributes:
       label: Three.js version
-      placeholder: 0.187.0
+      placeholder: 0.188.0
     validations:
       required: true
   - type: input

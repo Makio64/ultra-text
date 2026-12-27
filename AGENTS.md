@@ -12,9 +12,9 @@ below cover work on the library itself.
 - Node.js 22.23.2, pinned in `.node-version` and shared by CI
 - pnpm 12.3.4, pinned in `package.json`
 - TypeScript 7 in strict ESM mode, with the TypeScript 6 API compatibility package for ESLint
-- Three.js r187 (`0.187.0` in development) through `three/webgpu` and `three/tsl`; the peer
-  range is `>=0.187.0` (a later release is checked with
-  `THREE_COMPAT_DIR=<its three folder> pnpm compat:three`; r188 passes)
+- Three.js r188 (`0.188.0` in development) through `three/webgpu` and `three/tsl`. The peer
+  range is `>=0.187.0`. Check r187 or another release with
+  `THREE_COMPAT_DIR=<its three folder> pnpm compat:three`.
 - Vitest with jsdom for unit tests
 
 Install with:

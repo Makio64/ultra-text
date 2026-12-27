@@ -5,9 +5,10 @@ import {
   type Node,
   type StorageBufferNode,
 } from 'three/webgpu'
-import { Fn, NodeAccess, storage, wgslFn } from 'three/tsl'
+import { Fn, NodeAccess, wgslFn } from 'three/tsl'
 import { describe, expect, it } from 'vitest'
 
+import { attributeStorage } from '../src/text/storageNode.js'
 import { resolveTextTone } from '../src/text/tone.js'
 import {
   BoundStorageNode,
@@ -31,15 +32,16 @@ function createStorage(): {
   )
   const rowsAttribute = new StorageBufferAttribute(new Uint32Array([0, 4, 0, 0, 0, 0]), 1)
   return {
-    curves: storage(curvesAttribute, 'vec2', curvesAttribute.count).toReadOnly(),
-    rows: storage(rowsAttribute, 'uint', rowsAttribute.count).toReadOnly(),
+    curves: attributeStorage(curvesAttribute, 'vec2').toReadOnly(),
+    rows: attributeStorage(rowsAttribute, 'uint').toReadOnly(),
   }
 }
 
 function countReferences(root: Node, target: Node): number {
   let references = 0
   root.traverse((node) => {
-    if (node === target) references++
+    // Three r188 visits each shared uniform only once, so count nodes that read it.
+    if (node.getChildren().includes(target)) references++
   })
   return references
 }

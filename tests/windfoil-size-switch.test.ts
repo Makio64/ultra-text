@@ -1709,8 +1709,10 @@ describe('CPU twin of the projected-em gate', () => {
     expect(
       plainShader.vertex.match(/cameraProjectionMatrix \* modelViewMatrix\[ 0u \]/g),
     ).toHaveLength(1)
-    expect(plainShader.vertex).toContain('vec4<f32>( 2.0, 2.0, 2.0, 1.0 )')
-    expect(plainShader.vertex).toMatch(/varyings\.builtinClipSpace = nodeConst\d+;/)
+    // The rejected position must feed the clip-space output when the glyph is skipped.
+    const rejected = /(\w+) = vec4<f32>\( 2\.0, 2\.0, 2\.0, 1\.0 \);/.exec(plainShader.vertex)
+    expect(rejected).not.toBeNull()
+    expect(plainShader.vertex).toContain(`varyings.builtinClipSpace = ${rejected![1]};`)
     // Dilation, bands, color pow, and tone pow are all inside `if (keep) { ... }` in main().
     const mainBody = plainShader.vertex.slice(plainShader.vertex.indexOf('@vertex'))
     const bodyStart = mainBody.indexOf('// code')

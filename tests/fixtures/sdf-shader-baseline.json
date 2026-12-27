@@ -1,146 +1,146 @@
 {
   "reference": "abacb23af5b82fed921025992a40e3e7afa1fd77",
-  "three": "0.187.0",
+  "three": "0.188.0",
   "cases": [
     {
       "webgl": false,
       "index": 0,
       "shadow": false,
-      "vertex": "750cdc9c346e118120c77192103d37b02fe4fa2ff0f6b1d7d151373bddc57351",
-      "fragment": "6e3203cc08677b40e209091d8997f4b8b5ebdb1a1d0503c84897e848cd2d7eda"
+      "vertex": "b2572df12217b25a06d02560bbfb34db4c46dfd3d04bfdcb433032f74dc96e02",
+      "fragment": "df62e9c6b92f3bd60fb2a0df7b49fe87227e15c7739a6bce27b8e42f94355fe4"
     },
     {
       "webgl": false,
       "index": 0,
       "shadow": true,
-      "vertex": "ac6748e2d8f93cfc85f2769ec0bbb3325df3972a6706ac4d02a471bc5c38b1f1",
-      "fragment": "2f2f20cf147e566d1be9475977074b9485ab4873b86210a6c7a518104c17ccd5"
+      "vertex": "f4d749208f89ad2ed7593c13b34355736e65caf2d4fd343879c58ca1786585d8",
+      "fragment": "1907f76a2df78e70726e7ddbbe161c5864c36f3a91f2b247e278d5654f02b679"
     },
     {
       "webgl": false,
       "index": 1,
       "shadow": false,
-      "vertex": "431c2adf1653967b9ecbb3ac7366063ae8a8ba962394ff44f5ee5dbcaf35b9b6",
-      "fragment": "90c2273d1b6b075816ac42dc59142dca11a554653f40ec4df8295635819eb625"
+      "vertex": "30517379360d979bd119b00f3671fcb8ccd1ef6345d7d2a8343513463f8779dd",
+      "fragment": "3b63386e497a9b235bbe79cd656c78fd215c385528ecf40d3897569f85b05679"
     },
     {
       "webgl": false,
       "index": 1,
       "shadow": true,
-      "vertex": "d22d91585656285d8f8ebab3364f98d16f87eb8c4f4d4dd04d91f8abb9335d9c",
-      "fragment": "1e49ad92ed10207b5ae38397369fb9b9bf250e9d8043d8b1940a9808641213f2"
+      "vertex": "7533b647f36ee94b585bde12dfbd087ab864d3371541e37377ed7c683619b066",
+      "fragment": "aa925613930efbb402649b587cbfa2d5ec9c4eef917cf7654454ce08f5f1fe5d"
     },
     {
       "webgl": false,
       "index": 2,
       "shadow": false,
-      "vertex": "7ffb622796840532f58e2e33cc8779e60454d1389bb58ecf6e714d3664dc42c7",
-      "fragment": "6ebc1718fb56d45bf222f10cc7bd172d53b7f0678407a217c6c0727c94a27e8e"
+      "vertex": "df69f7801f26aac53cd05d76d2b9cf1386f295e23490b2f132649076f0f078da",
+      "fragment": "4e43a34c598c84ec650f217982eacd6e4a8b736f4ec145ca0dcad832ce2268a1"
     },
     {
       "webgl": false,
       "index": 2,
       "shadow": true,
-      "vertex": "d52fa3e15e36ef14aeb6b0b9e26201fefcb129380b0cd073ee91e0e96b4d501d",
-      "fragment": "a3d24ed67c0e193381514b6844bb2a5739fe3be8f8eeaa1b9c22e7981ad87cfd"
+      "vertex": "12c9e886c71ee79f098a29b8152b7cf0816cb60ba72288f7f250749fe26b246d",
+      "fragment": "f408d31396728b58d1bc7044971511242cbc80f76ec51ca98d6be36288475608"
     },
     {
       "webgl": false,
       "index": 3,
       "shadow": false,
-      "vertex": "0ad7de0923afa30731af0e8441e97457a425fb8f7aa5f49c8298e756ee217e05",
-      "fragment": "a8743b9164a46cdaab196918710e78a3a29f1f60356d3ff87c2bed0dfdc17c49"
+      "vertex": "5d6136a0551327272c18ace7fca09b34d02631477c3e9ebd68dd30c0534a2e79",
+      "fragment": "66f7e6220eb6ef748c89b90df17cb8afefb09dc5071b4e8ef984237c0eb81e29"
     },
     {
       "webgl": false,
       "index": 3,
       "shadow": true,
-      "vertex": "ac6748e2d8f93cfc85f2769ec0bbb3325df3972a6706ac4d02a471bc5c38b1f1",
-      "fragment": "2f2f20cf147e566d1be9475977074b9485ab4873b86210a6c7a518104c17ccd5"
+      "vertex": "f4d749208f89ad2ed7593c13b34355736e65caf2d4fd343879c58ca1786585d8",
+      "fragment": "1907f76a2df78e70726e7ddbbe161c5864c36f3a91f2b247e278d5654f02b679"
     },
     {
       "webgl": false,
       "index": 4,
       "shadow": false,
-      "vertex": "aa40e57d4118414bd68716e92a19ef67f1cc598081ae33be41a135ae295b7373",
-      "fragment": "6e3203cc08677b40e209091d8997f4b8b5ebdb1a1d0503c84897e848cd2d7eda"
+      "vertex": "bd0e7956fac288c20962bc3ba7257d95f2c9b8b101ecbb47255da6dd79f4089d",
+      "fragment": "df62e9c6b92f3bd60fb2a0df7b49fe87227e15c7739a6bce27b8e42f94355fe4"
     },
     {
       "webgl": false,
       "index": 4,
       "shadow": true,
-      "vertex": "6f530dabbc3bd107dc1e1ed3d54c6a7d53f0399f2feeaa28760150d6759e195b",
-      "fragment": "2f2f20cf147e566d1be9475977074b9485ab4873b86210a6c7a518104c17ccd5"
+      "vertex": "c4c23b0c52edc9a2087d67308acc9db280c8406f5b0e85797c0db84008a03063",
+      "fragment": "1907f76a2df78e70726e7ddbbe161c5864c36f3a91f2b247e278d5654f02b679"
     },
     {
       "webgl": true,
       "index": 0,
       "shadow": false,
-      "vertex": "3857d6755e61713629424edfe1716f281ffdf0cba66dfd8b178d16812959f917",
-      "fragment": "fbe3be5f0da2861724e79d23b5651565c286dfc37b600eddcd9581d00cf88d31"
+      "vertex": "138a9c300287e0f743b09ac6d31e3aa0a104e02bdceb10a5a05126ca42381d7c",
+      "fragment": "daae9ac818794b028135aa4e6e436d4c1aec13cc8c37e610081923f610ab93cc"
     },
     {
       "webgl": true,
       "index": 0,
       "shadow": true,
-      "vertex": "fa869dc2aaf8d0b213d79660254044624717b338160cd2b7ae770b6a09d52b90",
-      "fragment": "38a896661ad934b57f8253ace80cb5f778ea67a1130eb8b5cfdb82888966ae6c"
+      "vertex": "dcbf97edd05418a5f76e3c1f54e106eb3b8b37c1f38b08de9da60ea560d46c85",
+      "fragment": "aa1882dd55066d919186760419c01213e4d654c9fc506bd9e32ab6443466c8c7"
     },
     {
       "webgl": true,
       "index": 1,
       "shadow": false,
-      "vertex": "bdb4f5a23c6843d776e81cb782295ba3def2434392456b6651c5db4771c4516f",
-      "fragment": "3b68445fac395bdadffcf5e7f2a0afef9be946981ff4c0e4db70a212717858f2"
+      "vertex": "34eba658ddcd8b73fbc92729514a5de7f4bc8cd70ffa91e559004b6c5fbeb798",
+      "fragment": "11f02a039c52dfb244b725d9fdaf6967dd9ebb4d2f6466778e7af9090a99887c"
     },
     {
       "webgl": true,
       "index": 1,
       "shadow": true,
-      "vertex": "465a759aa78631fdf75906c26fdcca6e05b6d22a81dadb9284061441eceeceb4",
-      "fragment": "8f7cf7b32a49326d75c981b167a6239cb2536284f765efc9191d4b88d003900b"
+      "vertex": "f21f6b5dccbec9e28a2bb0460a5a52e4110103e4e1116773d5ffb409738393a4",
+      "fragment": "995cdd324665381312b45f8c79446e203774b35428c878a649754a077a3bb47d"
     },
     {
       "webgl": true,
       "index": 2,
       "shadow": false,
-      "vertex": "92026da6f0e5515d19e7af496db9e3ea339ca2a2eca68a834b3446e671a86b3e",
-      "fragment": "81e2468e56f78a6f236f583b52a2418a3a5363e9f155dba195a7f5095e15cacd"
+      "vertex": "0d722a6fd993bb89798a999a8f348d9df07a846f12a712f9e0969f9a0541493d",
+      "fragment": "0ca65ab126f2735429a585ae3f224f8ee2fd8d85cbf563dbe6f3302ece9d0773"
     },
     {
       "webgl": true,
       "index": 2,
       "shadow": true,
-      "vertex": "1f67602863e49c98433df79afac02d5bb69253910a1bff0206b8a41351ae5f14",
-      "fragment": "01396e978ce483e9139fa0240aa8294939dd8168e719098ef27b30969c55e672"
+      "vertex": "ce4af0a4c4f5af1f941a10608b9c1ff1d9fe22e9d8114e13f30699f01b50f110",
+      "fragment": "616a07d8d7e8c9f6aaef624ff5cefffd55eadcf0fa1ce733f5426a385606b52c"
     },
     {
       "webgl": true,
       "index": 3,
       "shadow": false,
-      "vertex": "190c1a4db3a9b62c0224923313c468952fc78f957b64576c64c516e294091159",
-      "fragment": "e8f037adf7a2c292cdce68bd8a4cfe36000b52e2ed09ec1196127f75b4ff94e5"
+      "vertex": "4e63506a745f4398a109413d4a7237f2e89fdfe4a2e0f4804723abe2c751b166",
+      "fragment": "f15f20ed67f4eae8fab5c94f5dd527ce25abab81c5b9c993153a307d5e33e02e"
     },
     {
       "webgl": true,
       "index": 3,
       "shadow": true,
-      "vertex": "fa869dc2aaf8d0b213d79660254044624717b338160cd2b7ae770b6a09d52b90",
-      "fragment": "38a896661ad934b57f8253ace80cb5f778ea67a1130eb8b5cfdb82888966ae6c"
+      "vertex": "dcbf97edd05418a5f76e3c1f54e106eb3b8b37c1f38b08de9da60ea560d46c85",
+      "fragment": "aa1882dd55066d919186760419c01213e4d654c9fc506bd9e32ab6443466c8c7"
     },
     {
       "webgl": true,
       "index": 4,
       "shadow": false,
-      "vertex": "c04578485d5c94e281f837dcda04742a3de82e5acba3143857f7de965fb2523e",
-      "fragment": "fbe3be5f0da2861724e79d23b5651565c286dfc37b600eddcd9581d00cf88d31"
+      "vertex": "3490f391d31c0d1a900abd5a58cacead4872ec68b8d8a6b33ef48ee5d621cf76",
+      "fragment": "daae9ac818794b028135aa4e6e436d4c1aec13cc8c37e610081923f610ab93cc"
     },
     {
       "webgl": true,
       "index": 4,
       "shadow": true,
-      "vertex": "6694cbb89795bdad546958370c21a406eb15f6ee27335b94f4cd3123feb40525",
-      "fragment": "38a896661ad934b57f8253ace80cb5f778ea67a1130eb8b5cfdb82888966ae6c"
+      "vertex": "02f086692c42fcd51ced3f7a85c1d457d8576731ffa73ba0b4b7a23b61b58c00",
+      "fragment": "aa1882dd55066d919186760419c01213e4d654c9fc506bd9e32ab6443466c8c7"
     }
   ]
 }

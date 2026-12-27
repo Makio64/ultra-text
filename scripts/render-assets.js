@@ -19,12 +19,12 @@ const files = new Map([
 ])
 
 // Only the published modules, test page and font are needed on a device.
-export function renderAssets(build) {
+export function renderAssets(build, three = packageDir('three')) {
   if (!existsSync(join(build, 'index.js')))
     throw Error(`Missing build in ${build}. Run pnpm build first.`)
   const sources = {
     dist: build,
-    three: packageDir('three'),
+    three,
     pretext: packageDir('@chenglou/pretext'),
   }
   return (name) => {

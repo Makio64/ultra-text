@@ -320,29 +320,10 @@ describe('SDF no-colour shader compatibility with the pre-emoji baseline', () =>
         { motion: { mode: 'slide-up' }, ...configurations[recorded.index]!, tone: false },
         { ...recorded, untrimmed: true, depthWrite: !recorded.shadow },
       )
-      const changedForEffectsHoist = recorded.index === 1 && (!recorded.webgl || !recorded.shadow)
-      const changedForReadFillUv = recorded.index === 2
-      const changedForHighTapScale = recorded.index === 3 && !recorded.shadow
-      if (
-        recorded.vertex &&
-        !changedForEffectsHoist &&
-        !changedForReadFillUv &&
-        !changedForHighTapScale
-      )
-        expect(hash(shader.vertex)).toBe(recorded.vertex)
-      if (changedForReadFillUv) expect(shader.vertex).toContain('vUltraFillUv')
-      // The original effects hashes contain an invalid same-scope WGSL let
-      // redeclaration, Wave 1 hoisted shared derivatives in effects beauty,
-      // Wave 2 doubles the per-tap ramp scale in high-quality beauty to cancel rook blur,
-      // and ReadVaryingWriteNode emits vUltraFillUv after extendVertex (avoiding dead writes).
-      // Preserve every other baseline hash (standard beauty, all shadow maps, browser shaping).
-      if (
-        recorded.fragment &&
-        !changedForEffectsHoist &&
-        !changedForReadFillUv &&
-        !changedForHighTapScale
-      )
-        expect(hash(asRecorded(shader.fragment))).toBe(recorded.fragment)
+      // The r188 pins include the effects, fill UV and high-quality tap changes.
+      if (recorded.vertex) expect(hash(shader.vertex)).toBe(recorded.vertex)
+      if (recorded.index === 2) expect(shader.vertex).toContain('vUltraFillUv')
+      if (recorded.fragment) expect(hash(asRecorded(shader.fragment))).toBe(recorded.fragment)
       if (!recorded.webgl) expect(redeclared(shader.fragment)).toEqual([])
       if (!recorded.shadow) {
         const beauty = generate(

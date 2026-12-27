@@ -139,6 +139,7 @@ function runAgainstAlternateThree(altThreeDir) {
 
     mkdirSync(join(stageDir, 'tests'), { recursive: true })
     cpSync(join(root, 'tests/three-compat.test.ts'), join(stageDir, 'tests/three-compat.test.ts'))
+    cpSync(join(root, 'tests/slug.test.ts'), join(stageDir, 'tests/slug.test.ts'))
     cpSync(join(root, 'tests/sdf-shaders.test.ts'), join(stageDir, 'tests/sdf-shaders.test.ts'))
     cpSync(join(root, 'tests/helpers'), join(stageDir, 'tests/helpers'), { recursive: true })
     cpSync(join(root, 'tests/fixtures'), join(stageDir, 'tests/fixtures'), { recursive: true })
@@ -162,6 +163,7 @@ function runAgainstAlternateThree(altThreeDir) {
           include: [
             'src/**/*.ts',
             'tests/three-compat.test.ts',
+            'tests/slug.test.ts',
             'tests/sdf-shaders.test.ts',
             'tests/helpers/shader-renderer.ts',
             'tests/helpers/multi-target.ts',
@@ -179,7 +181,7 @@ function runAgainstAlternateThree(altThreeDir) {
     run(binPath('tsc'), ['-p', 'tsconfig.build.json'], stageDir)
     run(binPath('tsc'), ['-p', 'tsconfig.compat.json', '--noEmit'], stageDir)
 
-    run(binPath('vitest'), ['run', 'tests/three-compat.test.ts'], stageDir)
+    run(binPath('vitest'), ['run', 'tests/three-compat.test.ts', 'tests/slug.test.ts'], stageDir)
 
     const baseline = readJson(join(stageDir, 'tests/fixtures/sdf-shader-baseline.json'))
     if (altVersion === baseline.three) {
@@ -211,7 +213,12 @@ run(binPath('vite'), ['build'])
 run(binPath('tsc'), ['-p', 'tsconfig.build.json'])
 run(binPath('tsc'), ['-p', 'tsconfig.json', '--noEmit'])
 run(binPath('tsc'), ['-p', 'tsconfig.node.json', '--noEmit'])
-run(binPath('vitest'), ['run', 'tests/three-compat.test.ts', 'tests/sdf-shaders.test.ts'])
+run(binPath('vitest'), [
+  'run',
+  'tests/three-compat.test.ts',
+  'tests/slug.test.ts',
+  'tests/sdf-shaders.test.ts',
+])
 verifyBuiltEntryImports(root)
 console.log(`[three-compat] repo three@${repoThreePkg.version} passed!`)
 

@@ -10,9 +10,9 @@ import {
   WGSLNodeBuilder,
   type Material,
 } from 'three/webgpu'
-import { storage } from 'three/tsl'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
+import { attributeStorage } from '../src/text/storageNode.js'
 import { SlugMaterial } from '../src/slug/SlugMaterial.js'
 import { SdfTextMaterial } from '../src/text/SdfTextMaterial.js'
 import { WindfoilMaterial } from '../src/windfoil/WindfoilMaterial.js'
@@ -425,8 +425,8 @@ describe('batched glyph geometry', () => {
     const curves = new StorageBufferAttribute(new Float32Array(12), 2)
     const rows = new StorageBufferAttribute(new Uint32Array([0, 1, 0, 0, 0, 0]), 1)
     const material = new SlugMaterial({
-      curves: storage(curves, 'vec2', curves.count).toReadOnly(),
-      rows: storage(rows, 'uint', rows.count).toReadOnly(),
+      curves: attributeStorage(curves, 'vec2').toReadOnly(),
+      rows: attributeStorage(rows, 'uint').toReadOnly(),
       motion: false,
       tone: false,
     })
@@ -460,8 +460,8 @@ describe('batched glyph geometry', () => {
     expect(builder.vertexShader).toContain('sdfGroupTransforms')
 
     const windfoil = new WindfoilMaterial({
-      curves: storage(curves, 'vec2', curves.count).toReadOnly(),
-      rows: storage(rows, 'uint', rows.count).toReadOnly(),
+      curves: attributeStorage(curves, 'vec2').toReadOnly(),
+      rows: attributeStorage(rows, 'uint').toReadOnly(),
       motion: false,
       tone: false,
     })

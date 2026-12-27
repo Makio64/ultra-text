@@ -7,6 +7,7 @@ import {
   vec2,
   vec3,
   viewportSize,
+  wgsl,
 } from 'three/tsl'
 
 import type { GlyphVertexExtension, SharedMvpColumns } from '../text/GlyphTextMaterial.js'
@@ -49,9 +50,9 @@ const PIXEL_METRICS_AUTO_WGSL =
 const PIXEL_METRICS_WGSL =
   'fn slug_pixel_metrics(p:vec2f,dy:vec2f)->vec4f{let dx=dpdx(p);' + PM_TAIL
 
-const CODE_KEYS: Record<string, { isGlobal: () => boolean }> = {}
-const g0 = () => false
-const codeKey = (fn: string) => (CODE_KEYS[fn] ??= { isGlobal: g0 })
+// Reuse each declaration within a build. Three's code node registers it with the
+// shader stage on both r187 and r188, which split allocation from inclusion.
+const codeNodes = perBuilder((): Record<string, ReturnType<typeof wgsl>> => ({}))
 
 class WgslCallNode extends Node {
   static readonly type = 'UltraSlugWgslCallNode'
@@ -84,13 +85,12 @@ class WgslCallNode extends Node {
 
   override generate(builder: NodeBuilder): string {
     const b = builder as unknown as {
-      shaderStage: string
       getNodeProperties(n: Node): Record<number, { build(b: NodeBuilder): string }>
-      getCodeFromNode(n: object, t: string, s?: string): { code: string }
     }
     const p = b.getNodeProperties(this)
     for (let i = this.#n; i < this.#a.length; i++) p[i]!.build(builder)
-    b.getCodeFromNode(codeKey(this.#fn), 'void', b.shaderStage).code = this.#c
+    const code = (codeNodes(builder)[this.#fn] ??= wgsl(this.#c))
+    code.build(builder, 'void')
     const out: string[] = []
     for (let i = 0; i < this.#n; i++) out.push(p[i]!.build(builder))
     return `${this.#fn}(${out.join(',')})`

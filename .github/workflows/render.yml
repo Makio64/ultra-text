@@ -33,4 +33,8 @@ jobs:
           curl -fsSL --retry 3 https://registry.npmjs.org/ultra-text/-/ultra-text-1.5.0.tgz -o baseline.tgz
           echo "4448cdc2e3a509f873eea29abd13d8c31f7655563df90c03bcd78f4a89a978c1  baseline.tgz" | sha256sum --check
           tar xzf baseline.tgz package/dist
-      - run: pnpm check:render --software --baseline reports/baseline/package/dist
+          # The published Slug shaders require r187. The candidate uses the repo's r188.
+          npm install --prefix . --no-save --no-package-lock --ignore-scripts three@0.187.0
+      - run: >-
+          pnpm check:render --software --baseline reports/baseline/package/dist
+          --baseline-three reports/baseline/node_modules/three

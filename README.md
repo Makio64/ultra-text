@@ -44,16 +44,17 @@ retained `THREE.Group` (or packed typed arrays from `ultra-text/vanilla`).
 
 ## Install
 
-For Three.js, React Three Fiber or TresJS, keep a single copy of Three.js r187 or later.
+For Three.js, React Three Fiber or TresJS, keep a single copy of Three.js. The default
+for development and testing is r188. Existing apps on r187 are supported.
 
 ```sh
-npm install ultra-text three
-npm install --save-dev @types/three  # TypeScript, same minor as three
+npm install ultra-text three@0.188
+npm install --save-dev @types/three@0.188  # TypeScript, same minor as three
 ```
 
 For raw WebGPU, install just `npm install ultra-text`. The vanilla entries have no Three.js
 runtime dependency. Their shared declarations reference Three.js types, so for full
-TypeScript declaration checks install `@types/three@0.187` as a dev dependency.
+TypeScript declaration checks install `@types/three@0.188` as a dev dependency.
 
 ### Using a coding agent
 
@@ -1177,7 +1178,9 @@ Run `pnpm build` before the rendering checks. They use installed Chrome and WebG
 the WebGL2 fallback. Pass `--software` for SwiftShader on a machine without a hardware GPU.
 To compare the exact RGBA output with another build, run
 `pnpm check:render --baseline /path/to/previous/dist`. Both builds use the same browser,
-fonts and device. The render workflow checks against the pinned 1.5.0 npm package.
+fonts and device. For a baseline that requires a different Three.js version, add
+`--baseline-three /path/to/previous/node_modules/three`. The render workflow uses
+Three.js r187 for the pinned 1.5.0 npm package and r188 for the current build.
 
 For a physical device, run the following with a certificate trusted by the phone and
 valid for the host on your local network. Open the printed URL in the phone's browser

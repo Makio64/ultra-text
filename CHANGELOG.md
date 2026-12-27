@@ -8,6 +8,8 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- Three.js r188 is the default for development, examples and tests. The peer range
+  remains `>=0.187.0`.
 - Large CPU SDF bakes use overlapping strips to keep the WebAssembly SIMD encoder
   within its workspace limit, including when the full mask would exceed 64 MiB.
 - Repeated DOM captures reuse cached grapheme clusters. Resizing retained SDF text
@@ -15,6 +17,11 @@ All notable changes to this project are documented here. The format follows
 - `TextBatch` skips redundant text node writes and coalesces adjacent placement
   uploads in place.
 - Slug and Windfoil validate and copy outline bounding boxes in one pass.
+
+### Fixed
+
+- Slug registers its WGSL helper functions with Three.js r188 so its shaders compile
+  on WebGPU.
 
 ## [1.7.0] - 2026-12-25
 
