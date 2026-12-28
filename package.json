@@ -68,6 +68,10 @@
       "types": "./dist/sdf.d.ts",
       "import": "./dist/sdf.js"
     },
+    "./three-sdf": {
+      "types": "./dist/three-sdf.d.ts",
+      "import": "./dist/three-sdf.js"
+    },
     "./slug": {
       "types": "./dist/slug.d.ts",
       "import": "./dist/slug.js"

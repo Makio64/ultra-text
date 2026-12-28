@@ -143,6 +143,7 @@ export default defineConfig({
         index: sourceEntry,
         vanilla: vanillaEntry,
         sdf: fileURLToPath(new URL('./src/sdf.ts', import.meta.url)),
+        'three-sdf': fileURLToPath(new URL('./src/three-sdf.ts', import.meta.url)),
         slug: slugEntry,
         'slug-vanilla': slugVanillaEntry,
       },
