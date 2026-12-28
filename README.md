@@ -312,6 +312,14 @@ measurement, the whole group takes the usual DOM path. Proportional digits, sign
 wrapping are safe to use. They can cost more to update. Batch edits together to avoid
 repeated layout reads. Call `counters.removeFromParent()` and `counters.dispose()` on teardown.
 
+## Prebaked WebGPU captions
+
+At build time, pass styled caption elements to `bakeSdfLines` from `ultra-text/vanilla`. It creates a single binary file with one shared monochrome atlas, fixed layouts and source indices for revealing each line. Import `decodeBakedSdf` and `createVanillaSdfPipelineAsync` from `ultra-text/sdf` in the player. A prepared batch draws into your render pass and accepts a source character cutoff, including spaces across line wraps. The player needs neither Three.js nor a live DOM capture. Keep interactive controls and accessible text in HTML.
+
+For a typewriter effect in HTML, import `createTextReveal` from `ultra-text/sdf`. Call `const offsets = createTextReveal(text)` once per line. At step `n`, use `offsets[n]` as the UTF-16 end offset for a DOM range or `text.slice(0, offsets[n])`. A step counts one Unicode code point, including whitespace. Combining marks and joined emoji appear together.
+
+See the [baking and playback guide](https://github.com/Makio64/ultra-text/blob/main/docs/baked-sdf.md) for a complete example.
+
 ## TresJS, React Three Fiber, and Vanilla JS
 
 Copy a starter once, then use declarative `<UltraText css={...}>Hello WebGPU</UltraText>` or live HTML capture `<UltraText source={source} />` (React/Vue), or [import `ultra-text/vanilla` directly](#engine-agnostic-vanilla-js-ultra-textvanilla) without Three.js:

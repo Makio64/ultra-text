@@ -6,6 +6,16 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `createTextReveal` from `ultra-text/sdf` or `ultra-text/vanilla` returns
+  grapheme-safe DOM offsets for revealing one line of text.
+- `bakeSdfLines` from `ultra-text/vanilla` captures a set of styled HTML captions
+  into one file with a shared atlas and per-line reveal positions.
+- `ultra-text/sdf` draws retained monochrome WebGPU text in an existing render pass.
+  It supports fixed binary atlas and layout assets and a source-order reveal cutoff
+  that includes spaces and wraps.
+
 ### Changed
 
 - Three.js r188 is the default for development, examples and tests. The peer range
@@ -20,6 +30,8 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- Keep letters in adjacent visible spans when a browser assigns the full ligature
+  width to the first span. Correct the midpoint of collapsed pairs in plain text.
 - Slug registers its WGSL helper functions with Three.js r188 so its shaders compile
   on WebGPU.
 

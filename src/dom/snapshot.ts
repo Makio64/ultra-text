@@ -1316,8 +1316,17 @@ export function kernFastWords(
         }
         pw = canvasPairWidthAt(layoutFont, widths, pairWidths, textData, i)
       }
-      prevC = c
       xs[i] = (rawX += pw - charW[i]!) + (i - ws) * letterSpacing
+      // A monospaced f ligature can absorb the whole first advance. Use
+      // the midpoint caret but keep the following pen and word width intact.
+      if (prevC === 102 && pw === charW[i] && !letterSpacing) {
+        xs[i] = rawX + pw / 2
+        if (i === we - 1) {
+          rawX += pw / 2
+          charW[i] = pw / 2
+        }
+      }
+      prevC = c
     }
     if (!skip) wWidth[w] = rawX + charW[we - 1]! + wLen * letterSpacing
   }
@@ -3224,6 +3233,45 @@ export function runSlowRangeTextNode(
     }
     utf16Offset = nextOffset
     if (measuresBaselines && (!grid[0] || grid[1])) s[54](bLeft, bWidth)
+    // Chromium can assign a ligature spanning inline nodes entirely to the first
+    // Range. Restore the midpoint caret so both letters keep their own glyph,
+    // style and sequence, without changing the advance of the pair.
+    if (
+      bWidth === 0 &&
+      bHeight > 0 &&
+      ci === 0 &&
+      s[41] &&
+      !s[39] &&
+      !s[35] &&
+      !blockStyle[14] &&
+      !letterSpacing &&
+      /^[fil]$/.test(share)
+    ) {
+      const prev = glyphs[runStart - 1]
+      if (
+        prev?.block === blockIndex &&
+        prev.glyphKey === asciiKeys[102] &&
+        prev.fontSize === fontSize &&
+        prev.lineBottom === (rootBottom - bBottom) * invScale
+      ) {
+        const width = bLeft - rootLeft - prev.originX / invScale
+        if (
+          width > 0 &&
+          Math.abs(width - prev.advance / invScale) < 0.1 &&
+          (!measuresKerning ||
+            Math.abs(me[3](layoutFont, widths, pairWidths, 'f' + share, 1) - width) < 0.1)
+        ) {
+          // The previous node's half advance depends on this sibling. Keep
+          // its word measurements, but don't cache the patched glyph slice.
+          if (s[22].at(-1)?.[1][6] === runStart) s[22].pop()
+          bWidth = width / 2
+          bLeft -= bWidth
+          if (prev.decorationWidth !== undefined) {
+            glyphs[runStart - 1] = { ...prev, decorationWidth: bWidth * invScale }
+          }
+        }
+      }
+    }
     const parts = !shown || share === cluster ? undefined : me[4](share, bLeft, bWidth, font)
     const partLen = parts ? parts.length : 1
     for (let part = 0; part < partLen; part++) {
@@ -3358,6 +3406,8 @@ export function runSlowRangeTextNode(
             charWidth
           if (
             Math.abs(pair) > 0.01 &&
+            // Keep the browser's midpoint caret when a ligature absorbs the first letter.
+            firstWidth + pair > 0.04 &&
             Math.abs(shownKern - pair / 2) <= Math.min(0.25, Math.abs(pair) / 4)
           ) {
             kernCarry = pair - shownKern
@@ -4858,10 +4908,6 @@ export function collectDomSnapshotSync(
         ]
       : undefined
   }
-  let lastTkInline: InlineStyle | undefined
-  let lastInlineTk = ''
-  let lastTkBlock: BlockStyle | undefined
-  let lastBlockTk = ''
   try {
     for (let blockIndex = 0; blockIndex < blocks.length; blockIndex++) {
       const block = blocks[blockIndex]!
@@ -4925,14 +4971,8 @@ export function collectDomSnapshotSync(
           templateInline = inline
           templateTextNode = block.firstChild as Text
           templateText = templateTextNode.data
-          tmplInlineTk =
-            inline === lastTkInline
-              ? lastInlineTk
-              : ((lastTkInline = inline), (lastInlineTk = inlineStyleKey(inline)))
-          tmplBlkTk =
-            blockStyle === lastTkBlock
-              ? lastBlockTk
-              : ((lastTkBlock = blockStyle), (lastBlockTk = blockStyleKey(blockStyle)))
+          tmplInlineTk = inlineStyleKey(inline)
+          tmplBlkTk = blockStyleKey(blockStyle)
           tmplScrollLeft = blockClipped ? block.scrollLeft : 0
           tmplScrollTop = blockClipped ? block.scrollTop : 0
           const tmpl = cachedBlockTemplates.get(block)

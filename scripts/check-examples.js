@@ -28,6 +28,7 @@ function collect(name, markdown, context = '') {
 }
 
 collect('quick-start', quickStart ?? '')
+collect('baked-sdf', read(join(root, 'docs/baked-sdf.md')))
 for (const heading of ['Fast counters', 'Prepare static text before a scene opens']) {
   const section = readme.split(`### ${heading}\n`)[1]?.split('\n## ')[0]
   collect(heading, section ?? '', scene)

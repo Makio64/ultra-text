@@ -88,3 +88,6 @@ export type {
 } from './types.js'
 export { svgToWindfoilOutlines } from './windfoil/svg/convert.js'
 export { windfoilOutlineFromSvgPaths } from './windfoil/svg/pathConverter.js'
+export * from './atlas/vanillaSdfPipeline.js'
+export { createGlyphReveal, createTextReveal } from './atlas/glyphReveal.js'
+export { bakeSdfLines, type BakeSdfLinesOptions } from './atlas/bakeSdfLines.js'
