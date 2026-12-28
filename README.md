@@ -91,8 +91,8 @@ See also [llms.txt](https://ultra-text.makio.io/llms.txt) and the
   Chromium, Firefox, and Safari/WebKit); `textBackend: 'auto'` selects hybrid Slug + SDF on WebGPU
   and falls back to `'sdf'` on WebGL2, while explicit `windfoil`/`slug` require WebGPU unless
   `fallback: 'sdf'` is set.
-- `@chenglou/pretext` (`^1.0.0`) is the only runtime dependency, loaded dynamically (~38 kB
-  min+brotli) only when `layoutEngine: 'pretext'` is requested.
+- There are no required runtime packages. The optional Canvas layout engine bundles the
+  Pretext functions it uses and loads them only when you request `layoutEngine: 'pretext'`.
 - `pnpm size` budgets the public entry at 80 kB minified with Brotli, excluding Three.js
   and separately budgeted features. The entry measures **79.7 kB**, down from **81.0 kB**
   in 1.5.0. This includes GPU encoding and upload. Retained SDF updates cost 4.0 kB,
@@ -1167,7 +1167,7 @@ include the cost of fonts and GPU modules.
 
 ## Development
 
-Node 22.23.2 (`.node-version`), pnpm 12.3.4, TypeScript 7 (`typescript` aliases TS 6 for eslint).
+Node 22.23.2 (`.node-version`), pnpm 12.31.0, TypeScript 7 (`typescript` aliases TS 6 for eslint).
 
 | Command               | Purpose                                                                                  |
 | --------------------- | ---------------------------------------------------------------------------------------- |

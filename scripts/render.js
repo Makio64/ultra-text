@@ -21,6 +21,7 @@ async function capture(browser, build, viewport, deviceScaleFactor, fallback, th
   const asset = renderAssets(build, three)
   const page = await browser.newPage({ viewport, deviceScaleFactor })
   const errors = []
+  const pretextRequests = []
   page.on('pageerror', (error) => errors.push(error.message))
   page.on('console', (message) => {
     if (message.type() === 'error') errors.push(message.text())
@@ -33,6 +34,9 @@ async function capture(browser, build, viewport, deviceScaleFactor, fallback, th
         contentType: 'text/html',
         body: `<!doctype html><meta charset="utf-8"><script type="importmap">${JSON.stringify({ imports })}</script>`,
       })
+    }
+    if (pathname.startsWith('/pretext/') || pathname === '/dist/dom/pretext.js') {
+      pretextRequests.push(pathname)
     }
     const path = asset(pathname.slice(1))
     if (!path) return route.abort()
@@ -54,6 +58,20 @@ async function capture(browser, build, viewport, deviceScaleFactor, fallback, th
         software,
         'Unexpected WebGPU adapter. Use --software for SwiftShader.',
       )
+    }
+    // A plain module consumer needs neither the external package nor an import map for Pretext.
+    if (build === dist) {
+      assert.deepEqual(pretextRequests, [])
+      const glyphCount = await page.evaluate(async () => {
+        const { collectDomSnapshot } = await import('/dist/vanilla.js')
+        const root = globalThis.document.body.appendChild(globalThis.document.createElement('div'))
+        root.innerHTML = '<p data-text-block>WebGPU layout</p>'
+        const layout = await collectDomSnapshot(root, { layoutEngine: 'pretext' })
+        root.remove()
+        return layout.glyphs.length
+      })
+      assert.ok(glyphCount > 0)
+      assert.deepEqual(pretextRequests, ['/dist/dom/pretext.js'])
     }
     assert.deepEqual(errors, [])
     const mode = fallback ? 'WebGL2' : result.adapter

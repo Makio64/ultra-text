@@ -1,5 +1,6 @@
 import { fileURLToPath, URL } from 'node:url'
 
+import { build } from 'esbuild'
 import { defineConfig, type Plugin } from 'vite'
 
 const sourceEntry = fileURLToPath(new URL('./src/index.ts', import.meta.url))
@@ -94,6 +95,33 @@ function firstFrameCompileHints(): Plugin {
   }
 }
 
+// Keep Pretext behind the dynamic layout import. Shipping the small ESM subset avoids
+// installing the complete upstream package or requiring an import map in the browser.
+function pretextModule(): Plugin {
+  return {
+    name: 'pretext-module',
+    apply: 'build',
+    async buildStart() {
+      const { outputFiles } = await build({
+        stdin: {
+          contents: `export { materializeRichInlineLineRange, prepareRichInline, walkRichInlineLineRanges }
+            from '@chenglou/pretext/rich-inline'`,
+          resolveDir: import.meta.dirname,
+        },
+        bundle: true,
+        format: 'esm',
+        target: 'esnext',
+        minify: true,
+        write: false,
+        banner: { js: '/*! Pretext contributors · MIT · see licenses/PRETEXT-MIT.txt */' },
+      })
+      const [module] = outputFiles
+      if (!module || outputFiles.length !== 1) this.error('Expected one Pretext module')
+      this.emitFile({ type: 'asset', fileName: 'dom/pretext.js', source: module.contents })
+    },
+  }
+}
+
 export default defineConfig({
   // Worker assets must resolve beside the installed package, not at the host's /assets root.
   base: './',
@@ -103,7 +131,7 @@ export default defineConfig({
     },
   },
   worker: { format: 'es' },
-  plugins: [firstFrameCompileHints()],
+  plugins: [firstFrameCompileHints(), pretextModule()],
   build: {
     target: 'esnext',
     outDir: fileURLToPath(new URL('./dist', import.meta.url)),
@@ -124,6 +152,7 @@ export default defineConfig({
       external: (id) =>
         id === 'three' || id.startsWith('three/') || id.startsWith('@chenglou/pretext/'),
       output: {
+        paths: { '@chenglou/pretext/rich-inline': './pretext.js' },
         preserveModules: true,
         preserveModulesRoot: fileURLToPath(new URL('./src', import.meta.url)),
         entryFileNames: '[name].js',

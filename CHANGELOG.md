@@ -27,6 +27,8 @@ All notable changes to this project are documented here. The format follows
 - `TextBatch` skips redundant text node writes and coalesces adjacent placement
   uploads in place.
 - Slug and Windfoil validate and copy outline bounding boxes in one pass.
+- Pretext layout now loads from the installed package on demand. It no longer needs
+  a separate runtime dependency or browser import map entry.
 
 ### Fixed
 

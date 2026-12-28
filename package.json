@@ -50,7 +50,8 @@
     "THIRD_PARTY_NOTICES.md",
     "licenses/WINDFOIL-APACHE-2.0.txt",
     "licenses/GLYPH-MIT.txt",
-    "licenses/SLUG-MIT.txt"
+    "licenses/SLUG-MIT.txt",
+    "licenses/PRETEXT-MIT.txt"
   ],
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
@@ -77,7 +78,7 @@
     },
     "./package.json": "./package.json"
   },
-  "packageManager": "pnpm@12.3.4",
+  "packageManager": "pnpm@12.31.0",
   "publishConfig": {
     "access": "public",
     "provenance": true
@@ -93,9 +94,9 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "test:coverage": "vitest run --coverage",
-    "size": "size-limit",
+    "size": "node scripts/check-size.js",
     "publint": "publint",
-    "attw": "attw --pack . --profile esm-only",
+    "attw": "node scripts/attw.js",
     "pack:check": "pnpm pack --dry-run",
     "check:device": "node scripts/render-device.js",
     "check:render": "node scripts/render.js",
@@ -106,9 +107,6 @@
     "prepack": "pnpm run build",
     "prepublishOnly": "pnpm run check"
   },
-  "dependencies": {
-    "@chenglou/pretext": "^1.0.0"
-  },
   "peerDependencies": {
     "three": ">=0.187.0"
   },
@@ -118,13 +116,14 @@
     }
   },
   "devDependencies": {
-    "@arethetypeswrong/cli": "^0.18.5",
+    "@arethetypeswrong/core": "^0.18.5",
+    "@chenglou/pretext": "1.0.0",
     "@eslint/js": "^10.0.1",
-    "@size-limit/preset-small-lib": "^13.0.3",
     "@types/node": "^26.6.11",
     "@types/three": "^0.188.0",
     "@typescript/native": "npm:typescript@~7.0.2",
     "@vitest/coverage-v8": "^5.1.2",
+    "esbuild": "^0.28.1",
     "eslint": "^10.16.0",
     "eslint-config-prettier": "^10.1.9",
     "globals": "^17.15.0",
@@ -132,7 +131,6 @@
     "playwright-core": "1.65.2",
     "prettier": "^3.10.2",
     "publint": "^0.3.25",
-    "size-limit": "^13.0.3",
     "three": "0.188.0",
     "typescript": "npm:@typescript/typescript6@^6.0.2",
     "typescript-eslint": "^8.69.0",
@@ -152,7 +150,7 @@
       "limit": "80 kB",
       "ignore": [
         "three",
-        "@chenglou/pretext",
+        "./dist/dom/pretext.js",
         "./dist/dom/domExtras.js",
         "./dist/atlas/cpuAtlas.js",
         "./dist/dom/browserShaping.js",
@@ -193,7 +191,7 @@
       "limit": "15 kB",
       "ignore": [
         "three",
-        "@chenglou/pretext",
+        "./dist/dom/pretext.js",
         "./dist/atlas/appendAtlas.js",
         "./dist/dom/snapshot.js",
         "./dist/atlas/rasterize.js",
@@ -207,7 +205,7 @@
       "path": "dist/vanilla.js",
       "limit": "70 kB",
       "ignore": [
-        "@chenglou/pretext",
+        "./dist/dom/pretext.js",
         "./dist/dom/browserShaping.js",
         "./dist/dom/cssEffects.js",
         "./dist/dom/pretextLayout.js",
@@ -228,7 +226,7 @@
       "limit": "75 kB",
       "ignore": [
         "three",
-        "@chenglou/pretext",
+        "./dist/dom/pretext.js",
         "./dist/dom/domExtras.js",
         "./dist/dom/browserShaping.js",
         "./dist/dom/cssEffects.js",
@@ -250,7 +248,7 @@
       "path": "dist/slug-vanilla.js",
       "limit": "70 kB",
       "ignore": [
-        "@chenglou/pretext",
+        "./dist/dom/pretext.js",
         "./dist/dom/browserShaping.js",
         "./dist/dom/cssEffects.js",
         "./dist/dom/pretextLayout.js",
@@ -279,10 +277,15 @@
       "path": "dist/dom/pretextLayout.js",
       "limit": "10 kB",
       "ignore": [
-        "@chenglou/pretext",
+        "./dist/dom/pretext.js",
         "./dist/dom/clusters.js",
         "./dist/dom/textTransform.js"
       ]
+    },
+    {
+      "name": "optional Pretext engine",
+      "path": "dist/dom/pretext.js",
+      "limit": "39 kB"
     },
     {
       "name": "optional browser shaping",
@@ -300,7 +303,7 @@
       "limit": "50 kB",
       "ignore": [
         "three",
-        "@chenglou/pretext",
+        "./dist/dom/pretext.js",
         "./dist/windfoil/svg/convert.js",
         "./dist/windfoil/color.js",
         "./dist/windfoil/requests.js",
@@ -315,7 +318,7 @@
       "limit": "50 kB",
       "ignore": [
         "three",
-        "@chenglou/pretext",
+        "./dist/dom/pretext.js",
         "./dist/windfoil/svg/convert.js",
         "./dist/windfoil/color.js",
         "./dist/windfoil/requests.js",
@@ -383,7 +386,7 @@
       "limit": "50 kB",
       "ignore": [
         "three",
-        "@chenglou/pretext",
+        "./dist/dom/pretext.js",
         "./dist/windfoil/color.js"
       ]
     },
@@ -413,7 +416,7 @@
       "limit": "35 kB",
       "ignore": [
         "three",
-        "@chenglou/pretext",
+        "./dist/dom/pretext.js",
         "./dist/text/GlyphTextMaterial.js",
         "./dist/text/geometryUtils.js",
         "./dist/windfoil/coverage.js"

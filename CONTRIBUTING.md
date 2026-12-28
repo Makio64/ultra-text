@@ -4,7 +4,7 @@ Thanks for helping improve `ultra-text`.
 
 ## Development setup
 
-The repository uses Node 22.23.2 and pnpm 12.3.4. CI reads the same `.node-version` pin.
+The repository uses Node 22.23.2 and pnpm 12.31.0. CI reads the same `.node-version` pin.
 TypeScript 7 supplies `tsc` through the `@typescript/native` alias, while the `typescript`
 alias supplies the TypeScript 6 API needed by typescript-eslint.
 

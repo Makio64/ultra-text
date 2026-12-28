@@ -52,3 +52,9 @@ These files are used only by tests and are not part of the npm package:
 - `tests/fixtures/fonts/latin.ttf`: Noto Sans Regular by the Noto Project Authors,
   [SIL Open Font License 1.1](https://openfontlicense.org/); the license is in `latin-OFL.txt`
   beside it.
+
+## Pretext
+
+The optional Canvas layout engine in `dist/dom/pretext.js` bundles the rich inline layout
+functions from [Pretext](https://github.com/chenglou/pretext) 1.0.0. Copyright (c) 2026
+Pretext contributors. See the [MIT license](licenses/PRETEXT-MIT.txt).
