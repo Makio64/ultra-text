@@ -17,6 +17,9 @@ The starters create a WebGPU canvas. If a scene already has an initialized `WebG
 put just `UltraText` inside that scene. Mount the canvas on the client in SSR apps.
 Keep the HTML source outside the canvas. Give its parent and the canvas room to lay out.
 
+For Chinese, Japanese or Thai, put the [language-tagged HTML](./three-tsl.md#multilingual-html)
+in the source element. Keep `lang` on each line when rendering translated strings.
+
 ## React Three Fiber
 
 Use a callback ref with state so React passes the element on mount and on replacement.

@@ -14,8 +14,14 @@ Three.js types. In projects without those types, use `skipLibCheck: true` or ins
 
 ## SDF atlas and instance data
 
+For Chinese, Japanese or Thai, pass the [multilingual HTML](./three-tsl.md#multilingual-html)
+as `source` to the function below. Keep the language tags and select fonts with the
+required glyphs. Use the vanilla import shown here.
+
 Pass your engine's upload callback. It runs on initial capture and on subsequent changes.
-Draw with your own shader and release engine-owned buffers on teardown.
+Draw with your own shader and release engine-owned buffers on teardown. For plain one-colour
+glyphs, `createVanillaSdfPipelineAsync` from the same entry supplies the pipeline: see
+[Prebaked captions](#prebaked-captions).
 
 ```ts
 import { DomText, type VanillaGpuDevice } from 'ultra-text/vanilla'
@@ -53,6 +59,36 @@ export async function captureCard(
   integer pixel `line-height` (such as `20px` rather than `19.5px`) for mobile/iOS safety, and
   keep them on the fast path as described in
   [Large preformatted DOM capture](./three-tsl.md#large-preformatted-dom-capture).
+
+## Prebaked captions
+
+For fixed text, `bakeSdfLines(elements)` from `ultra-text/vanilla` writes one binary file at build
+time. `ultra-text/sdf` draws it without DOM capture, fonts or Three.js:
+
+```ts
+import { createVanillaSdfPipelineAsync, decodeBakedSdf } from 'ultra-text/sdf'
+
+export async function loadCaption(
+  device: GPUDevice,
+  format: GPUTextureFormat,
+  bytes: Uint8Array,
+  transform: ArrayLike<number>,
+) {
+  const pipeline = await createVanillaSdfPipelineAsync(device, { format })
+  const { atlas, layouts } = decodeBakedSdf(bytes)
+  const { glyphs, reveal } = layouts[0]!
+  // batch.draw(pass) shows the line, batch.draw(pass, 12) its first 12 characters.
+  return pipeline.prepare(atlas, glyphs, { transform, reveal })
+}
+```
+
+`transform` is a column-major 4×4 matrix from local units (Y up) to clip space. Match `format`,
+`sampleCount` and `depthFormat` to the pass, and call `batch.dispose()` after the last submit. The
+[guide](https://github.com/Makio64/ultra-text/blob/main/docs/baked-sdf.md) has the whole bake and
+playback code.
+
+For a typewriter effect on the same line in HTML, `createTextReveal(text)` from `ultra-text/sdf`
+returns the UTF-16 end offset of each step, with combining marks and joined emoji kept together.
 
 ## Slug glyphs in a render pass
 

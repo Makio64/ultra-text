@@ -50,12 +50,13 @@ For static scenes you can render once after adding the text and again on changes
 | Option                 | Default             | Notes                                                                                                                                                                                                                                                                            |
 | ---------------------- | ------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `textBackend`          | `'sdf'`             | `'sdf'` (atlas), `'slug'` (dual-ray curves), `'windfoil'` (row-band curves), or `'auto'` (hybrid Slug + SDF on WebGPU, SDF fallback on WebGL2).                                                                                                                                  |
+| `maxProjectedEmPx`     | unset               | Positive, finite upper bound on the largest projected em in framebuffer pixels for `textBackend: 'auto'`. Omit it when zoom or scale is unknown.                                                                                                                                 |
 | `atlasMode`            | `'auto'`            | SDF only: `'auto'` (GPU AA-EDT with multi-worker CPU EDT fallback; selects CPU for small cold monochrome atlases `<= 1,048,576` texels, `padding <= 12`, no mipmaps on Windows RTX 5060 Laptop / Radeon 780M / Blackwell / RDNA 3 unless GPU is prewarmed), `'gpu'`, or `'cpu'`. |
-| `quality`              | `'standard'`        | SDF only: `'standard'` (1 tap, smallest) or `'high'` (4-tap sampling + mipmaps + up to 4× anisotropy).                                                                                                                                                                           |
-| `bakeSize / padding`   | `96 / 12`           | SDF texel size and field range (`maxAtlasSize` defaults to `2048`; enable `adaptiveBakeSize` near overflow—automatically enabled when the capture holds shaped text).                                                                                                            |
+| `quality`              | `'standard'`        | SDF only: `'standard'` (1 tap, smallest) or `'high'` (four samples + mipmaps, for small or angled text).                                                                                                                                                                         |
+| `bakeSize / padding`   | `96 / 12`           | SDF texel size and field range (`maxAtlasSize` defaults to `2048`; text that overflows it is baked smaller unless `adaptiveBakeSize: false`).                                                                                                                                    |
 | `layoutEngine`         | `'range'`           | Browser `Range` fidelity, or lazy `'pretext'` Canvas layout (code points only).                                                                                                                                                                                                  |
 | `textShaping`          | `'auto'`            | Shaped clusters for combining marks, Indic/SE Asian syllables, conjoining jamo, and joining scripts (`'none'` for code points alone, `'browser'` for whole-run shaping such as Latin `fi` ligatures via Range + SDF).                                                            |
-| `cjkLineBreaking`      | `true`              | CJK reflow breaks between ideographs, kana, and Hangul (`false` keeps only captured breaks).                                                                                                                                                                                     |
+| `cjkLineBreaking`      | `true`              | CJK reflow breaks between ideographs, kana, and Hangul (`false` keeps only captured breaks, as CSS `word-break: keep-all` does for its text).                                                                                                                                    |
 | `rtlReflow`            | `true`              | Reflow RTL blocks from their right edge (Range engine only; `false` reflows from left).                                                                                                                                                                                          |
 | `renderBundle`         | `false`             | Replay generated draws in a WebGPU render bundle for a dedicated static HUD pass (also supported by `TextBatch`). Bundles render separately from ordinary transparent meshes.                                                                                                    |
 | `tone`                 | on                  | Matches browser ink weight; pass `{ backdrop: '#0b0b0d' }` when light text sits over a dark 3D scene, or `false` for exact coverage.                                                                                                                                             |
@@ -71,6 +72,42 @@ For static scenes you can render once after adding the text and again on changes
 | `pixelSnap`            | `false`             | Snaps lines/glyph origins to browser pixel grids for crisp flat 1:1 overlays.                                                                                                                                                                                                    |
 | `castShadow / side`    | `true / FrontSide`  | Set `castShadow: false` to skip shadow-map draws; `DoubleSide` for two-sided text.                                                                                                                                                                                               |
 | `signal / onError`     | `—`                 | Abort builds cleanly; handle errors from observer-triggered async rebuilds.                                                                                                                                                                                                      |
+
+## Multilingual HTML
+
+Give each block its own language. This lets the browser select regional Chinese and
+Japanese glyphs. Use a font that covers the text and keep the line height large enough
+for stacked Thai marks. Check the installed fonts or supply webfonts before capture.
+
+```html
+<section id="garden" style="font: 24px/40px sans-serif; color: white">
+  <div data-text-block lang="zh-Hans">清晨，花园里的花开了。</div>
+  <div data-text-block lang="zh-Hant">清晨，花園裡的花開了。</div>
+  <div data-text-block lang="ja">朝の庭に花が咲きました。</div>
+  <div data-text-block lang="th">เช้านี้ดอกไม้บานในสวน</div>
+</section>
+```
+
+```ts
+import { DomText } from 'ultra-text'
+
+const garden = document.getElementById('garden')
+if (!garden) throw new Error('Missing #garden')
+await document.fonts.ready
+const text = await DomText.create(renderer, garden, {
+  anchor: 'center',
+  textBackend: 'sdf',
+  layoutEngine: 'range',
+  textShaping: 'browser',
+})
+scene.add(text)
+```
+
+The default `'auto'` keeps Thai marks with their bases and supports per-glyph motion.
+The example uses `'browser'` for whole runs. For Thai word boundaries, resize the source
+and let the observer rebuild it. With `observe: false`, call `await text.rebuild()` yourself.
+Use `text-size-adjust: none` with the WebKit prefix as well on mobile capture hosts.
+See the [language demo](https://ultra-text.makio.io/demo?sample=languages&textBackend=sdf).
 
 ## TSL custom `fill` and `vertex` hooks
 
@@ -98,6 +135,23 @@ scene.add(copy)
 - `fill` receives `{ uv, position, color, colorWeight, glyphIndex }` and returns linear RGBA `Node<'vec4'>`; coverage, `tone`, DOM opacity, and scene shadows still apply.
 - `vertex` receives `{ position, center, uv, glyphIndex, sequence, rect, clip }` after built-in motion and returns displaced local `Node<'vec3'>` (runs on both beauty and shadow passes; block `clip` is computed beforehand so Z waves do not clip).
 
+## Automatic selection
+
+For a fixed HUD sharing the same code as a zoomable panel, supply the maximum em in
+framebuffer pixels. A 20 CSS px font at 1:1 with renderer pixel ratio capped at 2 fits
+this example. A bound safely below the SDF switch skips all curve work, including
+custom outline providers. Omit it if any view can exceed it.
+
+```ts
+import { DomText } from 'ultra-text'
+
+const hud = await DomText.create(renderer, source, {
+  textBackend: 'auto',
+  maxProjectedEmPx: 40,
+})
+scene.add(hud)
+```
+
 ## Analytic Slug & Windfoil outlines
 
 - Use `ultra-text` with `textBackend: 'auto'` for hybrid Slug + SDF on WebGPU and SDF on WebGL2.
@@ -124,6 +178,52 @@ scene.add(copy)
 - **Hybrid size switch (`sdfBelowPx`)**: on `windfoil` or `slug` options (with SDF companion fallback), glyphs smaller than `sdfBelowPx` device px/em draw from an SDF companion atlas while larger glyphs stay analytic (set near `bakeSize`; colour/layered glyphs stay vector).
 - **Vertical & shaped text**: CSS `writing-mode` (`vertical-rl`, `vertical-lr`, `sideways-rl`, `sideways-lr`) and `text-orientation` capture in columns (`TextBlockLayout.vertical: true`, `GlyphRequest.rotation?: 90 | -90`), and `reflow()` leaves vertical blocks as captured (resize with `rebuild()`).
 
+## Static text with `ultra-text/mini`
+
+Import `DomText` for an HTML element or `Text` for a centred string. Each creates one Three.js
+`Mesh` without a renderer argument. Both run on `WebGPURenderer` with WebGPU or its WebGL2 fallback.
+
+```ts
+import { DomText, Text, type TextOptions } from 'ultra-text/mini'
+
+const card = new DomText(source, { opacity: 0.9 }) // 1 CSS px = 1 unit, origin at the bottom left
+const options: TextOptions = { font: '600 64px Inter', color: '#ffcc00' }
+const label = new Text('Hello', options) // centred
+for (const text of [card, label]) text.scale.setScalar(0.01) // 100 px to a unit
+label.position.set(1, -0.5, 0) // below the card, whose bottom left is at the origin
+await Promise.all([card.ready, label.ready])
+scene.add(card, label)
+```
+
+- Both accept `MeshBasicNodeMaterial` options such as `opacity` and `side`. They reserve `colorNode`
+  and `transparent` for drawing the letters. `DomText` reads its colours from the page and has no
+  `color` option.
+- `TextOptions` from `ultra-text/mini` requires a CSS `font` shorthand. Choose its size in device
+  pixels to match the text on screen. Use `\n` to start a new line. Keep the texture under 8,192 px
+  per side to avoid a black frame.
+- Keep the source of `DomText` laid out. Hide it with `clip-path: inset(100%)` so it stays readable
+  by screen readers.
+- After changing the element or `label.text`, await the corresponding mesh's `rebuild()`. Call
+  `dispose()` on cleanup. To draw twice, create a second instance. Cloning is unsupported.
+  Avoid calling `rebuild()` from a `MutationObserver` on `document.body` because drawing briefly
+  adds a canvas there and would trigger a loop.
+- Use the root `ultra-text` entry for observers, motion, shadows, outlines, underlines, strikethrough,
+  lighting, batching, vertical text or emoji colours. In the static meshes, emoji take the colour of
+  the text, and blue, green and black ones nearly vanish. U+FE0E after a sign such as ✔ draws it as
+  plain text.
+- `DomText` ignores CSS `opacity`, `visibility: hidden`, clipping (`overflow`, `line-clamp`, ellipsis,
+  closed `<details>`), `font-stretch`, `font-variant-numeric`, `font-feature-settings`,
+  `font-variation-settings`, `all-small-caps`, `::first-letter` and `::first-line`. Set the weight of
+  a variable font with `font-weight`.
+- `DomText` draws text nodes only. It skips `::before` text, list markers, form values and automatic
+  hyphens. Use the icon's own character in the HTML for icon fonts, since only the ligatures
+  ff, fi, fj, fl, ffi and ffl stay whole. Text in web components, inline SVG and MathML is missing
+  or wrong.
+- Gradient text (`background-clip: text`) with `color: transparent` does not show. Write Turkish and
+  Greek capitals in the HTML instead of using `text-transform`, and `SS` for ß in Safari. With
+  `capitalize`, and in Arabic, keep inline elements around whole words. In Chrome and Firefox, `<ruby>`
+  text sits too far left. Keep the source out of a CSS `transform` or `zoom` that scales or rotates it.
+
 ## SVG capture, standalone shapes, and vector emoji
 
 - `svg: true` (or `{ render: 'bitmap', images: true, unsupported: 'error', maxPathData }`) captures inline `<svg>` elements using Range layout; shapes count in `stats.shapes`.
@@ -142,14 +242,24 @@ scene.add(copy)
 - `copy.options` holds frozen caller input. Recreate to change the backend, quality or shader hooks.
   `copy.setMotion({ mode: 'offset', speed: 0.8 })` switches static text to animated materials
   once, then updates uniforms. Render a new frame after manual changes.
-- `copy.reflow(cssWidth / pixelsPerUnit)` requires `reflowable: true`. It moves text only.
-  For rectangles, vertical blocks or `textShaping: 'browser'`, resize the source and rebuild.
+- `copy.reflow(cssWidth / pixelsPerUnit)` requires `reflowable: true`. It moves text only, and ends
+  lines where Chrome does: at spaces, after hyphens, between CJK characters and between Thai, Lao,
+  Khmer and Burmese words. For rectangles, vertical blocks, `textShaping: 'browser'`,
+  `white-space: nowrap`, soft hyphens or `overflow-wrap`, resize the source and rebuild.
   If you reapply a slider width in `onChange`, guard with `reason === 'rebuild'` because
   `reflow()` also fires a change event.
 - `await copy.rebuild()` rereads the DOM and can reuse the atlas. To force regeneration use
   `{ atlas: true }` on the root entry or `{ outlines: true }` on `DomSlug`.
 - Lower-level SDF stages (`collectDomSnapshot`, `rasterizeGlyphAtlas`, `buildSdfAtlas`, `createGlyphGeometry`, `SdfTextMaterial`, `createRectGeometry`, `createRectMaterial`, `reflowSnapshot`) let multiple meshes share one `SdfAtlas`; pass `sharedAtlas` (matching `quality` and `colorGlyphs` mode) and dispose `sharedAtlas` only after every consumer has been disposed.
+- For such labels alone, import `collectDomSnapshot`, `rasterizeGlyphAtlas`, `buildSdfAtlas`,
+  `createBatchedGlyphGeometry` and `SdfTextMaterial` from `ultra-text/three-sdf`. That entry
+  starts without the DOM controllers and the vector backends.
+- To start from letters made ahead of time, save an atlas to a file as the README's "Start from a
+  saved atlas" shows. In a bundled app, add the Vite plugin of its "Keep the compile hint in your
+  bundle", so Chrome compiles the library while it loads.
 - Many texts sharing an atlas and material can draw in 1 call via `createBatchedGlyphGeometry(snapshots, atlas, placements, motionPadding?)` (with `BatchedGlyphPlacement`: `{ position?, quaternion?, scale? }`); update individual placements in place with `updateBatchedGlyphPlacement(geometry, index, placement)`, bulk-write unit-identity `(x, y, z)` triples in one storage buffer upload with `updateBatchedGlyphPositions(geometry, positions, startIndexOrIndices?, count?)` (pass a numeric start index for contiguous writes or an `ArrayLike<number>` of indices for scattered writes, resetting any prior scale/rotation on affected texts), and recompute bounds with `refitBatchedGlyphBounds(geometry)`.
+- Text writes its motion to Three.js's `velocity` output for TRAA and motion blur: the object's
+  and the camera's, not `motion`, a `vertex` hook or a moved label.
 
 ## Preparing static SDF text
 
@@ -267,7 +377,7 @@ Measured on Apple M3 Max in Chrome `158.0.8127.108` WebGPU on the Cathedral of C
 
 ## `TextBatch`, GPU `billboard`, and `sizeAttenuation`
 
-`TextBatch` from `ultra-text` draws independently positioned labels in one call. The batched geometry requires WebGPU storage buffers. Use individual `Text` objects on WebGL2.
+`TextBatch` from `ultra-text` draws independently positioned labels in one call. It requires WebGPU, in compatibility mode too. Use individual `Text` objects on WebGL2.
 
 ```ts
 import { TextBatch } from 'ultra-text'
@@ -297,6 +407,8 @@ and `batch.dispose()`.
 - **Synchronous hot-path updates (zero DOM reads, GPU storage buffer upload)**:
   - `batch.setPosition(index, x, y, z)` / `batch.setPlacement(index, { position?, quaternion?, scale? })`
   - `batch.setPositions(positions, startOrIndices?, count?)` (preserves each item's `visible`, `scale`, and `quaternion`)
+    Reuse a `Float32Array` of xyz triples. For sparse changes, pack one triple per entry of
+    a `Uint32Array` of stable label indices and call `batch.setPositions(xyz, indices)`.
   - `batch.setVisible(index, visible)` (O(1) visibility toggle via `sdfGroupTransforms` scale)
   - `batch.refitBounds()` / `batch.setMotion(options)`
 - **Serialized async content operations**:
@@ -305,5 +417,9 @@ and `batch.dispose()`.
   - `await batch.add(item)` appends a new `TextBatchItem` and returns its stable item index.
   - `await batch.remove(index)` removes an item and rebuilds the compact batch geometry.
   - `batch.dispose()` idempotently frees geometry, material, atlas, and owned DOM elements.
+- **Labels in the page**: each text has a hidden label in the page, in index order, which
+  screen readers read. After the first 250 they sit in groups of 250, so style them with
+  `cssClass`, not by their place (`>`, `:nth-child`, `+`, `~`). Three seconds after the last text
+  change, a batch with the default layout frees the memory that only a rebuild needs.
 - **Inspecting state & options**: exposes `batch.count`, `batch.mesh`, `batch.stats` (`TextBatchStats`), and `batch.atlasTexture`. Defaults on `TextBatchOptions` match `DomTextOptions` except `anchor: 'center'`, `motion: { mode: 'none' }`, and `castShadow: false`.
 - **GPU `billboard` & `sizeAttenuation` on materials**: `billboard?: boolean | 'y'` (`TextBillboardMode`, default `false`) and `sizeAttenuation?: boolean` (default `true`) are also available directly on `SdfTextMaterial` (`SdfTextMaterialOptions`) for standalone or custom `createBatchedGlyphGeometry` meshes. `billboard: true` orients quads to the camera in view space (including Perspective and Orthographic cameras and optional Z-roll); `billboard: 'y'` keeps local `+Y` upright while rotating around Y toward the camera; `sizeAttenuation: false` maintains constant CSS-pixel screen size regardless of distance.

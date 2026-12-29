@@ -1,5 +1,7 @@
 # ultra-text performance measurements
 
+For the r188 rendering checks, see [Chinese, Japanese and Thai on iPhone and Windows](./languages/README.md).
+
 13 December 2026, Japan time. Both desktops ran Three.js r187 in Chrome 158.0.8127.108.
 We repeated both desktop comparisons with npm 1.5.0 and [checked first draw on iPhone](#iphone-first-draw-with-vite). Compare rows from the same machine, workload and method.
 

@@ -1,7 +1,7 @@
 {
   "name": "ultra-text",
-  "version": "1.7.0",
-  "description": "Real HTML & CSS rendered as live 3D WebGPU text in 1 draw call (SDF & analytic Slug) for Three.js TSL, R3F, TresJS, and vanilla WebGPU.",
+  "version": "1.8.0",
+  "description": "Live HTML & CSS as 3D text in one WebGPU draw call. SDF and Slug for Three.js TSL, R3F, TresJS and vanilla WebGPU, including Chinese, Japanese and Thai.",
   "keywords": [
     "three",
     "three.js",
@@ -21,6 +21,12 @@
     "r3f",
     "tresjs",
     "emoji",
+    "cjk",
+    "chinese",
+    "japanese",
+    "thai",
+    "multilingual",
+    "text-shaping",
     "svg",
     "vanilla",
     "slug",
@@ -152,9 +158,29 @@
       "limit": "5 kB"
     },
     {
+      "name": "mini entry (Three.js)",
+      "path": "dist/mini.js",
+      "limit": "1.7 kB",
+      "bundle": false
+    },
+    {
+      "name": "mini Text only (ESM)",
+      "path": "dist/mini.js",
+      "format": "esm",
+      "limit": "0.6 kB",
+      "import": "{ Text }"
+    },
+    {
+      "name": "mini DomText only (ESM)",
+      "path": "dist/mini.js",
+      "format": "esm",
+      "limit": "1.45 kB",
+      "import": "{ DomText }"
+    },
+    {
       "name": "public entry",
       "path": "dist/index.js",
-      "limit": "80 kB",
+      "limit": "85 kB",
       "ignore": [
         "three",
         "./dist/dom/pretext.js",
@@ -171,7 +197,6 @@
         "./dist/atlas/gpuColorBleed.js",
         "./dist/atlas/gpuMipmaps.js",
         "./dist/atlas/threeMips.js",
-        "./dist/atlas/jfaWgslFallback.js",
         "./dist/windfoil/shapes.js",
         "./dist/windfoil/svg/convert.js",
         "./dist/dom/svgCapture.js",
@@ -187,6 +212,7 @@
         "./dist/atlas/appendAtlas.js",
         "./dist/dom/snapshotIncremental.js",
         "./dist/dom/TextBatch.js",
+        "./dist/dom/preparedText.js",
         "./dist/text/directReflow.js",
         "./dist/windfoil/tracedOutlines.js",
         "./dist/dom/updateSdfContent.js"
@@ -195,11 +221,14 @@
     {
       "name": "optional TextBatch",
       "path": "dist/dom/TextBatch.js",
-      "limit": "15 kB",
+      "limit": "14.75 kB",
       "ignore": [
         "three",
         "./dist/dom/pretext.js",
+        "./dist/dom/batchRest.js",
+        "./dist/text/transformTexture.js",
         "./dist/atlas/appendAtlas.js",
+        "./dist/dom/fontCanvas.js",
         "./dist/dom/snapshot.js",
         "./dist/atlas/rasterize.js",
         "./dist/atlas/buildAtlas.js",
@@ -208,9 +237,26 @@
       ]
     },
     {
+      "name": "optional TextBatch rest",
+      "path": "dist/dom/batchRest.js",
+      "limit": "1.25 kB",
+      "ignore": [
+        "./dist/dom/markup.js",
+        "./dist/dom/snapshot.js"
+      ]
+    },
+    {
+      "name": "optional TextBatch transform texture",
+      "path": "dist/text/transformTexture.js",
+      "limit": "0.5 kB",
+      "ignore": [
+        "three"
+      ]
+    },
+    {
       "name": "vanilla entry (Three-free)",
       "path": "dist/vanilla.js",
-      "limit": "70 kB",
+      "limit": "75 kB",
       "ignore": [
         "./dist/dom/pretext.js",
         "./dist/dom/browserShaping.js",
@@ -220,7 +266,6 @@
         "./dist/atlas/colorRaster.js",
         "./dist/atlas/gpuColorBleed.js",
         "./dist/atlas/gpuMipmaps.js",
-        "./dist/atlas/jfaWgslFallback.js",
         "./dist/windfoil/svg/convert.js",
         "./dist/dom/svgCapture.js",
         "./dist/atlas/shapeRaster.js",
@@ -275,6 +320,14 @@
       "name": "optional DOM extras",
       "path": "dist/dom/domExtras.js",
       "limit": "12 kB",
+      "ignore": [
+        "three"
+      ]
+    },
+    {
+      "name": "optional prepared text",
+      "path": "dist/dom/preparedText.js",
+      "limit": "1 kB",
       "ignore": [
         "three"
       ]
@@ -348,7 +401,6 @@
         "./dist/atlas/gpuAtlas.js",
         "./dist/atlas/gpuMipmaps.js",
         "./dist/atlas/gpuColorBleed.js",
-        "./dist/atlas/jfaWgslFallback.js",
         "./dist/atlas/gpuCommon.js"
       ]
     },

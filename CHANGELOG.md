@@ -6,36 +6,243 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.8.0] - 2026-12-29
+
 ### Added
 
-- `createTextReveal` from `ultra-text/sdf` or `ultra-text/vanilla` returns
-  grapheme-safe DOM offsets for revealing one line of text.
 - `bakeSdfLines` from `ultra-text/vanilla` captures a set of styled HTML captions
   into one file with a shared atlas and per-line reveal positions.
 - `ultra-text/sdf` draws retained monochrome WebGPU text in an existing render pass.
-  It supports fixed binary atlas and layout assets and a source-order reveal cutoff
-  that includes spaces and wraps.
+  It reads that file (`encodeBakedSdf`, `decodeBakedSdf`), supplies the pipeline
+  (`createVanillaSdfPipeline`, `createVanillaSdfPipelineAsync`) and maps a source-order
+  reveal cutoff that includes spaces and wraps (`createGlyphReveal`).
+  `ultra-text/vanilla` exports the pipeline and reveal functions too.
+- `createTextReveal` from `ultra-text/sdf` or `ultra-text/vanilla` returns
+  grapheme-safe DOM offsets for revealing one line of text.
+- `ultra-text/three-sdf` exports the five parts for Three.js labels that share an atlas:
+  `collectDomSnapshot`, `rasterizeGlyphAtlas`, `buildSdfAtlas`, `createBatchedGlyphGeometry` and
+  `SdfTextMaterial`. It starts without the DOM controllers and the vector backends.
+- `ultra-text/mini` exports `DomText` for static HTML and `Text` for centred strings, plus
+  the `TextOptions` type. Each instance draws one Three.js mesh.
+- The README shows how to [start from a saved atlas](README.md#start-from-a-saved-atlas), so a first
+  frame does not have to draw its letters.
+- A Vite plugin in the README [keeps the compile hint](README.md#keep-the-compile-hint-in-your-bundle)
+  that bundlers drop. Chrome then compiles the library while it loads.
+- `maxProjectedEmPx` lets `textBackend: 'auto'` skip curve preparation for text that
+  stays safely below the SDF switch. Omit it when zoom is unrestricted.
+- The [performance inspector](https://ultra-text.makio.io/demo#performance) in the demo and
+  gallery counts rendered frames for three seconds and shares a scene link or PNG.
+- Simplified and Traditional Chinese, Japanese and Thai examples with language tags,
+  font guidance and WebGPU captures from iPhone and Windows.
 
 ### Changed
 
+- `adaptiveBakeSize` defaults to `true`: text with more than about 300 different Chinese or
+  Japanese characters is baked smaller instead of throwing, also while it grows. Text that
+  fits keeps its atlas unchanged, and `false` keeps the error.
+- Each of the four samples of high-quality SDF text covers half a pixel, for sharper small type
+  at its true weight: at 16 px it was about 15 % too light. Plain glyphs share one mip level
+  across the samples. Outlines and drop shadows use explicit gradients for stable edges. Slug
+  blends the two ray estimates without a division.
 - Three.js r188 is the default for development, examples and tests. The peer range
   remains `>=0.187.0`.
-- Large CPU SDF bakes use overlapping strips to keep the WebAssembly SIMD encoder
-  within its workspace limit, including when the full mask would exceed 64 MiB.
-- Repeated DOM captures reuse cached grapheme clusters. Resizing retained SDF text
-  reuses uniform depth across alignments and paragraphs.
-- `TextBatch` skips redundant text node writes and coalesces adjacent placement
-  uploads in place.
-- Slug and Windfoil validate and copy outline bounding boxes in one pass.
 - Pretext layout now loads from the installed package on demand. It no longer needs
   a separate runtime dependency or browser import map entry.
+- Ship smaller ESM modules and avoid loading outline code on devices limited to SDF.
+- The first `prepareSdfText` call loads the code that makes its copies (0.6 kB).
+- Skip repeated dense position packets and limit transform uploads for sparse label motion.
+- Reduce DOM measurements for wrapped browser-shaped text, including Chinese, Japanese and Thai.
+- Moving a batch of labels with motion padding skips per-label bounds expansion
+  when the full label already fits inside the batch bounds. Scaled or rotated labels
+  still use the exact bounds calculation.
+- Large CPU SDF bakes use overlapping strips to keep the WebAssembly SIMD encoder
+  within its workspace limit, including when the full mask would exceed 64 MiB.
+- DOM capture reuses glyph keys for repeated shaped clusters within a text node
+  and cached grapheme clusters across captures. Resizing retained SDF text reuses
+  uniform depth across alignments and paragraphs.
+- `TextBatch` skips redundant text node writes and reuses the same GPU upload
+  range for adjacent moves and for scattered moves once their ranges merge.
+- Slug and Windfoil validate and copy outline bounding boxes in one pass.
+  Large outline batches start the largest sheets first and reuse the prepared workers.
+- Reuse WebGPU atlas layouts by pass. Repeated CJK text also needs less CPU work.
+- The error for too many different glyphs in one Slug text says what to do: split the text or
+  use SDF text.
+- The getting-started guide shows how to choose a text API, update a readout
+  only when its value changes and batch scoreboard updates.
+- An edit in a large `TextBatch` lays out the changed label's group of 250 hidden labels, not the
+  whole batch. With 10,000 labels, a new text with as many letters takes about 0.5 ms instead of
+  6 ms, and a longer text or a new label 5 to 8 ms instead of 11 ms (Chrome, M3 Max). Creating
+  them takes 5 to 10 % longer. Labels after the first 250 sit in groups of their own, so style
+  them with `cssClass`, not by their place in the page.
+- A `TextBatch` with the default layout frees the memory that only a rebuild needs three seconds
+  after its last text change. 10,000 plain labels keep 9 MB of JS heap instead of 19 MB, centered
+  or padded ones 9 MB instead of 46 MB, underlined ones about 20 MB instead of 30 MB. The labels
+  stay in the page, in order, for screen readers. The first longer text after that takes 6 to
+  15 ms more, once per page. A batch whose text changes more often than every three seconds keeps
+  everything.
+- Large text atlases are encoded in bands. 500 different Chinese characters need 10.3 MB
+  of GPU memory at the peak instead of 23.2 MB. Working memory above 1 MiB is released with
+  its build.
+- Emoji atlases need about 25 % less GPU memory at the peak and one compute pass fewer.
+- The CPU atlas encoder frees its 6 to 24 MB of working memory ten seconds after its last use.
+- The first draw of text with `quality: 'high'` takes less than half the CPU time on WebGPU.
+- `reflow()` ends lines where Chrome does in more texts: after hyphens and dashes, beside emoji, at
+  `<wbr>`, and between the words of Thai, Lao, Khmer and Burmese. Headings, paragraphs, list items
+  and kept newlines inside one block keep their breaks, distances and indents, superscripts stay
+  raised, and `word-break: keep-all` keeps Korean words whole. Hyphenated numbers stay together
+  inside `white-space: nowrap`. Use `rebuild()` for spaces in those spans and for line breaks
+  generated by `::before` or `::after`.
+- `DomText` and `Text` use a finer mask for SDF glyphs larger than 2.5 times their `bakeSize`
+  (240 device pixels per em by default). This smooths curves without increasing atlas size or GPU
+  memory. Smaller text in the same element also benefits when it shares those glyphs.
 
 ### Fixed
 
-- Keep letters in adjacent visible spans when a browser assigns the full ligature
-  width to the first span. Correct the midpoint of collapsed pairs in plain text.
-- Slug registers its WGSL helper functions with Three.js r188 so its shaders compile
-  on WebGPU.
+- `TextBatch` labels now appear on devices that use WebGPU compatibility mode. Previously, the
+  first attempt to draw them could also hide the rest of the render pass.
+- With `renderBundle: true`, backgrounds stay behind the text and switching to a slide effect
+  updates the animation.
+- In the Three.js entries, translucent parts of emoji and bitmap SVGs show the background through
+  glass, bubbles, steam and partially opaque groups. Custom SDF shaders can read their opacity
+  through `colorLayer.opacity(uv)` when present. The Three.js-free entries keep their existing masks.
+- Curve text (`'windfoil'`, `'slug'`) with an outline or a shadow keeps its colour when it also
+  has emoji or bitmap icons and `setMotion()` first sets it in motion. The outline or shadow was
+  then drawn over the letters.
+- Fixed scrambled or missing glyphs when multiple SDF texts used different atlases
+  in the same renderer, including repeated draws of the same mesh. Each shadow-casting
+  text now samples its own atlas.
+- Slug text draws with Three.js r188 on WebGPU. Its shaders did not compile there, because
+  their WGSL helper functions were not registered.
+- Text no longer disappears on Three.js r188 when its `vertex` hook contains a TSL `If` and it
+  uses `textBackend: 'auto'` or `slug.sdfBelowPx`.
+- Curve text (`'slug'`, `'windfoil'`, `'auto'`, `DomSlug`) appears in bundled apps whose Content
+  Security Policy blocks WebAssembly, and with a very large `traceSize`. Its promise never settled.
+- Text, its backgrounds and underlines, `TextBatch` and vector shapes write their real motion to
+  Three.js's `velocity` output. Text that stood still flickered under TRAA and smeared in motion
+  blur. Motion inside the text (`motion`, a `vertex` hook, a moved label) is not part of it, and
+  labels that face the camera are off by a few pixels while it turns.
+- Text shows in a pass that writes normals, as for GTAO, SSR or SSGI, whatever its options. With the
+  size switch (`'auto'`, `sdfBelowPx`) plus a `motion`, `vertex`, `fill` or clip, and as a
+  `TextBatch` with a `motion` or `vertex`, it needed a ninth vertex buffer. The first frame lost
+  the whole pass, the next ones the text.
+- The first live edit of a text no longer leaves its new letters invisible. One edit can start
+  two rebuilds, for the text and for its new size. The second replaced the first before it was
+  shown and did not ask for the letters the first had read.
+- An edit is no longer lost when another part of the same text changes while the new letters of
+  the first are still being drawn. The first could stay out of the text until the next change.
+- Text no longer disappears when a web font fails or does not answer. No font holds it back for
+  more than 3 seconds. It is then drawn in its CSS fallback, and again once the page's fonts have
+  loaded, in `DomText`, `Text`, `TextBatch`, `ultra-text/slug` and both vanilla entries.
+  `onChange` reports that second drawing. With `observe: false`, call `rebuild({ atlas: true })`
+  once a slow font has loaded: text no longer waits for it without a limit. One console warning
+  names each missing family.
+- Respect the nearest `lang`, on `<html>` too, when caching and measuring CJK glyphs, including
+  reserved characters and edits that only change the language. Where a font list falls back to
+  a generic name such as `sans-serif`, it picks the font of Latin letters and digits too, as in
+  HTML, also in Safari. Chrome text in another language than the page's no longer sits a few
+  pixels too low. Captured fonts carry the language as `FontStyleSnapshot.language`.
+- Opening brackets and quotes after other full-width punctuation, as in `。「` or `」（`, no longer
+  cover the next character. Browsers trim their empty half; `reflow()` and vertical text now do
+  the same.
+- Brackets, guillemets and the signs `<`, `>`, `≤` and `≥` in horizontal right-to-left text face
+  the right way. They were drawn as in left-to-right text.
+- Safari: a Hebrew or Arabic word before a number or a sign in brackets keeps its first letter. It
+  was drawn at the other end, on top of the number (`Call אבא 050-1234567`).
+- Burmese vowels and visarga stay on their letter, as in `မြန်မာ`. Each was drawn alone, with a
+  dotted circle over the next letter.
+- Draw every letter of a ligature that two or three elements share, each in its place, as in
+  `the <mark>off</mark>icer` or `<a>f</a>jord`. Some were missing, because the browser gives the
+  whole width to the first element.
+- Live edits no longer leave links, emoji and other styled text at their old place when an
+  edit elsewhere on the line, in another table cell or in a paragraph above moves them or is
+  taken back.
+- In a text of several blocks, those before the edited one move along with an edit that moves them
+  in the page: a positioned block (one pinned to the bottom, for example), a float, a label on the
+  same line, a cell of the same table row, a paragraph in columns with a `column-width`. They
+  stayed where they were. A `nowrap` label that moved and changed in one frame no longer goes back
+  to its old place when it changes again.
+- An edit moves all that follows it in Hebrew and Arabic text, and in lines that mix them with
+  other text. What follows could stay at its old place, on top of the edited word.
+- An edited `nowrap` label stays in place when a `translate` in percent centres it, when its box is
+  as wide as its text (`max-content`, `min-width`), in a scaled or zoomed page and in fonts that a
+  canvas measures otherwise (`system-ui` in Firefox). It was drawn beside its place.
+- Letters no longer go missing from a block that moved with an edit when the whole text is captured
+  again, as by `rebuild({ atlas: true })`.
+- Live edits no longer cut text that hangs over its box and has motion or a `vertex` hook.
+- Text is no longer drawn on top of itself when only the height of its box changes, as in an
+  accordion. Each change after the first could add all letters once more.
+- `reflow()` after a live edit breaks lines between the right words. Text after the edited
+  element could stay glued to the next word or break inside one.
+- `reflow()` keeps a word that only just fits on its line, as Chrome does. A word less than
+  1/64 px too wide used to go to the next line.
+- `reflow()` no longer joins lines that a kept newline or the end of a heading had parted, adds no
+  space where the browser wrapped after a hyphen, and wraps boxes narrower than one unit, as with
+  `pixelsPerUnit: 100`, at their own width.
+- Text meant for screen readers only, such as `.sr-only`, and text in folded panels are no longer drawn
+  over the page. Observed panels update when a size or grid track transition ends, even when the
+  root stays the same size.
+- Editing text while a nearby float changes height no longer leaves later lines in their old positions.
+- `font-variant` (tabular, old-style and lining figures, slashed zeros, superscripts),
+  `font-feature-settings` and `font-variation-settings` now change the letters in Chrome and
+  Safari, and no longer carry over to the next text. Firefox's canvas has no support for them.
+- In Chrome and Safari, fonts with optical sizes use the glyphs designed for small text.
+  On macOS, `system-ui` text at 12 to 20 px used to appear lighter and narrower than on the page.
+  Each size from 19 to 28 px can need its own set of glyphs, increasing atlas use.
+- Plain text added after a right-to-left run no longer inherits its direction or spacing. This
+  prevents brackets from flipping when an atlas reuses the same canvas.
+- Condensed and expanded text (`font-stretch`) keeps its width in Safari and when an element
+  mixes two weights of the same font in Chrome or Firefox.
+- Safari no longer clips the right edge of slanted letters when a font has no italic. Angled
+  `font-style: oblique` now follows the page's slant.
+- Vertical text respects `letter-spacing`. In Chrome, letters and brackets also keep their
+  positions with `palt` or `vpal` in vertical text and `palt` or `halt` in justified text.
+- Browser-shaped text such as Arabic and Hindi follows the page's baseline in Safari. In Firefox,
+  the baseline also matches for text with an empty `lang` on a page that specifies a language.
+- Safari draws `monospace` text in the page's font. In Western languages it came out in Courier.
+- An edit that leaves only emoji in a text no longer makes it invisible where the CPU encodes the
+  atlas, as in browsers without WebGPU.
+- Inline SVG with `svg: { render: 'bitmap' }` draws. Without `atlasMode: 'cpu'` it threw "drawShape is
+  not a function".
+- Percentages in the shapes of an inline SVG refer to its viewport, as in the browser: in
+  `<circle cx="50%" cy="50%" r="40%"/>` they were read as 50 and 40 units.
+- An inline SVG `<rect>` with only `rx` or only `ry` has round corners, and an `<ellipse>` with one
+  radius is drawn as a circle. The corners were square and the ellipse was missing.
+- Icons from an SVG sprite sheet are as large as in the page when `<use href="#icon">` gives no
+  size. Their paths are drawn from a hidden sheet too, and in Firefox from any sheet.
+- In Firefox, an `<svg>` inside another `<svg>` has the place and the size that the page gives it.
+- In Firefox, live text no longer reads the page without end when an SVG in it has a `transform` in
+  a clip path or in a part that a `<use>` repeats.
+- Text created with `castShadow: false`, and `TextBatch`, follow later changes of
+  `material.opacity` on WebGPU.
+- `TextBatch` takes a motion again after `setMotion({ mode: 'none' })` and an edit that brings new
+  letters. It threw. So did `setText(i, '')` on an empty label as the first edit of a page.
+- Shadow-casting texts share the small text shader while shadow maps are off, so
+  scenes with many default texts stay fast to create. Turning shadow maps on later
+  no longer scrambles the texts already drawn.
+- `DomText`, `prepareSdfText` and the vanilla `DomText` no longer place the letters of a web font
+  where those of its fallback would go when they are the first to use it. This lasted until the
+  next rebuild, and for good with `observe: false`.
+- A web font that arrives late no longer leaves the old letter shapes in the new layout when
+  the text resizes at the same time.
+- The vanilla `DomText` draws its own atlas again when a web font arrives.
+- High-quality SDF text with colour layers now shares a shader across different
+  atlas padding values. Each material retains its own mip level calculation.
+- Explicit `cpuWorker: true` keeps all CPU encoding strips off the main thread when
+  workers are available. A failed worker transfer now preserves the emoji mask on retry.
+- Keep Thai sara am and half-width Japanese voicing marks with the preceding letter
+  in automatic shaping, including คำ, ｶﾞ and ﾊﾟ.
+- Correct the second letter of `fi`, `fl` or `ff` in monospaced fonts that draw the pair in one
+  cell.
+- Keep WebGPU validation errors with the correct atlas when two builds share
+  a pending compute pipeline. Release GPU colour textures if an atlas build
+  stops before the colour layer is attached.
+- Retry clipped Slug and Windfoil glyphs after workers finish. Overlapping builds
+  no longer share a drawing canvas.
+- Windfoil preserves the open center of small punctuation such as `。`.
+- The demo honours the latest HTML selection during loading, keeps direct SVG and emoji
+  views moving while preparing text, and prepares solid shaders before leaving line art.
+- The [live demo](https://ultra-text.makio.io/demo) keeps the outgoing scene moving
+  while SDF, Slug, SVG and emoji shaders compile. The large S now rotates every frame.
 
 ## [1.7.0] - 2026-12-25
 
@@ -504,7 +711,8 @@ First public release, for Three.js r187 (`>=0.187.0 <0.188.0`).
   with typed-array instance packs.
 - Enforced size budgets for the public entry and each optional chunk.
 
-[Unreleased]: https://github.com/Makio64/ultra-text/compare/v1.7.0...HEAD
+[Unreleased]: https://github.com/Makio64/ultra-text/compare/v1.8.0...HEAD
+[1.8.0]: https://github.com/Makio64/ultra-text/releases/tag/v1.8.0
 [1.7.0]: https://github.com/Makio64/ultra-text/releases/tag/v1.7.0
 [1.6.0]: https://github.com/Makio64/ultra-text/releases/tag/v1.6.0
 [1.5.0]: https://github.com/Makio64/ultra-text/releases/tag/v1.5.0

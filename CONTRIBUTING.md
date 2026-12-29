@@ -27,7 +27,8 @@ deliberately.
 ## Pull requests
 
 - Keep changes narrow and include tests that fail before the fix.
-- Run `pnpm check` before opening the PR; CI runs the same checks. The unit suite does not
-  render: when a change affects rendering, check it in a WebGPU browser too and say how.
+- Run `pnpm check` before opening the PR; CI runs the same checks, then loads the build on each
+  supported Three.js version and compares pictures with a published release. The unit suite does
+  not render: when a change affects rendering, check it in a WebGPU browser too and say how.
 - Report security issues privately, as [`SECURITY.md`](./SECURITY.md) describes.
 - Update `README.md` and `CHANGELOG.md` (under `## [Unreleased]`) for public changes.

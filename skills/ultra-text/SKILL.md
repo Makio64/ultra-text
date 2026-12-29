@@ -3,7 +3,8 @@ name: ultra-text
 description: >-
   Integrate or debug ultra-text for live HTML, CSS-styled 3D text and batched labels in
   Three.js WebGPU / TSL, React Three Fiber (R3F), TresJS (Vue), TypeGPU or raw WebGPU.
-  Use for DomText, TextBatch, DomSlug, SDF and Slug setup, styling, updates and rendering issues.
+  Use for DomText, TextBatch, DomSlug, SDF and Slug setup, styling, updates,
+  Chinese, Japanese and Thai text, and rendering issues.
 ---
 
 <!-- SPDX-License-Identifier: MIT -->
@@ -22,6 +23,10 @@ Read only the reference for the chosen stack.
 | React Three Fiber or TresJS              | Copy the matching local components that import `ultra-text`            | [React and Vue starters](./references/frameworks.md)     |
 | Supply SDF data to a custom engine       | `ultra-text/vanilla` → `DomText.create(element, device, options)`      | [Typed arrays and atlas](./references/vanilla-webgpu.md) |
 | Draw Slug in a WebGPU or TypeGPU pass    | `ultra-text/slug-vanilla` → `DomSlug.create(element, device, options)` | [WGSL pipeline](./references/vanilla-webgpu.md)          |
+| Build shared-atlas labels from the parts | `ultra-text/three-sdf` → `buildSdfAtlas(renderer, raster, options)`    | [Shared atlases](./references/three-tsl.md)              |
+| Play captions baked ahead of time        | `ultra-text/sdf` → `decodeBakedSdf(bytes)`                             | [Prebaked captions](./references/vanilla-webgpu.md)      |
+| Draw static HTML                         | `ultra-text/mini` → `new DomText(element)`                             | [Static text](./references/three-tsl.md)                 |
+| Draw a static string                     | `ultra-text/mini` → `new Text(message, { font, color })`               | [Static text](./references/three-tsl.md)                 |
 
 ## Setup
 
@@ -76,6 +81,29 @@ const copy = await DomText.create(renderer, source, {
 scene.add(copy)
 ```
 
+## Chinese, Japanese and Thai
+
+Use `lang="zh-Hans"` for Simplified Chinese, `zh-Hant` for Traditional Chinese, `ja` for
+Japanese and `th` for Thai on the relevant source elements. Check the fonts on each target
+device. Range capture can cache different forms of the same Han character for each
+language. If the browser uses the same fallback font for all three, specify a suitable
+font family on each block. See [multilingual HTML](./references/three-tsl.md#multilingual-html) and the
+[interactive example](https://ultra-text.makio.io/docs#languages).
+
+## Choose a fast path
+
+- Use default SDF for small text. For zoomable text use `textBackend: 'auto'`. Only pass
+  `maxProjectedEmPx` if the installed types include it and the app guarantees a maximum
+  framebuffer px/em across all cameras, motion, scale and renderer pixel ratios. Never infer
+  that bound from CSS alone. A low bound skips outline generation.
+- For thousands of moving labels, use one WebGPU `TextBatch` per compatible style. Reuse
+  xyz and index arrays with `setPositions(xyz, ids)`. Send changed strings in one `setTexts()`.
+- Keep `lang` on each source. For whole browser-shaped runs use `textShaping: 'browser'` with
+  SDF and rebuild when wrapping changes. Check Thai คำ and Japanese ｶﾞ against the source.
+- Icon fonts that turn words into pictures and `diagonal-fractions` need `textShaping: 'browser'`.
+- To measure the showcase on this device, open the [performance inspector](https://ultra-text.makio.io/demo#performance).
+  Compare the same view, motion and resolution. The result counts rendered frames.
+
 ## Updates and troubleshooting
 
 - A plain root is one implicit text block. For multiple blocks, mark each with
@@ -84,6 +112,10 @@ scene.add(copy)
 - Edit the source or assign `label.text`. Changes are observed by default. Use
   `await copy.rebuild()` after external stylesheet edits or with `observe: false`.
   Keep capture and rebuild out of the render loop.
+- A new text waits for its web fonts. A font that fails, or takes more than 3 seconds, is
+  replaced by its CSS fallback and named in a console warning. The text is drawn again when the
+  page's fonts have loaded. With `observe: false`, call `await copy.rebuild({ atlas: true })`
+  then.
 - For large preformatted or syntax-highlighted DOMs (thousands of lines/spans), put
   `-webkit-text-size-adjust: 100%; text-size-adjust: 100%` on `:root` and
   `-webkit-text-size-adjust: none; -moz-text-size-adjust: none; text-size-adjust: none` on

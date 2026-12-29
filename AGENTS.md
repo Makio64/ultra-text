@@ -25,9 +25,11 @@ pnpm install --frozen-lockfile
 
 ## Source of truth
 
-- `src/index.ts`, `src/vanilla.ts`, `src/slug.ts`, and `src/slug-vanilla.ts` define the supported
-  package boundary (`ultra-text`, `ultra-text/vanilla`, `ultra-text/slug`,
-  `ultra-text/slug-vanilla`, and `./package.json`); do not introduce or document deep imports.
+- `src/index.ts`, `src/vanilla.ts`, `src/slug.ts`, `src/slug-vanilla.ts`, `src/sdf.ts`,
+  `src/three-sdf.ts`, and `src/mini.ts` define the supported package boundary
+  (`ultra-text`, `ultra-text/vanilla`, `ultra-text/slug`, `ultra-text/slug-vanilla`,
+  `ultra-text/sdf`, `ultra-text/three-sdf`, `ultra-text/mini`, and `./package.json`).
+  Do not introduce or document deep imports.
 - `src/types.ts` defines the public data and option contracts.
 - `package.json` defines canonical commands, package contents, peer ranges, and the measured
   size budgets of the public entries and each optional chunk.
@@ -47,6 +49,9 @@ pnpm install --frozen-lockfile
 | `src/vanilla.ts`      | Three.js-free `ultra-text/vanilla` entry: raw WebGPU/CPU atlases and typed packs.  |
 | `src/slug.ts`         | `ultra-text/slug` entry: Three.js Slug-only `DomSlug`/`SlugText` with no SDF code. |
 | `src/slug-vanilla.ts` | Three.js-free `ultra-text/slug-vanilla` entry: raw WebGPU Slug and WGSL pipeline.  |
+| `src/sdf.ts`          | `ultra-text/sdf` entry: draws prebaked captions in a WebGPU pass, no DOM capture.  |
+| `src/three-sdf.ts`    | `ultra-text/three-sdf` entry: the SDF parts for Three.js labels sharing an atlas.  |
+| `src/mini.ts`         | `ultra-text/mini` draws static HTML (`DomText`) and strings (`Text`) as meshes.    |
 | `skills/`             | The Agent Skill shipped in the npm package.                                        |
 | `tests/`              | jsdom unit tests for CPU logic, graph wiring, lifecycle, and public behavior.      |
 | `.github/`            | CI and tag-driven npm release workflows.                                           |
@@ -116,6 +121,12 @@ pnpm build && pnpm check:examples
 `pnpm check` runs formatting, lint, type-checking, coverage, the library build, size limits,
 `publint`, `attw`, and a pack dry run. CI runs the same command. The unit suite does not
 render; prefer local WebGPU hardware for rendering checks.
+
+CI has two more jobs that `pnpm check` does not run. One loads the built entries on each
+supported Three.js version (`THREE_COMPAT_DIR=/path/to/three pnpm run compat:three`). The Render
+parity workflow compares pictures with the published 1.5.0 package on Three.js r187, on
+SwiftShader (`pnpm check:render --software --baseline … --baseline-three …`). Run both before a
+release.
 
 After building, `pnpm check:examples` compiles the README quick start and the skill's
 `ts` examples against the public package declarations. It runs as part of `pnpm package:check`.

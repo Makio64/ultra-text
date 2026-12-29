@@ -8,12 +8,15 @@
 
 `ultra-text` turns marked HTML or a CSS-styled string into 3D text for Three.js
 `WebGPURenderer` and TSL, React Three Fiber (R3F), TresJS (Vue), and Three.js-free WebGPU engines.
-The browser lays the text out, so webfonts, CSS layout, colour emoji, right-to-left and CJK
-scripts, and accessibility keep working, with no font files to fetch and no offline baking.
+The browser handles layout, webfonts, colour emoji and right-to-left text. Keep the original
+HTML accessible and render [Simplified and Traditional Chinese, Japanese and Thai](#language-support)
+with the fonts you already use on the page.
 
 [Live HTML/3D Demo](https://ultra-text.makio.io/demo) ·
 [3D Gallery](https://ultra-text.makio.io/) ·
+[Measure your device](https://ultra-text.makio.io/demo#performance) ·
 [Docs](https://ultra-text.makio.io/docs) ·
+[中文 · 日本語 · ภาษาไทย](#language-support) ·
 [Agent Skill](#using-a-coding-agent) ·
 [Benchmarks](#comparison-with-other-3d-web-text-libraries) ·
 [Changelog](https://github.com/Makio64/ultra-text/blob/main/CHANGELOG.md)
@@ -25,7 +28,7 @@ retained `THREE.Group` (or packed typed arrays from `ultra-text/vanilla`).
 
 - **One draw call for a plain SDF paragraph.** The renderer reuses the geometry without
   reading the DOM every frame. Observers rebuild it when content, size or fonts change.
-  Use `reflow()` for width changes that can use approximate wrapping.
+  Use `reflow()` to wrap it to a new width without a DOM read.
 - **Fast counters and scene changes.** [Tabular layout](#fast-counters) reuses measured
   digit positions. [Prepare static text](#prepare-static-text-before-a-scene-opens) to
   move work ahead of a transition. See the [device measurements](#when-preparation-and-tabular-layout-help)
@@ -34,7 +37,7 @@ retained `THREE.Group` (or packed typed arrays from `ultra-text/vanilla`).
   analytic **Slug** curves that stay sharp at any zoom. `textBackend: 'auto'` picks between them
   and falls back to SDF on WebGL2.
 - **Small download** for live text. A production Vite build importing `DomText` and `Text`
-  loads **65.9 kB** Brotli of static JavaScript, excluding Three.js. The standard GPU
+  loads **72.0 kB** Brotli of static JavaScript, excluding Three.js. The standard GPU
   encoder ships with the entry. Colour probing and retained edits load on demand. See [budgets](#requirements-and-budgets).
 - **Browser-matched ink, TSL shaders on top:** `tone` matches the browser's font weight. Add
   custom TSL `fill`/`vertex` hooks, `motion`, blurred or CSS-captured `outline`/`dropShadow`, CSS
@@ -56,6 +59,21 @@ For raw WebGPU, install just `npm install ultra-text`. The vanilla entries have 
 runtime dependency. Their shared declarations reference Three.js types, so for full
 TypeScript declaration checks install `@types/three@0.188` as a dev dependency.
 
+### Choose an example
+
+| I want to…                            | Start with                                                                          | Guide                                                           |
+| ------------------------------------- | ----------------------------------------------------------------------------------- | --------------------------------------------------------------- |
+| Mirror live HTML or style a string    | `DomText` or `Text` from `ultra-text`                                               | [Quick start](#quick-start) · [Strings](#string-text-with-css)  |
+| Update a timer or measurement         | `Text` with `extraGlyphs`                                                           | [Live readout](#dynamic-text-and-reflow)                        |
+| Render many billboard labels          | `TextBatch` from `ultra-text`                                                       | [Batching](#batched-labels--gpu-billboarding-textbatch)         |
+| Update many numeric counters          | `TextBatch` with `layout: 'tabular'` and `setTexts()`                               | [Fast counters](#fast-counters)                                 |
+| Render Chinese, Japanese or Thai      | `DomText` with the language and fonts set in HTML                                   | [Language examples](#language-support)                          |
+| Use Slug alone in Three.js            | `DomSlug` or `SlugText` from `ultra-text/slug`                                      | [Three.js and TSL](./skills/ultra-text/references/three-tsl.md) |
+| Use React Three Fiber or TresJS       | Copy the component for your framework                                               | [React and Vue](./skills/ultra-text/references/frameworks.md)   |
+| Use a custom WebGPU engine or TypeGPU | `ultra-text/vanilla` for SDF data or `ultra-text/slug-vanilla` for a glyph pipeline | [Raw WebGPU](./skills/ultra-text/references/vanilla-webgpu.md)  |
+| Play fixed captions in WebGPU         | `ultra-text/vanilla` to bake and `ultra-text/sdf` to play                           | [Prebaked captions](#prebaked-webgpu-captions)                  |
+| Draw static text with the least code  | `DomText` or `Text` from `ultra-text/mini`                                          | [Static text](#static-text-with-ultra-textmini)                 |
+
 ### Using a coding agent
 
 Point your agent at `node_modules/ultra-text/skills/ultra-text/SKILL.md` after installation.
@@ -69,14 +87,6 @@ npx skills add ./node_modules/ultra-text
 You can also install the skill from GitHub with `npx skills add Makio64/ultra-text`.
 Both commands install only the skill. The React and Vue guides link to hosted starter files.
 
-| I want to…                            | Start with                                                                          | Guide                                                           |
-| ------------------------------------- | ----------------------------------------------------------------------------------- | --------------------------------------------------------------- |
-| Mirror live HTML or style a string    | `DomText` or `Text` from `ultra-text`                                               | [Quick start](#quick-start) · [Strings](#string-text-with-css)  |
-| Render many billboard labels          | `TextBatch` from `ultra-text`                                                       | [Batching](#batched-labels--gpu-billboarding-textbatch)         |
-| Use Slug alone in Three.js            | `DomSlug` or `SlugText` from `ultra-text/slug`                                      | [Three.js and TSL](./skills/ultra-text/references/three-tsl.md) |
-| Use React Three Fiber or TresJS       | Copy the component for your framework                                               | [React and Vue](./skills/ultra-text/references/frameworks.md)   |
-| Use a custom WebGPU engine or TypeGPU | `ultra-text/vanilla` for SDF data or `ultra-text/slug-vanilla` for a glyph pipeline | [Raw WebGPU](./skills/ultra-text/references/vanilla-webgpu.md)  |
-
 See also [llms.txt](https://ultra-text.makio.io/llms.txt) and the
 [integration instructions](https://ultra-text.makio.io/integrations/AGENTS.md).
 
@@ -85,22 +95,22 @@ See also [llms.txt](https://ultra-text.makio.io/llms.txt) and the
 - ESM only (`require()` unsupported), Canvas 2D, font-loading APIs, `Range`, and
   `ResizeObserver`/`MutationObserver` (unless `observe: false`).
 - Three.js r187 or later (`>=0.187.0`; r187 and r188 are tested) with `WebGPURenderer` (classic `WebGLRenderer` is
-  unsupported). Three-free engines use `ultra-text/vanilla` or `ultra-text/slug-vanilla` (`three`
-  optional).
+  unsupported). Three-free engines use `ultra-text/vanilla`, `ultra-text/slug-vanilla` or, for prebaked captions,
+  `ultra-text/sdf` (`three` optional).
 - `atlasMode: 'auto'` falls back to CPU EDT on WebGL2 or unsupported GPU limits (verified across
   Chromium, Firefox, and Safari/WebKit); `textBackend: 'auto'` selects hybrid Slug + SDF on WebGPU
   and falls back to `'sdf'` on WebGL2, while explicit `windfoil`/`slug` require WebGPU unless
   `fallback: 'sdf'` is set.
 - There are no required runtime packages. The optional Canvas layout engine bundles the
   Pretext functions it uses and loads them only when you request `layoutEngine: 'pretext'`.
-- `pnpm size` budgets the public entry at 80 kB minified with Brotli, excluding Three.js
-  and separately budgeted features. The entry measures **79.7 kB**, down from **81.0 kB**
+- `pnpm size` budgets the public entry at 85 kB minified with Brotli, excluding Three.js
+  and separately budgeted features. In the CI directory layout the entry measures **80.0 kB**, down from **81.0 kB**
   in 1.5.0. This includes GPU encoding and upload. Retained SDF updates cost 4.0 kB,
-  colour rasterization 2.7 kB and `TextBatch` 14.9 kB. See `package.json` for every limit.
+  colour rasterization 2.8 kB and `TextBatch` 14.7 kB. See `package.json` for every limit.
   The Vite figure above counts static imports for two exports in an ES2022 production
-  build. Importing only `DomText` took [64,665 B](benchmarks/first-visit/README.md) in one
-  response, down from 69,947 B in 1.5.0. Total transfer depends on the backend, features
-  and bundler.
+  build. Importing only `DomText` takes 70.9 kB in one response
+  ([how it is measured](benchmarks/first-visit/README.md)). Total transfer depends on the
+  backend, features and bundler.
 
 > [!NOTE]
 > The SDF atlas is single-channel (not MSDF). Analytic backends (`slug`, experimental `windfoil`)
@@ -128,9 +138,10 @@ attributes. For several blocks or backgrounds, see the [markup contract](#markup
 </style>
 ```
 
-Run this TypeScript module in the browser after the heading mounts. In an existing app,
-reuse the initialized renderer, camera and scene. Call `dispose()` when leaving the page
-or unmounting the example.
+Run this TypeScript module in the browser after the heading mounts. It sets up the camera
+so one scene unit equals one CSS pixel. If you already have a scene, reuse its renderer
+and render loop. Set `pixelsPerUnit: 100` for a scene where 100 CSS pixels span one unit.
+Call `dispose()` when leaving the page or unmounting the example.
 
 ```ts
 import { OrthographicCamera, Scene, WebGPURenderer } from 'three/webgpu'
@@ -221,16 +232,18 @@ so light text weights correctly against your scene; see [Matching the browser](#
 text.text = 'Updated text'
 text.setCss({ fontSize: 36, color: 'tomato' }) // replaces inline CSS
 text.setClass(['headline', 'compact']) // replaces classes
-await text.rebuild() // required only with observe: false or external stylesheet edits
 ```
 
-Default observers auto-rebuild on text, inline style, or class changes. On unmount, call
-`text.removeFromParent()` and `text.dispose()` to release GPU resources, observers and the owned DOM node. Types `TextOptions`, `TextCss`, and
-`TextClass` are exported at the root.
+The default observers handle text, inline style and class changes. Call `await text.rebuild()`
+after edits if you set `observe: false`, or when an external stylesheet changes without
+triggering an observer. On unmount, call `text.removeFromParent()` and `text.dispose()` to
+release GPU resources, observers and the owned DOM node. The root exports the types
+`TextOptions`, `TextCss` and `TextClass`.
 
 ## Batched labels & GPU billboarding (`TextBatch`)
 
-Batched geometry requires WebGPU storage buffers. On WebGL2 use individual `Text` objects.
+`TextBatch` requires WebGPU. Its compatibility mode, which older Android phones get, is enough.
+On WebGL2 use individual `Text` objects.
 Use `TextBatch.create(renderer, items, options)` to render 200+ independently placed, live-editable
 labels in **1 draw call** with GPU `billboard: true | 'y'`, optional `sizeAttenuation: false`
 (constant CSS-pixel size across perspective depth), and zero per-frame CPU quaternion math:
@@ -280,37 +293,95 @@ await batch.setTexts([
 - For frequently changing counters, pass `extraGlyphs: '0123456789'` at creation. Compatible
   static edits reuse the existing GPU buffers. Changes to layout or atlas coverage can require
   new geometry. New glyphs enter the atlas in label input order to preserve sampling quality.
+- **Large batches**: each text has a hidden label in the page, which screen readers read, in index
+  order. With `layout: 'tabular'` these labels do not follow changed digits. After the first 250,
+  labels sit in groups of 250, so that an edit lays out the group of the changed label and not the
+  whole batch. Style labels with `cssClass`, not by their place (`>`, `:nth-child`, `+`, `~`). A
+  CSS counter that starts after the first 250 labels, or restarts there with `counter-reset`
+  instead of `counter-set`, gives screen readers wrong numbers. Three seconds after the last text
+  change, a batch with the default layout frees memory that only a rebuild needs.
 - **Properties & defaults**: exposes `count`, `mesh`, `stats` (`TextBatchStats`), and `atlasTexture`.
   Defaults match `DomText` except `anchor: 'center'`, `motion: { mode: 'none' }`, and
   `castShadow: false`. `billboard?: boolean | 'y'` and `sizeAttenuation?: boolean` are also
   supported directly on `SdfTextMaterial`.
 
+### Moving large batches
+
+Reuse a flat `Float32Array` of xyz triples. Call `batch.setPositions(xyz)` when everything
+moves. When only a few labels move, pack just their triples in index order. For example,
+to move labels 7 and 940 in an existing batch of 1,000 labels, allocate these arrays once.
+
+```ts
+const ids = new Uint32Array([7, 940])
+const xyz = new Float32Array([0, 2, 0, 5, 3, 0])
+
+function onPositionChange(x7: number, x940: number) {
+  xyz[0] = x7
+  xyz[3] = x940
+  batch.setPositions(xyz, ids)
+}
+```
+
+Large, unchanged dense packets of ordinary positions can skip the transform upload.
+Nearby updates can share a write, while
+sparse edits can use separate ranges. Use `setTexts()` only when the strings change.
+
 ### Fast counters
 
-For fixed-length numbers, opt in to `layout: 'tabular'` and reserve all ten digits.
-Use a font with equal digit advances. Leading zeros keep each label the same length.
+Create the batch once on WebGPU. Reserve all ten digits and use a font with equal digit
+widths. Format a score as `String(score).padStart(5, '0')` to keep five digits as it grows
+from 0 to 99,999. When new data arrives, send only the changed labels in one `setTexts()` call.
 
 ```ts
 import { TextBatch } from 'ultra-text'
 
 const counters = await TextBatch.create(
   renderer,
-  [{ text: '00042' }, { text: '00190', position: [120, 0, 0] }],
-  { layout: 'tabular', extraGlyphs: '0123456789', css: 'font: 20px/1.2 monospace' },
+  [
+    { text: '00042', position: [-50, 0, 0] },
+    { text: '00190', position: [50, 0, 0] },
+  ],
+  {
+    layout: 'tabular',
+    extraGlyphs: '0123456789',
+    css: 'font: 20px/24px monospace; color: white',
+  },
 )
 scene.add(counters)
+
+// One update from the data source
 await counters.setTexts([
   [0, '00043'],
   [1, '00191'],
 ])
+
+// Allocate once and reuse for both labels.
+const positions = new Float32Array([-50, 0, 0, 50, 0, 0])
+
+// Call from your render loop before drawing the scene.
+function moveScores(seconds: number) {
+  const offset = 8 * Math.sin(seconds)
+  positions[1] = offset
+  positions[4] = -offset
+  counters.setPositions(positions)
+}
+moveScores(performance.now() / 1000)
 ```
 
-The default is `layout: 'dom'`. With `'tabular'`, eligible edits reuse the captured positions
-of horizontal, single-line ASCII digits. The batch checks advances, digit pairs, loaded faces,
-computed styles, rendered bounds and atlas coverage. If any edit in a group requires
-measurement, the whole group takes the usual DOM path. Proportional digits, signs, decimals, changed length and
-wrapping are safe to use. They can cost more to update. Batch edits together to avoid
-repeated layout reads. Call `counters.removeFromParent()` and `counters.dispose()` on teardown.
+`layout: 'tabular'` reuses measured positions for eligible single-line ASCII digits.
+The batch checks the font, digit widths, digit pairs, styles, bounds and atlas coverage.
+If one edit needs measuring, the whole group uses the default DOM layout. A decimal
+point or a sixth digit can trigger that fallback. If you often update free-form labels
+alongside the counters, a separate batch keeps those edits independent at the cost of
+an extra draw call.
+
+To move one label, call `counters.setPosition(0, x, y, z)`. To move several together,
+reuse a flat buffer with one XYZ triple per label. The example moves the two scores
+in opposite directions without reading the DOM or measuring text again.
+
+For a subset, pass a starting label index as the second argument or supply one index
+per triple. When the scoreboard leaves the scene, call `counters.removeFromParent()`
+and `counters.dispose()`.
 
 ## Prebaked WebGPU captions
 
@@ -375,7 +446,7 @@ See [complete React and Vue examples](./skills/ultra-text/references/frameworks.
 
 ### Engine-agnostic Vanilla JS (`ultra-text/vanilla`)
 
-No Three.js dependency (**47.1 kB** brotli / **53.0 kB** min+gzip for `DomText + Text`):
+No Three.js dependency (**52.1 kB** brotli / **58.7 kB** min+gzip for `DomText + Text`):
 
 ```ts
 import { DomText, type VanillaGpuDevice } from 'ultra-text/vanilla'
@@ -396,13 +467,17 @@ Exports `DomText` (`DomSdf`, `VanillaDomText`), `Text` (`VanillaText`), `collect
 `reflowSnapshot`, `rasterizeGlyphAtlas`, `buildVanillaSdfAtlas` (`buildSdfAtlas`),
 `buildVanillaGpuSdfAtlas`, `buildVanillaCpuSdfAtlas`, `packGlyphInstances`, `updateGlyphInstances`,
 `packRectInstances`, `updateRectInstances`, `packDecorationInstances`,
-`updateDecorationInstances`, `layoutSignatureOf`, `snapGlyph`, and `resolveDomTextTone`.
+`updateDecorationInstances`, `layoutSignatureOf`, `snapGlyph`, `resolveDomTextTone`,
+`bakeSdfLines`, `createVanillaSdfPipeline` and `createVanillaSdfPipelineAsync` (a ready pipeline for
+monochrome text, live or [prebaked](#prebaked-webgpu-captions)), `createGlyphReveal`, and
+`createTextReveal`.
 
 ### Slug-only entries (`ultra-text/slug` and `ultra-text/slug-vanilla`)
 
-Both WebGPU curve entries exclude SDF code. In the [production payload test](benchmarks/results/payload.csv),
-`ultra-text/slug` measured **54.1 kB** Brotli (61.2 kB gzip) and the Three.js-free
-`ultra-text/slug-vanilla` measured **43.8 kB** Brotli (49.1 kB gzip).
+Both WebGPU curve entries exclude SDF code. In a production Vite build with `DomText` and `Text`,
+`ultra-text/slug` takes **56.9 kB** Brotli (64.2 kB gzip) and the Three.js-free
+`ultra-text/slug-vanilla` **43.7 kB** Brotli (49.0 kB gzip). The
+[payload table](benchmarks/results/payload.csv) compares a 1.6 candidate with other libraries.
 
 ```ts
 import { DomText, Text, createFontOutlineProvider } from 'ultra-text/slug'
@@ -427,12 +502,80 @@ Note: Slug-only entries omit the SDF companion used on `ultra-text` for bitmap e
 `outline`/`dropShadow` underlays; supply vector emoji with `createSvgEmojiOutlineProvider` when
 needed.
 
+One Slug text has room for about 130 to 380 different Chinese characters, fewest in serif fonts, and
+throws beyond that: split longer text, or use SDF text.
+
 **TypeGPU:** a TypeGPU root's device runs `ultra-text/slug-vanilla` as is. The MIT
 [`UltraText.ts`](https://ultra-text.makio.io/integrations/typegpu/UltraText.ts) starter captures
 HTML once and records the glyphs in your TypeGPU pass with `text.draw(pass, { mvp, ... })`, and
 [`hooks.ts`](https://ultra-text.makio.io/integrations/typegpu/hooks.ts) writes Three.js `fill`
 and `vertex` hooks as `'use gpu'` functions through `@typegpu/three`. See the
 [TypeGPU guide](https://ultra-text.makio.io/docs-vanilla#typegpu).
+
+### Static text with `ultra-text/mini`
+
+Use `ultra-text/mini` for a static card or label. Each instance draws one Three.js mesh on
+`WebGPURenderer` with WebGPU or its WebGL2 fallback. Both classes use the browser's fonts and
+need no separate font file, bake step or renderer argument.
+
+With Vite targeting ES2022, the Brotli-compressed bundle adds about 0.6 kB for `Text`, 1.4 kB
+for `DomText` or 1.6 kB for both, excluding Three.js.
+
+| Named export | Draws                                                                                                                        |
+| ------------ | ---------------------------------------------------------------------------------------------------------------------------- |
+| `DomText`    | Text from an HTML element with the page's wrapping, fonts, sizes, colours, kerning, right-to-left layout and joined scripts. |
+| `Text`       | A centred string in one CSS font and one colour. `\n` starts a new line.                                                     |
+
+```ts
+import { DomText, Text, type TextOptions } from 'ultra-text/mini'
+
+// One CSS pixel is one world unit. The origin is the element's bottom-left corner.
+const card = new DomText(document.querySelector<HTMLElement>('#card')!)
+card.scale.setScalar(0.01)
+
+// Choose the font size in device pixels, then scale the mesh to fit the scene.
+const options: TextOptions = { font: '600 64px Inter', color: '#ffcc00' }
+const label = new Text('Hello', options)
+label.scale.setScalar(0.01)
+label.position.set(1, -0.5, 0) // below the card
+
+await Promise.all([card.ready, label.ready])
+scene.add(card, label)
+```
+
+Both constructors accept `MeshBasicNodeMaterial` options such as `opacity` or `side`. They reserve
+`colorNode` and `transparent` for drawing the letters. `DomText` reads colours from the page and
+has no `color` option. Keep the element laid out and use `clip-path: inset(100%)` to hide it
+visually. `Text` requires the CSS `font` shorthand in its `TextOptions`.
+
+After changing the element or `label.text`, await the corresponding mesh's `rebuild()`. Call
+`dispose()` on each mesh when done. To draw the same text twice, create two instances. Cloning
+is unsupported. If a web font fails to load, both use the fallback font and `Text` logs a warning.
+
+Use the root `ultra-text` entry for live updates, motion, shadows, outlines, underlines,
+strikethrough, lighting, batching or vertical text. The static meshes have these limits.
+
+- **Emoji** take the colour of the text, and blue, green and black ones nearly vanish. With U+FE0E
+  after it, a sign such as ✔ or ❤ draws as plain text.
+- **Gradient text** does not show when its `color` is `transparent`. With
+  `-webkit-text-fill-color: transparent` it shows in its plain `color`.
+- **Hidden text** can still appear. `DomText` ignores CSS `opacity`, `visibility: hidden` and clipping.
+  Text cut by `overflow` or an ellipsis shows in full, and so does text in a closed `<details>`.
+- **HTML text nodes** are the only source for `DomText`. It skips `::before` text, list markers,
+  form values and automatic hyphens. Text in web components, inline SVG and MathML is missing or wrong.
+- **Ligatures** stay together in `DomText` for ff, fi, fj, fl, ffi and ffl. Other ligatures split.
+  Use the icon's own character in the HTML for icon fonts. `font-stretch`, `font-variant-numeric`
+  (such as `tabular-nums`), `font-feature-settings`, `font-variation-settings`, `all-small-caps`,
+  `::first-letter` and `::first-line` have no effect. Set the weight of a variable font with
+  `font-weight`. An Arabic word split by an inline element loses its joins.
+- **Capitalisation** follows English rules for `text-transform`. Write Turkish and Greek capitals in
+  the HTML, and `SS` for ß in Safari. With `capitalize`, keep inline elements around whole words.
+- **Positioning** depends on the element's layout. Avoid CSS `transform` or `zoom` that scales or
+  rotates it. In Chrome and Firefox, `<ruby>` text sits too far left.
+- **Resolution** for `DomText` reaches 4 times the CSS size or 256 px per letter. Very long texts
+  are a little coarser from about 450 different Arabic words, 250 Hindi words or 1,000 Chinese
+  characters. `Text` stays sharp up to the font size you pass. Keep its texture under 8,192 px
+  per side, about 290 letters in a line at 64 px.
 
 ## Markup contract
 
@@ -481,8 +624,8 @@ console.log(domText.width, domText.height, domText.atlasTexture)
   or call `setMotion()` to compile animated materials once; subsequent changes (`'none'` included)
   update uniforms only. Text and unlit rects never compile light/AO graphs; shadow-receiving rects
   stay lit.
-- **Observers & atomic rebuilds**: root `ResizeObserver`, `MutationObserver`, and `document.fonts`
-  coalesce updates (pass `observe: false` for manual `rebuild()`). Rebuilds hash snapshots directly,
+- **Observers & atomic rebuilds**: root resizes, subtree mutations, font loads and the end of
+  size or grid track transitions trigger coalesced updates (pass `observe: false` for manual `rebuild()`). Rebuilds hash snapshots directly,
   skip identical content after DOM read, abort superseded work, stage replacements safely, and swap
   only when ready (`onError` catches observer errors).
 - **Idempotent `dispose()`**: cancels in-flight work, disconnects observers, and frees owned
@@ -571,20 +714,133 @@ is released. A supplied `sharedAtlas` stays yours to dispose. Capture again afte
 to the source, layout or fonts. Static copies have no observer, motion, selection overlay,
 reflow or render bundle.
 
-## Dynamic text and reflow
+### Start from a saved atlas
 
-Reserve future glyphs for dynamic readouts so rebuilds never re-bake the atlas (`rebuild()` still
-reuses retained data whenever the glyph set is a subset, or you can share one `sharedAtlas` across
-instances — each falls back to a private atlas only on a missing glyph):
+Drawing the letters is part of a first frame. When you know them in advance, for example for
+labels, make their atlas once and save it next to your fonts.
+
+On a page with your fonts and CSS, put every letter you need in `#letters`. Include each font,
+weight, style and set of font features. For fonts with optical sizes, include each size too.
 
 ```ts
-const domText = await DomText.create(renderer, source, {
-  extraGlyphs: '0123456789.msKMB',
-})
+import { buildSdfAtlas, collectDomSnapshot, rasterizeGlyphAtlas } from 'ultra-text'
 
-readout.textContent = `${ms.toFixed(1)} ms`
-await domText.rebuild() // stats.atlasBuildMs === 0 while glyphs match
+const element = document.querySelector<HTMLElement>('#letters')!
+await document.fonts.ready
+const raster = await rasterizeGlyphAtlas(document, collectDomSnapshot(element).requests)
+const atlas = await buildSdfAtlas(renderer, raster, { mode: 'cpu' })
+const { width, height, pxRange, bakeSize, texture } = atlas
+const glyphs = [...atlas.glyphs.values()]
+
+download('letters.json', JSON.stringify({ width, height, pxRange, bakeSize, glyphs }))
+download('letters.bin', (texture.image as ImageData).data)
+atlas.dispose()
+
+function download(name: string, data: BlobPart) {
+  const link = document.createElement('a')
+  link.href = URL.createObjectURL(new Blob([data]))
+  link.download = name
+  link.click()
+  setTimeout(() => URL.revokeObjectURL(link.href), 1000)
+}
 ```
+
+In the app, load both files and pass the atlas to the text for `#label` as `sharedAtlas`.
+
+```ts
+import { DomText, type GlyphSlot, type SdfAtlas } from 'ultra-text'
+import { DataTexture, LinearFilter, RedFormat } from 'three/webgpu'
+
+const [letters, texels] = await Promise.all([
+  fetch('/letters.json').then((response) => response.json()),
+  fetch('/letters.bin').then((response) => response.arrayBuffer()),
+])
+const texture = new DataTexture(new Uint8Array(texels), letters.width, letters.height, RedFormat)
+texture.minFilter = texture.magFilter = LinearFilter
+texture.needsUpdate = true
+
+const sharedAtlas: SdfAtlas = {
+  ...letters,
+  texture,
+  glyphs: new Map(letters.glyphs.map((slot: GlyphSlot) => [slot.key, slot])),
+  mode: 'cpu',
+  dispose: () => texture.dispose(),
+}
+const label = document.querySelector<HTMLElement>('#label')!
+const text = await DomText.create(renderer, label, { sharedAtlas })
+scene.add(text)
+```
+
+A text that needs a letter the atlas lacks makes its own atlas, as it would without one. Save the
+atlas again when a font changes. Use it with web fonts, since system fonts differ between
+computers, and without emoji, whose colours are in a second texture. `quality: 'high'` needs an
+atlas with mipmaps, which this recipe does not make. Dispose the text when you remove it, and
+call `sharedAtlas.dispose()` after the last text that uses it.
+
+### Keep the compile hint in your bundle
+
+ultra-text marks modules used on the first frame with `//# allFunctionsCalledOnLoad`. Chrome 136
+and later compile them on a background thread while they load. Other browsers read a comment.
+Bundlers drop the line. This Vite plugin puts it back.
+
+```ts
+// vite.config.ts
+import { defineConfig, type Plugin } from 'vite'
+
+const compileHint: Plugin = {
+  name: 'compile-hint',
+  apply: 'build',
+  generateBundle: {
+    // Last, because Chrome reads the hint on the first line only.
+    order: 'post',
+    handler(_options, bundle) {
+      for (const chunk of Object.values(bundle)) {
+        if (chunk.type !== 'chunk') continue
+        if (!chunk.moduleIds.some((id) => /\/node_modules\/(ultra-text|three)\//.test(id))) continue
+        chunk.code = `//# allFunctionsCalledOnLoad\n${chunk.code}`
+        if (chunk.map) chunk.map.mappings = `;${chunk.map.mappings}`
+      }
+    },
+  },
+}
+
+export default defineConfig({ plugins: [compileHint] })
+```
+
+## Dynamic text and reflow
+
+For one live readout, create a `Text` object once and update it when the displayed value
+changes. For example, two samples of 16.61 and 16.62 ms both display as 16.6 ms. The
+second sample can skip the edit entirely.
+
+```ts
+import { Text } from 'ultra-text'
+
+const readout = await Text.create('0.0 ms', {
+  renderer,
+  css: 'font: 20px/24px monospace; color: white',
+  extraGlyphs: '0123456789',
+  anchor: 'center',
+})
+scene.add(readout)
+
+function showLatency(ms: number) {
+  const next = `${ms.toFixed(1)} ms`
+  if (next !== readout.text) readout.text = next
+}
+
+showLatency(16.61)
+```
+
+The default observer picks up the edit. `extraGlyphs` reserves the digits in the initial
+atlas so the first appearance of a new digit can reuse it. Keep the default
+`atlasMode: 'auto'` for live SDF text. Check `readout.stats.atlasMode` to see which
+encoder ran. The GPU draws the text in either case.
+
+If the value already lives in HTML, use [`DomText`](#quick-start) with the same
+`extraGlyphs` and update the source element. For several numeric labels, use
+[batched counters](#fast-counters). For independent objects with a known set of glyphs,
+you can supply one `sharedAtlas`. An object that needs a missing glyph builds its own atlas.
 
 For fast width-only re-wrapping, pass the width in local units (`cssWidth / pixelsPerUnit`).
 At the default scale of 1, 560 CSS pixels is 560 units. At the framework starters' scale
@@ -599,10 +855,16 @@ domText.reflow(560)
 `start`/`end`), matches Chrome within 0.04 px (`0.06 px` justify) across 200–560 px tests, and
 recomputes stagger in place. Left-aligned,
 unclipped SDF paragraphs reuse their layout across widths that preserve the same line breaks, and
-the direct reflow module loads lazily only when `reflowable: true` is set. It is a
-block-flow pass: RTL blocks reflow from their right edge and CJK lines break between ideographs,
-kana and Hangul; it skips `text-indent`, mixed line sizes, hyphenation, mixed bidi, floats,
-vertical text, and rect geometry; call `rebuild()` when CSS changes.
+the direct reflow module loads lazily only when `reflowable: true` is set.
+
+Lines end where Chrome ends them: at spaces, after hyphens and dashes, between CJK characters and
+between the words of Thai, Lao, Khmer and Burmese (found with `Intl.Segmenter`). Headings,
+paragraphs, list items, `<br>` and kept newlines inside one block keep their breaks, distances and
+indents, and RTL blocks reflow from their right edge. It is a block-flow pass, so call `rebuild()`
+after CSS changes, for spaces inside `white-space: nowrap`, breaks from `::before` or `::after`,
+soft hyphens, `overflow-wrap`, `word-break: break-all`, Japanese punctuation that Chrome narrows at
+a line's edge, mixed bidi, floats and vertical text. A paragraph keeps one line pitch, and backgrounds keep their
+captured boxes.
 
 Both SDF (`DomText`) and analytic (`slug`/`windfoil`) instances patch new unseen glyphs
 in-place after their first miss:
@@ -654,43 +916,139 @@ attributes SHA-256 bit-identical.
 
 ### Language support
 
-Text is drawn as the browser shapes it, by default and with no bundled shaper or fonts:
+#### Chinese 中文, Japanese 日本語 and Thai ภาษาไทย
+
+[Try the HTML and 3D demo](https://ultra-text.makio.io/demo?sample=languages&textBackend=sdf) ·
+[See the interactive guide](https://ultra-text.makio.io/docs#languages) ·
+[Compare iPhone and Windows renders](./benchmarks/languages/README.md)
+
+![Simplified Chinese, Traditional Chinese, Japanese and Thai rendered with ultra-text on iPhone Safari](./benchmarks/languages/iphone.png)
+
+These four lines describe flowers blooming in a garden. Set `lang` on each line so the
+browser can choose regional glyphs and line breaks. Use a font that covers the script
+on your target devices or load a webfont. The library bundles no fonts.
+
+With the default Range capture, the same character (for example, **骨**) can have
+separate atlas entries for Chinese and Japanese. The active font and browser determine
+whether the forms actually differ. As in HTML, `lang` also picks the font behind a generic
+name such as `sans-serif`. A new language on `<html>` itself shows with the next edit or
+`rebuild()`. For small or angled text, compare
+[`quality: 'high'` at four sizes on iPhone](./benchmarks/languages/README.md#small-type).
+
+```html
+<section id="garden">
+  <div data-text-block lang="zh-Hans">清晨，花园里的花开了。</div>
+  <div data-text-block lang="zh-Hant">清晨，花園裡的花開了。</div>
+  <div data-text-block lang="ja">朝の庭に花が咲きました。</div>
+  <div data-text-block lang="th">เช้านี้ดอกไม้บานในสวน</div>
+</section>
+```
+
+```css
+#garden {
+  position: absolute;
+  clip-path: inset(100%);
+  width: min(400px, 100%);
+  box-sizing: border-box;
+  padding: 12px 24px;
+  font: 26px/48px sans-serif;
+  color: #13285a;
+  -webkit-text-size-adjust: none;
+  -moz-text-size-adjust: none;
+  text-size-adjust: none;
+}
+#garden :lang(zh-Hans) {
+  font-family: 'PingFang SC', 'Microsoft YaHei', sans-serif;
+}
+#garden :lang(zh-Hant) {
+  font-family: 'PingFang TC', 'Microsoft JhengHei', sans-serif;
+}
+#garden :lang(ja) {
+  font-family: 'Hiragino Sans', 'Yu Gothic', Meiryo, sans-serif;
+}
+#garden :lang(th) {
+  font-family: Thonburi, 'Leelawadee UI', Tahoma, sans-serif;
+}
+```
+
+Use an empty scene and the centered camera from the [quick start](#quick-start).
+The clipped HTML remains measurable and accessible. The iPhone capture uses the
+default Range layout and SDF renderer.
+
+```ts
+import { DomText } from 'ultra-text'
+
+renderer.setClearColor(0xffffff)
+const garden = document.getElementById('garden')
+if (!garden) throw new Error('Missing #garden')
+await document.fonts.ready
+const text = await DomText.create(renderer, garden, { textShaping: 'auto', anchor: 'center' })
+scene.add(text)
+```
+
+Thai vowel and tone marks stay with their base letter, as in **นี้**. The default observer
+rebuilds the text on resize. With `observe: false`, call `await text.rebuild()` after changing
+the CSS width. The faster `reflow()` finds Thai word boundaries with `Intl.Segmenter`. For
+limits on Japanese punctuation at line breaks, see [Dynamic text and reflow](#dynamic-text-and-reflow).
+
+#### Shaping and line breaks
+
+The default `textShaping: 'auto'` uses the browser to draw shaped clusters.
 
 - Combining marks, Indic and Southeast Asian syllables, conjoining Hangul jamo and the joining
   scripts (Arabic, Syriac, N'Ko, Mongolian…) are captured as shaped clusters: a syllable, a
   grapheme with its marks, or a connected piece of a word is one glyph, drawn by the browser in
   its direction, language and spacing. Other text stays one glyph per code point, so reflow,
   per-glyph motion and incremental rebuilds keep working. SDF, Windfoil and Slug draw them alike.
-- RTL blocks reflow from their right edge, and CJK lines break between ideographs, kana and
-  Hangul with basic kinsoku rules (`rtlReflow`, `cjkLineBreaking`; Range engine).
+- Brackets in horizontal RTL text are mirrored, RTL blocks reflow from their right edge, and CJK
+  lines break between ideographs, kana and Hangul with basic kinsoku rules (`rtlReflow`,
+  `cjkLineBreaking`; Range engine). `word-break: keep-all` keeps Korean words whole. Thai, Lao,
+  Khmer and Burmese lines break between words, as in the browser.
+- Letters follow the font settings of the page: `font-variant`, `font-feature-settings`,
+  `font-variation-settings`, and the letters that a font with optical sizes, such as `system-ui` on
+  a Mac, has for small text. Firefox draws the font's default letters. On macOS, each size from
+  19 to 28 px can need a separate set of `system-ui` glyphs. Fallback characters such as Chinese
+  ideographs and emoji share glyphs across those sizes.
+- Icon fonts that turn words into pictures, `diagonal-fractions` and other letters that change with
+  their neighbours need `textShaping: 'browser'`.
 - Vertical writing (`writing-mode: vertical-rl`, `vertical-lr`, `sideways-rl`, `sideways-lr`, with
   `text-orientation`) is captured in columns: CJK upright, other scripts turned, corner commas
   and full stops in their vertical forms. Reflow leaves vertical blocks as captured: resize them
   through `rebuild()`.
-- SDF atlases holding shaped text shrink their bake size instead of overflowing
-  (`adaptiveBakeSize`).
+- Text with more different characters than an atlas holds, about 300 in Chinese or Japanese at the
+  default sizes, is baked smaller instead of failing (`adaptiveBakeSize`). Large type gets slightly
+  rounder corners from it; a larger `maxAtlasSize` (`4096`) keeps it sharper.
 
 `textShaping: 'none'` draws every code point alone, as earlier releases did, and
 `cjkLineBreaking: false` and `rtlReflow: false` opt out of the line rules. For whole shaped lines
-(ligatures between clusters, such as Latin fi), opt into lazy `textShaping: 'browser'`:
-
-```ts
-const text = await DomText.create(renderer, source, {
-  textShaping: 'browser',
-})
-```
-
-It uses Range layout + SDF (Windfoil requires `fallback: 'sdf'`); wide runs use atlas tiles, and
-lines keep their captured breaks: resize via `rebuild()`, not `reflow()`. Emoji sequences stay
+(including ligatures between clusters, such as Latin fi), change the example to
+`textShaping: 'browser'`. This loads the whole-run shaper on demand and requires Range layout
+and SDF (Windfoil needs `fallback: 'sdf'`). Wide runs use atlas tiles. Resize via `rebuild()`
+to refresh the captured line breaks. Emoji sequences stay
 whole on both layout engines; SDF emoji keep browser colours (`colorGlyphs: 'none'` for
-silhouettes). Arbitrary OpenType features are unsupported. Legacy `reshape(text)` turns shaped
+silhouettes). Legacy `reshape(text)` turns shaped
 clusters off and cannot be combined with browser shaping. A custom `outlineProvider` with no SDF
 fallback, and `DomSlug`'s, gets code points, which it can draw, unless `textShaping: 'auto'` is
 set.
 
+## Web fonts
+
+Text waits for its web fonts much as a page does. A font that fails, or does not answer within 3
+seconds, is replaced by its CSS fallback, and a console warning names the family. `DomText`,
+`Text`, `TextBatch` and the Slug and vanilla classes draw their text again once the page's fonts
+have finished loading (with `observe: false`, call `rebuild({ atlas: true })`). One-shot functions
+such as `prepareSdfText`, `rasterizeGlyphAtlas` and `buildVanillaSlugAtlas` keep the fallback: call
+them again. `bakeSdfLines` writes a file to keep, so it rejects if a font fails.
+
+You do not have to await `document.fonts.ready` first, as the examples here do: a new text waits
+for its fonts and is laid out in them. The Three.js `DomText` classes wait for the fonts they use,
+the other classes, and a text whose own font failed, for every font the page is loading. No font
+holds a text back for more than 3 seconds. `document.fonts.ready` has no time limit, so a server
+that never answers holds it for ever.
+
 ## Matching the browser
 
-Because browsers blend glyph coverage on sRGB values while 3D scenes blend in linear light, `tone` (on by default across all backends) adjusts coverage arithmetically in shader with zero extra texture reads or draws:
+Because browsers blend glyph coverage on sRGB values while 3D scenes blend in linear light, `tone` (on by default for live text in all backends, not for [prebaked captions](#prebaked-webgpu-captions)) adjusts coverage arithmetically in shader with zero extra texture reads or draws:
 
 ```ts
 const label = await DomText.create(renderer, source, { tone: { backdrop: '#101418' } })
@@ -704,7 +1062,7 @@ const exact = await DomText.create(renderer, source, { tone: false }) // exact f
 | `strength`   | `1`      | Weight scaling `0..1` (does not scale `'macos'` outline dilation). |
 
 - **`model` resolution**: macOS default smoothing → `'macos'` (CoreGraphics weight + min(0.0058 em, 0.30 px) sideways / 2× upwards below 256 device px/em); macOS `antialiased`/`none` or `geometricPrecision`, Linux, Android, iOS → `'outline'`; Windows → `'windows'` (Skia contrast table).
-- **`backdrop` resolution**: uses captured rects / opaque ancestor background; falls back to black-on-white defaults on transparent canvas overlays, `Text`, or `SdfTextMaterial` unless `tone.backdrop` is set. Translucent ink weights as browser-blended; colour glyphs, SVG paints, outlines, and shadows keep exact coverage. SDF text bakes the font outline (`threshold: 0.5`, `stemDarkening: 0`) so weight comes from `tone` alone.
+- **`backdrop` resolution**: uses captured rects / opaque ancestor background; falls back to black-on-white defaults on transparent canvas overlays, `Text`, or `SdfTextMaterial` unless `tone.backdrop` is set. Translucent ink weights as browser-blended, and so do the see-through parts of emoji and bitmap SVGs, which keep their own hue where the backdrop is unknown; other colour glyphs, SVG paints, outlines, and shadows keep exact coverage. SDF text bakes the font outline (`threshold: 0.5`, `stemDarkening: 0`) so weight comes from `tone` alone.
 
 ### Pixel snapping
 
@@ -713,6 +1071,14 @@ const exact = await DomText.create(renderer, source, { tone: false }) // exact f
 ### Multisampled targets
 
 Windfoil automatically pads glyph quads on 4× MSAA targets to keep edge sample coverage (+30% fragments at 8 px/em, +4.5% at 64 px/em on Noto Sans).
+
+### TRAA and motion blur
+
+Text, its backgrounds and underlines, `TextBatch` and vector shapes write their motion to
+Three.js's `velocity` output, so text that stands still stays sharp under TRAA and motion blur.
+The vectors follow the object and the camera. Motion inside the text (`motion`, a `vertex` hook,
+a moved label) is not part of them, and labels that face the camera can be a few pixels off while
+the camera turns.
 
 ### Measured limits
 
@@ -730,7 +1096,7 @@ Measured 2026-10-08 in headless Chromium 153 on macOS 15 (Apple M3 Max) vs Chrom
 - Only Chrome/macOS was measured (Windows/Linux/Android follow Chromium/Skia source; Safari/Firefox unmeasured).
 - 162–255 device px/em triggers macOS smoothing even under `geometricPrecision` (`tone: { model: 'macos' }` overrides).
 - Chrome hints glyph heights below ~18 device px (`9–17 px`); ultra-text always uses true outline proportions.
-- One backdrop serves the whole capture; split regions over distinct backgrounds. `'macos'` CPU-atlas dilation is approximate and clips below ~10 device px/em at default padding.
+- One backdrop serves the whole capture, for the weight of text and the see-through parts of emoji; split regions over distinct backgrounds. `'macos'` CPU-atlas dilation is approximate and clips below ~10 device px/em at default padding.
 
 ## Options
 
@@ -745,6 +1111,7 @@ not a copy with defaults filled in.
 | `layoutEngine`          | `'range'`            | Browser Range layout or Canvas/Pretext layout.                                                                                                                                                                                                                                                                                            |
 | `textShaping`           | `'auto'`             | Shaped clusters where code points drawn alone would be wrong, `'none'` for code points alone, or lazy `'browser'` shaping of retained text runs; see [language support](#language-support).                                                                                                                                               |
 | `textBackend`           | `'sdf'`              | Retained SDF coverage, WebGPU-only `'windfoil'` / `'slug'`, or `'auto'` (hybrid Slug + SDF on WebGPU, SDF fallback on WebGL2).                                                                                                                                                                                                            |
+| `maxProjectedEmPx`      | unset                | Positive, finite upper bound on the largest projected em in framebuffer pixels for `textBackend: 'auto'`. Omit it when zoom or scale is unknown.                                                                                                                                                                                          |
 | `svg`                   | `false`              | Capture SVG paths/layers using Range; object options select policy, budget, bitmap rendering and images.                                                                                                                                                                                                                                  |
 | `windfoil`              | —                    | Optional outline provider (without one, glyphs are traced from the browser's own rendering and `fallback` defaults to `'sdf-glyphs'`), `'error'`, `'sdf'` or `'sdf-glyphs'` fallback, band tuning and the `sdfBelowPx` size switch for Windfoil.                                                                                          |
 | `slug`                  | —                    | Optional outline provider (traced glyphs without one), fallback, band tuning and the `sdfBelowPx` size switch for Slug (or falls back to `windfoil` options when omitted).                                                                                                                                                                |
@@ -761,12 +1128,12 @@ not a copy with defaults filled in.
 | `rectDepth`             | `0`                  | Default non-root rectangle Z.                                                                                                                                                                                                                                                                                                             |
 | `panelDepth`            | `-1`                 | Default root rectangle Z.                                                                                                                                                                                                                                                                                                                 |
 | `bakeSize`              | `96`                 | Canvas font raster size; minimum `16`.                                                                                                                                                                                                                                                                                                    |
-| `adaptiveBakeSize`      | `false`              | Retry overflowing SDF atlases at a smaller bake size, down to 16px; on by default for shaped text. Fitting atlases keep their requested resolution.                                                                                                                                                                                       |
+| `adaptiveBakeSize`      | `true`               | Reduce the bake size down to 16 px if the atlas overflows. This can happen with many optical sizes or more than about 300 different Chinese or Japanese characters. Set `false` to reject the build instead.                                                                                                                              |
 | `padding`               | `12`                 | Glyph slot padding and SDF pixel range; minimum `2`.                                                                                                                                                                                                                                                                                      |
-| `maxAtlasSize`          | `2048`               | Maximum atlas dimension; overflow rejects instead of dropping glyphs. Text, monochrome SVG shapes and colour glyphs pack in rows of their own.                                                                                                                                                                                            |
+| `maxAtlasSize`          | `2048`               | Maximum atlas dimension. Raise it to keep text sharp when many glyphs or optical sizes share an atlas. If the glyphs do not fit even at 16 px, the build rejects. Text, monochrome SVG shapes and colour glyphs pack in rows of their own.                                                                                                |
 | `renderBundle`          | `false`              | Replay the generated draws in a WebGPU render bundle for a dedicated static HUD pass.                                                                                                                                                                                                                                                     |
 | `atlasMode`             | `'auto'`             | `'gpu'`, `'cpu'`, or `'auto'` to select the encoder.                                                                                                                                                                                                                                                                                      |
-| `cpuWorker`             | `true`               | Run CPU encoding in a cancellable Worker when available; `false` uses the main thread.                                                                                                                                                                                                                                                    |
+| `cpuWorker`             | automatic            | Set `true` to send every CPU distance field strip to workers when available. Omit it to let the library share work with the main thread. Set `false` for main-thread encoding.                                                                                                                                                            |
 | `fill`                  | —                    | TSL callback returning a linear RGBA fill inside each letter; works with every text backend and `createWindfoilShapes`.                                                                                                                                                                                                                   |
 | `vertex`                | —                    | TSL callback returning a local `vec3` corner position for glyphs and text decorations; works with every text backend and `createWindfoilShapes`.                                                                                                                                                                                          |
 | `tone`                  | on                   | Text ink at the weight the browser gives it, on every backend: `{ strength, backdrop, model }`, or `false` for exact coverage; see [Matching the browser](#matching-the-browser).                                                                                                                                                         |
@@ -775,7 +1142,7 @@ not a copy with defaults filled in.
 | `threshold`             | `0.5`                | Sampled SDF edge threshold: the baked outline. Left unset, colour glyphs keep `0.515`, which hides the faint shading around some emoji. Text weight comes from `tone`.                                                                                                                                                                    |
 | `shadowCutoff`          | `0.5`                | Coverage needed for a glyph to contribute to the shadow silhouette.                                                                                                                                                                                                                                                                       |
 | `shadowFloor`           | `0.24`               | Brightness of a fully shadowed captured rectangle, from `0` to `1`.                                                                                                                                                                                                                                                                       |
-| `quality`               | `'standard'`         | `'high'` adds four-tap sampling, mipmaps, and up to 4× anisotropy, for minified or steeply angled SDF text.                                                                                                                                                                                                                               |
+| `quality`               | `'standard'`         | `'high'` uses four samples for small or angled SDF text. Plain glyphs share a mip level across the taps. Outlines and drop shadows use explicit gradients to keep edges stable.                                                                                                                                                           |
 | `stemDarkening`         | `0`                  | Extra weight in screen pixels for SDF glyphs under 16 device pixels per em, added on top of `tone`.                                                                                                                                                                                                                                       |
 | `castShadow`            | `true`               | Whether the glyph mesh casts into shadow maps; `false` skips one text draw per shadow-casting light.                                                                                                                                                                                                                                      |
 | `side`                  | `FrontSide`          | Face culling for the generated glyph planes; use Three's `DoubleSide` for flipping text.                                                                                                                                                                                                                                                  |
@@ -787,17 +1154,23 @@ not a copy with defaults filled in.
 | `anchor`                | `'bottom-left'`      | Local origin inside `[0..width, 0..height]`: `'bottom-left'`, `'center'`, `'top-right'`, or `[ax, ay]`; leaves `position` free across rebuild/reflow (`TextBatch` defaults to `'center'`).                                                                                                                                                |
 | `onChange`              | —                    | Callback `(instance, reason) => void` fired after `'init'`, content-changing `'rebuild'`, or `'reflow'`.                                                                                                                                                                                                                                  |
 | `reflowable`            | `false`              | Retain the capture so `reflow(width)` can wrap without the DOM.                                                                                                                                                                                                                                                                           |
-| `cjkLineBreaking`       | `true`               | CJK reflow breaks without artificial spaces, including across inline elements; `false` keeps only the captured breaks.                                                                                                                                                                                                                    |
+| `cjkLineBreaking`       | `true`               | CJK reflow breaks without artificial spaces, including across inline elements; `false` keeps only the captured breaks, as `word-break: keep-all` does for the text it applies to.                                                                                                                                                         |
 | `rtlReflow`             | `true`               | Capture CSS direction and glyph widths so RTL blocks reflow from their right edge; Range engine only.                                                                                                                                                                                                                                     |
 | `reshape`               | —                    | App-supplied text transformation; see [language support](#language-support) for Range constraints.                                                                                                                                                                                                                                        |
 | `selectable`            | `false`              | Add `.sdf-selectable` to the source; the app supplies overlay positioning and selection CSS.                                                                                                                                                                                                                                              |
-| `observe`               | `true`               | Observe root resize, subtree mutation, and completed font loads.                                                                                                                                                                                                                                                                          |
+| `observe`               | `true`               | Rebuild on root resize, subtree mutation, font load and completion of size or grid track transitions.                                                                                                                                                                                                                                     |
 | `signal`                | —                    | Abort initial and later builds.                                                                                                                                                                                                                                                                                                           |
 | `onError`               | —                    | Handle observer-scheduled rebuild failures.                                                                                                                                                                                                                                                                                               |
 
 </details>
 
-`quality: 'standard'` matches 1:1 DOM text closest; `'high'` (4-tap sampling + mipmaps + anisotropy) steadies minified/oblique SDF text. Raise `bakeSize` and `padding` together for oversized/tilted display copy.
+`quality: 'standard'` best matches DOM text at 1:1. The four samples and mipmaps of `'high'` steady
+minified or oblique SDF text. When baking an SDF atlas, `DomText` and `Text` use a finer mask for
+glyphs whose CSS size in device pixels exceeds 2.5 times `bakeSize`. The size at the first bake
+or an atlas rebuild determines which glyphs get this treatment. If live text grows past the
+threshold, use `rebuild({ atlas: true })` to refresh it. A larger `bakeSize` still sharpens corners.
+Raise `bakeSize` and `padding` together for tilted display copy and for text that a scale or a
+camera enlarges later.
 
 ### Text effects, custom fills, and vertex hooks
 
@@ -826,6 +1199,29 @@ const text = await DomText.create(renderer, source, {
 - **`vertex({ position, center, uv, glyphIndex, sequence, rect, clip })`** → displaced local `vec3`. Clipping runs pre-hook so Z waves do not get clipped; runs across beauty, shadow passes, decorations, and companions.
 - **Outlines & drop shadows**: rendered from SDF on every backend (analytic backends add an SDF companion underlay batch in 2 draws: e.g. 45,840 B in 1 draw vs 551,824 B in 2 draws on 77 glyphs in Chrome 156 / M3 Max). Pass `blur` for soft-edged outlines/shadows (clamped inside `pxRange` with zero extra texture reads), or pass `outline: 'css'` / `dropShadow: 'css'` to auto-capture CSS `-webkit-text-stroke` and `text-shadow` lazily (`src/dom/cssEffects.ts` loads only when `'css'` is requested). Outlines cap below half `padding`; empty `outline` defaults to black `1` unit; empty `dropShadow` to black `0.5` opacity at `(2, -2)`.
 - **Decorations**: solid CSS `underline`, `overline`, and `line-through` capture into an instanced batch that tracks `reflow()` and motion (wavy/dotted/double/skip-ink omitted). See the [text effects demo](https://ultra-text.makio.io/text-effects).
+
+### Choosing a backend for a HUD or a zoomable scene
+
+Keep the default SDF for small labels. For text that can fill the screen, use
+`textBackend: 'auto'`. On capable WebGPU devices, the shader switches between SDF and
+Slug as glyphs grow. Check `text.stats.textBackend` for the selected backend.
+
+If one component serves both uses, give its fixed HUD a reliable upper bound.
+A 20 CSS pixel font at 1:1 scale with a renderer pixel ratio capped at 2 reaches 40
+framebuffer pixels per em.
+
+```ts
+const hud = await DomText.create(renderer, source, {
+  textBackend: 'auto',
+  maxProjectedEmPx: 40,
+})
+```
+
+Include all views, headings, motion, scaling and maximum zoom. Safely below the switch
+(`slug.sdfBelowPx`, then `windfoil.sdfBelowPx`, then `bakeSize`, normally 96), the
+library builds only SDF and skips outline providers. The bound is a promise from your
+app. Underestimating it can soften enlarged text. Omit it for unrestricted zoom or
+when you need custom vector outlines at every size.
 
 ### Analytic Slug and Windfoil backends
 
@@ -893,14 +1289,18 @@ Identical outline containers share GPU buffers across calls; `compositing: 'shad
 - **SDF (`textBackend: 'sdf'`, default)**: `DOM → layout snapshot → Canvas glyph mask → SDF atlas → instanced geometry + TSL materials`.
   - GPU bake (`atlasMode: 'gpu'` / `'auto'`): uploads the mask once as a single-channel (`r8unorm`) copy, runs exact separable 2D Gustavson AA-EDT (`sepHorizPx12` / `sepVertPx12` for atlases `> 450k` texels; `16×16` shared-memory `sepVertStoreMain` up to `padding = 32`; tier-1 direct `textureLoad` single-pass `tiledStoreMain` for `<= 450k` texels at `padding <= 12`, saving `4–8 MiB` temp storage), generates single-pass `16×16` SPD compute mipmaps (`mipSpdMain`), applies GPU `rgba8unorm-srgb` color-band bleed (`COLOR_BLEED_WGSL`, `3.27 → 2.36 ms`), retains GPU pools on demand after the first reuse, and applies tight vertical ink-metric trimming. On Apple M3 Max / Chrome 158: **4.54 ms** GPU bake (`atlasBuildMs` in the `20.8 ms` preloaded `C2` / `24.1 ms` cold `C1` `U-sdf` run; `0.164 ms` `1024×1024 px12` kernel in `final-abba.json`), **`0.63 MiB`** (`646 KiB`) peak VRAM (**`0.35 MiB`** / `356 KiB` resident, `1712×192` atlas), `-6.8%..-22.2%` analytic contour RMSE at `px12` (`noto_latin` max byte delta vs CPU EDT `40 → 29`), and `quality: 'high'` cuts GPU cost `-37%..-44%` with `-5%..-35%` 8×8 RMSE vs Slug TTF. `sdfTrim` trims empty quad padding (~60% fewer fragments).
   - CPU bake (`atlasMode: 'cpu'` or selected by `'auto'`): exact row-striped EDT across up to 6 warm background workers (`cpuWorker: true`), reusing active row-band scratch space and exact narrow-LUT encoding for `padding <= 2` (**2.97×** Latin / **4.80×** CJK), uploading the identical R8 `DataTexture` (`17.48 ms` `atlasBuildMs` / `34.7 ms` preloaded `C2` TTFF in `2026-12-10` `vs-ecosystem`).
-  - Colour glyphs (`colorGlyphs: 'emoji'` / `'all'`) share an optional sRGB RGBA band (~80 KB/emoji at `bakeSize: 96`; Apple Color Emoji max strike is 160 px on macOS).
+  - Colour glyphs (`colorGlyphs: 'emoji'` / `'all'`) share an optional sRGB RGBA band (~80 KB/emoji at `bakeSize: 96`; Apple Color Emoji max strike is 160 px on macOS). See-through ones (glass, bubbles, group opacity) keep their outline in the field and their opacity in a one-channel texture beside the band (~20 KB/emoji), made only for an atlas that has some.
 - **Analytic (`'slug'` / `'windfoil'`)**: monotone-split curve buffers (`0.12 MiB` TTF / `0.16 MiB` traced for 1,000 glyphs); no atlas texture unless `outline`, `dropShadow`, or `sdf-glyphs` creates an SDF companion.
 
 For a performance-sensitive HUD, start with `atlasMode: 'auto'`, reserve recurring characters through `extraGlyphs`, and disable shadows or motion if unused. Set `observe: false` when the application manages rebuilds.
 
 ## Public API
 
-Import from `ultra-text`, `ultra-text/slug`, `ultra-text/vanilla`, or `ultra-text/slug-vanilla` only; deep imports are unsupported.
+Import from `ultra-text`, `ultra-text/slug`, `ultra-text/vanilla`, `ultra-text/slug-vanilla`,
+`ultra-text/sdf`, `ultra-text/three-sdf`, or `ultra-text/mini` only. Deep imports are unsupported.
+The tables below cover the root entry. For the static `DomText`, `Text` and `TextOptions`, see
+[Static text with `ultra-text/mini`](#static-text-with-ultra-textmini).
+
 [`src/index.ts`](https://github.com/Makio64/ultra-text/blob/main/src/index.ts)
 defines the root boundary, and
 [`src/types.ts`](https://github.com/Makio64/ultra-text/blob/main/src/types.ts)
@@ -927,7 +1327,7 @@ defines public contracts.
 
 `DomText` (`DomSdf`) extends `THREE.Group` and exposes `width`, `height`, `stats`, `atlasTexture`, `setMotion()`, `reflow()`, `rebuild()`, `dispose()`, and static `DomText.prewarmGpu()`. Under pure Windfoil/Slug, `atlasTexture` and `atlasMode` are `null` (`textStorageBytes` reports curve/row storage). Callers own resources returned by lower-level helpers and types exported alongside `svgToWindfoilOutlines`, `windfoilOutlineFromSvgPaths`, `createWindfoilShapes`, and `createSvgEmojiOutlineProvider`.
 
-`createBatchedGlyphGeometry(snapshots, atlas, placements, motionPadding?)` merges texts that share an atlas and a material into one instanced geometry, so the batch draws in a single call: pass one `BatchedGlyphPlacement` per snapshot, move texts later with `updateBatchedGlyphPlacement(geometry, index, placement)`, or bulk-update XYZ triples with `updateBatchedGlyphPositions(geometry, positions, startIndexOrIndices?, count?)` (the bulk update resets each affected label to unit scale and identity rotation; e.g. `updateBatchedGlyphPositions(geometry, [1, 2, 3, 4, 5, 6], [9, 2])` moves label 9 to (1, 2, 3) and label 2 to (4, 5, 6), with repeated indices taking the last position), and tighten the bounds with `refitBatchedGlyphBounds(geometry)`. Each text's placement lives in a per-text storage buffer (`sdfGroupTransforms`) indexed by a per-instance `sdfGroupIndex` attribute that every text material applies where a geometry carries it and ignores otherwise. Lower-level `createBatchedGlyphGeometry` batches need a new geometry for text content changes; use high-level `TextBatch` for live `setText`, `setTexts`, `add`, and `remove`.
+`createBatchedGlyphGeometry(snapshots, atlas, placements, motionPadding?)` merges texts that share an atlas and a material into one instanced geometry, so the batch draws in a single call: pass one `BatchedGlyphPlacement` per snapshot, move texts later with `updateBatchedGlyphPlacement(geometry, index, placement)`, or bulk-update XYZ triples with `updateBatchedGlyphPositions(geometry, positions, startIndexOrIndices?, count?)` (the bulk update resets each affected label to unit scale and identity rotation; e.g. `updateBatchedGlyphPositions(geometry, [1, 2, 3, 4, 5, 6], [9, 2])` moves label 9 to (1, 2, 3) and label 2 to (4, 5, 6), with repeated indices taking the last position), and tighten the bounds with `refitBatchedGlyphBounds(geometry)`. Each text's placement lives in a per-text storage buffer (`sdfGroupTransforms`) indexed by a per-instance `sdfGroupIndex` attribute that every text material applies where a geometry carries it and ignores otherwise. Vertex shaders cannot read that buffer in WebGPU's compatibility mode; use `TextBatch` there, which reads a texture instead. Lower-level `createBatchedGlyphGeometry` batches need a new geometry for text content changes; use high-level `TextBatch` for live `setText`, `setTexts`, `add`, and `remove`.
 
 ### Exported types
 
@@ -1005,9 +1405,9 @@ Selective visual reconstruction, not a general DOM renderer:
 
 - Single-channel SDF (no true-MSDF corners); colour detail magnifies at `bakeSize` (interior alpha < 50% outside silhouette).
 - Analytic `windfoil`/`slug` follow outline fidelity (~0.006 em when traced via Canvas 2D; background worker pool by default, ~1.2 ms/CJK glyph) with axis-aligned glyph-space AA boxes.
-- Ligatures between shaped clusters (such as Latin fi) need `textShaping: 'browser'`, arbitrary OpenType features are unsupported, and the Pretext engine draws code points one by one. Vertical text does not reflow, and upright glyphs centre their em box rather than read the font's vertical metrics.
+- Ligatures between shaped clusters (such as Latin fi) need `textShaping: 'browser'`, and the Pretext engine draws code points one by one. Vertical text does not reflow, and upright glyphs centre their em box rather than read the font's vertical metrics.
 - Keep interactive form controls (`<input>`, `<textarea>`, `<select>`, `contenteditable`) and selectable text (`selectable: true` CSS overlay) in native DOM.
-- CSS strokes and shadows are opt-in (`outline: 'css'`, `dropShadow: 'css'`, from the element itself); CSS gradients, filters, blend modes, masks, borders, images on boxes, CSS transforms, `::first-letter`/`::first-line`, and ancestor non-block clips are omitted.
+- CSS strokes and shadows are opt-in (`outline: 'css'`, `dropShadow: 'css'`, from the element itself); CSS gradients, filters, blend modes, masks, borders, images on boxes, CSS transforms, `::first-letter`/`::first-line`, and ancestor non-block clips are omitted. Text in a box that is folded to nothing, such as `.sr-only` or a closed accordion, is left out.
 - Half-pixel line placement without `pixelSnap: true`; `tone` calibrated against Chrome on macOS only.
 
 ## Browser support
@@ -1020,6 +1420,9 @@ Selective visual reconstruction, not a general DOM renderer:
 | Non-WebGPU browsers | SDF verified | Playwright `chromium-webgl2-fallback` and `webkit-webgpu` (macOS 15) verify `WebGPURenderer` WebGL2 fallback with `atlasMode: 'auto'` CPU EDT and `textBackend: 'auto'` / `slug.fallback: 'sdf'` / `windfoil.fallback: 'sdf'`. |
 
 Serve over HTTPS in production, await `renderer.init()`, guard SSR (`DomText.create()` is browser-only), and inspect the active backend.
+
+A Content Security Policy that blocks WebAssembly (a `script-src` without `'wasm-unsafe-eval'`)
+does not stop the text: atlas encoding and outline tracing then run in JavaScript.
 
 ## When preparation and tabular layout help
 
@@ -1136,9 +1539,6 @@ rows use WebGPU. Engines differ in shaping, line breaks, effects and required as
 | three-msdf-text-utils |     26.68 |    23.31 |    6.45 |         81.74 |        81.07 |        8.90 |
 | Foxglove SDF          |     49.03 |    45.49 |    3.77 |         85.44 |        78.00 |        4.08 |
 | three-text Slug       |     51.02 |    43.11 |   14.58 |         92.54 |        82.84 |       17.15 |
-| Three SpriteText      |     32.53 |    27.96 |    6.32 |        123.18 |       117.22 |       21.53 |
-| CanvasTexture         |     25.20 |    20.57 |    9.14 |         89.21 |        89.26 |        8.50 |
-| ShapeGeometry         |     97.11 |    92.32 |   70.97 |        131.18 |       129.72 |       92.80 |
 
 **Starting from a raw font changes the comparison.** The [live-font results](benchmarks/results/live.csv)
 measure the same TTF on each engine, including font loading and live glyph generation.
