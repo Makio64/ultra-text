@@ -3025,6 +3025,33 @@ describe('DomSdf atlas appends', () => {
     await new Promise((resolve) => setTimeout(resolve, 10))
   })
 
+  it.each(['initial build', 'rebuild'])(
+    'releases a traced provider exactly once if the %s finishes after disposal',
+    async (phase) => {
+      const { Text } = await import('../src/dom/Text.js')
+      const traced = await import('../src/windfoil/tracedOutlines.js')
+      const dispose = vi.fn()
+      vi.spyOn(traced, 'createTracedOutlineProvider').mockReturnValueOnce({
+        provider: vi.fn(),
+        retain: vi.fn(),
+        clear: vi.fn(),
+        dispose,
+      })
+      domMocks.snapshot.mockReturnValue(snapshot())
+      if (phase === 'rebuild') domMocks.buildWindfoil.mockResolvedValueOnce(windfoilBackend())
+      const text = new Text('A', { renderer, textBackend: 'windfoil', observe: false })
+      const late = windfoilBackend()
+      domMocks.buildWindfoil.mockImplementationOnce(() => {
+        text.dispose()
+        return Promise.resolve(late)
+      })
+      const pending = phase === 'initial build' ? text.ready : text.rebuild({ atlas: true })
+      await expect(pending).rejects.toMatchObject({ name: 'AbortError' })
+      expect(late.dispose.mock.calls).toHaveLength(1)
+      expect(dispose).toHaveBeenCalledOnce()
+    },
+  )
+
   it('preloads analytic, backend, and traced outline modules before awaiting rebuild microtask for explicit slug/windfoil', async () => {
     const spy = vi.spyOn(domAnalytic, 'buildAnalytic')
     domMocks.snapshot.mockReturnValue(snapshot())
@@ -3840,6 +3867,19 @@ describe('DomSdf atlas appends', () => {
     expect(textMesh.matrixWorld.elements[14]).toBe(5)
 
     // Subsequent steady frame skips again.
+    updateMatrixSpy.mockClear()
+    parent.updateMatrixWorld()
+    expect(updateMatrixSpy).not.toHaveBeenCalled()
+
+    // A quaternion or scale can change without a change in position.
+    domSdf.quaternion.set(0, 0, 1, 0)
+    parent.updateMatrixWorld()
+    expect(textMesh.matrixWorld.elements[0]).toBe(-1)
+    domSdf.scale.set(2, 3, 4)
+    parent.updateMatrixWorld()
+    expect(textMesh.matrixWorld.elements[0]).toBe(-2)
+    expect(textMesh.matrixWorld.elements[5]).toBe(-3)
+    expect(textMesh.matrixWorld.elements[10]).toBe(4)
     updateMatrixSpy.mockClear()
     parent.updateMatrixWorld()
     expect(updateMatrixSpy).not.toHaveBeenCalled()

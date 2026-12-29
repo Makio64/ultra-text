@@ -224,6 +224,25 @@ describe.each(['chrome', 'safari'] as const)('the bake canvas in %s', (engine) =
     })
   })
 
+  it('clears direction and spacing when reusing a shaped canvas for plain text', () => {
+    const { context } = browserContext(engine)
+    const shaped = request(
+      {},
+      {
+        shaping: { direction: 'rtl', language: 'ar', letterSpacing: 0.1, wordSpacing: 0.2 },
+      },
+    )
+    setFontContext(context, shaped, setShapingContext, null)
+    expect(context.direction).toBe('rtl')
+    expect(context.letterSpacing).not.toBe('0px')
+    expect(context.wordSpacing).not.toBe('0px')
+
+    setFontContext(context, request({}, { character: '(' }), undefined, null)
+    expect(context.direction).toBe('inherit')
+    expect(context.letterSpacing).toBe('0px')
+    expect(context.wordSpacing).toBe('0px')
+  })
+
   it('follows the language of shaped runs that share a font', () => {
     const { context, drawn } = browserContext(engine)
     const run = (language: string) =>
@@ -369,10 +388,12 @@ describe('measureOpticalSize', () => {
       size,
     })
 
-  it('names the optical size of small text, in steps that near sizes share', () => {
+  it('keeps the distinct cuts of the system font between 19 and 28 px', () => {
     withAxis(17, 28)
     expect([9, 12, 14, 16, 17, 18].map((size) => at(size))).toEqual([17, 17, 17, 17, 17, 17])
-    expect([20, 21, 24].map((size) => at(size))).toEqual([20, 20, 24])
+    expect([19, 20, 21, 22, 23, 24, 26.8].map((size) => at(size))).toEqual([
+      19, 20, 21, 22, 23, 24, 27,
+    ])
     expect(document.querySelectorAll('canvas')).toHaveLength(0)
   })
 
@@ -385,7 +406,9 @@ describe('measureOpticalSize', () => {
 
   it('goes on past the bake size where the font does', () => {
     withAxis(9, 144)
-    expect([12, 48, 96, 130].map((size) => at(size))).toEqual([17, 48, 0, 136])
+    expect([12, 28, 28.4, 28.5, 30, 32, 47, 48, 49, 96, 130].map((size) => at(size))).toEqual([
+      17, 28, 28, 29, 29, 34, 48, 48, 48, 0, 136,
+    ])
   })
 
   it('keeps the settings of the page, and asks Chrome for a new font each time', () => {

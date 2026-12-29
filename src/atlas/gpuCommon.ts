@@ -446,8 +446,11 @@ type PrewarmedAtlasMap = Partial<Record<JfaPassesKey, PrewarmedTiledEntry>>
 
 /** What a pass binds after its parameters. */
 function passResources(kind: JfaPassKind): object[] {
-  const texture = { texture: { sampleType: 'unfilterable-float' } }
-  const field = { storageTexture: { format: 'r8unorm' } }
+  // Defaults are written out: start-up recordings compare the text of the layouts.
+  const texture = { texture: { sampleType: 'unfilterable-float', viewDimension: '2d' } }
+  const field = {
+    storageTexture: { format: 'r8unorm', access: 'write-only', viewDimension: '2d' },
+  }
   const seeds = { buffer: { type: 'read-only-storage' } }
   if (kind === 'sepHoriz') return [texture, { buffer: { type: 'storage' } }]
   if (kind === 'sepVertStore') return [seeds, field]

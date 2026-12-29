@@ -1652,6 +1652,13 @@ describe('collectDomSnapshot', () => {
       ).toBe('/to-/0day')
     })
 
+    it.each(['-', '‐'])('keeps a nowrap phone number whole at its %s', (dash) => {
+      const number = `555${dash}0199`
+      const layout = [[[number, 0, 0]]] as const
+      const kept = capture(number, 'white-space: nowrap', layout)
+      expect(reflowSnapshot(kept, 40).lineCount).toBe(1)
+    })
+
     it('does not take a smaller font on the same line for a wrap', () => {
       const snapshot = capture('ab<small>cd</small>', '', [[['ab', 0, 0]], [['cd', 20, 3, 12]]])
       expect(marks(snapshot)).toBe('/abcd')

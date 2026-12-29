@@ -189,6 +189,19 @@ describe('the places of letters', () => {
     }
   })
 
+  it('keeps a nowrap span together after an edit and allows breaks after a style change', () => {
+    const options = { includeRootBackground: false }
+    const root = page('<b>Call </b><span style="white-space: nowrap">555-0199</span>')
+    const initial = collectDomSnapshotIncremental(root, options, null)
+    expect(reflowSnapshot(initial, 40).lineCount).toBe(2)
+    textsOf(root)[1]!.data = '234-5678'
+    const edited = collectDomSnapshotIncremental(root, options, initial)
+    expect(isIncrementalSnapshot(edited)).toBe(true)
+    expect(reflowSnapshot(edited, 40).lineCount).toBe(2)
+    root.querySelector('span')!.style.whiteSpace = 'normal'
+    expect(reflowSnapshot(capture(root), 40).lineCount).toBe(3)
+  })
+
   // 0.4 + 0.2 is not 0.6: the place of a line must not come from such a sum, or the text after a
   // kept piece seems to start a line, where `reflow` then breaks.
   it('stay on the line of the piece before them when lines are added below', () => {

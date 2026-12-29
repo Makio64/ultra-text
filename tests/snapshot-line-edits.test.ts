@@ -465,6 +465,36 @@ describe('text moved by an edit elsewhere on its line', () => {
     },
   )
 
+  it('requests the glyphs in a block pushed down by an earlier edit', () => {
+    const options = { includeRootBackground: false }
+    const root = document.body.appendChild(document.createElement('section'))
+    root.innerHTML = ['one', 'two', 'six']
+      .map((text) => `<p data-sdf-block style="font: 16px Arial">${text}</p>`)
+      .join('')
+    const stack = (middleLines: number): void => {
+      let top = 0
+      for (const [i, block] of Array.from(root.children).entries()) {
+        const height = (i === 1 ? middleLines : 1) * LINE
+        vi.spyOn(block, 'getBoundingClientRect').mockReturnValue(rect(0, top, WIDTH, height))
+        top += height
+      }
+      vi.spyOn(root, 'getBoundingClientRect').mockReturnValue(rect(0, 0, WIDTH, top))
+    }
+    withImmutableCapture(() => {
+      stack(1)
+      const before = capture(root)
+      hydrateCache(before, root, options)
+      textsOf(root)[1]!.data = 'two three four five more'
+      stack(2)
+      const edited = collectDomSnapshotIncremental(root, options, before)
+      expect(isIncrementalSnapshot(edited)).toBe(true)
+      for (const { glyphs, requests } of [edited, capture(root)]) {
+        const asked = new Set(requests.map(({ key }) => key))
+        expect(glyphs.filter(({ glyphKey }) => !asked.has(glyphKey))).toEqual([])
+      }
+    })
+  })
+
   it('keeps the letters of a block that moved with an edit for the next whole capture', () => {
     const options = { includeRootBackground: false }
     const block = '<p data-sdf-block style="font: 16px Arial">'

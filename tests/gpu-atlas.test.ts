@@ -1097,6 +1097,26 @@ describe('buildGpuSdfAtlas', () => {
     destroyDeviceGpuPool(h.device)
   })
 
+  it('compiles its passes again after a rejected compile', async () => {
+    const h = rendererHarness()
+    let fails = true
+    const compile =
+      <T>(make: (descriptor: never) => T) =>
+      (descriptor: never): Promise<T> =>
+        fails ? Promise.reject(new Error('no compile')) : Promise.resolve(make(descriptor))
+    Object.assign(h.device, {
+      createComputePipelineAsync: compile(h.device.createComputePipeline),
+      createRenderPipelineAsync: compile(h.device.createRenderPipeline),
+    })
+    await expect(buildGpuSdfAtlas(h.renderer, raster(17, 33))).rejects.toThrow(
+      'the device rejected the atlas passes: no compile',
+    )
+    fails = false
+    const atlas = await buildGpuSdfAtlas(h.renderer, raster(17, 33))
+    expect(atlas.mode).toBe('gpu')
+    atlas.dispose()
+  })
+
   it('rejects when the device cannot report on the passes', async () => {
     const h = rendererHarness()
     h.report.mockRejectedValue(new Error('device lost'))

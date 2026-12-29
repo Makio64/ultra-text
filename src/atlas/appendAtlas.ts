@@ -11,7 +11,7 @@ import {
 
 import type { DomSdfOptions, GlyphRequest, SdfAtlas } from '../types.js'
 import type * as BrowserShapingModule from '../dom/browserShaping.js'
-import { allFontsLoaded, createSharedMeasureContext } from '../dom/fontCanvas.js'
+import { allFontsLoaded, createSharedMeasureContext, isNativeCanvas } from '../dom/fontCanvas.js'
 import { atlasBaseMap, atlasRootOf } from '../dom/markup.js'
 import type * as ColorGlyphsModule from './colorGlyphs.js'
 import type * as CpuSdfModule from './cpuSdf.js'
@@ -43,26 +43,6 @@ const scratchGpuCanvases = new WeakMap<Document, HTMLCanvasElement>()
 let cachedColorMod: typeof ColorGlyphsModule | undefined
 let cachedCpuMod: typeof CpuSdfModule | undefined
 
-const nativeCanvasCache = new WeakMap<
-  Document,
-  { readonly ctor: unknown; readonly fn: unknown; readonly value: boolean }
->()
-
-function isNativeCanvas(document: Document): boolean {
-  const view = document.defaultView
-  if (!view) return false
-  const ctor = view.HTMLCanvasElement
-  const fn: unknown = Object.getOwnPropertyDescriptor(ctor.prototype, 'getContext')?.value
-  const cached = nativeCanvasCache.get(document)
-  if (cached?.ctor === ctor && cached.fn === fn) return cached.value
-  const value =
-    typeof fn === 'function' &&
-    !('mock' in fn) &&
-    Function.prototype.toString.call(ctor).includes('[native')
-  nativeCanvasCache.set(document, { ctor, fn, value })
-  return value
-}
-
 const PATCH_TEXELS = 1 << 18
 const DIRECT_GPU_PATCH_TEXELS = 24_576
 const SCRATCH_ALIGN = 64
@@ -87,9 +67,7 @@ function getGustavsonWasm(neededPages: number): GustavsonWasmFn | null {
     return null
   try {
     if (!gpWasmMem || !gpWasmFn) {
-      const bin = atob(GUSTAVSON_WASM_B64)
-      const bytes = new Uint8Array(bin.length)
-      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i)
+      const bytes = Uint8Array.from(atob(GUSTAVSON_WASM_B64), (c) => c.charCodeAt(0))
       gpWasmMem = new WebAssembly.Memory({ initial: Math.max(4, neededPages), maximum: 1024 })
       gpWasmFn = new WebAssembly.Instance(new WebAssembly.Module(bytes), {
         e: { m: gpWasmMem },
@@ -458,11 +436,8 @@ export async function appendGlyphs(
   const nativeScratch = isNativeCanvas(document)
   const sharedMeasure =
     nativeScratch && !needsShaping ? createSharedMeasureContext(document, true, requests) : null
-  const canvasState = { fresh: false }
-  let canvas: HTMLCanvasElement | undefined =
-    !sharedMeasure && nativeScratch
-      ? (needsCpu ? scratchCpuCanvases : scratchGpuCanvases).get(document)
-      : undefined
+  let freshCanvas = false
+  let canvas: HTMLCanvasElement | undefined
   const ensureDrawCanvas = (useCpuCanvas = needsCpu, w = 0, h = 0): HTMLCanvasElement => {
     if (!canvas) {
       const map = useCpuCanvas ? scratchCpuCanvases : scratchGpuCanvases
@@ -473,7 +448,7 @@ export async function appendGlyphs(
           canvas.width = alignScratch(w)
           canvas.height = alignScratch(h)
         }
-        canvasState.fresh = true
+        freshCanvas = true
         if (nativeScratch) map.set(document, canvas)
       }
     }
@@ -566,7 +541,7 @@ export async function appendGlyphs(
         probeCanvas = canvas!
         probeContext = context!
         probePainter = p
-        probeFresh = canvasState.fresh
+        probeFresh = freshCanvas
         usedMainForCandidates = true
       }
       const probeResized = resizeScratchCanvas(
@@ -708,7 +683,7 @@ export async function appendGlyphs(
       patchWidth,
       patchHeight,
       nativeScratch,
-      canvasState.fresh && !usedMainForCandidates,
+      !usedMainForCandidates && freshCanvas,
     )
     if (!nativeScratch && usedMainForCandidates && !resized) {
       drawContext.clearRect(0, 0, patchWidth, patchHeight)

@@ -141,7 +141,14 @@ export function setFontContext(
 ): GlyphRequest['font'] {
   const { font } = request
   if (lastFont !== font) {
-    if (!lastFont) context.textAlign = 'left'
+    if (!lastFont) {
+      context.textAlign = 'left'
+      // A plain append can reuse the canvas of a right-to-left run.
+      if (!shaping) {
+        context.direction = 'inherit'
+        context.letterSpacing = context.wordSpacing = '0px'
+      }
+    }
     let changed =
       (!shaping && !request.shaping && setCanvasLanguage(context, font.language)) ||
       lastFont?.canvasFont !== font.canvasFont ||
@@ -200,18 +207,21 @@ export function measureWidth(
 
 /**
  * @internal The optical size that draws a font, set at the bake size, with the letters the page
- * has at its own size, or 0 where they are the same. In steps of a quarter octave, so that near
- * sizes share letters, from the 17 px up to which Apple's system font has one cut.
+ * has at its own size, or 0 where they are the same. Apple's system font changes at
+ * each pixel from 19 to 28 px. Above that range, share letters in quarter-octave steps.
  */
 export function measureOpticalSize(document: Document, font: GlyphRequest['font']): number {
-  const steps = Math.max(0, Math.round(Math.log2(font.size / 17) * 4))
-  const opticalSize = Math.round(17 * 2 ** (steps / 4))
+  const { size } = font
+  const opticalSize =
+    size < 19
+      ? 17
+      : Math.round(size < 28.5 ? size : 17 * 2 ** (Math.round(Math.log2(size / 17) * 4) / 4))
   return measureWidth(document, font, 'n') === measureWidth(document, { ...font, opticalSize }, 'n')
     ? 0
     : opticalSize
 }
 
-const isRealFn = (fn: unknown): boolean => typeof fn === 'function' && !('mock' in fn)
+const isRealFn = (fn: unknown): fn is object => typeof fn === 'function' && !('mock' in fn)
 
 /** @internal True when the document has a FontFaceSet whose registered faces are all loaded. */
 export function allFontsLoaded(document: Document): boolean {
@@ -344,6 +354,29 @@ export async function readFirstLayout<T extends { readonly requests: readonly Gl
 
 let sharedOffscreenMeasure: OffscreenCanvasRenderingContext2D | null | undefined
 
+const nativeFnCache = new WeakMap<object, boolean>()
+/** @internal */
+export function isNativeFn(fn: unknown): boolean {
+  if (!isRealFn(fn)) return false
+  let cached = nativeFnCache.get(fn)
+  if (cached === undefined) {
+    cached = Function.prototype.toString.call(fn).includes('[native')
+    nativeFnCache.set(fn, cached)
+  }
+  return cached
+}
+
+const hasCanvasContext = (ctor: typeof HTMLCanvasElement): boolean =>
+  isRealFn(Object.getOwnPropertyDescriptor(ctor.prototype, 'getContext')?.value)
+
+/** @internal Only keep scratch canvases when the document has an unmocked native canvas. */
+export function isNativeCanvas(document: Document): boolean {
+  const ctor = document.defaultView?.HTMLCanvasElement
+  return (
+    !!ctor && hasCanvasContext(ctor) && Function.prototype.toString.call(ctor).includes('[native')
+  )
+}
+
 /** @internal True in real browsers with native OffscreenCanvas and unmocked Canvas2D getContext. */
 export function isNativeMeasureBrowser(document: Document): boolean {
   const view = document.defaultView
@@ -354,13 +387,11 @@ export function isNativeMeasureBrowser(document: Document): boolean {
     !('CanvasRenderingContext2D' in view) ||
     !Offscreen?.prototype ||
     fonts?.status !== 'loaded' ||
-    !Function.prototype.toString.call(Offscreen).includes('[native')
+    !isNativeFn(Offscreen)
   ) {
     return false
   }
-  return isRealFn(
-    Object.getOwnPropertyDescriptor(view.HTMLCanvasElement.prototype, 'getContext')?.value,
-  )
+  return hasCanvasContext(view.HTMLCanvasElement)
 }
 
 /** @internal Shared OffscreenCanvas measurement context (without `willReadFrequently`) when native. */

@@ -1,4 +1,5 @@
 import { glyphClusters } from './clusters.js'
+import { isNativeFn } from './fontCanvas.js'
 import {
   DEFAULT_IGNORE_SELECTOR,
   DEFAULT_RECT_SELECTOR,
@@ -44,7 +45,7 @@ import {
   inlineStyleOf,
   inset,
   isHidden,
-  isNativeFn,
+  keepHyphen,
   kernFastWords,
   languageOf,
   offLayoutGrid,
@@ -1202,6 +1203,7 @@ function runZeroLayoutNowrapBlock(
         z,
         bo,
       )
+      keepHyphen(glyph, inline)
       dirtyGlyphs[gi++] = glyph
       prevGlyph = glyph
     }
@@ -2461,6 +2463,7 @@ function runSingleBlockIncremental(
                   z,
                   run[8],
                 )
+                keepHyphen(lastG, inline)
                 if (isFirst && addGap !== undefined) lastG.gapBefore = addGap
                 builtRuns.push(lastG)
               }

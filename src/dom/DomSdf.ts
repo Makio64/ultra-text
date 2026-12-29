@@ -578,8 +578,8 @@ export class DomSdf extends Group {
   #bg = ''
   #smMesh: Object3D | null = null
   #mp: Object3D | null | undefined = undefined
-  /** The position, quaternion and scale of the last update, and the parent's world matrix. */
-  #pose = new Group()
+  /** Parent world matrix, then local position, quaternion and scale at the last update. */
+  #pose = new Float64Array(26)
 
   protected constructor(renderer: WebGPURenderer, source: HTMLElement, options: DomSdfOptions) {
     super()
@@ -719,36 +719,54 @@ export class DomSdf extends Group {
   }
 
   override updateMatrixWorld(force = false): void {
-    const { children, parent, position, quaternion, scale } = this
-    const mesh = this.#smMesh
-    const last = this.#pose
+    const children = this.children
+    const singleMesh = this.#smMesh
     const cacheable =
-      mesh &&
+      singleMesh !== null &&
       children.length === 1 &&
-      children[0] === mesh &&
+      children[0] === singleMesh &&
       this.matrixWorldAutoUpdate &&
       this.matrixAutoUpdate &&
-      !mesh.matrixAutoUpdate &&
-      !mesh.children.length
-    if (
-      cacheable &&
-      !this.matrixWorldNeedsUpdate &&
-      !mesh.matrixWorldNeedsUpdate &&
-      parent === this.#mp &&
-      (parent ? parent.matrixWorld.equals(last.matrixWorld) : !force) &&
-      position.equals(last.position) &&
-      quaternion.equals(last.quaternion) &&
-      scale.equals(last.scale)
-    ) {
-      return
+      !singleMesh.matrixAutoUpdate &&
+      singleMesh.children.length === 0
+    const pose = this.#pose
+    const p = this.position
+    const q = this.quaternion
+    const s = this.scale
+    const parent = this.parent
+    if (cacheable && !this.matrixWorldNeedsUpdate && !singleMesh.matrixWorldNeedsUpdate) {
+      if (
+        parent === this.#mp &&
+        pose[16] === p.x &&
+        pose[17] === p.y &&
+        pose[18] === p.z &&
+        pose[19] === q.x &&
+        pose[20] === q.y &&
+        pose[21] === q.z &&
+        pose[22] === q.w &&
+        pose[23] === s.x &&
+        pose[24] === s.y &&
+        pose[25] === s.z
+      ) {
+        if (parent === null) {
+          if (!force) return
+        } else {
+          const pe = parent.matrixWorld.elements
+          let same = true
+          for (let i = 0; i < 16; i++) if (pe[i] !== pose[i]) same = false
+          if (same) return
+        }
+      }
     }
     super.updateMatrixWorld(force)
-    this.#mp = cacheable ? parent : undefined
     if (cacheable) {
-      last.position.copy(position)
-      last.quaternion.copy(quaternion)
-      last.scale.copy(scale)
-      if (parent) last.matrixWorld.copy(parent.matrixWorld)
+      p.toArray(pose, 16)
+      q.toArray(pose, 19)
+      s.toArray(pose, 23)
+      this.#mp = parent
+      if (parent !== null) pose.set(parent.matrixWorld.elements)
+    } else {
+      this.#mp = undefined
     }
   }
 
@@ -1227,6 +1245,7 @@ export class DomSdf extends Group {
           if (forceAtlas) this.#ga = false
           else if (retained !== null) this.#ga = true
           const { buildAnalytic } = await loadAnalytic()
+          const traced = this.#to
           const built = await buildAnalytic(
             this.renderer,
             this.source.ownerDocument,
@@ -1235,7 +1254,7 @@ export class DomSdf extends Group {
             backendKind,
             analytic ?? {},
             this.#ga,
-            this.#to,
+            traced,
             forceAtlas,
             signal,
             throwIfAborted,
@@ -1253,7 +1272,11 @@ export class DomSdf extends Group {
               },
             },
           )
-          if (built.traced) this.#to = built.traced
+          // Only a newly created provider belongs to this build. An older one may already be gone.
+          if (!traced && built.traced) {
+            if (signal.aborted) built.traced.dispose?.()
+            else this.#to = built.traced
+          }
           nextRetained = built.retained
         }
         if (!appended) {

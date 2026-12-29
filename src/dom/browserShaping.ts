@@ -7,6 +7,7 @@ import type {
 } from '../types.js'
 import {
   createSharedMeasureContext,
+  isNativeFn,
   isNativeMeasureBrowser,
   setCanvasFont,
   setCanvasLanguage,
@@ -29,16 +30,6 @@ let cachedSegmenter: Intl.Segmenter | undefined
 const getSegmenter = (): Intl.Segmenter =>
   (cachedSegmenter ??= new Intl.Segmenter(undefined, { granularity: 'grapheme' }))
 
-const nativeFnCache = new WeakMap<object, boolean>()
-function isNativeFn(fn: unknown): boolean {
-  if (typeof fn !== 'function' || 'mock' in fn) return false
-  let cached = nativeFnCache.get(fn)
-  if (cached === undefined) {
-    cached = Function.prototype.toString.call(fn).includes('[native')
-    nativeFnCache.set(fn, cached)
-  }
-  return cached
-}
 const sharedRanges = new WeakMap<Document, Range>()
 const HAS_RTL = /[\u0590-\u08ff\u200f\u202b\u202e\u2067\ufb1d-\ufeff]/
 const HAS_LTR = /[A-Za-z0-9\u00c0-\u02b8\u0370-\u052f\u200e\u202a\u202d\u2066]/

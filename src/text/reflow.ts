@@ -5,6 +5,7 @@ import {
   isUnclippedSnapshot,
   snapshotFlags,
 } from '../dom/markup.js'
+import type { MutableGlyph } from '../dom/snapshot.js'
 import type { DomLayoutSnapshot, GlyphLayout } from '../types.js'
 import {
   CJK_LETTER,
@@ -153,7 +154,7 @@ function measureRises(
 }
 
 function buildRuns(snapshot: DomLayoutSnapshot): CachedRun[] {
-  const captured = snapshot.glyphs
+  const captured: readonly Readonly<MutableGlyph>[] = snapshot.glyphs
   const totalGlyphs = captured.length
   const grid = snapshot.snapGrid
   const runs: CachedRun[] = []
@@ -228,6 +229,7 @@ function buildRuns(snapshot: DomLayoutSnapshot): CachedRun[] {
         !mark &&
         !cjk &&
         (left[1] === 1 || right[1] === 1) &&
+        !captured[end - 1]!.nowrap &&
         canBreakBetween(before, left[0], right[0])
       ) {
         mark = MAY_BREAK

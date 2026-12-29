@@ -1,4 +1,4 @@
-import { createCanvas, setCanvasLanguage } from './fontCanvas.js'
+import { createCanvas, isNativeFn, setCanvasLanguage } from './fontCanvas.js'
 import {
   patchFlatBatchedGlyphs,
   type FlatBatchGroupDesc,
@@ -38,7 +38,6 @@ import {
   formatCanvasFont,
   getSharedReqEntry,
   inset,
-  isNativeFn,
   languageOf,
   layoutDescents,
   makeRangeGlyph,

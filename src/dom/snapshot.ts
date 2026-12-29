@@ -6,7 +6,7 @@ import { CJK_BREAKABLE, canBreakCjk } from '../text/lineBreaks.js'
 import { snapGlyph } from '../text/snap.js'
 import type * as BrowserShaping from './browserShaping.js'
 import { glyphClusters, isEmojiCandidate, isEmojiGrapheme, isShapedCluster } from './clusters.js'
-import { hasSettings, measureOpticalSize, measureWidth } from './fontCanvas.js'
+import { hasSettings, isNativeFn, measureOpticalSize, measureWidth } from './fontCanvas.js'
 import { MIRRORED, verticalForm, verticalMode, verticalTurn } from './vertical.js'
 import {
   DEFAULT_IGNORE_SELECTOR,
@@ -347,21 +347,9 @@ type FlatTextCache = [
 const SYNTH_RECT = { left: 0, top: 0, bottom: 0, width: 0, height: 0 }
 const SYNTH_RECTS = [SYNTH_RECT] as unknown as DOMRectList
 let lastFlatCache: FlatTextCache | undefined
-const nativeFnCache = new WeakMap<object, boolean>()
 const sharedRanges = new WeakMap<Document, Range>()
 /** @internal */
 export const EMPTY_NUMBERS: number[] = []
-
-/** @internal */
-export function isNativeFn(fn: unknown): boolean {
-  if (typeof fn !== 'function' || 'mock' in fn) return false
-  let cached = nativeFnCache.get(fn)
-  if (cached === undefined) {
-    cached = Function.prototype.toString.call(fn).includes('[native')
-    nativeFnCache.set(fn, cached)
-  }
-  return cached
-}
 
 /** @internal */
 export const fastSeenReq = new Set<string>()
@@ -907,7 +895,10 @@ export function layoutDescents(
 }
 
 /** @internal */
-export type MutableGlyph = { -readonly [K in keyof GlyphLayout]: GlyphLayout[K] }
+export type MutableGlyph = { -readonly [K in keyof GlyphLayout]: GlyphLayout[K] } & {
+  /** Suppress the break reflow would infer after this hyphen. */
+  nowrap?: boolean
+}
 
 /**
  * What a text node takes from its parent element. A block routinely holds many text nodes per
@@ -949,6 +940,7 @@ export type InlineStyle = [
       }
     | undefined,
   keepAll?: boolean,
+  nowrap?: boolean,
 ]
 
 /** @internal */
@@ -1088,6 +1080,7 @@ export const inlineStyleOf = (
     undefined,
     undefined,
     style.wordBreak === 'keep-all',
+    whiteSpace === 'nowrap',
   ]
 }
 
@@ -1095,7 +1088,12 @@ export const inlineStyleOf = (
 export const inlineStyleKey = (inline: InlineStyle): string => {
   if (inline[19] !== undefined) return inline[19]
   const c = inline[15]
-  return (inline[19] = `${inline[6]}|${inline[1].key}|${inline[10]}|${inline[11]}|${inline[16]}|${inline[13]}|${inline[14]}|${inline[21]}|${c[0]},${c[1]},${c[2]},${c[3]}`)
+  return (inline[19] = `${inline[6]}|${inline[1].key}|${inline[10]}|${inline[11]}|${inline[16]}|${inline[13]}|${inline[14]}|${inline[21]}|${inline[22]}|${c[0]},${c[1]},${c[2]},${c[3]}`)
+}
+
+/** @internal A hyphen in a nowrap span stays attached even when the paragraph can wrap. */
+export const keepHyphen = (glyph: MutableGlyph, inline: InlineStyle): void => {
+  if (inline[22] && /[-‐]$/.test(glyph.glyphKey)) glyph.nowrap = true
 }
 
 /** @internal */
@@ -1201,6 +1199,7 @@ function pushRangeGlyph(
     z,
     undefined as unknown as number,
   )
+  keepHyphen(glyph, inline)
   if (wrapped) glyph.gapBefore = 0
   else if (
     curGap &&
@@ -1986,6 +1985,7 @@ export function runFastTextNode(
               undefined as unknown as number,
             )),
           )
+          keepHyphen(lastGlyph, inline)
         } else {
           pushRangeGlyph(
             s,
@@ -4536,6 +4536,7 @@ export function collectDomSnapshotSync(
                 z,
                 bo,
               )
+              keepHyphen(lastGlyph, inl)
             }
           }
           return buildSnapshot(
