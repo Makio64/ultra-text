@@ -860,11 +860,13 @@ the direct reflow module loads lazily only when `reflowable: true` is set.
 Lines end where Chrome ends them: at spaces, after hyphens and dashes, between CJK characters and
 between the words of Thai, Lao, Khmer and Burmese (found with `Intl.Segmenter`). Headings,
 paragraphs, list items, `<br>` and kept newlines inside one block keep their breaks, distances and
-indents, and RTL blocks reflow from their right edge. It is a block-flow pass, so call `rebuild()`
-after CSS changes, for spaces inside `white-space: nowrap`, breaks from `::before` or `::after`,
+indents, and RTL blocks reflow from their right edge. Raised text stays on its line, and text in a
+padded box keeps its distance from the text around it. It is a block-flow pass, so call `rebuild()`
+after CSS changes, for flex and grid rows whose boxes move with the width, buttons and other inline
+blocks of several words, spaces inside `white-space: nowrap`, breaks from `::before` or `::after`,
 soft hyphens, `overflow-wrap`, `word-break: break-all`, Japanese punctuation that Chrome narrows at
-a line's edge, mixed bidi, floats and vertical text. A paragraph keeps one line pitch, and backgrounds keep their
-captured boxes.
+a line's edge, mixed bidi, ruby, floats, positioned text and vertical text. A paragraph keeps one
+line pitch, and backgrounds keep their captured boxes.
 
 Both SDF (`DomText`) and analytic (`slug`/`windfoil`) instances patch new unseen glyphs
 in-place after their first miss:

@@ -1877,14 +1877,17 @@ describe('alignment and word metrics capture', () => {
   })
 
   /** One 'AB CD' line, captured with `style` on its block. */
-  function alignedBlock(style: string, options: { readonly rtlReflow?: boolean } = {}) {
+  function alignedBlock(
+    style: string,
+    { left = 0, ...options }: { readonly left?: number; readonly rtlReflow?: boolean } = {},
+  ) {
     const root = document.body.appendChild(document.createElement('section'))
     root.innerHTML = `<p data-sdf-block style="font: 10px/12px Arial; ${style}">AB CD</p>`
     const block = root.firstElementChild!
     setBox(root, { left: 0, top: 0, width: 100, height: 40 })
     setBox(block, { left: 0, top: 0, width: 100, height: 12 })
     installRangeLayout(
-      new Map([[block.firstChild as Text, { left: 0, top: 0, width: 50, height: 12 }]]),
+      new Map([[block.firstChild as Text, { left, top: 0, width: 50, height: 12 }]]),
     )
     return collectDomSnapshot(root, { includeRootBackground: false, ...options })
   }
@@ -1980,10 +1983,10 @@ describe('alignment and word metrics capture', () => {
 
   it('keeps an aligned line apart from an aligned last line in the layout signature', () => {
     // One line looks the same either way, but a narrower reflow does not.
-    const centred = alignedBlock('text-align: center')
+    const centred = alignedBlock('text-align: center', { left: 25 })
     document.body.replaceChildren()
     vi.restoreAllMocks()
-    const centredLast = alignedBlock('text-align: left; text-align-last: center')
+    const centredLast = alignedBlock('text-align: left; text-align-last: center', { left: 25 })
     expect(centredLast.glyphs).toEqual(centred.glyphs)
     expect(layoutSignatureOf(centredLast)).not.toBe(layoutSignatureOf(centred))
     expect(reflowSnapshot(centred, 30).glyphs[0]!.originX).toBe(5)

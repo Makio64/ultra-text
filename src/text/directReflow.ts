@@ -7,7 +7,9 @@ import { finishDirectReflow, getDirectReflowTarget, updateGlyphGeometry } from '
 import {
   type CachedRun,
   type ReflowState,
+  alignedLeft,
   ensureReflowRuns,
+  keptMove,
   lineLimit,
   reflowSnapshotWithState,
 } from './reflow.js'
@@ -94,6 +96,7 @@ const UCLIP_MAX = Math.fround(1e9)
 const UCLIP_MIN = -UCLIP_MAX
 
 function finishDirectLineAlign(
+  run: CachedRun,
   side: number,
   available: number,
   penX: number,
@@ -101,6 +104,8 @@ function finishDirectLineAlign(
   curLine: number,
   lineShift: Float64Array,
   lineJustify: Uint8Array,
+  first: boolean,
+  last: boolean,
 ): void {
   if (side === 0) return
   const slack = available - penX
@@ -111,7 +116,7 @@ function finishDirectLineAlign(
       lineShift[curLine] = slack / lineSpaces
     }
   } else {
-    lineShift[curLine] = side === 1 ? slack * 0.5 : slack
+    lineShift[curLine] = alignedLeft(run, side / 2, slack, first, last)
   }
 }
 
@@ -198,7 +203,7 @@ function reflowDirectLeftRun(
     const start = words[wi]!
     const end = words[wi + 1]!
     const flags = words[wi + 2]!
-    if (start !== prevEnd || end <= start || (flags & 12) !== 0) return null
+    if (start !== prevEnd || end <= start || (flags & 108) !== 0) return null
     prevEnd = end
     const ink = words[wi + 3]!
     const gapBefore = words[wi + 4]!
@@ -329,7 +334,7 @@ function reflowDirectGeneral(
 
   for (const run of runs) {
     const block = snapshot.blocks[captured[cursor]!.block]
-    if (!run.words || !block || block.linePitch <= 0) {
+    if (!widthDelta || !run.words || !block || block.linePitch <= 0) {
       for (let i = cursor; i < run.end; i++) {
         const seq = captured[i]!.sequence
         if (seq > maxSequence) maxSequence = seq
@@ -343,7 +348,7 @@ function reflowDirectGeneral(
     const lastAlign = alignCodeOf(
       block.textAlignLast ?? (block.textAlign === 'justify' ? undefined : block.textAlign),
     )
-    const available = Math.max(0, block.width + widthDelta - run.inset)
+    const available = Math.max(0, Math.max(0, block.width + widthDelta) - run.inset)
     const limit = lineLimit(snapshot, available)
     const blockLeft = block.left + run.inset
     const firstBaseline = run.first - flowShift
@@ -357,19 +362,45 @@ function reflowDirectGeneral(
     let lineStart = words[0]!
     let lineSpaces = 0
     let curLine = globalLine++
+    let lineOut = outW
+    // The line so far holds words of one captured line only, from its first on.
+    let same = true
+    let apart = false
     lineBaseline[curLine] = firstBaseline
     lineShift[curLine] = 0
     lineJustify[curLine] = 0
+    const endLine = (wi: number, side: number): void => {
+      if (side && same && (wi === wLen || words[wi + 2]! & 16) && !(side === 3 && widthDelta)) {
+        const slack = available - penX
+        const stood = apart ? NaN : -wordBaseX[lineOut]!
+        lineShift[curLine] =
+          side === 3 ? 0 : keptMove(run, side / 2, slack, slack - widthDelta, stood, false)
+        wordBaseX.fill(0, lineOut, outW)
+        return
+      }
+      finishDirectLineAlign(
+        run,
+        side,
+        available,
+        penX,
+        lineSpaces,
+        curLine,
+        lineShift,
+        lineJustify,
+        line === 0,
+        wi === wLen && (side !== 1 || lineStart !== words[wi - 7]),
+      )
+    }
 
     for (let wi = 0; wi < wLen; wi += 7) {
       const start = words[wi]!
       const end = words[wi + 1]!
       const flags = words[wi + 2]!
-      if ((flags & 12) !== 0) return null
+      if ((flags & 108) !== 0) return null
       const ink = words[wi + 3]!
       const gapBefore = words[wi + 4]!
       if (lineSequence > 0 && penX + gapBefore + ink > limit) {
-        finishDirectLineAlign(align, available, penX, lineSpaces, curLine, lineShift, lineJustify)
+        endLine(wi, align)
         if (lineSequence - 1 > maxSequence) maxSequence = lineSequence - 1
         line++
         penX = 0
@@ -377,10 +408,15 @@ function reflowDirectGeneral(
         lineStart = start
         lineSpaces = 0
         curLine = globalLine++
+        lineOut = outW
+        same = true
+        apart = false
         lineBaseline[curLine] = firstBaseline - line * linePitch
         lineShift[curLine] = 0
         lineJustify[curLine] = 0
       }
+      if (!(flags & 16) === (start === lineStart)) same = false
+      if (flags & 128) apart = true
       const x = lineSequence > 0 ? penX + gapBefore : penX
       if (start > lineStart && (flags & 2) !== 0) lineSpaces++
       wordLine[outW] = curLine
@@ -391,7 +427,7 @@ function reflowDirectGeneral(
       penX = x + ink
     }
     if (lineSequence - 1 > maxSequence) maxSequence = lineSequence - 1
-    finishDirectLineAlign(lastAlign, available, penX, lineSpaces, curLine, lineShift, lineJustify)
+    endLine(wLen, lastAlign)
     flowShift += (line + 1 - run.lines) * linePitch
     lineCount += line + 1
     cursor = run.end
@@ -405,7 +441,7 @@ function reflowDirectGeneral(
   cursor = 0
   for (const run of runs) {
     const block = snapshot.blocks[captured[cursor]!.block]
-    if (!run.words || !block || block.linePitch <= 0) {
+    if (!widthDelta || !run.words || !block || block.linePitch <= 0) {
       let rStart: number = dirDirty[0]
       let rEnd: number = dirDirty[1]
       let mStart: number = dirDirty[2]
@@ -506,7 +542,7 @@ export function reflowGlyphGeometryDirect(
     readonly lines: number
     readonly maxSequence: number
   } | null = null
-  if (runs.length === 1) {
+  if (runs.length === 1 && widthDelta) {
     const run = runs[0]!
     const block = snapshot.blocks[snapshot.glyphs[0]!.block]
     if (
@@ -517,7 +553,10 @@ export function reflowGlyphGeometryDirect(
       alignCodeOf(block.textAlign) === 0 &&
       alignCodeOf(block.textAlignLast) === 0
     ) {
-      const limit = lineLimit(snapshot, Math.max(0, block.width + widthDelta - run.inset))
+      const limit = lineLimit(
+        snapshot,
+        Math.max(0, Math.max(0, block.width + widthDelta) - run.inset),
+      )
       const last = cache.lw
       if (
         last?.snapshot === snapshot &&
