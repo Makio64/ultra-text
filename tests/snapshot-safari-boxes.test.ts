@@ -157,8 +157,14 @@ describe('Safari, which rounds the boxes of letters to whole pixels', () => {
   const context = {
     font: '',
     letterSpacing: '0px',
-    measureText: (text: string) => ({ width: measure(text) }),
+    measureText: (text: string) => ({
+      width: measure(text),
+      fontBoundingBoxAscent: 15,
+      fontBoundingBoxDescent: 5,
+    }),
   }
+  /** The height of a line of 10.3 px: Safari no longer rounds it. */
+  let height = 12.3
 
   beforeEach(() => {
     vi.stubGlobal('GestureEvent', () => undefined)
@@ -175,6 +181,7 @@ describe('Safari, which rounds the boxes of letters to whole pixels', () => {
       const rects = (): DOMRect[] => {
         const { startContainer, startOffset, endOffset } = range
         const node = (startContainer.firstChild ?? startContainer) as Text
+        if (node.parentElement!.style.fontSize === '10.3px') return [rect(0, 0, 5, height)]
         const [letters, boxes] = layouts.get(node) ?? layOut(node)
         // Only the box of a whole line or word is exact. That of a letter ends no later.
         if (node !== startContainer || endOffset - startOffset === node.length)
@@ -305,6 +312,23 @@ describe('Safari, which rounds the boxes of letters to whole pixels', () => {
     collectDomSnapshot(root)
     expect(languages).toContain('ja')
     expect(document.querySelector('canvas')).toBeNull()
+  })
+
+  it.each([
+    [
+      'leaves the baseline to the atlas where lines have the exact heights of fonts',
+      12.3,
+      undefined,
+    ],
+    ['takes the baseline of the canvas where the page rounds heights as well', 12, 5],
+  ])('%s', async (_, lineHeight, baseline) => {
+    height = lineHeight
+    vi.stubGlobal('CanvasRenderingContext2D', () => undefined)
+    vi.resetModules()
+    const fresh = await import('../src/dom/snapshot.js')
+    const { glyphs } = fresh.collectDomSnapshot(page('white-space: pre-wrap', 'Yes'))
+    expect(glyphs.map((glyph) => glyph.baselineOffset)).toEqual([baseline, baseline, baseline])
+    expect(document.documentElement.children).toHaveLength(2)
   })
 
   it('keeps every letter in its box when the canvas measures another width', () => {

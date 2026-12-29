@@ -879,6 +879,23 @@ export function offLayoutGrid(
   )
 }
 
+let exactHeights: boolean | undefined
+
+/** Whether lines have the exact heights of their fonts: newer versions of Safari round neither. */
+function hasExactHeights(): boolean {
+  if (exactHeights === undefined && 'GestureEvent' in globalThis) {
+    const probe = document.createElement('span')
+    const range = document.createRange()
+    probe.style.font = '10.3px serif'
+    probe.textContent = 'x'
+    document.documentElement.append(probe)
+    range.selectNodeContents(probe)
+    exactHeights = range.getBoundingClientRect().height % 1 > 0
+    probe.remove()
+  }
+  return !!exactHeights
+}
+
 /** @internal */
 export function layoutDescents(
   context: MetricsContext,
@@ -887,6 +904,9 @@ export function layoutDescents(
   bakeSize: number,
   cache: Map<string, CanvasFontMetrics>,
 ): readonly [Map<FontStyleSnapshot, number>, number | undefined] {
+  const result = new Map<FontStyleSnapshot, number>()
+  // A canvas rounds them, and so does not know the baseline there.
+  if (hasExactHeights()) return [result, undefined]
   const candidates: [FontStyleSnapshot, (number | undefined)[], number | undefined][] = []
   let settled = -1
   for (const [font, height] of boxHeights) {
@@ -915,7 +935,6 @@ export function layoutDescents(
     candidates.push([font, descents, fitCount && sameFit ? firstFit : undefined])
     if (fitCount === 1) settled = settled === -1 || settled === fitIdx ? fitIdx : -2
   }
-  const result = new Map<FontStyleSnapshot, number>()
   for (const [font, descents, uniform] of candidates) {
     const descent = uniform ?? descents[settled]
     if (descent !== undefined) result.set(font, descent)

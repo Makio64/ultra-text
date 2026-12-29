@@ -37,7 +37,7 @@ retained `THREE.Group` (or packed typed arrays from `ultra-text/vanilla`).
   analytic **Slug** curves that stay sharp at any zoom. `textBackend: 'auto'` picks between them
   and falls back to SDF on WebGL2.
 - **Small download** for live text. A production Vite build importing `DomText` and `Text`
-  loads **74.4 kB** Brotli of static JavaScript, excluding Three.js. The standard GPU
+  loads **74.5 kB** Brotli of static JavaScript, excluding Three.js. The standard GPU
   encoder ships with the entry. Colour probing and retained edits load on demand. See [budgets](#requirements-and-budgets).
 - **Browser-matched ink, TSL shaders on top:** `tone` matches the browser's font weight. Add
   custom TSL `fill`/`vertex` hooks, `motion`, blurred or CSS-captured `outline`/`dropShadow`, CSS
@@ -108,7 +108,7 @@ See also [llms.txt](https://ultra-text.makio.io/llms.txt) and the
   includes GPU encoding and upload. Retained SDF updates cost 4.0 kB,
   colour rasterization 2.8 kB and `TextBatch` 14.7 kB. See `package.json` for every limit.
   The Vite figure above counts static imports for two exports in an ES2022 production
-  build. Importing only `DomText` takes 73.1 kB in one response
+  build. Importing only `DomText` takes 73.2 kB in one response
   ([how it is measured](benchmarks/first-visit/README.md)). Total transfer depends on the
   backend, features and bundler.
 
@@ -446,7 +446,7 @@ See [complete React and Vue examples](./skills/ultra-text/references/frameworks.
 
 ### Engine-agnostic Vanilla JS (`ultra-text/vanilla`)
 
-No Three.js dependency (**54.3 kB** brotli / **61.3 kB** min+gzip for `DomText + Text`):
+No Three.js dependency (**54.5 kB** brotli / **61.4 kB** min+gzip for `DomText + Text`):
 
 ```ts
 import { DomText, type VanillaGpuDevice } from 'ultra-text/vanilla'
@@ -475,8 +475,8 @@ monochrome text, live or [prebaked](#prebaked-webgpu-captions)), `createGlyphRev
 ### Slug-only entries (`ultra-text/slug` and `ultra-text/slug-vanilla`)
 
 Both WebGPU curve entries exclude SDF code. In a production Vite build with `DomText` and `Text`,
-`ultra-text/slug` takes **59.1 kB** Brotli (66.7 kB gzip) and the Three.js-free
-`ultra-text/slug-vanilla` **46.0 kB** Brotli (51.6 kB gzip). The
+`ultra-text/slug` takes **59.2 kB** Brotli (66.8 kB gzip) and the Three.js-free
+`ultra-text/slug-vanilla` **46.0 kB** Brotli (51.7 kB gzip). The
 [payload table](benchmarks/results/payload.csv) compares a 1.6 candidate with other libraries.
 
 ```ts
