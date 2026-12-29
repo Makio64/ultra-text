@@ -80,6 +80,10 @@
       "types": "./dist/slug-vanilla.d.ts",
       "import": "./dist/slug-vanilla.js"
     },
+    "./mini": {
+      "types": "./dist/mini.d.ts",
+      "import": "./dist/mini.js"
+    },
     "./package.json": "./package.json"
   },
   "packageManager": "pnpm@12.31.0",

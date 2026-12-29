@@ -66,7 +66,7 @@ function findAlternateThreeDir() {
 
 function verifyBuiltEntryImports(cwd) {
   const script = `
-    const entries = ['./dist/index.js', './dist/vanilla.js', './dist/slug.js', './dist/slug-vanilla.js'];
+    const entries = ['./dist/index.js', './dist/vanilla.js', './dist/slug.js', './dist/slug-vanilla.js', './dist/mini.js'];
     for (const entry of entries) {
       const mod = await import(entry);
       if (!mod || Object.keys(mod).length === 0) {
@@ -83,6 +83,12 @@ function verifyBuiltEntryImports(cwd) {
     for (const name of ['DomSlug', 'SlugText', 'SlugMaterial']) {
       if (typeof slug[name] !== 'function') {
         throw new Error('Missing expected export ' + name + ' from ./dist/slug.js');
+      }
+    }
+    const mini = await import('./dist/mini.js');
+    for (const name of ['DomText', 'Text']) {
+      if (typeof mini[name] !== 'function') {
+        throw new Error('Missing expected export ' + name + ' from ./dist/mini.js');
       }
     }
   `
