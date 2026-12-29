@@ -1410,6 +1410,29 @@ const matchLineW = (
   (trailSpace && Math.abs(w + spaceAdvanceCss - target) <= tol) ||
   (letterSpacing !== 0 && Math.abs(w - letterSpacing - target) <= tol)
 
+/**
+ * @internal Enters text `k` of a block that a live edit lays out again. False if the line may now
+ * break at another place before or behind it: only a whole capture tells.
+ */
+export function enterRun(
+  s: RangeSnapCtx,
+  runs: readonly (readonly [Text, Element, string, InlineStyle, ...unknown[]])[],
+  nodes: readonly Text[],
+  k: number,
+): boolean {
+  const run = runs[k]!
+  const before = runs[k - 1]
+  // A forced break before a piece, such as the edge of a list item, is part of the page's structure.
+  // A newline at the end of the text before is not, and there may be an edge behind it.
+  if ((run[15] as number) & 2) {
+    const newline = /\n\s*$/
+    if (before?.[3][14] && newline.test(before[2]) && !newline.test(nodes[k - 1]!.data))
+      return false
+    s[39] = true
+  }
+  return true
+}
+
 function writeBox5(
   arr: Float64Array,
   off: number,
@@ -3119,6 +3142,10 @@ export function runSlowRangeTextNode(
   let prevRects: Float64Array | undefined
   let prevDelta = 0
   let suffixStart = Infinity
+  // The lowest edge of all lines up to the last one whose box changed. Text below it comes after
+  // them, also in CSS columns. In vertical text hardly any does, so most letters are read again.
+  // A float that changes in the same frame can break any line elsewhere.
+  let changedEnd = -Infinity
   const shape = shapesClusters(options)
   let styleKey: string | undefined
   let prevHit: CachedWidthRun | undefined
@@ -3196,13 +3223,7 @@ export function runSlowRangeTextNode(
           tail++
         }
         // In right-to-left text a letter can stay where it was while those behind it move.
-        if (
-          tail > 2 &&
-          lines.length &&
-          prevHit[2].length === (nA + lines.length) * 5 &&
-          !s[35] &&
-          !(s[56] ||= HAS_RTL.test(prevText))
-        ) {
+        if (tail > 2 && !s[35] && !(s[56] ||= HAS_RTL.test(prevText))) {
           suffixStart = nB - tail
           prevRects = prevHit[2]
           prevDelta = nA - nB
@@ -3215,18 +3236,17 @@ export function runSlowRangeTextNode(
     }
     if (hit[2].length !== size) hit[2] = new Float64Array(size)
     syncSource = hit[2]
+    // From a line to the one that is as far from the end in the earlier capture.
+    const toOld = (prevRects?.length ?? 0) - size
+    let end = -Infinity
     for (let i = 0; i < lines.length; i++) {
       const box = lines[i]!
       const at = (textData.length + i) * 5
       const left = box.left - rootLeft
       const top = box.top - rootTop
-      // A float can move later lines while the first edited line still matches the cached suffix.
-      if (
-        prevRects &&
-        i &&
-        !sameRect(prevRects, at + prevDelta * 5, left, top, box.width, box.height)
-      ) {
-        prevRects = undefined
+      end = Math.max(top + box.height, end)
+      if (prevRects && !sameRect(prevRects, at + toOld, left, top, box.width, box.height)) {
+        changedEnd = end
       }
       synced &&=
         syncSource[at + 2] === firstWidth &&
@@ -3346,15 +3366,10 @@ export function runSlowRangeTextNode(
         const rBottom = bBottom - rootTop
         writeBox5(rects, boxOff, rLeft, rTop, rBottom, bWidth, bHeight)
         if (prevRects && pos - 1 > suffixStart + 1 && ci === pos - 1) {
-          const prevGlyph = glyphs[glyphs.length - 1]
-          const newLine =
-            prevGlyph?.block === blockIndex &&
-            prevGlyph.lineBottom !== (rootBottom - bBottom) * invScale
-          const pOff = (ci + prevDelta) * 5
+          // From here on nothing moved: the lines end where they did, and none is justified.
           if (
-            (newLine || s[34] === 'left') &&
-            pOff >= 0 &&
-            sameRect(prevRects, pOff, rLeft, rTop, bWidth, bHeight)
+            rTop >= changedEnd &&
+            sameRect(prevRects, (ci + prevDelta) * 5, rLeft, rTop, bWidth, bHeight)
           ) {
             synced = true
             syncSource = prevRects
@@ -4602,6 +4617,7 @@ export function collectDomSnapshotSync(
           scrollHeight: number,
         ]
       | undefined, // 19
+    breaksText?: boolean, // 20
   ]
   const defaultTextAttr = textSelector === DEFAULT_TEXT_SELECTOR
   const defaultIgnoreAttr = ignoreSelector === DEFAULT_IGNORE_SELECTOR
@@ -4679,7 +4695,7 @@ export function collectDomSnapshotSync(
     let rec = nodes?.get(el)
     if (!rec) {
       const parentEl = el === root ? null : el.parentElement
-      const parent = parentEl ? (parentEl === root && rootRec ? rootRec : nodeOf(parentEl)) : null
+      const parent = parentEl && nodeOf(parentEl)
       const attrs = el.attributes
       const attrCount = attrs.length
       let proto: NodeRecord | undefined
@@ -5077,16 +5093,16 @@ export function collectDomSnapshotSync(
 
   // `<br>`, or a box of its own in the flow of the text, also one without height. A mark that
   // floats or is positioned leaves the line around it whole.
-  const endsLine = (element: Element, rec = nodeOf(element)): boolean => {
-    if (hasNoBox(element, rec)) return false
-    if (element.tagName === 'BR') return true
-    const { position, float } = styleOf(element, rec)
-    return (
-      !isInlineBox(element, rec) &&
-      !/^(absolute|fixed)/.test(position) &&
-      (!float || float === 'none')
-    )
-  }
+  const breaksText = (el: Element, rec: NodeRecord): boolean =>
+    (rec[20] ??= rec[7]
+      ? breaksText(rec[7][0], rec[7])
+      : el.tagName === 'BR' ||
+        (!isInlineBox(el, rec) &&
+          !/^(absolute|fixed)|(left|right|start|end)$/.test(
+            `${styleOf(el, rec).position} ${styleOf(el, rec).float}`,
+          )))
+  const endsLine = (el: Element, rec = nodeOf(el)): boolean =>
+    breaksText(el, rec) && !hasNoBox(el, rec)
 
   const transformSeed = (node: Text, transform: TextTransform): string | undefined =>
     transform.caseMap === 'capitalize' ? precedingCharacter(node, styleOf) : undefined
@@ -5492,7 +5508,6 @@ export function collectDomSnapshotSync(
         rs[31] = extraCjk ? languageOf(block) : undefined
         rs[32] = relBlockRect
         rs[33] = clip
-        rs[34] = align
         rs[35] = rtl
         rs[36] = justified
         rs[37] = true
@@ -5670,27 +5685,22 @@ export function collectDomSnapshotSync(
             const nType = node.nodeType
             if (nType === 1) {
               const element = node as Element
-              if (pm && !pm.hasFloat) {
-                const elRec = nodeOf(element)
-                if (!elRec[3] && !displayNone(element, elRec)) {
-                  const fl = styleOf(element, elRec).float
-                  if (fl && fl !== 'none') {
-                    pm.disabled = true
-                    pm.hasFloat = true
-                  }
-                }
+              const elRec = nodeOf(element)
+              const ends = endsLine(element, elRec)
+              rs[39] ||= ends
+              if (pm && !pm.hasFloat && !elRec[3] && !displayNone(element, elRec)) {
+                const fl = styleOf(element, elRec).float
+                if (fl && fl !== 'none') pm.disabled = pm.hasFloat = true
               }
               if (node.parentNode === block) {
-                directBlockLineBreak =
-                  !blockSet?.has(element) && !nodeOf(element)[3] && endsLine(element)
+                directBlockLineBreak = ends && !elRec[3] && !blockSet?.has(element)
                 lineOffsetX64 = -1
               }
               if (!walker && blockSet?.has(element)) {
-                rs[39] ||= endsLine(element)
                 rs[41] = false
                 rs[43] = ''
               } else {
-                if (svgRunner && nodeOf(element)[2] === block) {
+                if (svgRunner && elRec[2] === block) {
                   const sCtx: {
                     gap: number
                     afterSpace: boolean
@@ -5711,7 +5721,6 @@ export function collectDomSnapshotSync(
                   rs[42] = sCtx.markAnchorLineKey
                   rs[43] = sCtx.previousCharacter
                 }
-                rs[39] ||= endsLine(element)
                 if (rs[39]) rs[43] = ''
                 else if (element.tagName === 'WBR') rs[43] = '\u200b'
                 if (!walker) nextNode = element.firstChild
@@ -5752,10 +5761,10 @@ export function collectDomSnapshotSync(
 
                   const runStart = glyphs.length
                   // Text of another box than the text before it starts a line.
-                  let box: Element = parent!
-                  while (box !== block && isInlineBox(box)) box = box.parentElement!
-                  if (box !== textBox) {
-                    textBox = box
+                  let box = record
+                  while (box[0] !== block && isInlineBox(box[0], box)) box = box[1]!
+                  if (box[0] !== textBox) {
+                    textBox = box[0]
                     rs[39] = true
                     rs[43] = ''
                   }

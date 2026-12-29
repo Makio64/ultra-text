@@ -14,6 +14,13 @@ const WIDTH = 200
 
 type Box = readonly [left: number, top: number]
 
+/** How far down a float at the right of the text reaches. It takes 60 px of the lines beside it. */
+let floatEnd = 0
+/** How many lines stand in one CSS column. */
+let columnLines = Infinity
+/** Whether the lines run down, as in `vertical-lr`. */
+let vertical = false
+
 const rect = (left: number, top: number, width: number, height: number): DOMRect =>
   ({
     left,
@@ -50,8 +57,8 @@ function layOut(paragraph: HTMLElement): Map<Node, Box[]> {
   const align = paragraph.style.textAlign
   const width = paragraph.style.width === 'max-content' ? text.length * CHAR : WIDTH
   const float = paragraph.querySelector<HTMLElement>('[style*="float"]')
-  const floatHeight = parseFloat(float?.style.height ?? '')
-  const floatWidth = parseFloat(float?.style.width ?? '')
+  const floatHeight = float ? parseFloat(float.style.height) : floatEnd
+  const floatWidth = parseFloat(float?.style.width ?? '60')
   for (let start = 0, line = 0; start < text.length; line++) {
     const available = line * LINE < floatHeight ? WIDTH - floatWidth : WIDTH
     let end = Math.min(text.length, start + available / CHAR)
@@ -62,15 +69,20 @@ function layOut(paragraph: HTMLElement): Map<Node, Box[]> {
     const indent = align === 'center' ? free / 2 : align === 'right' ? free : 0
     for (let k = start; k < start + length; k++) {
       const [own, i, rise] = letters[k]!
-      own[i] = [indent + (k - start) * CHAR, line * LINE - rise]
+      const column = Math.floor(line / columnLines) * 2 * WIDTH
+      own[i] = [column + indent + (k - start) * CHAR, (line % columnLines) * LINE - rise]
     }
     start = end
   }
   return boxes
 }
 
-const union = (of: readonly Box[]): DOMRect =>
-  of.length ? rect(of[0]![0], of[0]![1], of.at(-1)![0] + CHAR - of[0]![0], LINE) : rect(0, 0, 0, 0)
+const union = (of: readonly Box[]): DOMRect => {
+  if (!of.length) return rect(0, 0, 0, 0)
+  const [left, top] = of[0]!
+  const width = of.at(-1)![0] + CHAR - left
+  return vertical ? rect(top, left, LINE, width) : rect(left, top, width, LINE)
+}
 
 describe('text moved by an edit elsewhere on its line', () => {
   let reads = 0
@@ -79,6 +91,9 @@ describe('text moved by an edit elsewhere on its line', () => {
 
   beforeEach(() => {
     zoom = 1
+    floatEnd = 0
+    columnLines = Infinity
+    vertical = false
     // The caches are used in a browser whose canvas and range are native: a bound function says so.
     const context = {
       font: '',
@@ -106,13 +121,15 @@ describe('text moved by an edit elsewhere on its line', () => {
       const range = createRange()
       const boxes = (): Box[] => {
         reads++
-        const paragraph = range.startContainer.parentElement!.closest('p')!
+        const { startContainer, startOffset, endOffset } = range
+        const paragraph = startContainer.parentElement!.closest('p')!
         const { left, top } = paragraph.getBoundingClientRect()
-        return layOut(paragraph)
-          .get(range.startContainer)!
-          .slice(range.startOffset, range.endOffset)
-          .filter(Boolean)
-          .map(([x, y]) => [left + x, top + y])
+        const all = layOut(paragraph)
+        const own =
+          startContainer.nodeType === Node.TEXT_NODE
+            ? all.get(startContainer)!.slice(startOffset, endOffset)
+            : [...all].flatMap(([text, of]) => (startContainer.contains(text) ? of : []))
+        return own.filter(Boolean).map(([x, y]) => [left + x, top + y])
       }
       Object.defineProperties(range, {
         getBoundingClientRect: { value: () => union(boxes()) },
@@ -120,7 +137,14 @@ describe('text moved by an edit elsewhere on its line', () => {
           value: () => {
             const lines = new Map<number, Box[]>()
             for (const box of boxes()) lines.set(box[1], [...(lines.get(box[1]) ?? []), box])
-            return [...lines.values()].map(union)
+            // An empty block has a box without a size below the text.
+            const { startContainer } = range
+            const empty =
+              startContainer instanceof Element ? startContainer.querySelectorAll('i:empty') : []
+            return [
+              ...[...lines.values()].map(union),
+              ...Array.from(empty, () => rect(0, 1e3, 0, 0)),
+            ]
           },
         },
       })
@@ -223,6 +247,55 @@ describe('text moved by an edit elsewhere on its line', () => {
     expect(glyphs).not.toEqual(before)
   })
 
+  // Japanese is read letter by letter, the lines behind an edit only if they changed.
+  const japanese =
+    '1日 本語 の文 章は 折り 返さ れる の で ある 長い 文章 を 書く と 下の 行も 動く'
+  // The line of its last word stays as it is.
+  const longWord =
+    '1あああ いいいい うううう ええええ おおおお かかかか きききき くくくく けけけけけけけけけけけけけけけけ'
+  describe.each(['horizontal-tb', 'vertical-lr'])('in %s', (mode) => {
+    it.each([
+      ['nothing else changes', [LINE], [LINE], japanese],
+      ['a float grows', [LINE], [3 * LINE], japanese],
+      ['a float shrinks', [3 * LINE], [LINE], japanese],
+      ['a float moves one word', [LINE], [2 * LINE], longWord],
+      ['CSS columns grow', [0, 2], [0, 3], japanese],
+      ['CSS columns shrink', [0, 3], [0, 2], japanese],
+    ])('follows an edit while %s', (what, before, after, text) => {
+      vertical = mode === 'vertical-lr'
+      const style = `writing-mode: ${mode}`
+      ;[floatEnd, columnLines = Infinity] = before as [number, number?]
+      const root = page(text, style)
+      capture(root)
+      ;[floatEnd, columnLines = Infinity] = after as [number, number?]
+      textsOf(root)[0]!.data = text.replace('1', '2')
+      reads = 0
+      const { glyphs } = capture(root)
+      if (what.startsWith('nothing')) expect(reads).toBeLessThan(text.length / 2)
+      expect(glyphs).toEqual(capture(page(root.firstElementChild!.innerHTML, style)).glyphs)
+    })
+  })
+
+  it('follows letters that change places in a line that stays as long', () => {
+    const root = page(japanese)
+    capture(root)
+    textsOf(root)[0]!.data = japanese.replace('\u6587 \u7ae0', ' \u6587\u7ae0')
+    const { glyphs } = capture(root)
+    expect(glyphs).toEqual(capture(page(root.firstElementChild!.innerHTML)).glyphs)
+  })
+
+  it('reads none of the lines behind the one that an edit makes longer', () => {
+    const text = `${japanese} ${japanese} ${japanese}`
+    const root = page(text)
+    const lines = new Set(capture(root).glyphs.map(({ lineBottom }) => lineBottom))
+    textsOf(root)[0]!.data = text.replace('\u9577\u3044', '\u9577\u3044\u3044')
+    reads = 0
+    const { glyphs } = capture(root)
+    expect(reads).toBeLessThan(text.length / 2)
+    expect(new Set(glyphs.map(({ lineBottom }) => lineBottom))).toEqual(lines)
+    expect(glyphs).toEqual(capture(page(root.firstElementChild!.innerHTML)).glyphs)
+  })
+
   // `reflow` breaks lines at these marks.
   it.each([
     ['a piece that ends with a space', '<b>Al</b>, hi <i>you</i> all'],
@@ -236,6 +309,62 @@ describe('text moved by an edit elsewhere on its line', () => {
     textsOf(root)[0]!.data = 'Beatrice'
     const { glyphs } = collectDomSnapshotIncremental(root, options, before)
     expect(glyphs).toEqual(capture(page(root.firstElementChild!.innerHTML)).glyphs)
+  })
+
+  it.each(['<br>', '<i style="display: block"></i>'])(
+    'forces a break at each %s, though a space comes before it',
+    (mark) => {
+      const lines = Array.from('abcd', (letter) => letter.repeat(15))
+      const { glyphs } = capture(page(lines.join(` ${mark}`)))
+      const first = glyphs.filter((_, index) => index % 15 === 0)
+      expect(first.map(({ breakBefore }) => breakBefore)).toEqual(['soft', 'hard', 'hard', 'hard'])
+    },
+  )
+
+  it('forces no break at a tag that text wraps before, also at the second one', () => {
+    const { glyphs, lineCount } = capture(
+      page('one two three four <b>five</b> one two three <b>five</b>'),
+    )
+    expect(lineCount).toBe(3)
+    expect(glyphs.filter(({ breakBefore }) => breakBefore === 'hard')).toEqual([])
+  })
+
+  it.each(['normal', 'pre-line'])('keeps the forced break before a block in %s text', (space) => {
+    const options = { includeRootBackground: false }
+    const block = (text: string) =>
+      `<span style="display: block; white-space: ${space}">${text}</span>`
+    const root = page(block('one two three four ') + block('five six'))
+    let snapshot = collectDomSnapshotIncremental(root, options, null)
+    for (const data of ['nine six', 'five ten']) {
+      textsOf(root)[1]!.data = data
+      snapshot = collectDomSnapshotIncremental(root, options, snapshot)
+      const fresh = capture(page(root.firstElementChild!.innerHTML))
+      expect(snapshot.glyphs).toEqual(fresh.glyphs)
+      expect(snapshot.glyphs[15]!.breakBefore).toBe('hard')
+    }
+    expect(isIncrementalSnapshot(snapshot)).toBe(true)
+  })
+
+  it.each([
+    ['pre-line', false],
+    ['normal', true],
+  ])('keeps the edge of a %s block once the newline before it is gone', (whiteSpace, alike) => {
+    const options = { includeRootBackground: false }
+    const html = (text: string) =>
+      `<span style="display: block; white-space: ${whiteSpace}">${text}</span>gamma <b>delta</b>`
+    const root = page(html('one two three four\n'))
+    let snapshot = capture(root)
+    hydrateCache(snapshot, root, options)
+    for (const [text, cheap] of [
+      ['six two three four\n', true],
+      ['six two three four ', alike],
+    ] as const) {
+      textsOf(root)[0]!.data = text
+      snapshot = collectDomSnapshotIncremental(root, options, snapshot)
+      expect(isIncrementalSnapshot(snapshot)).toBe(cheap)
+      expect(snapshot.glyphs).toEqual(capture(page(html(text))).glyphs)
+    }
+    expect(snapshot.glyphs.at(-10)!.breakBefore).toBe('hard')
   })
 
   it.each([

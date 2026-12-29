@@ -31,6 +31,7 @@ import {
   createRangeForRead,
   createSequenceTracker,
   cssColorToSrgba,
+  enterRun,
   fastCharW,
   fastHasConsecSpace,
   fastSeenReq,
@@ -2147,10 +2148,6 @@ function runSingleBlockIncremental(
       if (mr[20]) grid[3] = true
     }
   }
-  // A forced break before a piece, such as the edge of a list item, is part of the page's structure.
-  const enterRun = (run: SingleBlockRun): void => {
-    if (run[15] & 2 && !run[3][14]) rs[39] = true
-  }
   const runRebuilt = (k: number): boolean => {
     const run = runs[k]!
     const tn = liveNodes[k]!
@@ -2158,8 +2155,9 @@ function runSingleBlockIncremental(
     const runStart = builtRuns.length
     const ncIdx = rs[22].length
     const replays = rs[23].length
-    enterRun(run)
-    if (!runFastTextNode(rs, run[3], tn, txt, runStart)) return false
+    if (!enterRun(rs, runs, liveNodes, k) || !runFastTextNode(rs, run[3], tn, txt, runStart)) {
+      return false
+    }
     if (builtRuns.length > runStart && run[9] > 0 && rs[53] !== run[9]) return false
     applyRunBo(builtRuns, runStart, run[8])
     rebuiltList.push([k, tn, runStart, builtRuns.length, rs[22][ncIdx]?.[1], rs[23][replays]?.[0]])
@@ -2284,10 +2282,11 @@ function runSingleBlockIncremental(
             )
             word[13] = true
           }
+          const goesOn = enterRun(rs, runs, liveNodes, k)
           range.selectNodeContents(tn)
           const clientRects = range.getClientRects()
           const lineLen = clientRects.length
-          if (lineLen <= 0) {
+          if (!goesOn || lineLen <= 0) {
             fallback = true
             break
           }
@@ -2321,7 +2320,6 @@ function runSingleBlockIncremental(
             rs[44] &&
             Math.min(lr0.bottom, rs[46]) - Math.max(lr0.top, rs[45]) >
               Math.min(lr0.height, rs[47]) * 0.5
-          enterRun(run)
           const leadSpace = word[5] === 1 || (word[5] === 2 && !inline[14])
           const hasLeadGap = leadSpace && !rs[37] && (!rs[44] || sharesLinePrev)
           const fastFlags =
