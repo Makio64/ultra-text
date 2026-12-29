@@ -148,9 +148,6 @@ export function drawShapeSlot(
   }
 }
 
-/** Han, kana and Hangul with their punctuation. */
-const EAST_ASIAN = /^[\u2e80-\ua4cf\uac00-\ud7af\uf900-\ufaff\u{20000}-\u{3ffff}\s]+$/u
-
 type Box = Pick<MeasuredGlyph, 'x' | 'y' | 'width' | 'height'>
 
 /** The part of a slot that holds ink, and four texels around it for what the metrics leave out. */
@@ -172,8 +169,7 @@ function inkBox({ x, y, width, height, planeX0, planeY1, ink }: MeasuredGlyph): 
  * @internal Draws the `large` text among `slots`, if there is any. Browsers flatten a glyph's
  * curves into chords, up to a quarter pixel off at any size, and those chords show as facets once
  * magnified. Each glyph is therefore drawn larger on a scratch canvas and averaged down into its
- * slot. The scratch holds only the ink, side by side: on a software canvas every pixel costs, and
- * a slot is mostly padding. `width` is the raster's.
+ * slot. The scratch holds only the ink, for a slot is mostly padding. `width` is the raster's.
  */
 export function drawMagnified(
   context: CanvasRenderingContext2D,
@@ -198,45 +194,57 @@ export function drawMagnified(
     return ready ? largeKeys.some((key) => key.startsWith(request.font.key)) : keys.has(request.key)
   })
   if (!glyphs.length) return undefined
-  // Between 162 and 324 pixels per em, a GPU canvas in Chrome draws text from distance fields, soft
-  // and 5% heavier: larger bakes go past that range. Small ones, of a crowded atlas, stay under it.
-  let scale = 4
-  if (bakeSize > 40) for (scale = 2; scale * bakeSize < 325;) scale *= 2
-  // A software canvas draws text over 256 pixels per em, along either axis, from its outline, and
-  // smaller text from masks with longer chords. Four rows for each texel pass that size at a bake
-  // of 96, and more columns gain little. The short strokes of East Asian text are as good, and
-  // twice as fast, with two rows.
-  const columns = readBack ? 2 : scale
-  const boxes = glyphs
-    .map((glyph) => ({
-      ...inkBox(glyph),
-      glyph,
-      rows: !readBack ? scale : EAST_ASIAN.test(glyph.request.character) ? 2 : 4,
-      at: 0,
-    }))
-    .sort((a, b) => a.rows - b.rows)
-  // Strips of at most 4096 pixels, or of one wider box: each begins with a box at 0.
-  let filled = 0
+  const boxes = glyphs.map((glyph) => ({ ...inkBox(glyph), glyph, at: 0 }))
+  let texels = 0
   let widest = 0
   let tallest = 0
-  boxes.forEach((box, index) => {
-    if ((filled + box.width) * columns > 4096 || box.rows !== boxes[index - 1]?.rows) filled = 0
+  for (const { width, height } of boxes) {
+    texels += width * height
+    widest = Math.max(widest, width)
+    tallest = Math.max(tallest, height)
+  }
+  // Chrome draws text over 256 pixels per em from its outline, on a GPU canvas over 324. Smaller
+  // text comes from masks with longer chords, whose synthetic bold is up to a tenth too heavy, or
+  // from soft distance fields. Every bake goes past both.
+  let scale = 2
+  while (scale * bakeSize < 325) scale *= 2
+  // On a software canvas 2^26 pixels take a tenth of a second: a wall of large text that needs more,
+  // in a small bake or in an atlas so crowded that its bake came down, is drawn less large.
+  while (readBack && scale > 4 && texels * scale ** 2 > 2 ** 26) scale /= 2
+  // Few GPUs take a canvas over 16384 pixels wide, and an iPhone none of more than 2^24 pixels.
+  while (scale > 2 && (widest * scale > 16384 || widest * tallest * scale ** 2 > 2 ** 24)) {
+    scale /= 2
+  }
+  // The boxes lie side by side in strips, and a box at 0 begins one. A software canvas is quicker
+  // with a small scratch, a GPU canvas with few strips.
+  const room = Math.max(widest, (readBack ? 512 : 4096) / scale)
+  let filled = 0
+  for (const box of boxes) {
+    if (filled + box.width > room) filled = 0
     box.at = filled
     filled += box.width
     widest = Math.max(widest, filled)
-    tallest = Math.max(tallest, box.height * box.rows)
-  })
+  }
+  // The second canvas takes the halves: a canvas drawn into itself is copied whole first. Small
+  // bakes, which are halved more than once, still do that to the smaller canvas.
   const canvas = context.canvas.cloneNode() as HTMLCanvasElement
+  const half = canvas.cloneNode() as HTMLCanvasElement
   context.canvas.after(canvas)
   try {
-    canvas.width = widest * columns
-    canvas.height = tallest
-    const scratch = canvas.getContext('2d', { willReadFrequently: readBack })
+    const [scratch, halves] = [canvas, half].map((each, index) => {
+      each.width = (widest * scale) >> index
+      each.height = (tallest * scale) >> index
+      return each.getContext('2d', { willReadFrequently: readBack })
+    })
     // Out of canvas memory: this text takes the plain mask too.
-    if (!scratch) return undefined
+    if (!scratch || !halves) return undefined
+    halves.globalCompositeOperation = 'copy'
     const painter = painterFor(scratch)
     for (let next = 0; next < boxes.length;) {
       const first = next
+      // The part of the strip that holds letters.
+      let columns = 0
+      let rows = 0
       if (first) {
         // Reading a pixel makes the atlas take its copies now: a software canvas that is still
         // waited for is copied whole before it changes.
@@ -244,26 +252,26 @@ export function drawMagnified(
         scratch.setTransform(1, 0, 0, 1, 0, 0)
         scratch.clearRect(0, 0, canvas.width, canvas.height)
       }
-      let across = columns
-      let down = boxes[first]!.rows
       do {
-        const { glyph, x, y, at } = boxes[next]!
-        scratch.setTransform(across, 0, 0, down, (at - x) * across, -y * down)
+        const { glyph, x, y, at, width, height } = boxes[next]!
+        columns = at + width
+        rows = Math.max(rows, height)
+        scratch.setTransform(scale, 0, 0, scale, (at - x) * scale, -y * scale)
         painter.draw(glyph, true)
       } while (boxes[++next]?.at)
       // Exact halvings: bilinear filtering then averages whole 2x2 blocks in every engine.
-      scratch.setTransform(0.5, 0, 0, 0.5, 0, 0)
-      scratch.globalCompositeOperation = 'copy'
-      for (; down > 2; down /= 2, across /= 2) scratch.drawImage(canvas, 0, 0)
-      scratch.globalCompositeOperation = 'source-over'
+      let from = canvas
+      for (let size = scale; size > 2; size /= 2) {
+        const [w, h] = [columns * size, rows * size]
+        halves.drawImage(from, 0, 0, w, h, 0, 0, w / 2, h / 2)
+        from = half
+      }
       for (const { at, x, y, width, height } of boxes.slice(first, next)) {
-        const w = width * across
-        const h = height * down
-        context.drawImage(canvas, at * across, 0, w, h, x, y, width, height)
+        context.drawImage(from, at * 2, 0, width * 2, height * 2, x, y, width, height)
       }
     }
   } finally {
-    canvas.width = canvas.height = 0
+    canvas.width = canvas.height = half.width = half.height = 0
     canvas.remove()
   }
   return {
@@ -297,6 +305,12 @@ export function refineContour(
     const distance = (Math.sqrt(square) * 255) / pxRange
     field[texel] = 128 + (rgba[texel * 4 + 3]! < 128 ? -distance : distance)
   }
+  // The piece of edge in a texel is about a texel long. Beside it, inside a stroke one texel wide,
+  // that would thin the stroke: there the distance is to the middle of the piece.
+  const beside = (at: number, texel: number, step: number, toward: number, along: number): void => {
+    const thin = rgba[texel * 4 + 3]! >= 128 && rgba[(texel + step) * 4 + 3]! < 128
+    take(at, texel, toward ** 2 + (thin ? along : Math.max(0, along - 0.5)) ** 2)
+  }
   const measure = (at: number, texel: number, across: number, ink: number): void => {
     const alpha = texel * 4 + 3
     const nw = rgba[alpha - row - 4]!
@@ -324,14 +338,12 @@ export function refineContour(
     take(at, texel, offset * offset)
     // Neighbours along the edge, and diagonal ones, have an edge of their own that is nearer.
     if (ay < 0.9) {
-      const past = Math.max(0, ay - 0.5) ** 2
-      take(at - 1, texel - 1, (gx + offset) ** 2 + past)
-      take(at + 1, texel + 1, (gx - offset) ** 2 + past)
+      beside(at - 1, texel - 1, -1, gx + offset, ay)
+      beside(at + 1, texel + 1, 1, gx - offset, ay)
     }
     if (ax < 0.9) {
-      const past = Math.max(0, ax - 0.5) ** 2
-      take(at - across, texel - width, (gy + offset) ** 2 + past)
-      take(at + across, texel + width, (gy - offset) ** 2 + past)
+      beside(at - across, texel - width, -width, gy + offset, ax)
+      beside(at + across, texel + width, width, gy - offset, ax)
     }
   }
   for (const box of boxes) {
@@ -340,8 +352,14 @@ export function refineContour(
     for (let v = 1; v < box.height - 1; v++) {
       for (let u = 1; u < box.width - 1; u++) {
         const texel = (box.y + v) * width + box.x + u
-        const ink = rgba[texel * 4 + 3]!
-        if (ink !== 0 && ink !== 255) measure(v * box.width + u, texel, box.width, ink)
+        const alpha = texel * 4 + 3
+        const ink = rgba[alpha]!
+        // An edge on the border of two texels covers neither in part. The full one measures it.
+        const crossed =
+          ink === 255
+            ? !(rgba[alpha - 4] && rgba[alpha + 4] && rgba[alpha - row] && rgba[alpha + row])
+            : ink
+        if (crossed) measure(v * box.width + u, texel, box.width, ink)
       }
     }
   }

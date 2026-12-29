@@ -894,6 +894,25 @@ describe('refineContour', () => {
     expect(refinedError).toBeLessThan(0.05)
   })
 
+  it.each([0, 90, 180, 270])(
+    'measures from an edge between two texels, at %i degrees',
+    (degrees) => {
+      // It covers neither in part, and lies half a texel from the centre of each.
+      const { rgba, distance } = halfPlane((degrees * Math.PI) / 180, 1)
+      const field = encodeSdfFromRgba(rgba, size, size, 4)
+      refineContour(field, rgba, size, 4, [{ x: 2, y: 2, width: 20, height: 20 }])
+      let beside = 0
+      for (let y = 8; y < 16; y++) {
+        for (let x = 8; x < 16; x++) {
+          if (Math.abs(distance(x, y)) > 1) continue
+          beside++
+          expect(((at(field, y * size + x) - 128) * 4) / 255).toBeCloseTo(distance(x, y), 1)
+        }
+      }
+      expect(beside).toBe(16)
+    },
+  )
+
   // Where a circle runs along a border of texels, one side has partly covered neighbours beside
   // it and the other has none: correcting one side alone would move the contour.
   it.each([6, 8])('follows a circle with a radius of %i texels', (radius) => {
@@ -913,6 +932,76 @@ describe('refineContour', () => {
       }
     }
     expect(worst).toBeLessThan(0.035)
+  })
+
+  // Both edges of such a stroke lie beside each of its texels: taken for a texel long, they would
+  // thin it.
+  it.each([
+    [0.7, 0.89],
+    [0.8, 0.915],
+    [0.9, 0.97],
+  ])('draws a slanted stroke %f texels wide at %f of its width or more', (width, share) => {
+    let drawn = 0
+    let real = 0
+    for (let degrees = -70; degrees <= 70; degrees += degrees === -20 ? 40 : 5) {
+      const angle = (degrees * Math.PI) / 180
+      for (const shift of [0, 0.25, 0.5, 0.75]) {
+        const { rgba } = covered(
+          (x, y) =>
+            width / 2 -
+            Math.abs((x - size / 2) * Math.cos(angle) + (y - size / 2) * Math.sin(angle) - shift),
+        )
+        const field = encodeSdfFromRgba(rgba, size, size, 8)
+        refineContour(field, rgba, size, 8, [{ x: 2, y: 2, width: 20, height: 20 }])
+        for (let y = 10; y < 14; y++) {
+          real += width / Math.cos(angle)
+          for (let x = 2; x < size - 3; x++) {
+            const left = at(field, y * size + x) - 127.5
+            const right = at(field, y * size + x + 1) - 127.5
+            const inside = Math.max(left, right)
+            const outside = Math.min(left, right)
+            if (inside > 0) drawn += outside < 0 ? inside / (inside - outside) : 1
+          }
+        }
+      }
+    }
+    expect(drawn / real).toBeGreaterThan(share)
+  })
+
+  it('gives the mirror image of a mask the mirror image of its field', () => {
+    const last = size - 1
+    // A stroke with both edges beside each texel, and a curve.
+    const { rgba } = covered((x, y) =>
+      Math.max(
+        0.4 - Math.abs((x - 9) * Math.cos(0.3) + (y - size / 2) * Math.sin(0.3)),
+        3.3 - Math.hypot(x - 17.2, y - 13.4),
+      ),
+    )
+    const field = encodeSdfFromRgba(rgba, size, size, 8)
+    const refined = field.slice()
+    const boxes = [{ x: 1, y: 1, width: 22, height: 22 }]
+    refineContour(refined, rgba, size, 8, boxes)
+    expect(refined).not.toEqual(field)
+    for (const place of [
+      (x: number, y: number) => y * size + last - x,
+      (x: number, y: number) => (last - y) * size + x,
+      (x: number, y: number) => x * size + y,
+    ]) {
+      const mask = new Uint8ClampedArray(rgba.length)
+      const start = new Uint8Array(field.length)
+      const expected = new Uint8Array(field.length)
+      for (let y = 0; y < size; y++) {
+        for (let x = 0; x < size; x++) {
+          const from = y * size + x
+          const to = place(x, y)
+          mask[to * 4 + 3] = rgba[from * 4 + 3]!
+          start[to] = at(field, from)
+          expected[to] = at(refined, from)
+        }
+      }
+      refineContour(start, mask, size, 8, boxes)
+      expect(start).toEqual(expected)
+    }
   })
 
   it.each([0.7, 0.8, 0.9])('keeps a hairline %f texels wide inside one row of texels', (width) => {
