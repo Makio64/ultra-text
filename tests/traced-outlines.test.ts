@@ -140,6 +140,71 @@ describe('traced outline provider', () => {
     expect(document.documentElement.querySelector('canvas')).toBeNull()
   })
 
+  it('keeps localized CJK forms apart across fonts, clusters and reused canvases', async () => {
+    const canvas = installFakeGlyphCanvas({ ...glyphs, 骨: glyphs['H']!, นี้: glyphs['I']! })
+    const { provider } = createTracedOutlineProvider(document)
+    const local = (language: string) => request('骨', { ...font, key: language, language })
+    const thai: GlyphRequest = {
+      ...request('นี้'),
+      shaping: { direction: 'ltr', language: 'th', letterSpacing: 0, wordSpacing: 0 },
+    }
+    for (const list of [
+      [local('ja'), local('zh-Hant')],
+      [thai, local('zh-Hans')],
+      [request('H')],
+    ]) {
+      const scope = signal()
+      await Promise.all(list.map((r) => Promise.resolve(provider(r, scope))))
+    }
+    expect(canvas.draws.map(({ text, language }) => [text, language]).sort()).toEqual(
+      [
+        ['骨', 'ja'],
+        ['骨', 'zh-Hant'],
+        ['นี้', 'th'],
+        ['骨', 'zh-Hans'],
+        ['H', ''],
+      ].sort(),
+    )
+  })
+
+  it('isolates concurrent language batches and returns one empty canvas for reuse', async () => {
+    const log = installFakeGlyphCanvas({ 直: glyphs['H']!, 花: glyphs['I']!, 骨: glyphs['H']! })
+    const seen = new Set<HTMLCanvasElement>()
+    log.onDraw = () => document.querySelectorAll('canvas').forEach((c) => seen.add(c))
+    const tracer = createTracedOutlineProvider(document, { size: 64, sliceMs: 0 })
+    const ja = { ...font, key: 'ja', language: 'ja' }
+    const scope = signal()
+    await Promise.all([
+      tracer.provider(request('直', ja), scope),
+      tracer.provider(request('花', ja), scope),
+      tracer.provider(request('骨', { ...font, key: 'zh-Hant', language: 'zh-Hant' }), signal()),
+    ])
+    expect(log.draws.filter((d) => d.language === 'ja').map((d) => d.text)).toEqual(['直', '花'])
+    expect(seen.size).toBe(2)
+    tracer.clear()
+    await tracer.provider(request('花', ja), signal())
+    expect(seen.size).toBe(2)
+    for (const canvas of seen) {
+      expect(canvas).toMatchObject({ width: 0, height: 0, isConnected: false })
+    }
+  })
+
+  it('releases its canvas when context creation throws and allows a later retry', async () => {
+    const { provider } = createTracedOutlineProvider(document)
+    const failed: HTMLCanvasElement[] = []
+    const getContext = vi
+      .spyOn(HTMLCanvasElement.prototype, 'getContext')
+      .mockImplementationOnce(function (this: HTMLCanvasElement) {
+        failed.push(this)
+        throw new Error('context allocation failed')
+      })
+    await expect(provider(request('H'), signal())).rejects.toThrow('context allocation failed')
+    expect(failed[0]).toMatchObject({ width: 0, height: 0, isConnected: false })
+    getContext.mockRestore()
+    installFakeGlyphCanvas(glyphs)
+    expect((await provider(request('H'), signal()))?.quadratics.length).toBeGreaterThan(0)
+  })
+
   it('draws a shaped cluster with its direction, language and spacing, and leaves line slices to SDF', async () => {
     const canvas = installFakeGlyphCanvas({
       ...glyphs,
@@ -733,6 +798,95 @@ describe('outline trace worker pool & sharding', () => {
     } finally {
       if (originalDesc)
         Object.defineProperty(HTMLCanvasElement.prototype, 'getContext', originalDesc)
+    }
+  })
+
+  it('sends full trace sheets before short spills and reuses the workers without yielding', async () => {
+    const original = Object.getOwnPropertyDescriptor(HTMLCanvasElement.prototype, 'getContext')!
+    // Four equally sized glyphs fit on each 2048-square sheet. Two shards cover 17 glyphs.
+    const context = {
+      measureText: () => ({
+        actualBoundingBoxRight: 900,
+        actualBoundingBoxAscent: 900,
+        fontBoundingBoxAscent: 900,
+        fontBoundingBoxDescent: 124,
+      }),
+      clearRect: vi.fn(),
+      fillText: vi.fn(),
+      getImageData: () => ({ data: new Uint8ClampedArray(4) }),
+    }
+    Object.defineProperty(HTMLCanvasElement.prototype, 'getContext', {
+      ...original,
+      value: () => context,
+    })
+    const posted: number[] = []
+    class SheetWorker extends FakeTraceWorker {
+      override postMessage = vi.fn((data: unknown, transfer: Transferable[]) => {
+        const { tiles } = structuredClone(data, { transfer }) as TraceWorkerRequest
+        posted.push(tiles.length)
+        const reply: TraceWorkerPackedResult = {
+          counts: new Int32Array(tiles.length),
+          quadratics: new Float32Array(0),
+          bboxes: new Float32Array(tiles.length * 4),
+        }
+        queueMicrotask(() => this.onmessage?.(new MessageEvent('message', { data: reply })))
+      })
+    }
+    try {
+      FakeTraceWorker.instances = []
+      vi.stubGlobal('Worker', SheetWorker)
+      vi.stubGlobal('navigator', { hardwareConcurrency: 2 })
+      const { provider } = createTracedOutlineProvider(document, { size: 1024, sliceMs: 0 })
+      const scope = signal()
+      const batch = Array.from({ length: 17 }, (_, i) => request(String.fromCharCode(0x4e00 + i)))
+      await Promise.all(batch.map((r) => Promise.resolve(provider(r, scope))))
+      expect(posted).toEqual([4, 4, 4, 4, 1])
+      expect(FakeTraceWorker.instances).toHaveLength(2)
+    } finally {
+      Object.defineProperty(HTMLCanvasElement.prototype, 'getContext', original)
+    }
+  })
+
+  it('retries clipped glyphs after the worker replies and caches the final outlines', async () => {
+    const original = Object.getOwnPropertyDescriptor(HTMLCanvasElement.prototype, 'getContext')!
+    const canvas = installFakeGlyphCanvas(glyphs)
+    const getContext = Reflect.get(HTMLCanvasElement.prototype, 'getContext') as (
+      this: HTMLCanvasElement,
+      ...args: unknown[]
+    ) => unknown
+    Object.defineProperty(HTMLCanvasElement.prototype, 'getContext', {
+      ...original,
+      value: function (this: HTMLCanvasElement, ...args: unknown[]) {
+        return getContext.apply(this, args)
+      },
+    })
+    class ClippedWorker extends FakeTraceWorker {
+      override postMessage = vi.fn((data: unknown, transfer: Transferable[]) => {
+        const { tiles } = structuredClone(data, { transfer }) as TraceWorkerRequest
+        const reply: TraceWorkerPackedResult = {
+          quadratics: new Float32Array(0),
+          counts: new Int32Array(tiles.length).fill(-1),
+          bboxes: new Float32Array(tiles.length * 4),
+        }
+        queueMicrotask(() => this.onmessage?.(new MessageEvent('message', { data: reply })))
+      })
+    }
+
+    try {
+      vi.stubGlobal('Worker', ClippedWorker)
+      const { provider } = createTracedOutlineProvider(document, { size: 64 })
+      const scope = signal()
+      const [recovered, missing] = await Promise.all([
+        provider(request('J'), scope),
+        provider(request('Q'), scope),
+      ])
+      expect(recovered?.bbox[2]).toBeCloseTo(0.8 * 64, 1)
+      expect(missing).toBeNull()
+      expect(provider(request('J'), signal())).toBe(recovered)
+      expect(provider(request('Q'), signal())).toBeNull()
+      expect(canvas.draws.map(({ text }) => text)).toEqual(['J', 'Q', 'J', 'Q'])
+    } finally {
+      Object.defineProperty(HTMLCanvasElement.prototype, 'getContext', original)
     }
   })
 

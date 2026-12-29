@@ -92,17 +92,14 @@ export async function encodeGpuAtlasPatch(
     mipMod?.canUseSpdMips(device as unknown as VanillaGpuDevice, directStore, workgroupDim),
   )
   if (device && (useSpd || bleedMod || needColorMips)) {
-    const needSpdPrep =
-      useSpd && !mipMod!.hasDeviceSpdMipPipeline(device as unknown as VanillaGpuDevice)
+    const needSpdPrep = useSpd && !mipMod!.hasSpdMips(device as unknown as VanillaGpuDevice)
     const needBleedPrep = Boolean(bleedMod && !bleedMod.hasDeviceBleedPipelines(device))
     const needColorMipPrep =
       needColorMips && Boolean(mipMod && !mipMod.hasDeviceMipPipeline(device, 'rgba8unorm-srgb'))
     if (needSpdPrep || needBleedPrep || needColorMipPrep) {
       await Promise.all([
-        needSpdPrep
-          ? mipMod!.prepareSpdMipPipelineAsync(device as unknown as VanillaGpuDevice)
-          : undefined,
-        needBleedPrep ? bleedMod!.prepareBleedPipelinesAsync(device) : undefined,
+        needSpdPrep ? mipMod!.prepareSpdMips(device as unknown as VanillaGpuDevice) : undefined,
+        needBleedPrep ? bleedMod!.prepareBleed(device) : undefined,
         needColorMipPrep ? mipMod!.prepareMipPipelineAsync(device, 'rgba8unorm-srgb') : undefined,
       ])
       signal.throwIfAborted()
@@ -136,14 +133,14 @@ export async function encodeGpuAtlasPatch(
             if (run.x + run.width > x1) x1 = run.x + run.width
             if (run.y + run.height > y1) y1 = run.y + run.height
           }
-          mipMod.encodeSpdMipmapChain(
+          mipMod.encodeSpdMips(
             device as unknown as VanillaGpuDevice,
             encoder,
             live,
             atlasWidth,
             atlasHeight,
             live.mipLevelCount,
-            mipMod.getDeviceSpdMipPipeline(device as unknown as VanillaGpuDevice),
+            mipMod.getSpdMips(device as unknown as VanillaGpuDevice),
             pool,
             x1 > x0 && y1 > y0 ? { x0, y0, x1, y1 } : undefined,
           )

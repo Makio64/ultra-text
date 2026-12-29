@@ -72,12 +72,25 @@ type GlyphBox = Pick<DOMRect, 'left' | 'top' | 'bottom' | 'width' | 'height'>
 export type BlockBox = readonly [left: number, top: number, width: number, height: number]
 
 const CJK_BREAKABLE = /[\u2e80-\ud7ff\uf900-\uff9f\u{20000}-\u{323af}]/u
-const canBreakCjk = (p: string, c: string): boolean =>
-  !!p &&
-  (p.charCodeAt(0) | c.charCodeAt(0)) >= 0x2e80 &&
-  (CJK_BREAKABLE.test(p) || CJK_BREAKABLE.test(c)) &&
-  !'、。，．・！？：；ー〜…々）」』】〕〉》］｝”’\'"!?,.:;%｡､･ｰ'.includes(c) &&
-  !'（「『【〔〈《［｛“‘\'"('.includes(p)
+// Exclude variation selectors such as U+FE0F to keep emoji keys language-independent.
+/** @internal */
+export const CJK_GLYPH =
+  /[\u2e80-\u9fff\uac00-\ud7af\uf900-\ufaff\ufe10-\ufe4f\uff01-\uffef\u{20000}-\u{323af}]/u
+const canBreakCjk = (p: string, c: string): boolean => {
+  if (!p) return false
+  const a = p.charCodeAt(0)
+  const b = c.charCodeAt(0)
+  if ((a | b) < 0x2e80) return false
+  // Common kana, Han and Hangul are breakable and need no punctuation lookup.
+  // The only exceptions in this range are ・ and ー at the start of a line.
+  const left = a >= 0x3040 && a < 0xd800
+  const right = b >= 0x3040 && b < 0xd800 && b !== 0x30fb && b !== 0x30fc
+  return (
+    (left || right || CJK_BREAKABLE.test(p) || CJK_BREAKABLE.test(c)) &&
+    (right || !'、。，．・！？：；ー〜…々）」』】〕〉》］｝”’\'"!?,.:;%｡､･ｰ'.includes(c)) &&
+    (left || !'（「『【〔〈《［｛“‘\'"('.includes(p))
+  )
+}
 
 const ATTR_FLAGS: Record<string, number> = {
   'data-text-block': 1,
@@ -157,6 +170,7 @@ type CachedWidthRun = [
   rawString: boolean,
   clusters: Iterable<string>,
   bmp: boolean,
+  lines?: string,
 ]
 /** @internal */
 export type CachedFastWordLayout = [
@@ -222,6 +236,7 @@ type CachedBlockTemplate = [
   bs?: BlockStyle,
   sd?: CSSStyleDeclaration,
   odp?: boolean,
+  language?: string | undefined,
 ]
 
 type MetricsContext = Pick<CanvasRenderingContext2D, 'font' | 'measureText'>
@@ -253,8 +268,9 @@ const sameRect = (
   rects[at] === left && rects[at + 1] === top && rects[at + 3] === width && rects[at + 4] === height
 
 let sharedKerningContext: OffscreenCanvasRenderingContext2D | null | undefined
-let sharedKerningFont = ''
-let sharedKerningOwner: MetricsContext | null | undefined
+/** The canvas that measured a width last, and the font it has, so a font is set only once. */
+let kerningOwner: MetricsContext | undefined
+let kerningFont = ''
 /** @internal */
 type WidthTables = readonly [Map<string, number>, Float64Array, Map<number, number>]
 /** @internal */
@@ -592,29 +608,9 @@ function pickCompoundToken(comp: string, skip: Set<string> | null): string | nul
   stripped = (last ? stripped + comp.slice(last) : comp).replace(/::?[\w-]+/g, '')
   const m = GUARD_SIMPLE_RE.exec(stripped)
   if (!m) return null
-  const clsPart = m[2]
-  if (clsPart) {
-    let i = 0
-    while (i < clsPart.length) {
-      let next = i + 1
-      while (
-        next < clsPart.length &&
-        clsPart.charCodeAt(next) !== 35 &&
-        clsPart.charCodeAt(next) !== 46
-      ) {
-        next++
-      }
-      const tok = clsPart.slice(i, next)
-      if (!skip?.has(tok)) return tok
-      i = next
-    }
-  }
-  const tag = m[1]
-  if (tag && tag !== '*') {
-    const low = tag.toLowerCase()
-    if (!skip?.has(low)) return low
-  }
-  return undefined
+  for (const token of m[2]!.match(/[#.][^#.]+/g) ?? []) if (!skip?.has(token)) return token
+  const tag = m[1]?.toLowerCase()
+  return tag && tag !== '*' && !skip?.has(tag) ? tag : undefined
 }
 
 function guardOneSelector(
@@ -738,7 +734,7 @@ function measureExpansionBoxes(
 ): (readonly [number, number, string])[] | undefined {
   if (share.length <= (share.codePointAt(0)! > 0xffff ? 2 : 1)) return undefined
   const parts = Array.from(share)
-  if (probe) probe.font = font.canvasFont
+  if (probe) setMeasuredFont(probe, glyphFont(font))
   let total = 0
   const advances = parts.map((part) => {
     const w = /^\p{M}/u.test(part) ? 0 : (probe?.measureText(part).width ?? 1)
@@ -770,20 +766,41 @@ export function cssColorToSrgba(
 
 const EMPTY_DECORATION_OWNERS: readonly never[] = EMPTY_REQS as readonly never[]
 
-/** @internal */
+/**
+ * @internal A CSS font. One to measure with has a `familyLanguage` too, after a NUL; without one,
+ * a canvas measures in the page's language.
+ */
 export function formatCanvasFont(
   family: string,
   weight: string,
   rawStyle: string,
   rawVariant: string,
   fontSizePx: number,
+  language?: string,
 ): string {
   const fontStyle =
     rawStyle === 'italic' ? 'italic ' : rawStyle.startsWith('oblique') ? 'oblique ' : ''
   const variant =
     rawVariant && rawVariant !== 'normal' && SMALL_CAPS_RE.test(rawVariant) ? 'small-caps ' : ''
-  return `${fontStyle}${variant}${weight || '400'} ${fontSizePx}px ${family}`.trim()
+  const font = `${fontStyle}${variant}${weight || '400'} ${fontSizePx}px ${family}`.trim()
+  return language === undefined ? font : `${font}\u0000${language}`
 }
+
+/** Gives a canvas such a font. */
+const setMeasuredFont = (context: MetricsContext, font: string): void => {
+  const [cssFont, language = 'inherit'] = font.split('\u0000')
+  if ('lang' in context) context.lang = language
+  context.font = cssFont!
+  kerningOwner = context
+  kerningFont = font
+}
+
+/** A generic family, whose font follows the language: also one behind fonts that may be missing. */
+const GENERIC_FAMILY = /serif|mono|cursive|-standard/
+
+/** The font of a glyph, in the language it is drawn in. */
+const glyphFont = (font: FontStyleSnapshot): string =>
+  `${font.canvasFont}\u0000${font.language ?? (GENERIC_FAMILY.test(font.family) ? '' : 'inherit')}`
 
 function canvasFont(style: CSSStyleDeclaration, bakeSize: number): string {
   return formatCanvasFont(
@@ -819,8 +836,7 @@ function fontMetrics(
 ): CanvasFontMetrics {
   let result = cache.get(font)
   if (!result) {
-    context.font = font
-    if (context === sharedKerningOwner) sharedKerningFont = font
+    setMeasuredFont(context, font)
     const metrics = context.measureText('Mg')
     result = [
       Math.max(
@@ -887,7 +903,7 @@ export function layoutDescents(
       const size = font.size * scale
       const [ascent, descent] = fontMetrics(
         context,
-        font.canvasFont.replace(`${bakeSize}px`, `${size}px`),
+        glyphFont(font).replace(`${bakeSize}px`, `${size}px`),
         size,
         cache,
       )
@@ -1021,7 +1037,7 @@ export type RangeSnapCtx = [
   afterSpace: boolean,
   gap: number,
   forced: boolean,
-  blockSynced: boolean,
+  loneText: boolean,
   hasMarkAnchor: boolean,
   markAnchorLineKey: number,
   previousCharacter: string,
@@ -1049,6 +1065,7 @@ export type RangeSnapCtx = [
    * captures, which never take vertical text, lack it.
    */
   fm?: (cssFont: string, size: number, text: string) => readonly [number, number, number],
+  templateLanguage?: string | undefined,
 ]
 
 /** @internal */
@@ -1596,6 +1613,20 @@ export function runFastTextNode(
   const preLineNl = preLine && hasNewline
   const prevGlyph = glyphs[glyphs.length - 1]
   const sameBlock = prevGlyph?.block === blockIndex
+  // The node starts inside an f ligature of the previous one, or a monospaced font has them: they
+  // hide a letter as wide as the trailing space, so the width of the line cannot tell.
+  if (
+    (sameBlock &&
+      s[41] &&
+      prevGlyph.glyphKey === asciiKeys[102] &&
+      prevGlyph.fontSize === fontSize &&
+      /^[bfh-l]/.test(textData)) ||
+    (trailSpace &&
+      /f[bfh-l]/.test(textData) &&
+      me[3](layoutFont, widths, pairWidths, 'fi', 1) === asciiWidths[102])
+  ) {
+    return false
+  }
   const clientRects = useSynth
     ? SYNTH_RECTS
     : (range.selectNodeContents(textNode), range.getClientRects())
@@ -1711,7 +1742,7 @@ export function runFastTextNode(
       pairWidths,
       textData,
       me[3],
-      me[7]() ? me[1] : undefined,
+      me[6]() ? me[1] : undefined,
     )
     if (wordCache) wordCache[13] = true
   }
@@ -2779,7 +2810,6 @@ function emitPreMonoFrags(
   s[37] = afterSpace
   s[38] = gap
   s[39] = forced
-  s[40] = false
   s[41] = hasMarkAnchor
   s[42] = lastLineKey
   s[43] =
@@ -3031,7 +3061,6 @@ export function runSlowRangeTextNode(
   let kernPrevWidth = -1
   let kernPrevCarry = 0
   let hit: CachedWidthRun | undefined
-  let canSync = false
   let synced = false
   let syncSource: Float64Array | undefined
   let syncDelta = 0
@@ -3041,12 +3070,25 @@ export function runSlowRangeTextNode(
   const shape = shapesClusters(options)
   let styleKey: string | undefined
   let prevHit: CachedWidthRun | undefined
-  // Direction, language and spacing of the node's shaped clusters, read once it has one.
+  // The closest language can change without any style, text or box change.
+  const element = parent ?? s[28]
+  const language = languageOf(element)
+  if (s[26]) s[57] = language
+  // The same Han code point can select different glyphs in Japanese and Chinese.
+  // Localize only CJK requests so Latin and emoji still share atlas slots.
+  let localized: FontStyleSnapshot | undefined
+  const requestFont = (character: string): FontStyleSnapshot =>
+    language && CJK_GLYPH.test(character) ? (localized ??= localizedFont(font, language)) : font
+
+  // Direction and spacing of the node's shaped clusters, read once it has one.
   let shaping: TextShaping | undefined
+  // Repeated non-ASCII glyphs share a key within this node. Bound work on
+  // nonrepeating text. ASCII has a shared, epoch-indexed table already.
+  let nodeKeys: Map<string, string> | undefined
   if (cacheRangeRuns && !shown) {
     const canScroll = blockStyle[0] !== 'visible' || blockStyle[1] !== 'visible'
     s[31] ??= `${relBlockRect[2]}|${canScroll ? s[28].scrollLeft : 0}|${canScroll ? s[28].scrollTop : 0}|${blockStyleKey(blockStyle)}`
-    styleKey = `${nodeIndex}|${s[31]}|${inline[18]}${shape ? '' : '|1'}`
+    styleKey = `${nodeIndex}|${s[31]}|${inline[18]}|${language}${shape ? '' : '|1'}`
     prevHit = cachedTextRuns.get(textNode)
     if (prevHit?.[0] === styleKey && prevHit[1] === textData && sameBox(relBlockRect, prevHit[3])) {
       hit = prevHit
@@ -3056,12 +3098,7 @@ export function runSlowRangeTextNode(
   const clusters = hit?.[6] ?? glyphClusters(textData, shape)
   const rawString = typeof clusters === 'string'
   if (styleKey !== undefined) {
-    if (hit) {
-      canSync = true
-      synced = s[40]
-      syncSource = hit[2]
-    } else {
-      s[40] = false
+    if (!hit) {
       if (
         prevHit?.[0] === styleKey &&
         prevHit[5] &&
@@ -3102,8 +3139,30 @@ export function runSlowRangeTextNode(
           false,
         ]),
       )
-      syncSource = hit[2]
     }
+    // An edit elsewhere on a line can move the rest of it, so the cached glyph boxes count only
+    // while every line box of this text is where it was. A text alone in its block has none.
+    let lines = ''
+    if (!s[40] && typeof range.getClientRects === 'function') {
+      range.selectNodeContents(textNode)
+      const boxes = Array.from(range.getClientRects(), (box) => [
+        box.left - rootLeft,
+        box.top - rootTop,
+        box.width,
+        box.height,
+      ])
+      // A ligature with the text before can hide the first letter and leave the line as it is.
+      if (/^[bfh-l]/.test(textData)) {
+        range.setEnd(textNode, 1)
+        boxes.push([range.getBoundingClientRect().width])
+      }
+      lines = boxes.join()
+    }
+    synced = hit[8] === lines && (s[40] || lines !== '')
+    hit[8] = lines
+    // No match until every box that moved is read again.
+    hit[3] = undefined
+    syncSource = hit[2]
   }
   const rects = hit?.[2]
   let bmp = rawString
@@ -3206,70 +3265,81 @@ export function runSlowRangeTextNode(
         const rLeft = bLeft - rootLeft
         const rTop = bTop - rootTop
         const rBottom = bBottom - rootTop
-        if (canSync && sameRect(rects, boxOff, rLeft, rTop, bWidth, bHeight)) {
-          synced = true
-          syncSource = rects
-          syncDelta = 0
-        } else {
-          writeBox5(rects, boxOff, rLeft, rTop, rBottom, bWidth, bHeight)
-          if (prevRects && pos - 1 > suffixStart + 1 && ci === pos - 1) {
-            const prevGlyph = glyphs[glyphs.length - 1]
-            const newLine =
-              prevGlyph?.block === blockIndex &&
-              prevGlyph.lineBottom !== (rootBottom - bBottom) * invScale
-            const pOff = (ci + prevDelta) * 5
-            if (
-              (newLine || (s[34] === 'left' && !s[35])) &&
-              pOff >= 0 &&
-              sameRect(prevRects, pOff, rLeft, rTop, bWidth, bHeight)
-            ) {
-              synced = true
-              syncSource = prevRects
-              syncDelta = prevDelta
-            }
+        writeBox5(rects, boxOff, rLeft, rTop, rBottom, bWidth, bHeight)
+        if (prevRects && pos - 1 > suffixStart + 1 && ci === pos - 1) {
+          const prevGlyph = glyphs[glyphs.length - 1]
+          const newLine =
+            prevGlyph?.block === blockIndex &&
+            prevGlyph.lineBottom !== (rootBottom - bBottom) * invScale
+          const pOff = (ci + prevDelta) * 5
+          if (
+            (newLine || (s[34] === 'left' && !s[35])) &&
+            pOff >= 0 &&
+            sameRect(prevRects, pOff, rLeft, rTop, bWidth, bHeight)
+          ) {
+            synced = true
+            syncSource = prevRects
+            syncDelta = prevDelta
           }
         }
       }
     }
     utf16Offset = nextOffset
     if (measuresBaselines && (!grid[0] || grid[1])) s[54](bLeft, bWidth)
-    // Chromium can assign a ligature spanning inline nodes entirely to the first
-    // Range. Restore the midpoint caret so both letters keep their own glyph,
-    // style and sequence, without changing the advance of the pair.
-    if (
-      bWidth === 0 &&
-      bHeight > 0 &&
-      ci === 0 &&
-      s[41] &&
-      !s[39] &&
-      !s[35] &&
-      !blockStyle[14] &&
-      !letterSpacing &&
-      /^[fil]$/.test(share)
-    ) {
-      const prev = glyphs[runStart - 1]
-      if (
-        prev?.block === blockIndex &&
-        prev.glyphKey === asciiKeys[102] &&
-        prev.fontSize === fontSize &&
-        prev.lineBottom === (rootBottom - bBottom) * invScale
-      ) {
-        const width = bLeft - rootLeft - prev.originX / invScale
+    // Chromium gives the whole width of a ligature that spans elements to its letters in the first
+    // one. Share it between all of them, so each keeps its own glyph, style and sequence.
+    if (!bWidth && bHeight && s[41] && !s[35] && !letterSpacing && /^[bfh-l]$/.test(share)) {
+      // Later elements can hold one more letter.
+      for (const [before, next] of [
+        [1, ''],
+        [1, 'i'],
+        [1, 'l'],
+        [2, ''],
+      ] as const) {
+        const start = glyphs.length - before
+        const first = glyphs[start]
         if (
-          width > 0 &&
-          Math.abs(width - prev.advance / invScale) < 0.1 &&
-          (!measuresKerning ||
-            Math.abs(me[3](layoutFont, widths, pairWidths, 'f' + share, 1) - width) < 0.1)
+          !first ||
+          first.glyphKey !== asciiKeys[102] ||
+          first.lineBottom !== (rootBottom - bBottom) * invScale
         ) {
-          // The previous node's half advance depends on this sibling. Keep
+          break
+        }
+        const width = bLeft - rootLeft - first.originX / invScale
+        const text = 'f'.repeat(before) + share + next
+        const whole = measuresKerning ? me[1](layoutFont, text) : first.advance / invScale
+        if (Math.abs(whole - width) < 0.1) {
+          // The previous node's advances depend on this sibling. Keep
           // its word measurements, but don't cache the patched glyph slice.
           if (s[22].at(-1)?.[1][6] === runStart) s[22].pop()
-          bWidth = width / 2
-          bLeft -= bWidth
-          if (prev.decorationWidth !== undefined) {
-            glyphs[runStart - 1] = { ...prev, decorationWidth: bWidth * invScale }
+          bWidth = width / text.length
+          bLeft += before * bWidth - width
+          const advance = bWidth * invScale
+          for (let k = 0; k < before; k++) {
+            const glyph: MutableGlyph = {
+              ...glyphs[start + k]!,
+              originX: first.originX + k * advance,
+              advance,
+            }
+            if (glyph.decorationWidth) glyph.decorationWidth = advance
+            glyphs[start + k] = glyph
           }
+          break
         }
+      }
+    }
+    // After other punctuation, as in 。「, a browser trims the empty half of an opening bracket.
+    let trimmed = 0
+    if (asciiCode < 0 && measuresKerning && /^[\p{Ps}\p{Pi}]$/u.test(share)) {
+      const size = blockStyle[14] ? bHeight : bWidth
+      trimmed = me[1](layoutFont, share) + letterSpacing - size
+      if (trimmed < size / 2) trimmed = 0
+      else if (blockStyle[14]) {
+        bTop -= trimmed
+        bHeight += trimmed
+      } else {
+        bLeft -= trimmed
+        bWidth += trimmed
       }
     }
     const parts = !shown || share === cluster ? undefined : me[4](share, bLeft, bWidth, font)
@@ -3320,11 +3390,11 @@ export function runSlowRangeTextNode(
         const turn = verticalTurn(blockStyle[14], character)
         const vShown = turn ? character : verticalForm(character)
         const vKey = s[55](
-          font,
+          requestFont(character),
           keys,
           vShown,
           undefined,
-          shaped ? (shaping ??= clusterShaping(parent ?? s[28], inline)) : undefined,
+          shaped ? (shaping ??= clusterShaping(element, inline, language)) : undefined,
           turn || undefined,
         )
         const [ascent, descent, advance] = s[56]?.(layoutFont, font.size, vShown) ?? [
@@ -3364,17 +3434,19 @@ export function runSlowRangeTextNode(
         s[41] = true
         continue
       }
-      const key =
-        cachedKey ??
-        (shaped
-          ? s[55](
-              font,
-              keys,
-              character,
-              asciiKeys,
-              (shaping ??= clusterShaping(parent ?? s[28], inline)),
-            )
-          : s[55](font, keys, character, asciiKeys))
+      const cache =
+        partAscii < 0 && (nodeKeys ??= new Map<string, string>()).size < 64 ? nodeKeys : undefined
+      let key = cachedKey ?? cache?.get(character)
+      if (key === undefined) {
+        key = s[55](
+          requestFont(character),
+          keys,
+          character,
+          asciiKeys,
+          shaped ? (shaping ??= clusterShaping(element, inline, language)) : undefined,
+        )
+        cache?.set(character, key)
+      }
       const previous = glyphs[glyphs.length - 1]
       const sameBlock = previous?.block === blockIndex
       const emoji = partAscii < 0 && emojiText && isEmojiCandidate(character)
@@ -3449,6 +3521,7 @@ export function runSlowRangeTextNode(
         s[39],
         isCjkSoft,
       )
+      if (trimmed && isCjkSoft) glyphs[glyphs.length - 1]!.gapBefore = -trimmed * invScale
       s[38] = 0
       s[39] = false
       if (parts || emoji || shaped) {
@@ -3628,7 +3701,6 @@ export type MeasureEnv = [
     bWidth: number,
     font: FontStyleSnapshot,
   ) => (readonly [number, number, string])[] | undefined,
-  r: () => void,
   f: (probe: MetricsContext | null | undefined) => void,
   nw: () => boolean,
 ]
@@ -3645,27 +3717,21 @@ export function createMeasureEnv(
   if (nativeBrowser && nativeCanvas && sharedNativeMeasureEnv && sharedNativeView === view) {
     return sharedNativeMeasureEnv
   }
-  let kerningContext: OffscreenCanvasRenderingContext2D | null | undefined
+  let ownContext: OffscreenCanvasRenderingContext2D | null | undefined
   let fontProbe: MetricsContext | null | undefined
-  let lastKerningFont = ''
   let cachedNw: boolean | undefined
   const ensureContext = (): OffscreenCanvasRenderingContext2D | null => {
-    const cached = nativeBrowser ? sharedKerningContext : kerningContext
-    if (cached !== undefined) return cached
-    const ctx = new (view as Window & { OffscreenCanvas: typeof OffscreenCanvas }).OffscreenCanvas(
-      1,
-      1,
-    ).getContext('2d', { willReadFrequently: true })
-    if (ctx) ctx.letterSpacing = '0px'
-    if (nativeBrowser) {
-      sharedKerningOwner = sharedKerningContext = ctx
-      sharedKerningFont = ''
-    } else kerningContext = ctx
+    let ctx = nativeBrowser ? sharedKerningContext : ownContext
+    if (ctx === undefined) {
+      ctx = new (view as Window & { OffscreenCanvas: typeof OffscreenCanvas }).OffscreenCanvas(
+        1,
+        1,
+      ).getContext('2d', { willReadFrequently: true })
+      if (ctx) ctx.letterSpacing = '0px'
+      if (nativeBrowser) sharedKerningContext = ctx
+      else ownContext = ctx
+    }
     return ctx
-  }
-  const clearKernFont = (): void => {
-    if (nativeBrowser) sharedKerningFont = ''
-    else lastKerningFont = ''
   }
   const ensureFontProbe = (): MetricsContext | null =>
     (nativeCanvas ? ensureContext() : null) ??
@@ -3673,9 +3739,7 @@ export function createMeasureEnv(
   const measureCanvasWidth = (cssFont: string, text: string): number => {
     const ctx = ensureContext()
     if (!ctx) return 0
-    if (nativeBrowser ? sharedKerningFont !== cssFont : lastKerningFont !== cssFont) {
-      ctx.font = nativeBrowser ? (sharedKerningFont = cssFont) : (lastKerningFont = cssFont)
-    }
+    if (ctx !== kerningOwner || cssFont !== kerningFont) setMeasuredFont(ctx, cssFont)
     return ctx.measureText(text).width
   }
   const cachedWidth = (cssFont: string, widths: Map<string, number>, text: string): number => {
@@ -3717,12 +3781,14 @@ export function createMeasureEnv(
       }
       return cachedWidth(cssFont, widths, text.slice(i - 1, i + 1))
     },
-    (share, bLeft, bWidth, font) => {
-      const probe = share.length > 1 ? ensureFontProbe() : null
-      if (probe && probe === sharedKerningOwner) clearKernFont()
-      return measureExpansionBoxes(share, bLeft, bWidth, font, probe)
-    },
-    clearKernFont,
+    (share, bLeft, bWidth, font) =>
+      measureExpansionBoxes(
+        share,
+        bLeft,
+        bWidth,
+        font,
+        share.length > 1 ? ensureFontProbe() : null,
+      ),
     (probe: MetricsContext | null | undefined) => {
       fontProbe = probe
     },
@@ -3804,7 +3870,7 @@ export function getSharedReqEntry(
       new Array<string | undefined>(128),
       new Int32Array(128),
     ]
-    cappedSet(cache, MAX_SHARED_FONT_CACHES, cacheKey, entry)
+    cache.set(cacheKey, entry)
   }
   return entry
 }
@@ -3864,18 +3930,87 @@ export function resolveSharedReq(
   return req.key
 }
 
+/** @internal */
+export const localizedFont = (
+  font: FontStyleSnapshot,
+  language: string | undefined,
+): FontStyleSnapshot =>
+  language && !font.language ? { ...font, key: `${font.key}|lang=${language}`, language } : font
+
+/** @internal */
+export const languageOf = (element: Element): string =>
+  element.closest('[lang]')?.getAttribute('lang') ?? ''
+
+/**
+ * @internal The language of `element` where `family` has a generic font, for Latin letters too.
+ * The bake canvas knows no page, so the page's own language counts as well. Common Western
+ * languages share the default fonts: none.
+ */
+export const familyLanguage = (family: string, element: Element): string | undefined =>
+  GENERIC_FAMILY.test(family)
+    ? languageOf(element).replace(/^(e[ns]|fr|de|it|pt|nl)\b.*/i, '')
+    : undefined
+
+/** @internal What the key of a font is made of, in its order. */
+export const fontParts = (style: CSSStyleDeclaration) =>
+  [
+    style.fontFamily,
+    style.fontWeight || '400',
+    style.fontStyle || 'normal',
+    style.fontStretch || 'normal',
+    style.fontVariant || style.fontVariantCaps || 'normal',
+    style.fontKerning || 'auto',
+    style.fontFeatureSettings || 'normal',
+    style.fontVariationSettings || 'normal',
+    style.fontOpticalSizing || 'auto',
+  ] as const
+
+/** @internal The font of a style to bake with, and to measure with (Pretext knows no language). */
+export function readFont(
+  style: CSSStyleDeclaration,
+  parts: ReturnType<typeof fontParts>,
+  bakeSize: number,
+  language: string | undefined,
+  pretext = false,
+): [font: FontStyleSnapshot, layoutFont: string] {
+  const [family, weight, fontStyle] = parts
+  const size = parsePx(style.fontSize, 16)
+  const format = (px: number, tag?: string): string =>
+    formatCanvasFont(family, weight, fontStyle, style.fontVariant, px, tag)
+  return [
+    localizedFont(
+      {
+        key: parts.join('|'),
+        canvasFont: format(bakeSize),
+        family,
+        weight,
+        style: fontStyle,
+        stretch: parts[3],
+        variant: parts[4],
+        kerning: parts[5],
+        featureSettings: parts[6],
+        variationSettings: parts[7],
+        opticalSizing: parts[8],
+        size,
+      },
+      language,
+    ),
+    format(size, pretext ? undefined : language),
+  ]
+}
+
 /**
  * @internal How the browser draws a shaped cluster of `element`'s text: its direction, its
  * language and its spacing in em, as `textShaping: 'browser'` keeps them for a run.
  */
-export function clusterShaping(element: Element, inline: InlineStyle): TextShaping {
+function clusterShaping(element: Element, inline: InlineStyle, language: string): TextShaping {
   const size = inline[1].size
   return {
     direction:
       element.ownerDocument.defaultView?.getComputedStyle(element).direction === 'rtl'
         ? 'rtl'
         : 'ltr',
-    language: element.closest('[lang]')?.getAttribute('lang') ?? '',
+    language,
     letterSpacing: size > 0 ? inline[10] / size : 0,
     wordSpacing: size > 0 ? inline[11] / size : 0,
   }
@@ -3967,10 +4102,9 @@ export function collectDomSnapshotSync(
       : -1
   const nativeBrowser = fontSetState >= 0
   if (nativeBrowser && (fontSetState !== lastFontSetState || offscreenCtor !== lastOffscreenCtor)) {
-    sharedKerningFont = ''
+    kerningFont = ''
     if (offscreenCtor !== lastOffscreenCtor) {
       sharedKerningContext = undefined
-      sharedKerningOwner = undefined
       sharedNativeMeasureEnv = undefined
     }
     lastFontSetState = fontSetState
@@ -4076,7 +4210,6 @@ export function collectDomSnapshotSync(
         z,
       ] = inl
       const me = sharedNativeMeasureEnv!
-      if (!me[7]()) me[5]()
       const spaceAdv = spaceAdvance(asciiWidths, layoutFont, letterSpacing, me[1]) + inl[11]
       let wc = scanFastWords(textData, layoutFont, letterSpacing, widths, asciiWidths, me[2])
       const rwCss = rootRect.width
@@ -4110,7 +4243,7 @@ export function collectDomSnapshotSync(
             pairWidths,
             textData,
             me[3],
-            me[7]() ? me[1] : undefined,
+            me[6]() ? me[1] : undefined,
           )
         }
         if (wc > 0) {
@@ -4277,7 +4410,6 @@ export function collectDomSnapshotSync(
   const measuresKerning = 'OffscreenCanvas' in view
   const measuresBaselines = 'CanvasRenderingContext2D' in view
   const me = createMeasureEnv(document, view, nativeBrowser, nativeCanvas)
-  if (!me[7]()) me[5]()
   const grid: LayoutGrid = [false, false, false, false]
   let offCssGrid = false
   let offDeviceGrid = false
@@ -4618,6 +4750,12 @@ export function collectDomSnapshotSync(
   const pendingNodeCaches: [Text, CachedFastTextGlyphs][] = []
   const blockCachedNodes: [CachedFastTextGlyphs, number, number][] = []
   const boxHeights = new Map<FontStyleSnapshot, number>()
+  // The shared fonts hold on to their requests, so both tables are emptied together here. The
+  // requests are never emptied while a text is being read.
+  if (reqCache.size >= MAX_SHARED_FONT_CACHES) {
+    reqCache.clear()
+    sharedFontEntries.clear()
+  }
   const fontEntries = new Map<string, FontEntry>()
   const snapTmplPrefix =
     cacheRangeRuns && !pixelSnap
@@ -4640,7 +4778,6 @@ export function collectDomSnapshotSync(
     const owners = decorationsOf(parent)
     if (owners.length === 0) return EMPTY_DECORATION_OWNERS
     const probe = me[0]()
-    if (probe && probe === sharedKerningOwner) me[5]()
     const [ascent, descent] = probe
       ? fontMetrics(probe, layoutFont, fontSize, metricsByFont)
       : [fontSize * 0.8, fontSize * 0.2]
@@ -4668,41 +4805,17 @@ export function collectDomSnapshotSync(
     return result
   }
 
-  const resolveFont = (style: CSSStyleDeclaration): FontEntry => {
-    const family = style.fontFamily
-    const sizeRaw = style.fontSize
-    const rawVariant = style.fontVariant
-    const weight = style.fontWeight || '400'
-    const fontStyle = style.fontStyle || 'normal'
-    const stretch = style.fontStretch || 'normal'
-    const variant = rawVariant || style.fontVariantCaps || 'normal'
-    const kerning = style.fontKerning || 'auto'
-    const featureSettings = style.fontFeatureSettings || 'normal'
-    const variationSettings = style.fontVariationSettings || 'normal'
-    const opticalSizing = style.fontOpticalSizing || 'auto'
-    const key = `${family}|${weight}|${fontStyle}|${stretch}|${variant}|${kerning}|${featureSettings}|${variationSettings}|${opticalSizing}`
-    const cacheKey = `${key}\u0000${sizeRaw}\u0000${rawVariant}\u0000${bakeSize}`
+  const resolveFont = (style: CSSStyleDeclaration, element: Element): FontEntry => {
+    const parts = fontParts(style)
+    // Pretext measures every text in the page's language.
+    const language = familyLanguage(parts[0], pretext ? document.documentElement : element)
+    const cacheKey = `${parts.join('|')}\u0000${style.fontSize}\u0000${style.fontVariant}\u0000${bakeSize}\u0000${language}`
     let entry = fontEntries.get(cacheKey)
     if (!entry) {
       const sharedKey = nativeBrowser ? `${cacheKey}\u0000${textBackend ?? 'sdf'}` : ''
       entry = sharedKey ? sharedFontEntries.get(sharedKey) : undefined
       if (!entry) {
-        const size = parsePx(sizeRaw, 16)
-        const font: FontStyleSnapshot = {
-          key,
-          canvasFont: formatCanvasFont(family, weight, fontStyle, rawVariant, bakeSize),
-          family,
-          weight,
-          style: fontStyle,
-          stretch,
-          variant,
-          kerning,
-          featureSettings,
-          variationSettings,
-          opticalSizing,
-          size,
-        }
-        const layoutFont = formatCanvasFont(family, weight, fontStyle, rawVariant, size)
+        const [font, layoutFont] = readFont(style, parts, bakeSize, language, !!pretext)
         let wt = nativeBrowser ? sharedWidthTables.get(layoutFont) : undefined
         if (!wt) {
           wt = [
@@ -4726,7 +4839,10 @@ export function collectDomSnapshotSync(
     if (isHidden(style)) return null
     const opacity = opacityOf(parent)
     if (opacity <= 0) return null
-    const [font, layoutFont, [widths, asciiWidths, pairWidths], space, shared] = resolveFont(style)
+    const [font, layoutFont, [widths, asciiWidths, pairWidths], space, shared] = resolveFont(
+      style,
+      parent,
+    )
     const [, , , asciiKeys, asciiEpoch] = shared
     if ((wantCssShadow && !cssDropShadow) || (wantCssOutline && !cssOutline)) {
       readCssEffects(style, font.size, opacity)
@@ -4762,6 +4878,11 @@ export function collectDomSnapshotSync(
   const transformSeed = (node: Text, transform: TextTransform): string | undefined =>
     transform.caseMap === 'capitalize' ? precedingCharacter(node, styleOf) : undefined
 
+  // Only CJK reservations need the effective language of each captured font.
+  const extraCjk =
+    !pretext && options.extraGlyphs && CJK_GLYPH.test(options.extraGlyphs)
+      ? new Map<string, readonly [FontStyleSnapshot]>()
+      : undefined
   const resolveParent = (parent: HTMLElement, rec = nodeOf(parent)) => {
     if (rec[15] === undefined) {
       if (rec[7]) {
@@ -4770,6 +4891,10 @@ export function collectDomSnapshotSync(
       } else {
         rec[15] =
           rec[3] || displayNone(parent, rec) || hidesChild(rec, null) ? null : resolveInline(parent)
+      }
+      if (extraCjk && rec[15]) {
+        const font = localizedFont(rec[15][1], languageOf(parent))
+        extraCjk.set(fontRequestKey(font, textBackend), [font])
       }
     }
     return rec
@@ -4803,8 +4928,7 @@ export function collectDomSnapshotSync(
     canBreakCjk,
     snapEpoch,
   )
-  me[6](pretextCapture?.[0])
-  if (pretextCapture?.[0] && pretextCapture[0] === sharedKerningOwner) me[5]()
+  me[5](pretextCapture?.[0])
   // The layout pixel in CSS pixels, once the grid or the fonts single it out.
   let layoutScale = pretextCapture?.[1]
   // For `pixelSnap`: the painted line of each Range glyph, by glyph index, and the top of the
@@ -4988,7 +5112,8 @@ export function collectDomSnapshotSync(
             tmpl[10][0] === relLeft &&
             tmpl[10][1] === relTop &&
             tmpl[10][2] === relWidth &&
-            tmpl[10][3] === relHeight
+            tmpl[10][3] === relHeight &&
+            (tmpl[26] === undefined || tmpl[26] === languageOf(block))
           ) {
             const immutableHit = isImmutableCapture()
             const tGlyphs = pushCachedSlice(tmpl, glyphs, requests, immutableHit, [...tmpl[0]])
@@ -5142,13 +5267,13 @@ export function collectDomSnapshotSync(
           (cssFont: string, size: number, text: string) => {
             const probe = me[0]()
             if (!probe) return [size * 0.8, size * 0.2, size] as const
-            me[5]()
             const [ascent, descent] = fontMetrics(probe, cssFont, size, metricsByFont)
-            probe.font = cssFont
+            setMeasuredFont(probe, cssFont)
             return [ascent, descent, probe.measureText(text).width] as const
           },
         ] as unknown as RangeSnapCtx
         rs[26] = tmplReady
+        rs[57] = extraCjk ? languageOf(block) : undefined
         rs[27] = -1
         rs[28] = block
         rs[29] = blockIndex
@@ -5159,7 +5284,8 @@ export function collectDomSnapshotSync(
         rs[34] = align
         rs[35] = rtl
         rs[36] = justified
-        rs[37] = rs[40] = true
+        rs[37] = true
+        rs[40] = isSingleTextChild(block)
         rs[38] = rs[42] = rs[45] = rs[46] = rs[47] = rs[53] = 0
         rs[39] = rs[41] = rs[44] = rs[48] = false
         rs[43] = ''
@@ -5444,6 +5570,8 @@ export function collectDomSnapshotSync(
                       ) ||
                       !tryPreMonoTextNode(rs, pm, inline, textNode, textData)
                     ) {
+                      // Its glyphs of an earlier capture must not serve the next live edit.
+                      cachedFastGlyphs.delete(textNode)
                       runSlowRangeTextNode(
                         rs,
                         inline,
@@ -5596,6 +5724,7 @@ export function collectDomSnapshotSync(
             blockStyle,
             styleOf(block, blockRec),
             blockRec[4] === block,
+            rs?.[57],
           ],
         ])
         if (multiOk) {
@@ -5729,14 +5858,24 @@ export function collectDomSnapshotSync(
 
   // Reserve slots for characters the DOM may show later. They produce atlas
   // entries but no instances, so nothing is drawn until the text actually uses them.
-  const reserveExtra = (text: string | null | undefined, single?: FontEntry): void => {
+  const reserveExtra = (
+    text: string | null | undefined,
+    single?: FontEntry,
+    owner?: Element,
+  ): void => {
     if (!text) return
     for (const character of glyphClusters(text)) {
       if (/^\s$/u.test(character)) continue
       const emoji = isEmojiCandidate(character)
-      for (const [font, , , , shared] of single ? [single] : fontEntries.values()) {
+      const cjk = !pretext && CJK_GLYPH.test(character)
+      const fonts = single ? [single] : cjk && extraCjk ? extraCjk.values() : fontEntries.values()
+      for (const [font] of fonts) {
         if (!emoji && /\bemoji\b/i.test(font.family)) continue
-        requestKey(font, undefined!, character, shared[3])
+        requestKey(
+          owner && cjk ? localizedFont(font, languageOf(owner)) : font,
+          undefined!,
+          character,
+        )
       }
     }
   }
@@ -5748,7 +5887,8 @@ export function collectDomSnapshotSync(
     if (isHidden(style) || opacityOf(el, rec) <= 0) return
     reserveExtra(
       el.getAttribute(EXTRA_GLYPHS_ATTRIBUTE) ?? el.getAttribute(LEGACY_EXTRA_GLYPHS_ATTRIBUTE),
-      resolveFont(style),
+      resolveFont(style, el),
+      el,
     )
   }
   if (hasAttr(root, EXTRA_GLYPHS_ATTRIBUTE, LEGACY_EXTRA_GLYPHS_ATTRIBUTE)) {

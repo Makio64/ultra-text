@@ -2,7 +2,7 @@ import { Node, type NodeBuilder, type StorageBufferNode } from 'three/webgpu'
 import { cameraProjectionMatrix, max, modelViewMatrix, vec2, viewportSize, wgslFn } from 'three/tsl'
 
 import { isBatchedGlyphGeometry, type GlyphVertexExtension } from '../text/GlyphTextMaterial.js'
-import { windfoilKernelSkirt, type WindfoilDilation } from './skirt.js'
+import { PROFILE_MAX_PX, windfoilKernelSkirt, type WindfoilDilation } from './skirt.js'
 import type { WindfoilStorage } from './WindfoilMaterial.js'
 
 export { windfoilKernelSkirt, type WindfoilDilation }
@@ -458,7 +458,7 @@ function buildCoverageKernels(curvesName: string, rowsName: string, isVec2: bool
     invArea: Node<'float'>
   }>(
     `fn windfoil_evaluate_face(header: vec4f, box: vec4f, center: vec2f, size: vec2f, invArea: f32) -> f32 {` +
-      `if (all(size * 3.7 >= box.zw - box.xy)) {` +
+      `if (all(size * ${PROFILE_MAX_PX} >= box.zw - box.xy)) {` +
       `return saturate(abs(windfoil_profile_face(header, box, center, size) * invArea));` +
       `}` +
       `return saturate(abs(windfoil_integrate_face(header, box.y, center, size) * invArea));}`,

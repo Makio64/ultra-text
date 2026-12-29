@@ -28,7 +28,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { buildGpuSdfAtlas, generateAtlasMips } from '../src/atlas/gpuEncode.js'
 import { atlasDevice } from '../src/atlas/gpuAtlas.js'
 import { buildSlugBackend } from '../src/slug/runtime.js'
-import { createGlyphGeometry } from '../src/text/geometry.js'
+import { createBatchedGlyphGeometry, createGlyphGeometry } from '../src/text/geometry.js'
 import { SdfTextMaterial, type SdfTextMaterialOptions } from '../src/text/SdfTextMaterial.js'
 import type { DomLayoutSnapshot, GlyphRequest, SdfAtlas } from '../src/types.js'
 import { buildWindfoilBackend } from '../src/windfoil/runtime.js'
@@ -107,23 +107,27 @@ interface BuilderLike extends WGSLNodeBuilder {
   scene: Scene
   camera: OrthographicCamera
   material: Material
+  objectSpecific: boolean
   context: { material: Material }
   flowNodes: { vertex: FlowStackNode[]; fragment: FlowStackNode[] }
   observer: unknown
   build(): void
 }
 
-function createMaterialHarness(options: Partial<SdfTextMaterialOptions> = {}) {
+function createMaterialHarness({
+  batched,
+  ...options
+}: Partial<SdfTextMaterialOptions> & { batched?: boolean } = {}) {
   vi.stubGlobal('GPUShaderStage', { VERTEX: 1, FRAGMENT: 2, COMPUTE: 4 })
   const renderer = readyForShaderGeneration(
     new WebGPURenderer({ canvas: document.createElement('canvas') }),
   )
   vi.spyOn(renderer, 'hasFeature').mockReturnValue(false)
   const atlas = makeAtlas()
-  const { geometry } = createGlyphGeometry(makeSnapshot(), atlas, 0, undefined, {
-    omitUnclipped: true,
-    omitZeroMeta: true,
-  })
+  const flags = { omitUnclipped: true, omitZeroMeta: true }
+  const { geometry } = batched
+    ? createBatchedGlyphGeometry([makeSnapshot()], atlas, [{}], 0, flags)
+    : createGlyphGeometry(makeSnapshot(), atlas, 0, undefined, flags)
   const material = new SdfTextMaterial({
     atlas: atlas.texture,
     atlasWidth: 64,
@@ -169,6 +173,7 @@ describe('Three.js compatibility boundary', () => {
 
       h.builder.build()
 
+      expect(h.builder.objectSpecific).toBe(false)
       expect(h.material.customProgramCacheKey()).toBe(beforeKey)
       expect(typeof Object.getOwnPropertyDescriptor(h.material, 'colorNode')?.get).toBe('function')
       expect(
@@ -179,6 +184,70 @@ describe('Three.js compatibility boundary', () => {
           (n) => n.outputNode?.type === 'UltraSdfStreamFragmentNode',
         ),
       ).toBe(true)
+    } finally {
+      h.dispose()
+    }
+  })
+
+  it.each([
+    { batched: false, shadowMaps: true, local: true },
+    { batched: true, shadowMaps: true, local: false },
+    { batched: false, shadowMaps: false, local: false },
+  ])(
+    'keeps atlas bindings local when shadow casting forces a fallback ($batched, $shadowMaps)',
+    ({ batched, shadowMaps, local }) => {
+      const h = createMaterialHarness({ castShadow: true, batched })
+      try {
+        h.renderer.shadowMap.enabled = shadowMaps
+        // Three chooses its cache key before setup. Only the streamlined graph switches
+        // textures per draw, so a fallback cached here would reuse the first atlas.
+        const initialKey = h.material.customProgramCacheKey()
+        h.builder.build()
+        expect(h.builder.objectSpecific).toBe(local)
+        expect(h.material.customProgramCacheKey() !== initialKey).toBe(local)
+
+        // Three caches the initial key by material version. A second mesh can still
+        // use that key after the fallback graph has already been materialized, or after
+        // an app turned shadow maps on.
+        h.renderer.shadowMap.enabled = true
+        const mesh = new Mesh(h.geometry, h.material)
+        const second = new WGSLNodeBuilder(mesh, h.renderer) as unknown as BuilderLike
+        second.scene = h.builder.scene
+        second.camera = h.builder.camera
+        second.material = h.material
+        second.context.material = h.material
+        second.build()
+        expect(second.objectSpecific).toBe(!batched)
+      } finally {
+        h.dispose()
+      }
+    },
+  )
+
+  it.each([
+    ['plain', false],
+    ['an outline tone', { model: 'outline', backdrop: '#ffffff' }],
+    ['the macOS tone', { model: 'macos', backdrop: '#ffffff' }],
+  ] as const)('fades with material.opacity after the first draw: %s', (_name, tone) => {
+    const h = createMaterialHarness({ tone })
+    try {
+      const builder = h.builder as unknown as {
+        fragmentShader: string
+        updateNodes: { isTextureNode?: boolean; update(frame: object): unknown }[]
+        uniforms: { fragment: { name: string; node: { value: { w?: number } } }[] }
+      }
+      h.material.customProgramCacheKey()
+      h.builder.build()
+      const factor = /let out=vec4f\([^;]*\*\s*[\w.]*?(\w+)\.w\);/.exec(builder.fragmentShader)?.[1]
+      const seen = [1, 0.25, 0, 1].map((opacity) => {
+        h.material.opacity = opacity
+        // The atlas node hands the program the values of the material that draws.
+        for (const node of builder.updateNodes) {
+          if (node.isTextureNode) node.update({ material: h.material })
+        }
+        return builder.uniforms.fragment.find((u) => u.name === factor)?.node.value.w
+      })
+      expect(seen).toEqual([1, 0.25, 0, 1])
     } finally {
       h.dispose()
     }
@@ -198,8 +267,11 @@ describe('Three.js compatibility boundary', () => {
         configurable: true,
       })
 
+      // Three asks for the program key before setup.
+      h.material.customProgramCacheKey()
       expect(() => h.material.setup(h.builder as unknown as NodeBuilder)).not.toThrow()
       expect(superSetup).toHaveBeenCalledOnce()
+      expect(h.builder.objectSpecific).toBe(true)
       expect(typeof Object.getOwnPropertyDescriptor(h.material, 'colorNode')?.get).toBe('undefined')
       expect(h.material.positionNode).toBeInstanceOf(Node)
       expect(h.material.colorNode).toBeInstanceOf(Node)
@@ -558,5 +630,77 @@ describe('Three.js compatibility boundary', () => {
     expect(pkg.peerDependencies?.['three']).toBe('>=0.187.0')
     expect(pkg.peerDependenciesMeta?.['three']?.optional).toBe(true)
     expect(pkg.scripts?.['compat:three']).toBe('node scripts/check-three-compat.js')
+  })
+
+  // Every SDF text of one configuration has the same program key. Three may share a graph under
+  // that key only if the graph looks its atlas up per draw, which the fallback graph does not:
+  // sharing it drew the second text of a scene with the letters of the first one.
+  it.each([
+    ['shadow maps', { castShadow: true }, {}, { shadowMap: { enabled: true } }],
+    ['fog', {}, { fogNode: vec4(1) }, {}],
+    ['clipping planes', {}, { clippingContext: { unionPlanes: [{}], intersectionPlanes: [] } }, {}],
+    ['several render targets', {}, {}, { getRenderTarget: () => ({ textures: [1, 2] }) }],
+    ['the WebGL2 backend', {}, {}, { backend: { isWebGPUBackend: false } }],
+    ['a logarithmic depth buffer', {}, {}, { logarithmicDepthBuffer: true }],
+  ])('keeps the graph of each text private with %s', (_route, options, onBuilder, onRenderer) => {
+    const h = createMaterialHarness(options)
+    try {
+      vi.spyOn(MeshBasicNodeMaterial.prototype, 'setup').mockImplementation(() => undefined)
+      const sharedKey = h.material.customProgramCacheKey()
+      const renderer = Object.assign(Object.create(h.renderer) as object, onRenderer)
+      const builder = Object.assign(h.builder, onBuilder, { renderer })
+      h.material.setup(builder)
+      expect(sharedKey).toMatch(/^MeshBasicNodeMaterial:[01]:s:/)
+      expect(builder).toHaveProperty('objectSpecific', true)
+    } finally {
+      h.dispose()
+    }
+  })
+
+  it('keeps the graph private when a shadow pass built the nodes after a shared first draw', () => {
+    const h = createMaterialHarness({ castShadow: true })
+    try {
+      expect(h.material.customProgramCacheKey()).toMatch(/:s:/)
+      h.builder.build()
+      expect(h.builder).toHaveProperty('objectSpecific', false)
+      // Three reads the mask for the shadow pass, then rebuilds the beauty pass with the key it
+      // already holds.
+      expect(h.material.maskNode).toBeInstanceOf(Node)
+      vi.spyOn(MeshBasicNodeMaterial.prototype, 'setup').mockImplementation(() => undefined)
+      h.material.setup(h.builder)
+      expect(h.builder).toHaveProperty('objectSpecific', true)
+    } finally {
+      h.dispose()
+    }
+  })
+
+  it('lets the meshes of one material share a graph that has its own key', () => {
+    const h = createMaterialHarness({ outline: { width: 2 } })
+    try {
+      vi.spyOn(MeshBasicNodeMaterial.prototype, 'setup').mockImplementation(() => undefined)
+      expect(h.material.customProgramCacheKey()).not.toMatch(/:s:/)
+      h.material.setup(h.builder)
+      expect(h.builder).toHaveProperty('objectSpecific', false)
+    } finally {
+      h.dispose()
+    }
+  })
+
+  it.each([
+    ['without shadow casting', false],
+    ['with the default shadow casting while shadow maps are off', true],
+  ])('shares the streamlined graph %s', (_case, castShadow) => {
+    const h = createMaterialHarness({ castShadow })
+    try {
+      h.builder.build()
+      expect(h.builder).toHaveProperty('objectSpecific', false)
+      expect(
+        h.builder.flowNodes.fragment.some(
+          (n) => n.outputNode?.type === 'UltraSdfStreamFragmentNode',
+        ),
+      ).toBe(true)
+    } finally {
+      h.dispose()
+    }
   })
 })

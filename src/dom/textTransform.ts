@@ -17,7 +17,8 @@ export interface TextTransform {
 const FULL_WIDTH =
   /[!-~¢£¥¦¬¯₩](?![\u{fe0e}\u{fe0f}]?\u{20e3})|[\u{ff61}-\u{ff9f}\u{ffe8}-\u{ffee}]/gu
 const LANG_LOCALE_RE = /^(?:tr|az|el|lt)(?=$|[-_])/i
-const REPLACED_ELEMENTS = new Set('audio,canvas,embed,iframe,img,math,object,svg,video'.split(','))
+const REPLACED_ELEMENTS = /^(?:audio|canvas|embed|iframe|img|math|object|svg|video)$/
+const CASE_RE = /^(?:uppercase|lowercase|capitalize)$/
 let words: Intl.Segmenter | undefined
 
 /** @internal Null when the computed value changes nothing that capture can reproduce. */
@@ -25,25 +26,18 @@ export function resolveTextTransform(value: string, element: Element): TextTrans
   if (!value || value === 'none') return null
   let caseMap: TextTransform['caseMap']
   let fullWidth = false
-  if (!value.includes(' ')) {
-    if (value === 'uppercase' || value === 'lowercase' || value === 'capitalize') caseMap = value
-    else if (value === 'full-width') fullWidth = true
-    else return null
-  } else {
-    const keywords = value.split(' ')
-    for (const k of keywords) {
-      if (k === 'uppercase' || k === 'lowercase' || k === 'capitalize') caseMap ??= k
-      else if (k === 'full-width') fullWidth = true
-    }
-    if (!caseMap && !fullWidth) return null
+  for (const k of value.split(' ')) {
+    if (CASE_RE.test(k)) caseMap ??= k as TextTransform['caseMap']
+    else if (k === 'full-width') fullWidth = true
   }
+  if (!caseMap && !fullWidth) return null
   const lang =
     caseMap && caseMap !== 'capitalize'
       ? (element.closest('[lang]')?.getAttribute('lang') ?? '')
       : ''
   return {
     caseMap,
-    locale: lang ? (LANG_LOCALE_RE.exec(lang)?.[0].toLowerCase() ?? '') : '',
+    locale: LANG_LOCALE_RE.exec(lang)?.[0].toLowerCase() ?? '',
     fullWidth,
   }
 }
@@ -55,17 +49,19 @@ export function resolveTextTransform(value: string, element: Element): TextTrans
 export function transformText(text: string, transform: TextTransform, previous = ' '): string {
   const { caseMap, locale } = transform
   const cased =
-    caseMap === 'uppercase'
-      ? locale
-        ? text.toLocaleUpperCase(locale)
-        : text.toUpperCase()
-      : caseMap === 'lowercase'
-        ? locale
-          ? text.toLocaleLowerCase(locale)
-          : text.toLowerCase()
-        : caseMap === 'capitalize'
-          ? capitalize(text, previous)
-          : text
+    caseMap === 'capitalize'
+      ? capitalize(text, previous)
+      : caseMap
+        ? text[
+            caseMap === 'uppercase'
+              ? locale
+                ? 'toLocaleUpperCase'
+                : 'toUpperCase'
+              : locale
+                ? 'toLocaleLowerCase'
+                : 'toLowerCase'
+          ](locale)
+        : text
   return transform.fullWidth ? cased.replace(FULL_WIDTH, widen) : cased
 }
 
@@ -93,12 +89,12 @@ export function transformClusters(
   let offset = 0
   for (const cluster of clusters) {
     const expected = transformText(cluster, alone)
-    const point = mapped.codePointAt(offset)
+    let point: number | undefined
     const share = mapped.startsWith(expected, offset)
       ? expected
       : /^\p{M}/u.test(cluster)
         ? ''
-        : point === undefined
+        : (point = mapped.codePointAt(offset)) === undefined
           ? undefined
           : String.fromCodePoint(point)
     if (share === undefined) break
@@ -106,9 +102,7 @@ export function transformClusters(
     offset += share.length
   }
   if (shares.length === clusters.length && offset === mapped.length) return shares
-  const fallback = new Array<string>(clusters.length)
-  for (let i = 0; i < clusters.length; i++) fallback[i] = transformText(clusters[i]!, alone)
-  return fallback
+  return clusters.map((cluster) => transformText(cluster, alone))
 }
 
 /**
@@ -149,7 +143,7 @@ function lastCharacter(
   const display = style(element).display
   if (display === 'none') return undefined
   // Replaced elements are atomic boxes even when their display is inline.
-  if (REPLACED_ELEMENTS.has(element.localName)) return ' '
+  if (REPLACED_ELEMENTS.test(element.localName)) return ' '
   // Text after a block-level sibling starts an anonymous block of its own.
   if (sibling && !isInlineFlow(display) && !display.startsWith('inline')) return ' '
   for (let child = element.lastChild; child; child = child.previousSibling) {
@@ -178,16 +172,17 @@ function capitalize(text: string, previous: string): string {
   return result + text.slice(end)
 }
 
+const fromCharCode = String.fromCharCode
+
 /** Simple (single-character) titlecase, as ICU's `u_totitle` gives it for the BMP. */
 function titlecase(point: string): string {
   const code = point.codePointAt(0)!
   // Latin digraphs have titlecase letters of their own: ǆ and Ǆ become ǅ.
-  if (code >= 0x1c4 && code <= 0x1cc)
-    return String.fromCharCode(0x1c5 + 3 * (((code - 0x1c4) / 3) | 0))
+  if (code >= 0x1c4 && code <= 0x1cc) return fromCharCode(0x1c5 + 3 * (((code - 0x1c4) / 3) | 0))
   if (code >= 0x1f1 && code <= 0x1f3) return '\u01f2'
   // Greek letters with ypogegrammeni take prosgegrammeni capitals: ᾳ becomes ᾼ.
-  if (code >= 0x1f80 && code <= 0x1faf) return String.fromCharCode(code | 8)
-  if (code === 0x1fb3 || code === 0x1fc3 || code === 0x1ff3) return String.fromCharCode(code + 9)
+  if (code >= 0x1f80 && code <= 0x1faf) return fromCharCode(code | 8)
+  if (code === 0x1fb3 || code === 0x1fc3 || code === 0x1ff3) return fromCharCode(code + 9)
   // Georgian Mkhedruli is its own titlecase; Blink leaves supplementary planes alone.
   const upper = (code >= 0x10d0 && code <= 0x10ff) || code > 0xffff ? point : point.toUpperCase()
   return upper.length === 1 ? upper : point
@@ -197,5 +192,5 @@ function widen(character: string): string {
   const code = character.charCodeAt(0)
   return code >= 0xff61
     ? character.normalize('NFKC')
-    : String.fromCharCode(code <= 0x7e ? code + 0xfee0 : 0xffe0 + '¢£¬¯¦¥₩'.indexOf(character))
+    : fromCharCode(code <= 0x7e ? code + 0xfee0 : 0xffe0 + '¢£¬¯¦¥₩'.indexOf(character))
 }

@@ -168,7 +168,7 @@ export async function runEncodeGpuSdf(
       mode === 'tiled12' &&
       !preCache?.built.tiled12 &&
       !preCache?.pending.tiled12 &&
-      (Boolean(preCache?.stripBuilt ?? preCache?.stripPending) ||
+      (Boolean(preCache?.built.tiledStrip ?? preCache?.pending.tiledStrip) ||
         hasPrewarmedTiled(device, workgroupDim, directStore, mode, true)))
   const loading = loadJfaWgsl(device, directStore, mode)
   const pool = getDeviceGpuPool(device)
@@ -176,36 +176,35 @@ export async function runEncodeGpuSdf(
   const transient: { destroy(): void }[] = []
   let output: AtlasGpuTexture | undefined
   let targetTex: AtlasGpuTexture | undefined
-  let resolvedOk = false
   let buildEnded = false
   let reported: Promise<string | null> | undefined
   const rejectPasses = (detail: string, cause?: unknown) =>
     new Error(`buildGpuSdfAtlas: the device rejected the atlas passes: ${detail}`, { cause })
   try {
-    let preparedUpload = prePrep
-      ? prepareJfaFirstUpload(
-          device,
-          canvas,
-          width,
-          height,
-          mode,
-          workgroupDim,
-          transient,
-          textures,
-          pool,
-          strip,
-        )
-      : undefined
+    const upload = () =>
+      prepareJfaFirstUpload(
+        device,
+        canvas,
+        width,
+        height,
+        mode,
+        workgroupDim,
+        transient,
+        textures,
+        pool,
+        strip,
+      )
+    let preparedUpload = prePrep ? upload() : undefined
     if (loading || prePrep) await Promise.all([loading, prePrep])
     const useSpd = typeof getSpd === 'function' ? getSpd() : Boolean(getSpd)
     const cache =
       getJfaDeviceCache(device, workgroupDim, directStore) ??
       (hasPrewarmedTiled(device, workgroupDim, directStore, mode, strip)
-        ? getOrCreateJfaDeviceCache(device, workgroupDim, directStore, mode, false, strip)
+        ? getOrCreateJfaDeviceCache(device, workgroupDim, directStore, mode, strip)
         : undefined)
     if (
       hasPendingPrewarmedTiledProven(cache, mode) ||
-      (useSpd && cachedMipMod?.hasPendingSpdProven(device as unknown as VanillaGpuDevice))
+      (useSpd && cachedMipMod?.spdWaiting(device as unknown as VanillaGpuDevice))
     ) {
       await Promise.resolve()
     }
@@ -214,12 +213,31 @@ export async function runEncodeGpuSdf(
       width * height <= 2_097_152 &&
       isJfaModeProven(cache, mode, strip) &&
       (!useSpd || Boolean(cachedMipMod?.isSpdProven(device as unknown as VanillaGpuDevice)))
-    let prebuilt = strip ? cache?.stripBuilt : cache?.built[mode]
+    const key = strip ? 'tiledStrip' : mode
+    let prebuilt = cache?.built[key]
     const inFlight =
-      (strip ? cache?.stripPending : cache?.pending[mode]) ??
+      cache?.pending[key] ??
       (!prebuilt && supportsAsyncAtlasPipelines(device, directStore)
         ? startAsyncAtlasWithBlit(device, workgroupDim, directStore, mode, strip)
         : undefined)
+    let uploadReport: Promise<string | null> | undefined
+    if (!prebuilt && inFlight) {
+      if (!preparedUpload) {
+        // Device error scopes are a stack. Keep the upload concurrent with compilation,
+        // but pop its scopes before yielding to another build on the same device.
+        const scopes = skipValidationAwait ? null : openErrorScopes(device)
+        try {
+          preparedUpload = upload()
+        } finally {
+          uploadReport = scopes?.close()
+        }
+      }
+      try {
+        prebuilt = await inFlight
+      } catch (error: unknown) {
+        throw rejectPasses(error instanceof Error ? error.message : String(error), error)
+      }
+    }
     const scopes = skipValidationAwait ? null : openErrorScopes(device)
     try {
       if (transientPatch) {
@@ -242,25 +260,6 @@ export async function runEncodeGpuSdf(
           usage: outputUsage,
         })
         targetTex = output
-      }
-      if (!prebuilt && inFlight) {
-        preparedUpload ??= prepareJfaFirstUpload(
-          device,
-          canvas,
-          width,
-          height,
-          mode,
-          workgroupDim,
-          transient,
-          textures,
-          pool,
-          strip,
-        )
-        try {
-          prebuilt = await inFlight
-        } catch (error: unknown) {
-          throw rejectPasses(error instanceof Error ? error.message : String(error), error)
-        }
       }
       const pipelines =
         prebuilt ?? getSyncJfaPipelines(device, workgroupDim, directStore, mode, strip)
@@ -298,8 +297,8 @@ export async function runEncodeGpuSdf(
     }
     onDispatched?.(targetTex)
     if (reported) {
-      const rejection = await reported
-      if (rejection !== null) {
+      const rejection = (await reported) ?? (uploadReport && (await uploadReport))
+      if (rejection != null) {
         deleteJfaDeviceCache(device)
         throw rejectPasses(rejection)
       }
@@ -311,15 +310,13 @@ export async function runEncodeGpuSdf(
         if (useSpd) cachedMipMod?.markSpdProven(device as unknown as VanillaGpuDevice)
       }
     }
-    resolvedOk = true
     buildEnded = true
     pool.endBuild(transient, retainPool, false)
-    transient.length = 0
     const retained = output
     output = undefined
     return retained
   } finally {
-    if (!resolvedOk && !buildEnded) {
+    if (!buildEnded) {
       reported?.catch(() => undefined)
       pool.endBuild(transient, false, true)
     }
@@ -465,7 +462,7 @@ export async function buildGpuSdfAtlas(
     !bleed &&
     mayUseSpd &&
     cachedMipMod?.canUseSpdMips(device as unknown as VanillaGpuDevice, directStore, workgroupDim) &&
-    cachedMipMod.hasDeviceSpdMipPipeline(device as unknown as VanillaGpuDevice)
+    cachedMipMod.hasSpdMips(device as unknown as VanillaGpuDevice)
       ? { mipMod: cachedMipMod, useSpd: true }
       : { useSpd: false }
   const prePrep = prep.useSpd
@@ -474,7 +471,7 @@ export async function buildGpuSdfAtlas(
       ? Promise.all([
           bleed
             ? loadBleedMod().then(async (mod) => {
-                await mod.prepareBleedPipelinesAsync(device!)
+                await mod.prepareBleed(device!)
                 prep.bleedMod = mod
               })
             : undefined,
@@ -491,7 +488,7 @@ export async function buildGpuSdfAtlas(
                 await Promise.all([
                   !prep.useSpd ? (mipWarm ?? warmThreeMipmapPipeline(renderer)) : undefined,
                   prep.useSpd
-                    ? mod.prepareSpdMipPipelineAsync(device as unknown as VanillaGpuDevice)
+                    ? mod.prepareSpdMips(device as unknown as VanillaGpuDevice)
                     : undefined,
                   bleed ? mod.prepareMipPipelineAsync(device!, 'rgba8unorm-srgb') : undefined,
                 ])
@@ -525,14 +522,14 @@ export async function buildGpuSdfAtlas(
       )
     }
     if (prep.useSpd && levels > 1 && prep.mipMod) {
-      prep.mipMod.encodeSpdMipmapChain(
+      prep.mipMod.encodeSpdMips(
         device as unknown as VanillaGpuDevice,
         encoder,
         targetTex,
         width,
         height,
         levels,
-        prep.mipMod.getDeviceSpdMipPipeline(device as unknown as VanillaGpuDevice),
+        prep.mipMod.getSpdMips(device as unknown as VanillaGpuDevice),
         pool,
       )
     }

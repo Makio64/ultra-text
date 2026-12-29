@@ -456,6 +456,65 @@ describe('collectDomSnapshot', () => {
     expect(getContext).not.toHaveBeenCalled()
   })
 
+  it('locates wrapped browser runs at grapheme boundaries without repeatedly reading the paragraph', async () => {
+    const root = document.body.appendChild(document.createElement('div'))
+    root.style.cssText = 'font: 16px sans-serif; color: white'
+    const words = ['骨園日月花。', '森のがっこう', 'เช้านี้ดอกไม้', '🎋あい𠮷ก้ก']
+    const rows = Array.from({ length: 24 }, (_, i) => words[i % words.length]!)
+    const text = rows.join('')
+    root.textContent = text
+    setBox(root, { left: 0, top: 0, width: 160, height: 24 * rows.length })
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(pretextContext())
+
+    const offsets = Array.from(new Intl.Segmenter().segment(text), (part) => part.index)
+    offsets.push(text.length)
+    const ends: number[] = []
+    for (const row of rows) ends.push((ends.at(-1) ?? 0) + row.length)
+    let boxesRead = 0
+    let shifted = false
+    const create = document.createRange.bind(document)
+    vi.spyOn(document, 'createRange').mockImplementation(() => {
+      const range = create()
+      Object.defineProperty(range, 'getClientRects', {
+        value: () => {
+          const { startOffset: from, endOffset: to } = range
+          if (!offsets.includes(from) || !offsets.includes(to)) throw new Error('split a grapheme')
+          const boxes: DOMRect[] = []
+          for (let i = 0; i < rows.length; i++) {
+            const start = Math.max(from, ends[i - 1] ?? 0)
+            const end = Math.min(to, ends[i]!)
+            if (start >= end) continue
+            const width = (offsets.indexOf(end) - offsets.indexOf(start)) * 10
+            const shift = shifted && from === 0 && to === text.length && i === 2 ? 1 : 0
+            boxes.push(domRect({ left: 0, top: 24 * i + shift, width, height: 18 }))
+          }
+          boxesRead += boxes.length
+          return boxes
+        },
+      })
+      return range
+    })
+    const capture = () =>
+      collectDomSnapshot(root, { textShaping: 'browser', includeRootBackground: false })
+    const snapshot = await capture()
+    const requests = new Map(snapshot.requests.map((r) => [r.key, r.character]))
+    expect(snapshot.glyphs.map((g) => requests.get(g.glyphKey))).toEqual(rows)
+    expect(snapshot.lineCount).toBe(rows.length)
+    // Even one read of each unconsumed suffix would return 300 rectangles.
+    expect(boxesRead).toBeLessThan(rows.length * 8)
+
+    // If a hinted box does not match a single grapheme, retry from the live suffix.
+    shifted = true
+    expect(await capture()).toEqual(snapshot)
+
+    // An ancestor transform can change the height of a partial Range.
+    shifted = false
+    boxesRead = 0
+    root.style.transform = 'skewY(5deg)'
+    expect(await capture()).toEqual(snapshot)
+    expect(boxesRead).toBeGreaterThanOrEqual(300)
+  })
+
   it('shares browser shaping helpers and keys descent measurements by size and text per capture', async () => {
     const root = document.body.appendChild(document.createElement('section'))
     root.style.cssText = 'font: 16px Arial; color: rgb(0, 0, 0)'
@@ -1130,6 +1189,44 @@ describe('collectDomSnapshot', () => {
     expect(snapshot.glyphs.map(({ sequence }) => sequence)).toEqual([0, 1])
   })
 
+  it('keeps repeated shaped clusters scoped to their own inline language', () => {
+    const root = document.body.appendChild(document.createElement('section'))
+    root.setAttribute('data-text-block', '')
+    root.innerHTML =
+      '<span id="fr" lang="fr">e\u0301e\u0301</span><span id="en" lang="en">e\u0301e\u0301</span>'
+    setBox(root, { left: 0, top: 0, width: 100, height: 20 })
+    installRangeLayout(
+      new Map([
+        [textNode('#fr'), { left: 0, top: 0, width: 20, height: 20 }],
+        [textNode('#en'), { left: 20, top: 0, width: 20, height: 20 }],
+      ]),
+    )
+    const snapshot = collectDomSnapshot(root, { includeRootBackground: false })
+    const keys = snapshot.glyphs.map((g) => g.glyphKey)
+    expect(keys).toEqual([keys[0], keys[0], keys[2], keys[2]])
+    expect(keys[0]).not.toBe(keys[2])
+    expect(snapshot.requests.map((r) => r.shaping?.language).toSorted()).toEqual(['en', 'fr'])
+  })
+
+  it('preserves shaping after a long run of distinct clusters', () => {
+    const root = document.body.appendChild(document.createElement('section'))
+    root.setAttribute('data-text-block', '')
+    root.lang = 'fr'
+    const distinct = Array.from({ length: 70 }, (_, i) =>
+      String.fromCharCode(65 + (i % 26), 0x300 + (i % 5)),
+    )
+    root.textContent = distinct.join('') + distinct[0]! + '!'
+    setBox(root, { left: 0, top: 0, width: 2000, height: 20 })
+    installRangeLayout(
+      new Map([[root.firstChild as Text, { left: 0, top: 0, width: 1430, height: 20 }]]),
+    )
+    const snapshot = collectDomSnapshot(root, { includeRootBackground: false })
+    expect(snapshot.glyphs).toHaveLength(72)
+    expect(snapshot.glyphs[70]!.glyphKey).toBe(snapshot.glyphs[0]!.glyphKey)
+    expect(snapshot.requests.filter((r) => r.shaping?.language === 'fr')).toHaveLength(70)
+    expect(snapshot.requests.find((r) => r.character === '!')?.shaping).toBeUndefined()
+  })
+
   it('still drops a combining mark that has no base glyph to anchor to', () => {
     const root = document.createElement('section')
     root.innerHTML = '<p data-sdf-block id="orphan">́a</p>'
@@ -1327,6 +1424,54 @@ describe('collectDomSnapshot', () => {
     expect(
       collectDomSnapshot(root, { cjkLineBreaking: false }).glyphs.map((g) => g.breakBefore),
     ).toEqual(['soft', 'none', 'none', 'none', 'none'])
+  })
+
+  function captureSentence(lang: string, text: string) {
+    const root = document.body.appendChild(document.createElement('p'))
+    root.setAttribute('data-text-block', '')
+    root.lang = lang
+    root.textContent = text
+    const box = { left: 0, top: 0, width: text.length * 16, height: 20 }
+    setBox(root, box)
+    installRangeLayout(new Map([[root.firstChild as Text, box]]))
+    const { glyphs, requests } = collectDomSnapshot(root)
+    const byKey = new Map(requests.map((r) => [r.key, r.character]))
+    return { glyphs, requests, characters: glyphs.map((g) => byKey.get(g.glyphKey)) }
+  }
+
+  it.each([
+    ['zh-Hans', '清晨，花园里的花开了。'],
+    ['zh-Hant', '清晨，花園裡的花開了。'],
+    ['ja', '朝の庭に花が咲きました。'],
+  ])('preserves %s text and allows space-free breaks except before punctuation', (lang, text) => {
+    const { glyphs, characters } = captureSentence(lang, text)
+    expect(characters).toEqual(Array.from(text))
+    expect(glyphs.map((g) => g.breakBefore)).toEqual(
+      Array.from(text, (c) => ('，。'.includes(c) ? 'none' : 'soft')),
+    )
+    for (const g of glyphs.slice(1)) {
+      if (g.breakBefore === 'soft') expect(g.gapBefore).toBe(0)
+    }
+  })
+
+  it.each([
+    ['th', 'คำทำ', ['คำ', 'ทำ']],
+    ['ja', 'ｶﾞﾊﾟ', ['ｶﾞ', 'ﾊﾟ']],
+  ])('captures %s spacing marks in one request per grapheme', (lang, text, units) => {
+    const { characters, requests } = captureSentence(lang, text)
+    expect(characters).toEqual(units)
+    expect(requests.map((r) => r.shaping?.language)).toEqual([lang, lang])
+  })
+
+  it('shapes Thai vowels and tone marks with their bases by default', () => {
+    const text = 'เช้านี้ดอกไม้บานในสวน'
+    const { characters, requests } = captureSentence('th', text)
+    expect(characters.join('')).toBe(text)
+    expect(requests.filter((r) => r.shaping?.language === 'th').map((r) => r.character)).toEqual([
+      'ช้',
+      'นี้',
+      'ม้',
+    ])
   })
 
   it('applies options.reshape to text nodes and captures RTL direction', () => {
@@ -1879,6 +2024,23 @@ describe('alignment and word metrics capture', () => {
     ])
   })
 
+  it('reserves the same CJK keys as Pretext renders under an inherited language', async () => {
+    const root = document.body.appendChild(document.createElement('section'))
+    root.lang = 'ja'
+    root.innerHTML =
+      '<p data-text-block style="font: 10px/12px PretextTest" data-text-extra-glyphs="花">A</p>'
+    const block = root.firstElementChild!
+    for (const el of [root, block]) setBox(el, { left: 0, top: 0, width: 200, height: 32 })
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(pretextContext())
+    const opts = { layoutEngine: 'pretext', includeRootBackground: false } as const
+    const reserved = await collectDomSnapshot(root, { ...opts, extraGlyphs: '骨' })
+    block.removeAttribute('data-text-extra-glyphs')
+    block.textContent = '骨花'
+    const live = await collectDomSnapshot(root, opts)
+    expect(live.requests).toHaveLength(2)
+    for (const r of live.requests) expect(reserved.requests).toContainEqual(r)
+  })
+
   it('justifies Pretext lines over their word spaces and reflows them in place', async () => {
     const root = document.body.appendChild(document.createElement('section'))
     root.innerHTML =
@@ -2207,6 +2369,101 @@ describe('emoji cluster capture', () => {
     expect(pretextSnap.glyphs.map((g) => g.breakBefore)).toEqual(
       snapshot.glyphs.map((g) => g.breakBefore),
     )
+  })
+
+  it('keeps the katakana middle dot and prolonged sound mark off the start of a line', () => {
+    const { glyphs } = collectDomSnapshot(fixture('漢かア・トー한'))
+    expect(glyphs.map((g) => g.breakBefore)).toEqual([
+      'soft',
+      'soft',
+      'soft',
+      'none',
+      'soft',
+      'none',
+      'soft',
+    ])
+  })
+
+  it('keeps CJK font variants distinct while sharing Latin requests across languages', () => {
+    const root = fixture('A骨、𠀀🙂☀️')
+    const collect = () => collectDomSnapshot(root, { cjkLineBreaking: false }).requests
+    root.lang = 'ja'
+    const ja = collect()
+    ;(root.firstElementChild as HTMLElement).lang = 'zh-Hant'
+    const zh = collect()
+    for (const character of ['骨', '、', '𠀀']) {
+      const first = ja.find((r) => r.character === character)!
+      const second = zh.find((r) => r.character === character)!
+      expect(first.font.language).toBe('ja')
+      expect(second.font.language).toBe('zh-Hant')
+      expect(second.key).not.toBe(first.key)
+      expect(first.shaping).toBeUndefined()
+    }
+    for (const character of ['A', '🙂', '☀️']) {
+      const first = ja.find((r) => r.character === character)!
+      expect(first.font.language).toBeUndefined()
+      expect(zh.find((r) => r.character === character)).toEqual(first)
+    }
+    ;(root.firstElementChild as HTMLElement).lang = ''
+    expect(collect().every((r) => r.font.language === undefined)).toBe(true)
+  })
+
+  it('draws Latin text of a generic family with the font its language picks', () => {
+    const root = fixture('Ab')
+    const block = root.firstElementChild as HTMLElement
+    const fonts = (family: string, lang: string) => {
+      block.style.fontFamily = family
+      block.lang = lang
+      const { glyphs, requests } = collectDomSnapshot(root)
+      expect(requests.map((r) => r.key)).toEqual(glyphs.map((g) => g.glyphKey))
+      return requests.map((r) => [r.key, r.font.language])
+    }
+    const page = document.documentElement.lang
+    try {
+      document.documentElement.lang = 'en'
+      const plain = fonts('sans-serif', 'en')
+      expect(plain.map(([, language]) => language)).toEqual([undefined, undefined])
+      // Behind a font that is not installed, the generic one draws the text.
+      const families = ['sans-serif', 'serif', 'monospace', 'cursive', 'Missing, serif']
+      // Safari's name for the font of text without one.
+      for (const family of [...families, '-webkit-standard']) {
+        expect(fonts(family, 'ja').map(([, language]) => language)).toEqual(['ja', 'ja'])
+      }
+      const [[ja], [ko]] = [fonts('sans-serif', 'ja'), fonts('sans-serif', 'ko')] as const
+      expect(new Set([ja![0], ko![0], plain[0]![0]]).size).toBe(3)
+      // A named font is the same in every language, and Western languages share the default.
+      expect(fonts('Arial, "Noto Serif"', 'ja')).toEqual(fonts('Arial, "Noto Serif"', 'en'))
+      for (const lang of ['', 'fr', 'de-AT', 'es-419', 'pt-BR', 'IT', 'nl']) {
+        expect(fonts('sans-serif', lang)).toEqual(plain)
+      }
+      expect(fonts('monospace', 'ru').map(([, language]) => language)).toEqual(['ru', 'ru'])
+      // The bake canvas knows no page: the page's own language is passed on too.
+      document.documentElement.lang = 'ja'
+      expect(fonts('sans-serif', 'ja')[0]).toEqual(ja)
+      expect(fonts('sans-serif', 'en')).toEqual(plain)
+    } finally {
+      document.documentElement.lang = page
+    }
+  })
+
+  it('reserves CJK glyphs with the same keys that a later edit will use', () => {
+    const root = fixture('A')
+    root.lang = 'zh-Hant'
+    const block = root.firstElementChild as HTMLElement
+    block.lang = 'ja'
+    block.setAttribute('data-text-extra-glyphs', '花')
+    const reserved = collectDomSnapshot(root, { extraGlyphs: '1骨' }).requests
+    expect(
+      reserved
+        .filter((r) => r.font.language)
+        .map((r) => r.character)
+        .sort(),
+    ).toEqual(['花', '骨'])
+    block.removeAttribute('data-text-extra-glyphs')
+    ;(block.firstChild as Text).data = '骨花1'
+    for (const r of collectDomSnapshot(root).requests) {
+      expect(reserved).toContainEqual(r)
+    }
   })
 
   it('captures and reflows vocalized Arabic RTL words with harakat combining marks', () => {
@@ -2819,6 +3076,21 @@ describe('emoji cluster capture', () => {
       expect(marks.requests.map((r) => r.character)).toContain('e\u0301')
       expect(alone.requests.map((r) => r.character)).not.toContain('e\u0301')
       expect(alone.requests.map((r) => r.character)).toContain('\u0301')
+      expect(collectDomSnapshot(root, { includeRootBackground: false })).toEqual(marks)
+
+      // Shaped requests use the closest language even when the text and layout stay fixed.
+      const language = () =>
+        collectDomSnapshot(root, { includeRootBackground: false }).requests.find((r) => r.shaping)
+          ?.shaping?.language
+      root.lang = 'fr'
+      expect(language()).toBe('fr')
+      blockB.lang = 'pt'
+      expect(language()).toBe('pt')
+      blockB.lang = 'en'
+      expect(language()).toBe('en')
+      blockB.removeAttribute('lang')
+      expect(language()).toBe('fr')
+      root.removeAttribute('lang')
       expect(collectDomSnapshot(root, { includeRootBackground: false })).toEqual(marks)
 
       // 5. pixelSnap toggle invalidates cached non-snapped template and snaps glyphs.
@@ -3612,6 +3884,7 @@ describe('emoji cluster capture', () => {
       blocks[2]!.style.position = 'absolute'
 
       // (e2) Text the browser must shape comes in the same shaped clusters incrementally.
+      root.lang = 'en'
       const baseShaped = withImmutableCapture(() => collectDomSnapshotIncremental(root, opts, null))
       ;(blocks[5]!.firstChild as Text).data = 'नमस्ते'
       const shapedEdit = withImmutableCapture(() =>
@@ -3622,6 +3895,15 @@ describe('emoji cluster capture', () => {
       expect(shapedEdit.requests.find((r) => r.character === 'स्ते')?.shaping).toMatchObject({
         direction: 'ltr',
       })
+      // A simultaneous edit to another label must not retain the old language.
+      root.lang = 'hi'
+      dirtyText.data = 'LBL_07_AB'
+      const relabeled = withImmutableCapture(() =>
+        collectDomSnapshotIncremental(root, opts, shapedEdit),
+      )
+      expect(relabeled.requests.find((r) => r.character === 'स्ते')?.shaping?.language).toBe('hi')
+      expect(relabeled).toEqual(withImmutableCapture(() => collectDomSnapshot(root, opts)))
+      root.removeAttribute('lang')
       ;(blocks[5]!.firstChild as Text).data = 'LBL_05_AB'
 
       // (f) Too many dirty blocks (> max(8, n >> 3)) falls back.
@@ -4851,6 +5133,21 @@ describe('emoji cluster capture', () => {
       )
       expect(isIncrementalSnapshot(snapStyleInvalidated)).toBe(false)
 
+      // The page's language can change the glyphs of blocks that no hint names: read them all again.
+      const baseLanguage = withImmutableCapture(() =>
+        collectDomSnapshotIncremental(root, opts, null),
+      )
+      const captureHinted = () =>
+        withImmutableCapture(() =>
+          collectDomSnapshotIncremental(root, opts, baseLanguage, new Set([dirtyText])),
+        )
+      dirtyText.data = 'LBL_05_BA'
+      document.documentElement.lang = 'ja'
+      expect(isIncrementalSnapshot(captureHinted())).toBe(false)
+      document.documentElement.removeAttribute('lang')
+      expect(isIncrementalSnapshot(captureHinted())).toBe(true)
+      dirtyText.data = 'LBL_05_AB'
+
       // 7. End-to-end DomSdf with observe: true wires #mo dirty hints, updateIncrementalGlyphContent, and atlas reuse.
       let moCallback: MutationCallback | undefined
       let roCallback: ResizeObserverCallback | undefined
@@ -5431,7 +5728,7 @@ describe('emoji cluster capture', () => {
     }
   })
 
-  it('accepts single-Text childList MO hints in DomSdf, rejects unsafe childList records, and restores #roDirty on aborted rebuild', async () => {
+  it('accepts single-Text childList MO hints in DomSdf, rejects unsafe childList records, and restores #roDirty and the changed rows of an aborted rebuild', async () => {
     const originalFonts = Object.getOwnPropertyDescriptor(document, 'fonts')
     const originalCanvas2D = Object.getOwnPropertyDescriptor(window, 'CanvasRenderingContext2D')
     const originalGetContext = Object.getOwnPropertyDescriptor(
@@ -5723,6 +6020,34 @@ describe('emoji cluster capture', () => {
       )
       await domSdf.rebuild()
       expect(rootRectSpy).toHaveBeenCalledTimes(1)
+
+      // 5. A rebuild that supersedes one still waiting for new letters draws the rows of both, and
+      // reads the root rect that the first one was asked to read.
+      const edit = (block: HTMLElement, text: string): void => {
+        block.textContent = text
+        moCallback?.(
+          [
+            {
+              type: 'childList',
+              target: block,
+              addedNodes: [block.firstChild!],
+              removedNodes: [document.createTextNode('old')],
+            } as unknown as MutationRecord,
+          ],
+          {} as MutationObserver,
+        )
+      }
+      roCallback?.([], {} as ResizeObserver)
+      rootRectSpy.mockClear()
+      edit(blocks[2]!, 'QWERTY')
+      const superseded = domSdf.rebuild()
+      while (rootRectSpy.mock.calls.length === 0) await Promise.resolve()
+      edit(blocks[5]!, '05')
+      const newer = domSdf.rebuild()
+      await expect(superseded).rejects.toMatchObject({ name: 'AbortError' })
+      await newer
+      expect(domSdf.stats.glyphs).toBe(blocks.reduce((sum, b) => sum + b.textContent.length, 0))
+      expect(rootRectSpy).toHaveBeenCalledTimes(2)
 
       domSdf.dispose()
     } finally {
@@ -6610,6 +6935,17 @@ describe('Wave 1 dom-fast optimizations', () => {
       expect(snapU2.glyphs).toEqual(freshU2.glyphs)
       expect(snapU2.requests).toEqual(freshU2.requests)
       expect(snapU2.atlasSignature).toBe(freshU2.atlasSignature)
+
+      // 2b. A second rebuild supersedes that one before it is shown (`el.textContent = …; await
+      // text.rebuild()` with observers), and reads the edit again from the same snapshot.
+      const snapU2Again = withImmutableCapture(() =>
+        collectDomSnapshotIncremental(root, opts, snapU1Back),
+      )
+      expect(isIncrementalSnapshot(snapU2Again)).toBe(true)
+      expect(getIncrementalPatch(snapU2Again)?.needsRequestRebuild).toBe(true)
+      expect(snapU2Again.glyphs).toEqual(freshU2.glyphs)
+      expect(snapU2Again.requests).toEqual(freshU2.requests)
+      expect(snapU2Again.atlasSignature).toBe(freshU2.atlasSignature)
 
       // 3. R1-style root width change: geometryOnly === true, needsRequestRebuild === false, exact parity.
       currentWidth = 180

@@ -656,14 +656,14 @@ describe('Text', () => {
     expect(document.body.children).toHaveLength(0)
   })
 
-  it('removes owned DOM when document font readiness rejects', async () => {
+  it('draws in the fallback font when document font readiness rejects', async () => {
     const fonts = deferred<unknown>()
     setFonts(fonts.promise)
     const text = new Text('Bad font', { renderer, observe: false })
-    const rejected = expect(text.ready).rejects.toThrow('font failed')
     fonts.reject(new Error('font failed'))
-    await rejected
-    expect(domMocks.snapshot).not.toHaveBeenCalled()
+    await text.ready
+    expect(domMocks.snapshot).toHaveBeenCalledOnce()
+    text.dispose()
     expect(document.body.children).toHaveLength(0)
   })
 

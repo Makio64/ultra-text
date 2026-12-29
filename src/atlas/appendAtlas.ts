@@ -448,7 +448,7 @@ export async function appendGlyphs(
   const { width, height, bakeSize, pxRange: padding } = cursor
   const nativeScratch = isNativeCanvas(document)
   const sharedMeasure =
-    nativeScratch && !needsShaping ? createSharedMeasureContext(document, true) : null
+    nativeScratch && !needsShaping ? createSharedMeasureContext(document, true, requests) : null
   const canvasState = { fresh: false }
   let canvas: HTMLCanvasElement | undefined =
     !sharedMeasure && nativeScratch

@@ -498,6 +498,61 @@ describe('rasterizeGlyphAtlas', () => {
     expect(fillText).toHaveBeenCalledWith('👍🏽', expect.any(Number), expect.any(Number))
   })
 
+  it('can yield between native emoji reads without changing the atlas', async () => {
+    const read = vi.fn((_x: number, _y: number, width: number, height: number) => {
+      const data = new Uint8ClampedArray(width * height * 4)
+      data.set([40, 120, 220, 255], (width * 2 + 2) * 4)
+      return { data }
+    })
+    Object.assign(context, { getImageData: read })
+    const requests = [glyph('🔥')]
+    const immediate = await rasterizeGlyphAtlas(document, requests)
+    const reads = read.mock.calls.length
+    read.mockClear()
+    const yieldColorProbe = vi.fn(async () => {
+      expect(read).toHaveBeenCalledOnce()
+      await Promise.resolve()
+    })
+    const sliced = await rasterizeGlyphAtlas(document, requests, { yieldColorProbe })
+    expect(yieldColorProbe).toHaveBeenCalledOnce()
+    expect(read).toHaveBeenCalledTimes(reads)
+    expect(sliced.glyphs).toEqual(immediate.glyphs)
+    expect(sliced.colorBand).toBeDefined()
+    expect(sliced.colorBand).toEqual(immediate.colorBand)
+  })
+
+  it.each([false, true])(
+    'releases canvases if an emoji probe is interrupted (GPU %s)',
+    async (gpuUpload) => {
+      const controller = new AbortController()
+      const canvases: HTMLCanvasElement[] = []
+      vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation(function (
+        this: HTMLCanvasElement,
+      ) {
+        canvases.push(this)
+        return context
+      } as never)
+      Object.assign(context, {
+        getImageData: vi.fn((_x, _y, w: number, h: number) => ({
+          data: new Uint8ClampedArray(w * h * 4),
+        })),
+      })
+      await expect(
+        rasterizeGlyphAtlas(document, [glyph('🔥')], {
+          gpuUpload,
+          signal: controller.signal,
+          yieldColorProbe: async () => {
+            await Promise.resolve()
+            controller.abort(new Error('stale emoji'))
+          },
+        }),
+      ).rejects.toThrow('stale emoji')
+      expect(fillText).toHaveBeenCalledOnce()
+      expect(canvases.length).toBeGreaterThan(0)
+      for (const canvas of canvases) expect([canvas.width, canvas.height]).toEqual([0, 0])
+    },
+  )
+
   it('aborts between colour classification draw passes', async () => {
     const controller = new AbortController()
     Object.assign(context, {
@@ -884,6 +939,49 @@ describe('rasterizeGlyphAtlas', () => {
     expect('textRendering' in context).toBe(false)
   })
 
+  it.each([false, true])(
+    'measures and paints CJK font locales with context.lang = %s',
+    async (native) => {
+      Object.assign(context, { canvas: document.createElement('canvas') })
+      if (native) Object.assign(context, { lang: 'inherit' })
+      const local = (language: string): GlyphRequest => ({
+        key: language,
+        character: '骨',
+        font: { ...request.font, key: language, language },
+      })
+      // WebKit takes the language of the canvas's style, and only for a font it has to look up.
+      let font = context.font
+      let styled = ''
+      let drawn = ''
+      vi.spyOn(context.canvas.style, 'setProperty').mockImplementation((name, value) => {
+        if (name === '-webkit-locale') styled = value!.slice(1, -1)
+      })
+      Object.defineProperty(context, 'font', {
+        configurable: true,
+        get: () => font,
+        set(value: string) {
+          if (value !== font) drawn = styled
+          font = value
+        },
+      })
+      const read = () => ('lang' in context ? String(context.lang) : drawn)
+      const measured: string[] = []
+      const painted: string[] = []
+      const metrics = context.measureText('骨')
+      measureText.mockImplementation(() => {
+        measured.push(read())
+        return metrics
+      })
+      fillText.mockImplementation(() => painted.push(read()))
+      await rasterizeGlyphAtlas(document, [local('ja'), local('zh-Hant'), request], {
+        bakeSize: 32,
+      })
+      // No language is none, not the page's, which an offscreen canvas would inherit.
+      expect(measured).toEqual(['ja', 'zh-Hant', ''])
+      expect(painted.toSorted()).toEqual(measured.toSorted())
+    },
+  )
+
   it('applies run direction, language, and bake-scaled spacing without leaking state', async () => {
     Object.assign(context, {
       direction: 'inherit',
@@ -1141,7 +1239,7 @@ describe('rasterizeGlyphAtlas', () => {
     ).rejects.toThrow('exceed the 64×64 atlas limit')
   })
 
-  it('only reduces overflowing atlases when adaptive baking is explicitly enabled', async () => {
+  it('reduces only overflowing atlases, and none when adaptive baking is turned off', async () => {
     const requests: GlyphRequest[] = Array.from({ length: 150 }, (_, i) => ({
       ...request,
       font: { ...request.font, canvasFont: '600 96px sans-serif' },
@@ -1161,26 +1259,29 @@ describe('rasterizeGlyphAtlas', () => {
         fontBoundingBoxDescent: size * 0.2,
       }
     })
-    for (const options of [{}, { adaptiveBakeSize: false }]) {
-      await expect(
-        rasterizeGlyphAtlas(document, requests, { ...options, maxAtlasSize: 512 }),
-      ).rejects.toThrow('atlas limit')
-    }
-    const atlas = await rasterizeGlyphAtlas(document, requests, {
+    await expect(
+      rasterizeGlyphAtlas(document, requests, { adaptiveBakeSize: false, maxAtlasSize: 512 }),
+    ).rejects.toThrow('atlas limit')
+    const atlas = await rasterizeGlyphAtlas(document, requests, { maxAtlasSize: 512 })
+    const asked = await rasterizeGlyphAtlas(document, requests, {
       maxAtlasSize: 512,
       adaptiveBakeSize: true,
       bakeSize: 96,
     })
+    expect(asked.bakeSize).toBe(atlas.bakeSize)
+    expect(asked.glyphs).toEqual(atlas.glyphs)
 
     expect(atlas.bakeSize).toBeLessThan(96)
     expect(atlas.bakeSize).toBeGreaterThanOrEqual(16)
     expect(atlas.width).toBeLessThanOrEqual(512)
     expect(atlas.height).toBeLessThanOrEqual(512)
     expect(requests[0]!.font.canvasFont).toBe('600 96px sans-serif')
-    const fitting = await rasterizeGlyphAtlas(document, requests, { adaptiveBakeSize: true })
+    const fitting = await rasterizeGlyphAtlas(document, requests)
+    const fixed = await rasterizeGlyphAtlas(document, requests, { adaptiveBakeSize: false })
     expect(fitting.bakeSize).toBe(96)
-    expect((await rasterizeGlyphAtlas(document, requests)).bakeSize).toBe(96)
-    // Shaped clusters, whose slots are wider than glyphs, shrink to fit unless told not to.
+    expect([fitting.width, fitting.height]).toEqual([fixed.width, fixed.height])
+    expect(fitting.glyphs).toEqual(fixed.glyphs)
+    // Shaped clusters, whose slots are wider than glyphs, do the same.
     Object.assign(context, { canvas: document.createElement('canvas'), direction: 'inherit' })
     const shaping = { direction: 'ltr', language: '', letterSpacing: 0, wordSpacing: 0 } as const
     const shaped = requests.map((r) => ({ ...r, key: `${r.key}\u0001`, shaping }))

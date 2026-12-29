@@ -139,58 +139,63 @@ export function flushAttributeUpdate(
   dirtyStart: number,
   dirtyEnd: number,
   pooled?: { start: number; count: number },
+  deferVersion = false,
 ): void {
   // Version zero can already be on the GPU. Preserve the first dirty span as well as
   // subsequent ones when several edits happen between draws.
   if (!attribute) return
-  let start = dirtyStart
-  let end = dirtyEnd
+  const { array, updateRanges: ranges, version } = attribute
+  // A nonempty range list already records the caller's pending spans.
   const callerUpdated =
-    attribute.version > 0 && attribute.version !== lastRangeVersion.get(attribute)
+    (ranges.length === 0 || dirtyEnd <= dirtyStart) &&
+    version > 0 &&
+    version !== lastRangeVersion.get(attribute)
   if (dirtyEnd <= dirtyStart) {
     if (callerUpdated) {
       // Keep a pending full upload explicit if the caller adds a partial range before drawing.
-      if (attribute.updateRanges.length === 0) attribute.addUpdateRange(0, attribute.array.length)
-      lastRangeVersion.set(attribute, attribute.version)
+      if (ranges.length === 0) attribute.addUpdateRange(0, array.length)
+      lastRangeVersion.set(attribute, version)
     }
     return
   }
-  const ranges = attribute.updateRanges
-  const gap = attribute.array instanceof Uint8Array ? 1024 : 256
-  // Reuse the batch's own range only when it is the sole pending upload.
-  let range =
-    ranges.length === 0 || (ranges.length === 1 && ranges[0] === pooled) ? pooled : undefined
-  let full = callerUpdated && ranges.length === 0
+  const gap = array instanceof Uint8Array ? 1024 : 256
+  let full = callerUpdated
+  let reuse = false
   for (let i = ranges.length - 1; !full && i >= 0; i--) {
     const r = ranges[i]!
     const re = r.start + r.count
     if (r.count < 0) full = true
-    else if (r.start <= end + gap && start <= re + gap) {
-      if (r.start < start) start = r.start
-      if (re > end) end = re
-      if (range) break
+    else if (r.start <= dirtyEnd + gap && dirtyStart <= re + gap) {
+      if (r.start < dirtyStart) dirtyStart = r.start
+      if (re > dirtyEnd) dirtyEnd = re
+      if (ranges.length === 1 && r === pooled) {
+        reuse = true
+        break
+      }
       ranges.splice(i, 1)
-    } else {
-      range = undefined
     }
   }
-  if (range) {
-    range.start = full ? 0 : start
-    range.count = full ? attribute.array.length : end - start
-    ranges[0] = range
+  if (!full && ranges.length >= 8) {
+    for (const r of ranges) {
+      const re = r.start + r.count
+      if (r.start < dirtyStart) dirtyStart = r.start
+      if (re > dirtyEnd) dirtyEnd = re
+    }
+    ranges.length = 0
+  }
+  // Recover the batch's range after scattered edits coalesce into a single upload.
+  if (pooled && (reuse || ranges.length === 0)) {
+    pooled.start = full ? 0 : dirtyStart
+    pooled.count = full ? array.length : dirtyEnd - dirtyStart
+    ranges[0] = pooled
   } else if (full) {
     ranges.length = 0
-    attribute.addUpdateRange(0, attribute.array.length)
+    attribute.addUpdateRange(0, array.length)
   } else {
-    if (ranges.length >= 8) {
-      for (const r of ranges) {
-        if (r.start < start) start = r.start
-        if (r.start + r.count > end) end = r.start + r.count
-      }
-      ranges.length = 0
-    }
-    ranges.push({ start, count: end - start })
+    ranges.push({ start: dirtyStart, count: dirtyEnd - dirtyStart })
   }
+  // Earlier spans in one bulk packet can defer the version bump to its final span.
+  if (deferVersion) return
   attribute.needsUpdate = true
   lastRangeVersion.set(attribute, attribute.version)
 }

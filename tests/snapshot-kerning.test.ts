@@ -153,3 +153,36 @@ describe('Range capture of kerned pairs', () => {
     expect(origins(root)).toEqual([0, 213.3, 382.2, 556.5, 764.1])
   })
 })
+
+describe('Range capture of trimmed punctuation', () => {
+  it.each([
+    ['a corner bracket after a full stop', '。「あ」', 0],
+    ['a parenthesis with letter spacing', '」（あ）', 2],
+    ['a full-width quote', '：“你”', 0],
+  ])('draws %s where its ink is', (_name, characters, spacing) => {
+    const root = document.body.appendChild(document.createElement('section'))
+    root.innerHTML = `<h1 data-sdf-block style="font: 20px KernTest; letter-spacing: ${String(spacing)}px">${characters}</h1>`
+    for (const element of [root, root.firstElementChild!]) {
+      vi.spyOn(element, 'getBoundingClientRect').mockReturnValue(domRect(0, 0, 400, 340))
+    }
+    // Chrome trims the empty left half of the bracket: its box starts at its ink, 10 px wide.
+    const wide = 20 + spacing
+    installRangeBoxes(root.firstElementChild!.firstChild as Text, [
+      { left: 0, width: wide },
+      { left: wide, width: wide - 10 },
+      { left: 2 * wide - 10, width: wide },
+      { left: 3 * wide - 10, width: wide },
+    ])
+    installCanvas(Object.fromEntries(Array.from(characters, (c) => [c, 20])), {})
+    const { glyphs } = collectDomSnapshot(root, { textSelector: 'h1', bakeSize: 64 })
+    expect(glyphs.map((glyph) => glyph.originX)).toEqual([
+      0,
+      wide - 10,
+      2 * wide - 10,
+      3 * wide - 10,
+    ])
+    // `reflow` pulls the bracket back after its neighbour, and sets it whole at a line's start.
+    expect(glyphs[1]).toMatchObject({ breakBefore: 'soft', gapBefore: -10 })
+    expect(glyphs.map((glyph) => glyph.advance)).toEqual([wide - 10, wide, wide, wide])
+  })
+})

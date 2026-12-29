@@ -56,13 +56,10 @@ function buildTiledWideWgsl(wgSize: 8 | 16): string {
 export function buildFallbackJfaWgsl(
   workgroupSize: 8 | 16,
   directStore: boolean,
-  includeWideTiled = true,
+  wideTiled = true,
 ): string {
   if (directStore) {
-    return buildTier1JfaWgsl(
-      workgroupSize,
-      includeWideTiled ? buildTiledWideWgsl(workgroupSize) : '',
-    )
+    return buildTier1JfaWgsl(workgroupSize, wideTiled ? buildTiledWideWgsl(workgroupSize) : '')
   }
   return (
     jfaHeaderWgsl(false) +

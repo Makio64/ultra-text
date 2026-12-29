@@ -9,6 +9,7 @@ import type {
   FontStyleSnapshot,
   GlyphRequest,
 } from '../src/types.js'
+import { FakeFontSet } from './helpers/fake-fonts.js'
 import { installFakeFonts, installFakeGlyphCanvas } from './helpers/fake-glyph-canvas.js'
 
 const domMocks = vi.hoisted(() => ({
@@ -611,6 +612,71 @@ describe('VanillaDomSlug and VanillaSlugText lifecycle', () => {
     document.body.innerHTML = ''
   })
 
+  it('reads its outlines again when a web font arrives late, also right after a resize', async () => {
+    const fonts = FakeFontSet.install()
+    const frames: FrameRequestCallback[] = []
+    let resize!: () => void
+    vi.stubGlobal('requestAnimationFrame', (run: FrameRequestCallback) => frames.push(run))
+    vi.stubGlobal(
+      'ResizeObserver',
+      class {
+        constructor(callback: () => void) {
+          resize = callback
+        }
+        observe = vi.fn()
+        disconnect = vi.fn()
+      },
+    )
+    try {
+      const { device } = makeFakeDevice()
+      domMocks.snapshot.mockImplementation(() => makeSnapshot(['A']))
+      const root = document.body.appendChild(document.createElement('div'))
+      const outlineProvider = vi.fn(createTrueTypeOutlineProvider(latinBuffer))
+      const instance = await DomText.create(root, device, { outlineProvider })
+      const { atlas } = instance
+      await instance.rebuild()
+      expect(outlineProvider).toHaveBeenCalledOnce()
+
+      resize()
+      fonts.settle(fonts.request('Late'), 'loaded')
+      expect(frames).toHaveLength(1)
+      frames.shift()!(0)
+      await vi.waitFor(() => {
+        expect(instance.atlas).not.toBe(atlas)
+      })
+      expect(outlineProvider).toHaveBeenCalledTimes(2)
+      instance.dispose()
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('reads its first layout in the web font that laying it out asks for', async () => {
+    const fonts = FakeFontSet.install()
+    fonts.settle(fonts.request('Unused'), 'error')
+    const { device } = makeFakeDevice()
+    domMocks.snapshot.mockImplementation(() => makeSnapshot(['A']))
+    const root = document.body.appendChild(document.createElement('div'))
+    const asked: ReturnType<FakeFontSet['request']>[] = []
+    vi.spyOn(root, 'getBoundingClientRect').mockImplementation(() => {
+      if (!asked.length) asked.push(fonts.request('Web'))
+      return new DOMRect()
+    })
+    const created = DomText.create(root, device, {
+      observe: false,
+      outlineProvider: createTrueTypeOutlineProvider(latinBuffer),
+    })
+    await vi.waitFor(() => {
+      expect(asked).toHaveLength(1)
+    })
+    await new Promise((resolve) => setTimeout(resolve, 5))
+    expect(domMocks.snapshot).not.toHaveBeenCalled()
+    fonts.settle(asked[0]!, 'loaded')
+    const instance = await created
+    expect(domMocks.snapshot).toHaveBeenCalledOnce()
+    instance.dispose()
+  })
+
   it('compares an exposed snapshot against the geometry already packed for drawing', async () => {
     const { device } = makeFakeDevice()
     const snapshot = makeSnapshot(['A'])
@@ -722,7 +788,8 @@ describe('VanillaDomSlug and VanillaSlugText lifecycle', () => {
     expect(SLUG_WGSL).not.toContain('struct SlugVSIn')
     expect(SLUG_WGSL).toContain('& 15u')
     expect(SLUG_WGSL).toContain('16.0')
-    expect(SLUG_WGSL).toContain('let wx = wx2 * wx2;')
+    expect(SLUG_WGSL).toContain('saturate(fma(xc.y - yc.y, 16.0, 0.5))')
+    expect(SLUG_WGSL).toContain('select(min(ax, ay), mix(ay, ax, w), max(xc.y, yc.y) > 0.0)')
     expect(SLUG_WGSL).toContain('let emptyClip = clip.x > clip.z || clip.y > clip.w;')
     expect(SLUG_WGSL).not.toContain('slugUniforms.mvp * vec4f')
     expect(SLUG_WGSL).not.toContain('* 4.0')

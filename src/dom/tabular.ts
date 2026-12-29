@@ -1,3 +1,4 @@
+import { createCanvas, setCanvasLanguage } from './fontCanvas.js'
 import {
   patchFlatBatchedGlyphs,
   type FlatBatchGroupDesc,
@@ -33,10 +34,12 @@ import {
   createMeasureEnv,
   createRangeForRead,
   fontsReadyState,
+  familyLanguage,
   formatCanvasFont,
   getSharedReqEntry,
   inset,
   isNativeFn,
+  languageOf,
   layoutDescents,
   makeRangeGlyph,
   offLayoutGrid,
@@ -69,27 +72,15 @@ function anchorKey(anchor: TextAnchor): string {
   return typeof anchor === 'string' ? anchor : `${anchor[0]},${anchor[1]}`
 }
 
-const digitCanvases = new WeakMap<Document, HTMLCanvasElement>()
-
-function getDigitCanvas(doc: Document): HTMLCanvasElement {
-  let canvas = digitCanvases.get(doc)
-  if (!canvas) {
-    canvas = doc.createElement('canvas')
-    canvas.width = 1
-    canvas.height = 1
-    digitCanvases.set(doc, canvas)
-  }
-  return canvas
-}
-
 // The browser renders at the CSS size, which can differ from both the atlas bake size and
 // local geometry units. A per-digit advance alone misses kerning between adjacent digits.
-function measureDigits(doc: Document, font: FontStyleSnapshot): GlyphRequest[] | null {
-  const ctx = getDigitCanvas(doc).getContext('2d')
+function measureDigits(canvas: HTMLCanvasElement, font: FontStyleSnapshot): GlyphRequest[] | null {
+  const ctx = canvas.getContext('2d')
   if (!ctx) return null
   const layoutFont = formatCanvasFont(font.family, font.weight, font.style, font.variant, font.size)
-  const fonts = doc.fonts as Partial<FontFaceSet> | undefined
+  const fonts = canvas.ownerDocument.fonts as Partial<FontFaceSet> | undefined
   if (fonts?.check && !fonts.check(layoutFont, DIGITS)) return null
+  setCanvasLanguage(ctx, font.language)
   ctx.font = layoutFont
   ctx.fontKerning = font.kerning as CanvasFontKerning
   const ref = ctx.measureText('0')
@@ -470,12 +461,14 @@ export class TabularLayout {
     const key = `${font.key}\u0000${font.size}`
     let digits = this.#t.get(key)
     if (digits === undefined) {
+      const canvas = createCanvas(el.ownerDocument)
       try {
-        digits = measureDigits(el.ownerDocument, font)
+        digits = measureDigits(canvas, font)
       } catch {
         // A font accepted by CSS may be unsupported by the canvas or FontFaceSet parser.
         digits = null
       }
+      canvas.remove()
       if (this.#t.size >= 64) this.#t.clear()
       this.#t.set(key, digits)
     }
@@ -1014,7 +1007,7 @@ export class BatchFlatCapture {
 
     const bakeSize = options.bakeSize ?? 96
     const deviceScale = view.devicePixelRatio > 0 ? view.devicePixelRatio : 1
-    const key = `${sig}|${deviceScale}|${host.style.cssText}|${host.className}|${ppu}|${bakeSize}|${options.padding ?? 12}|${options.maxAtlasSize ?? ''}`
+    const key = `${sig}|${languageOf(host)}|${deviceScale}|${host.style.cssText}|${host.className}|${ppu}|${bakeSize}|${options.padding ?? 12}|${options.maxAtlasSize ?? ''}`
     if (this.#ch !== host || this.#ck !== key || sameFonts?.() !== true) {
       this.#g.clear()
       this.#ch = host
@@ -1022,7 +1015,6 @@ export class BatchFlatCapture {
     }
 
     const me = createMeasureEnv(doc, view, true, true)
-    if (!me[7]()) me[5]()
     this.#s = {
       h: host,
       v: view,
@@ -1122,10 +1114,10 @@ export class BatchFlatCapture {
       s.fontStyle || 'normal',
       s.fontVariant,
       font.size,
+      familyLanguage(s.fontFamily, el),
     )
     const wt = sharedWidthTables.get(layoutFont)
     if (!wt) return null
-    if (!session.me[7]()) session.me[5]()
     const widths = wt[0]
     const asciiWidths = wt[1]
 

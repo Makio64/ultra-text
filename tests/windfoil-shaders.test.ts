@@ -240,7 +240,7 @@ describe('Windfoil shader graphs', () => {
       createHash('sha256')
         .update(shader.vertex + '\0' + shader.fragment)
         .digest('hex'),
-    ).toBe('cef80e1a2aa4dc70abf2bdd89be780a930cb2c7043250e7e88ab9fe674bf4a85')
+    ).toBe('cab786a7b4f33a1c1d81c6d6eb8b200e0ea83239bafa1d2037e1ed4163530586')
     // Depth-writing passes retain early discard before evaluating coverage.
     const depthShader = await generate(
       false,
@@ -260,7 +260,7 @@ describe('Windfoil shader graphs', () => {
       createHash('sha256')
         .update(depthShader.vertex + '\0' + depthShader.fragment)
         .digest('hex'),
-    ).toBe('e317319b062a8e0dec5f86b3baf82a55a403f58ec0ca30c1ef12b3d4ef7efb50')
+    ).toBe('4dd55c483c16bf2b77d3a53c99b72a86812b7fc9ca227c60bba5a04fdbc364fa')
   })
   it('adds just one layer attribute and evaluates gradients with integer storage indices', async () => {
     const shader = await generate(true)
@@ -485,7 +485,7 @@ describe('Windfoil shader graphs', () => {
       createHash('sha256')
         .update(shader.vertex + '\0' + shader.fragment)
         .digest('hex'),
-    ).toBe('4944b560a09b9a0a4b8075d55a2855417f4f9c2bde55e069607b13dae5dad9fa')
+    ).toBe('9fabd01e40b4dbf6f250b19397bc544dfe7ab9dc751371111132886128d32828')
     const depthShader = await generate(
       false,
       'layers',
@@ -501,7 +501,7 @@ describe('Windfoil shader graphs', () => {
       createHash('sha256')
         .update(depthShader.vertex + '\0' + depthShader.fragment)
         .digest('hex'),
-    ).toBe('a98461d017223d22653c904a3b690a35c120f247fcd0e7a17bb67273d36f1c1f')
+    ).toBe('7e22205363c955b4d243de9fd012e9e420fcb5d7251b152ddecf0aef4bf8274d')
     expect(shader.vertex + shader.fragment).not.toContain('vUltraTextTone')
   })
   it('tones text ink by default and never in a shadow mask', async () => {
@@ -609,7 +609,7 @@ describe('Windfoil shader graphs', () => {
     expect(shader.fragment).toContain(
       `( vUltraWindfoilPosition - ( ${down} * vec2<f32>( ${amount} ) ) )`,
     )
-    expect(shader.fragment).toContain(`if ( all( ( ( ${metrics}.xy * vec2<f32>( 3.7 ) ) >= `)
+    expect(shader.fragment).toContain(`if ( all( ( ( ${metrics}.xy * vec2<f32>( 2.0 ) ) >= `)
     expect(shader.fragment).toContain(`( ( ${metrics}.z * ${metrics}.w ) / ${growth} )`)
     expect(shader.fragment).toMatch(/clamp\( abs\( \( windfoilIntegral \* \w+ \) \), 0\.0, 1\.0 \)/)
     // The model's table stops with its dilation.
@@ -679,7 +679,7 @@ describe('Windfoil shader graphs', () => {
       createHash('sha256')
         .update(shadow.vertex + '\0' + shadow.fragment)
         .digest('hex'),
-    ).toBe('42dd8053b5909640cfc88c2690e519150e49f3830bc126705ea332ca6e9b4bbc')
+    ).toBe('373df4cbbaf4690428e57a1ae5967ca3a369b650cfa9411ce3ca4af2a83e822f')
   })
 
   it('omits vUltraTextLocal, vUltraTextClip, and insideClip branch when clipped is false', async () => {

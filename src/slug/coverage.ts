@@ -217,8 +217,12 @@ function buildCoverageCode(curvesName: string, rowsName: string, isVec2: boolean
     `let s16=bitcast<f32>(bd.z);` +
     `if((pr&63u)!=0u&&(bh+hb.x)*s16>f32((pr>>6u)&15u)&&fma(hb.x-bh,s16,16.0)>f32((pr>>10u)&15u)){` +
     `yc=slug_gather_band_v(pr,vec2f(ct.y,-ct.x),mt.y,mt.w);}}` +
-    `if(xc.x!=0.0||yc.x!=0.0){let ax=abs(xc.x);let ay=abs(yc.x);let wx2=xc.y*xc.y;let wy2=yc.y*yc.y;let wx = wx2 * wx2;let wy=wy2*wy2;` +
-    `cv=saturate(max(fma(ax,wx,ay*wy)/max(wx+wy,1e-24),min(ax,ay)));}}return cv;}`
+    // Reliability is u(1-u), at most 1/4. Blend across a quarter of that
+    // interval so nearly tied intersections cross over smoothly without a divide.
+    // With no partial intersection, keep the common interior of the two rays.
+    `if(xc.x!=0.0||yc.x!=0.0){let ax=abs(xc.x);let ay=abs(yc.x);` +
+    `let w=saturate(fma(xc.y-yc.y,16.0,0.5));` +
+    `cv=saturate(select(min(ax,ay),mix(ay,ax,w),max(xc.y,yc.y)>0.0));}}return cv;}`
 
   const shQuad = `${loadC2}${QUAD_SOLVE_TAIL}cv+=select(0.0,s,${Q_X})>ct.x);`
   const shSolve = isVec2 ? shQuad : `if(ln){cv+=select(0.0,s,${L_X})>ct.x);}else{${shQuad}}`

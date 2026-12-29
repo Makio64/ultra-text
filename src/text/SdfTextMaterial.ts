@@ -6,7 +6,6 @@ import {
   Matrix4,
   NearestFilter,
   Node,
-  StorageBufferAttribute,
   Vector2,
   Vector4,
   type ColorRepresentation,
@@ -44,8 +43,6 @@ import {
   viewportSize,
 } from 'three/tsl'
 
-import { attributeStorage } from './storageNode.js'
-
 import type {
   SdfColorLayer,
   SdfDropShadowOptions,
@@ -56,8 +53,10 @@ import type {
 import { UNIFORM_DEPTH } from './geometryUtils.js'
 import {
   blendsWithoutDiscard,
+  createGroupTransformsNode,
   GlyphTextMaterial,
   isBatchedGlyphGeometry,
+  lazy,
   runBeautyClipDiffuseColor,
   type GlyphPaintExtension,
   type GlyphTextMaterialOptions,
@@ -95,7 +94,7 @@ export interface SdfTextMaterialOptions extends GlyphTextMaterialOptions {
   threshold?: number
   /** Coverage required by the shadow silhouette. Defaults to `0.5`. */
   shadowCutoff?: number
-  /** `'high'` adds four derivative-offset samples. Defaults to `'standard'`. */
+  /** `'high'` averages four samples per pixel. Defaults to `'standard'`. */
   quality?: SdfTextQuality
   /** Extra weight in screen pixels for glyphs under 16 pixels per em. Defaults to `0`. */
   stemDarkening?: number
@@ -114,11 +113,6 @@ type GlyphGeometry = {
   [UNIFORM_DEPTH]?: number
 } | null
 
-const lazy = <T>(make: () => T): (() => T) => {
-  let cached: T | undefined
-  return () => (cached ??= make())
-}
-
 const getStreamAttrs = lazy(() => ({
   rect: attribute<'vec4'>('sdfRect', 'vec4'),
   uvRect: attribute<'vec4'>('sdfUvRect', 'vec4'),
@@ -129,6 +123,17 @@ const getStreamAttrs = lazy(() => ({
   runMotion: attribute<'vec3'>('sdfRunMotion', 'vec3'),
   groupIndex: attribute<'uint'>('sdfGroupIndex', 'uint'),
 }))
+
+/** What the streamlined graph calls on three's builder. */
+const BUILDER_FNS = [
+  'addStack',
+  'removeStack',
+  'addFlow',
+  'getNodeProperties',
+  'getVaryingFromNode',
+  'getPropertyName',
+  'addLineFlowCode',
+] as const
 
 const VARY_SPECS = [
   [{ isGlobal: () => false }, 'vUltraSdfUv', 'vec2', false],
@@ -402,14 +407,14 @@ class SdfStreamFragmentNode extends Node {
   static readonly type = 'UltraSdfStreamFragmentNode'
   readonly #tx: Node
   readonly #pm: UniformNode<'vec4', Vector4>
-  readonly #cv: UniformNode<'vec4', Vector4> | null
+  readonly #cv: UniformNode<'vec4', Vector4>
   readonly #dl: UniformNode<'vec4', Vector4> | null
   readonly #t: boolean
 
   constructor(
     texNode: Node,
     params: UniformNode<'vec4', Vector4>,
-    curve: UniformNode<'vec4', Vector4> | null,
+    curve: UniformNode<'vec4', Vector4>,
     dilation: UniformNode<'vec4', Vector4> | null,
     hasTone: boolean,
   ) {
@@ -430,7 +435,7 @@ class SdfStreamFragmentNode extends Node {
     const p = b.getNodeProperties(this)
     p.a = this.#tx
     p.c = this.#pm
-    if (this.#cv) p.d = this.#cv
+    p.d = this.#cv
     if (this.#dl) p.e = this.#dl
     setupStreamVaryings(b, this.#t)
     return null
@@ -444,6 +449,7 @@ class SdfStreamFragmentNode extends Node {
     const tex = sn(p.a, 'texture')
     const samp = sn(p.a, 'sampler')
     const pm = sn(p.c, 'vec4')
+    const crv = sn(p.d, 'vec4')
     const uv = vary(b, 0, 'fragment')
     const ink = vary(b, 1, 'fragment')
     const derivCore =
@@ -458,7 +464,6 @@ class SdfStreamFragmentNode extends Node {
         `var cov=0.0;if(d>0.0){${derivCore}cov=${covExpr};}`
     } else {
       const terms = vary(b, 2, 'fragment')
-      const crv = sn(p.d, 'vec4')
       const di = sn(p.e, 'vec4')
       const pre = p.e
         ? `${sampleBase}${derivCore}let act=pr<${di}.z;let rs=select(0.0,min(pr*${di}.x,${di}.y),act);let d=textureSample(${tex},${samp},${uv}+dy*rs).x;`
@@ -473,7 +478,7 @@ class SdfStreamFragmentNode extends Node {
         `let mk=fma(tz*cov,1.0-cov,cov);let mka=mk*${ink}.a;let y=${terms}.x*mka;` +
         `oa=min(1.0,mka*(${crv}.z+${terms}.y*fma(y,fma(y,0.305306011,${crv}.y),${crv}.x)));}}`
     }
-    code += `let out=vec4f(${ink}.rgb,${hasTone ? 'oa' : `cov*${ink}.a`});`
+    code += `let out=vec4f(${ink}.rgb,${hasTone ? 'oa' : `cov*${ink}.a`}*${crv}.w);`
     b.addLineFlowCode(code + '\n', this)
     return 'out'
   }
@@ -550,7 +555,6 @@ export class SdfTextMaterial extends GlyphTextMaterial {
   readonly #ur: UniformNode<'vec2', Vector2> = uniform(new Vector2())
   readonly #vc: boolean
   readonly #rl: boolean
-  readonly #sb: boolean
   readonly #rm: boolean
   readonly #cs: boolean
   readonly #at: Texture
@@ -573,8 +577,9 @@ export class SdfTextMaterial extends GlyphTextMaterial {
   #re: ToneFrameRenderer | null = null
   #ss: ToneFrameScene | null = null
   readonly #sk = new Float64Array(20)
-  #cn = false
   #bf: (() => void) | null = null
+  /** Whether Three may hold the program key that texts of one configuration share. */
+  #sharedKey = false
   readonly quality: SdfTextQuality
 
   get threshold(): UniformNode<'float', number> {
@@ -695,13 +700,14 @@ export class SdfTextMaterial extends GlyphTextMaterial {
         mv[4].value,
       )
     }
+    this.#fc?.value.set(0, 0, 0, m.opacity)
     const tone = m.tone
     if (tone) {
       tone.frame(renderer as ToneFrameRenderer | null, scene as ToneFrameScene | null)
       const ink = tone.ink.value
       this.#vt?.value.set(ink.x, ink.y, ink.z, z)
       const curve = tone.curve.value
-      this.#fc?.value.set(curve.x, curve.y, curve.z, 0)
+      this.#fc?.value.set(curve.x, curve.y, curve.z, m.opacity)
       const dilation = tone.dilation.value
       if (this.#fd) {
         const emScale = m.#bs / m.#px
@@ -719,13 +725,15 @@ export class SdfTextMaterial extends GlyphTextMaterial {
 
   #ho(): boolean {
     if (
+      !this.#bf ||
+      (this.animated && this.motionMode.value >= 4 && this.motionMode.value <= 7) ||
+      typeof (this as { setupObserver?: unknown }).setupObserver !== 'function' ||
       !this.transparent ||
       this.depthWrite ||
       this.wireframe ||
       this.premultipliedAlpha ||
       this.alphaHash ||
       this.alphaTest > 0 ||
-      this.opacity !== 1 ||
       this.vertexColors ||
       this.lights ||
       this.toneMapped
@@ -752,34 +760,22 @@ export class SdfTextMaterial extends GlyphTextMaterial {
   }
 
   override customProgramCacheKey(): string {
-    if (!this.#bf) return super.customProgramCacheKey()
-    if (
-      this.#cn ||
-      (this.animated && this.motionMode.value >= 4 && this.motionMode.value <= 7) ||
-      this.#ho() ||
-      typeof (this as { setupObserver?: unknown }).setupObserver !== 'function'
-    ) {
+    if (this.#ho()) {
       this.#ef()
       return super.customProgramCacheKey()
     }
     const tone = this.tone
     const motionKey = this.animated ? (this.#rm ? 'r' : 'm') : 's'
+    this.#sharedKey = true
     return `${this.type}:${this.#cs ? 1 : 0}:${motionKey}:${tone ? (tone.dilates ? 'd' : 't') : '0'}`
   }
 
   #cu(builder: NodeBuilder): boolean {
-    if (
-      !this.#sb ||
-      !this.#bf ||
-      this.#cn ||
-      (this.animated && this.motionMode.value >= 4 && this.motionMode.value <= 7)
-    ) {
-      return false
-    }
     const b = builder as unknown as {
       readonly renderer?: {
         readonly backend?: { readonly isWebGPUBackend?: boolean }
         readonly logarithmicDepthBuffer?: boolean
+        readonly shadowMap?: { readonly enabled?: boolean }
         getRenderTarget?(): { readonly textures?: readonly unknown[] } | null
         getMRT?(): unknown
       }
@@ -799,25 +795,22 @@ export class SdfTextMaterial extends GlyphTextMaterial {
         readonly unionPlanes: readonly unknown[]
         readonly intersectionPlanes: readonly unknown[]
       } | null
-      readonly addStack?: unknown
-      readonly removeStack?: unknown
-      readonly addFlow?: unknown
-      readonly getNodeProperties?: unknown
-      readonly getVaryingFromNode?: unknown
-      readonly getPropertyName?: unknown
-      readonly addLineFlowCode?: unknown
-    }
+    } & Readonly<Partial<Record<(typeof BUILDER_FNS)[number], unknown>>>
     const renderer = b.renderer
     const ma = b.geometry?.morphAttributes
     if (
+      this.#ho() ||
       !renderer?.backend?.isWebGPUBackend ||
       typeof renderer.getRenderTarget !== 'function' ||
       typeof renderer.getMRT !== 'function' ||
       !ColorManagement.enabled ||
       ColorManagement.workingColorSpace !== LinearSRGBColorSpace ||
       b.material?.isShadowPassMaterial ||
-      (this.#cs && !isBatchedGlyphGeometry(b.geometry ?? null)) ||
-      this.#ho() ||
+      // Only a shadow map needs the full graph. Its pass reads the lazy nodes, which builds them
+      // even when an app turns shadows on after the first draw.
+      (this.#cs &&
+        renderer.shadowMap?.enabled !== false &&
+        !isBatchedGlyphGeometry(b.geometry ?? null)) ||
       (this.fog && b.fogNode) ||
       renderer.logarithmicDepthBuffer ||
       b.camera?.isArrayCamera ||
@@ -826,14 +819,7 @@ export class SdfTextMaterial extends GlyphTextMaterial {
       b.context.modelViewMatrix ||
       !b.stack ||
       typeof b.stack !== 'object' ||
-      typeof b.addStack !== 'function' ||
-      typeof b.removeStack !== 'function' ||
-      typeof b.addFlow !== 'function' ||
-      typeof b.getNodeProperties !== 'function' ||
-      typeof b.getVaryingFromNode !== 'function' ||
-      typeof b.getPropertyName !== 'function' ||
-      typeof b.addLineFlowCode !== 'function' ||
-      typeof (this as { setupObserver?: unknown }).setupObserver !== 'function' ||
+      BUILDER_FNS.some((name) => typeof b[name] !== 'function') ||
       b.object?.isSkinnedMesh ||
       b.object?.isInstancedMesh ||
       b.object?.isBatchedMesh ||
@@ -854,6 +840,11 @@ export class SdfTextMaterial extends GlyphTextMaterial {
 
   override setup(builder: NodeBuilder): void {
     if (!this.#cu(builder)) {
+      // Three asks for the program key before setup and keeps it until the material's version
+      // changes. Only the streamlined graph switches atlases per draw, so a graph that binds
+      // this material's atlas must not be cached under the shared key.
+      if (this.#sharedKey)
+        (builder as NodeBuilder & { objectSpecific: boolean }).objectSpecific = true
       this.#ef()
       super.setup(builder)
       return
@@ -907,34 +898,16 @@ export class SdfTextMaterial extends GlyphTextMaterial {
     else if (!hasMeta) depthUniform = this.#dp ??= uniform(0)
 
     let groupNode: StorageBufferNode<'vec4'> | null = null
-    if (isBatched) {
-      if (!this.#sg) {
-        const placeholder = new StorageBufferAttribute(new Float32Array(8), 4)
-        let lastGeom: GlyphGeometry | undefined
-        const node: StorageBufferNode<'vec4'> = attributeStorage(placeholder, 'vec4')
-          .toReadOnly()
-          .setName('sdfGroupTransforms')
-          .onObjectUpdate(({ object }) => {
-            const g = (object as { geometry?: GlyphGeometry } | null)?.geometry
-            if (g === lastGeom) return undefined
-            lastGeom = g
-            const attr = g?.attributes?.['sdfGroupTransforms'] as StorageBufferAttribute | undefined
-            const next = attr ?? placeholder
-            return node.value === next ? undefined : next
-          })
-        this.#sg = node
-      }
-      groupNode = this.#sg
-    }
+    if (isBatched) groupNode = this.#sg ??= createGroupTransformsNode()
 
     const vertTrim: UniformNode<'vec4', Vector4> | null = hasTrim ? (this.#vr ??= uv4()) : null
     const vertMotion0: UniformNode<'vec4', Vector4> | null = hasMotion ? (this.#v0 ??= uv4()) : null
 
     const fragParams0 = (this.#fp ??= uv4())
-    let fragCurve: UniformNode<'vec4', Vector4> | null = null
+    // The tone curve, with the material's opacity in `w`.
+    const fragCurve = (this.#fc ??= uv4())
     let fragDilation: UniformNode<'vec4', Vector4> | null = null
     if (tone) {
-      fragCurve = this.#fc ??= uv4()
       if (tone.dilates) fragDilation = this.#fd ??= uv4()
     }
 
@@ -1041,9 +1014,7 @@ export class SdfTextMaterial extends GlyphTextMaterial {
       outlineBlur < 0 ||
       shadowBlur < 0
     ) {
-      throw new RangeError(
-        'SdfTextMaterial: effects require finite values and non-negative outline width and blur',
-      )
+      throw new RangeError('SdfTextMaterial: effects must be finite with width/blur >= 0')
     }
     const castShadow = options.castShadow !== false
     const effects = outline !== undefined || shadow !== undefined
@@ -1239,7 +1210,6 @@ export class SdfTextMaterial extends GlyphTextMaterial {
     this.shadowCutoff.value = Math.min(1, Math.max(0, options.shadowCutoff ?? 0.5))
     this.stemDarkening.value = Math.max(0, options.stemDarkening ?? 0)
     this.quality = options.quality ?? 'standard'
-    this.#sb = staticCleanBase
     this.#rm = hasRunMotion
     this.#cs = castShadow
     this.unitRange.value.set(
@@ -1317,6 +1287,10 @@ export class SdfTextMaterial extends GlyphTextMaterial {
           .and(sampleUv.y.greaterThanEqual(bounds.y))
           .and(sampleUv.x.lessThanEqual(bounds.z))
           .and(sampleUv.y.lessThanEqual(bounds.w))
+      const high = this.quality === 'high'
+      // Plain beauty taps share a mip level. Clamped effect taps need the
+      // original UV gradients to keep their footprint stable across cell edges.
+      let sampleLevel: Node<'float'> | undefined
       // The atlas texel under one sample, read with the glyph's own footprint.
       const fieldAt = (sampleUv: Node<'vec2'>, useHoistedGrad = true): Node<'float'> => {
         const halfTexel = vec2(0.5 / options.atlasWidth, 0.5 / options.atlasHeight)
@@ -1324,15 +1298,15 @@ export class SdfTextMaterial extends GlyphTextMaterial {
           ? clamp(sampleUv, uvBounds.xy.add(halfTexel), uvBounds.zw.sub(halfTexel))
           : sampleUv
         const sample = texture(options.atlas, safeUv)
-        // Clamping changes the implicit derivatives at a cell boundary. Preserve
-        // the original footprint so mip/anisotropic filtering cannot form seams.
-        return (
-          useHoistedGrad && uvDxFull && uvDyFull
-            ? sample.grad(uvDxFull, uvDyFull)
-            : uvBounds
-              ? sample.grad(dFdx(uvVarying), dFdy(uvVarying))
-              : sample
-        ).r
+        if (useHoistedGrad && sampleLevel) return sample.level(sampleLevel).r
+        if (!uvBounds) return sample.r
+        if (useHoistedGrad && uvDxFull && uvDyFull) {
+          return high
+            ? sample.grad(uvDxFull.mul(0.5), uvDyFull.mul(0.5)).r
+            : sample.grad(uvDxFull, uvDyFull).r
+        }
+        // Shadow maps sample the unmodified field with the full pixel footprint.
+        return sample.grad(dFdx(uvVarying), dFdy(uvVarying)).r
       }
       // One pixel of linear ramp across the contour: the coverage of a straight edge. Colour
       // glyphs keep the eased ramp, whose shorter foot hides the ink colour around their texels.
@@ -1440,30 +1414,9 @@ export class SdfTextMaterial extends GlyphTextMaterial {
         // few pixels tall lifted its whole quad to ~3% alpha through stem darkening, and an outline
         // near the range limit to over a third; the mask then kept every fragment of the quad.
         // `lift` moves the contour outwards by that many screen pixels.
-        const rawTapScale: number | Node<'float'> =
-          this.quality === 'high'
-            ? local(
-                max(
-                  clamp(
-                    min(
-                      this.unitRange.x.mul(screenTextureSize.x),
-                      this.unitRange.y.mul(screenTextureSize.y),
-                    )
-                      .sub(2.9)
-                      .mul(10),
-                    0,
-                    1,
-                  ),
-                  clamp(float(3.2).sub(screenPxRange).mul(0.8), 0, 1),
-                ).add(1),
-              )
-            : 1
-        const tapScale: number | Node<'float'> =
-          typeof rawTapScale === 'number'
-            ? rawTapScale
-            : colour
-              ? local(mix(rawTapScale, float(1), colour))
-              : rawTapScale
+        // Each of four subpixels covers a half-pixel ramp. The colour layer
+        // still contributes its own filtered alpha and needs the original width.
+        const tapScale = high ? (colour ? local(float(2).sub(colour)) : 2) : 1
         // Shadow maps keep the baked contour; only the beauty contour is dilated. A distance field
         // has one offset for every edge: d, which is exact on upright and level strokes.
         const lift = rise ? stemBoost.add(rise) : stemBoost
@@ -1482,32 +1435,32 @@ export class SdfTextMaterial extends GlyphTextMaterial {
           rise || colour || tapScale !== 1
             ? rampAtEmptyField(inkContour, lift, invClamp, tapScale)
             : (castRamp ?? rampAtEmptyField(contour, stemBoost, undefined, 1, singleUseScalar))
-        const uvDxRaw =
-          this.quality === 'high'
-            ? uvDxFull
-              ? uvDxFull.mul(0.125)
-              : dFdx(uvVarying).mul(0.125)
-            : null
-        const uvDyRaw =
-          this.quality === 'high'
-            ? uvDyFull
-              ? uvDyFull.mul(0.125)
-              : dFdy(uvVarying).mul(0.125)
-            : null
-        const uvDx = uvDxRaw ? (hoistEffects ? uvDxRaw.toVar() : uvDxRaw.toConst()) : null
-        const uvDy = uvDyRaw ? (hoistEffects ? uvDyRaw.toVar() : uvDyRaw.toConst()) : null
+        // Orient the rotated grid along the glyph's UV axes. A four-tap
+        // sample spans half a pixel on a square footprint. At a grazing
+        // angle the long axis has four distinct strata, so allow a quarter
+        // pixel there, without coarsening the short axis a second time.
+        const stepUv = high ? screenTextureSize.reciprocal().mul(0.125).toConst() : null
+        if (high && !uvBounds) {
+          const axes = this.unitRange.mul(screenTextureSize).toConst()
+          const span = min(min(axes.x, axes.y), max(axes.x, axes.y).mul(0.5))
+          // Colour atlases with different padding share the same shader, e.g.
+          // a card and a large hero. Keep the monochrome uniform layout intact.
+          const mipScale = options.pxRange * 0.25
+          const range = colour ? uniform(mipScale) : float(mipScale)
+          sampleLevel = local(range.div(span).log2())
+        }
         // The rise samples the field that many pixels lower on screen.
         const inkUvRaw = rise ? uvVarying.sub((uvDyFull ?? dFdy(uvVarying)).mul(rise)) : uvVarying
         const inkUv = rise && hoistEffects ? inkUvRaw.toVar() : inkUvRaw
         // 'high' filters a contour over a 4-rook rotated grid (±1/8, ±3/8 px) so horizontal,
         // vertical and diagonal strokes each see four distinct subpixel strata instead of two.
         const tapsAround = (sampleUv: Node<'vec2'>): Node<'vec2'>[] =>
-          uvDx && uvDy
+          stepUv
             ? [
-                sampleUv.sub(uvDx).sub(uvDy.mul(3)),
-                sampleUv.add(uvDx.mul(3)).sub(uvDy),
-                sampleUv.sub(uvDx.mul(3)).add(uvDy),
-                sampleUv.add(uvDx).add(uvDy.mul(3)),
+                sampleUv.add(stepUv.mul(vec2(-1, -3))),
+                sampleUv.add(stepUv.mul(vec2(3, -1))),
+                sampleUv.add(stepUv.mul(vec2(-3, 1))),
+                sampleUv.add(stepUv.mul(vec2(1, 3))),
               ]
             : [sampleUv]
         const filteredCoverage = (
@@ -1746,7 +1699,6 @@ export class SdfTextMaterial extends GlyphTextMaterial {
             return (this as unknown as Record<string, unknown>)[key]
           },
           set: (v: unknown) => {
-            this.#cn = true
             this.#ef()
             ;(this as unknown as Record<string, unknown>)[key] = v
           },

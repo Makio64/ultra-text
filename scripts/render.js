@@ -84,6 +84,16 @@ async function capture(browser, build, viewport, deviceScaleFactor, fallback, th
   }
 }
 
+// 1.8.0 reads half a pixel per sample for `quality: 'high'` SDF text and blends Slug's two rays
+// without a division. Compare those frames again once the baseline is 1.8.0 or later; each edit is
+// still checked against a fresh capture.
+const comparable = ({ frames, ...result }) => ({
+  ...result,
+  frames: Object.fromEntries(
+    Object.entries(frames).filter(([label]) => !/^(sdf\/cpu|slug\/auto|batch)\/high/.test(label)),
+  ),
+})
+
 // Linux Chrome composites with GL by default and has no shared image for a WebGPU canvas, so the
 // first getCurrentTexture() loses the device. SwiftShader Vulkan provides that shared image.
 const linux = process.platform === 'linux'
@@ -115,7 +125,7 @@ try {
         ...options,
         baselineThree && resolve(baselineThree, 'build'),
       )
-      assert.deepEqual(actual, reference)
+      assert.deepEqual(comparable(actual), comparable(reference))
     }
   }
 } finally {

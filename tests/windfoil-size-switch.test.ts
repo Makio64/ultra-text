@@ -35,7 +35,7 @@ vi.mock('three/tsl', async (importOriginal) => {
   return { ...actual, storage: tslMocks.storage }
 })
 
-import { vec2, vec3, vec4 } from 'three/tsl'
+import { If, vec2, vec3, vec4 } from 'three/tsl'
 
 import {
   SNAPSHOT_FLAG_IMMUTABLE_DOM,
@@ -64,6 +64,7 @@ import type {
   GlyphRequest,
   GlyphSlot,
   SdfAtlas,
+  TextVertex,
   WindfoilGlyphOutline,
   WindfoilOptions,
   WindfoilOutlineProvider,
@@ -1078,6 +1079,48 @@ describe('size-switch shader graphs', () => {
       } else {
         expect(stage.vertex).not.toContain('vec4<f32>( 2.0, 2.0, 2.0, 1.0 )')
       }
+    }
+  })
+
+  it('preserves conditional vertex writes in both size-switched Slug and SDF shaders', async () => {
+    const renderer = shaderRenderer()
+    const captured = layout(['a', 'm'])
+    const backend = (await buildSlugBackend(
+      renderer,
+      captured.requests,
+      { outlineProvider: provider({ m: null }), fallback: 'sdf-glyphs', sdfBelowPx: 96 },
+      new AbortController().signal,
+      companionBuilder(),
+    ))!
+    // The docs lift only visible glyphs. Losing the branch projects every letter offscreen.
+    const vertex: TextVertex = ({ position, center }) => {
+      const lifted = vec3(0, 0, 1e6).toVar('liftedPosition')
+      If(center.x.greaterThan(0), () => {
+        lifted.assign(position.add(vec3(0, 0, 7.25)))
+      })
+      return lifted
+    }
+    const primary = backend.createGeometry(captured, 0).geometry
+    const material = backend.createMaterial({ motion: false, maxSequence: 1, vertex })
+    const extras = createExtraTextParts(captured, backend, { vertex }, false)
+    const companion = extras.meshes[0]!
+    const shaders = [
+      generate(renderer, primary, material),
+      generate(renderer, companion.geometry, companion.material),
+    ]
+    material.dispose()
+    primary.dispose()
+    disposeParts(extras)
+    backend.dispose()
+
+    for (const shader of shaders) {
+      const main = shader.vertex.slice(shader.vertex.indexOf('@vertex'))
+      const keep = main.indexOf('if ( ( ( sdfMeta.z <= 0.0 )')
+      const write = main.search(/liftedPosition = .*7\.25/)
+      const project = main.indexOf('modelViewMatrix * vec4<f32>( liftedPosition, 1.0 )')
+      expect(keep).toBeGreaterThan(0)
+      expect(write).toBeGreaterThan(keep)
+      expect(project).toBeGreaterThan(write)
     }
   })
 

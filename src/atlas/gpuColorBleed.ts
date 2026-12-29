@@ -189,7 +189,7 @@ export function hasDeviceBleedPipelines(device: ColorBleedDeviceLike): boolean {
   return bleedPipelineCache.has(device)
 }
 
-export function prepareBleedPipelinesAsync(device: ColorBleedDeviceLike): Promise<void> {
+export function prepareBleed(device: ColorBleedDeviceLike): Promise<void> {
   if (
     bleedPipelineCache.has(device) ||
     typeof device.createComputePipelineAsync !== 'function' ||

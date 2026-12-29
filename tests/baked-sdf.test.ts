@@ -48,7 +48,7 @@ describe('fixed R8 layouts', () => {
       container.set(bytes, pad)
       expect(decodeBakedSdf(container.subarray(pad, pad + bytes.length))).toEqual(decoded)
     }
-    expect(decodeBakedSdf(encodeBakedSdf(atlas, []).buffer as ArrayBuffer)).toEqual({
+    expect(decodeBakedSdf(encodeBakedSdf(atlas, []).buffer)).toEqual({
       atlas,
       layouts: [],
     })
@@ -63,6 +63,12 @@ describe('fixed R8 layouts', () => {
       { data: new Uint8Array(4) },
     ]) {
       expect(() => encodeBakedSdf({ ...atlas, ...bad }, [])).toThrow(RangeError)
+    }
+    // The message names the options that give an atlas it can write.
+    for (const bad of [{ data: undefined }, { colorLayer: {} as never }]) {
+      expect(() => encodeBakedSdf({ ...atlas, ...bad }, [])).toThrow(
+        /atlasMode: 'cpu', colorGlyphs: 'none'/,
+      )
     }
     for (const bad of [
       { width: -1 },

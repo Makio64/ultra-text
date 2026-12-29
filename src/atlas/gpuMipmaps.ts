@@ -212,7 +212,7 @@ export function markSpdProven(device: VanillaGpuDevice): void {
   spdProven.add(device)
 }
 
-export function hasPendingSpdProven(device: VanillaGpuDevice): boolean {
+export function spdWaiting(device: VanillaGpuDevice): boolean {
   return spdProvenPending.has(device)
 }
 
@@ -330,7 +330,7 @@ function runAsyncSpdSetup(device: VanillaGpuDevice): Promise<SpdMipPipeline> {
   return job
 }
 
-export function getDeviceSpdMipPipeline(device: VanillaGpuDevice): SpdMipPipeline {
+export function getSpdMips(device: VanillaGpuDevice): SpdMipPipeline {
   const existing = spdPipelines.get(device)
   if (existing) return existing
   const setup = createSpdSetup(device)
@@ -341,7 +341,7 @@ export function getDeviceSpdMipPipeline(device: VanillaGpuDevice): SpdMipPipelin
   )
 }
 
-export function hasDeviceSpdMipPipeline(device: VanillaGpuDevice): boolean {
+export function hasSpdMips(device: VanillaGpuDevice): boolean {
   return spdPipelines.has(device)
 }
 
@@ -392,7 +392,7 @@ function adoptPrewarmedSpd(device: VanillaGpuDevice): Promise<SpdMipPipeline> | 
   return job
 }
 
-export function prepareSpdMipPipelineAsync(device: VanillaGpuDevice): Promise<void> {
+export function prepareSpdMips(device: VanillaGpuDevice): Promise<void> {
   if (spdPipelines.has(device)) return Promise.resolve()
   const job =
     spdPending.get(device) ??
@@ -403,7 +403,7 @@ export function prepareSpdMipPipelineAsync(device: VanillaGpuDevice): Promise<vo
 
 const spdUniform = new Uint32Array(4)
 
-export function encodeSpdMipmapChain(
+export function encodeSpdMips(
   device: VanillaGpuDevice,
   encoder: ReturnType<VanillaGpuDevice['createCommandEncoder']>,
   texture: VanillaGpuTexture,

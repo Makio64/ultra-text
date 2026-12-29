@@ -1,7 +1,7 @@
 import type { DataTexture } from 'three/webgpu'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import { buildCpuSdfAtlas } from '../src/atlas/cpuAtlas.js'
+import { buildCpuSdfAtlas, loadCpuEncoder } from '../src/atlas/cpuAtlas.js'
 import { alphaOfRgba, encodeSdfFromAlpha, encodeSdfFromRgba } from '../src/atlas/cpuSdf.js'
 import {
   disposeCpuWorkerPool,
@@ -9,6 +9,7 @@ import {
   prepareCpuWorker,
   prewarmCpuWorkers,
 } from '../src/atlas/cpuWorker.js'
+import { rasterRgbaCache } from '../src/atlas/rasterize.js'
 import type { RasterAtlas } from '../src/types.js'
 
 class FakeWorker {
@@ -142,6 +143,20 @@ describe('CPU worker baking', () => {
     expect(vi.mocked(source.canvas).getContext.mock.calls).toHaveLength(2)
     expect(FakeWorker.latest.terminate).toHaveBeenCalledOnce()
     atlas.dispose()
+
+    // The colour band can live only in the split raster cache, not on the canvas.
+    const mixed = { ...source, canvas: document.createElement('canvas'), height: 2 }
+    const top = pixels([0, 0, 255, 0, 0])
+    const bottom = pixels([0, 255, 255, 255, 0])
+    vi.spyOn(mixed.canvas, 'getContext').mockReturnValue({
+      getImageData: () => ({ data: pixels([0, 0, 255, 0, 0, 0, 0, 0, 0, 0]) }),
+    } as unknown as CanvasRenderingContext2D)
+    rasterRgbaCache.set(mixed.canvas, { top, bottom })
+    const recovered = await buildCpuSdfAtlas(mixed, { cpuWorker: true })
+    expect((recovered.texture as DataTexture).image.data).toEqual(
+      encodeSdfFromRgba(new Uint8ClampedArray([...top, ...bottom]), 5, 2, 4),
+    )
+    recovered.dispose()
   })
 
   it('reuses still-attached pixels when the worker cannot start', async () => {
@@ -438,6 +453,55 @@ describe('the CPU SDF worker module', () => {
     workers[3]!.onmessage!(new MessageEvent('message', { data: expected1 }))
     await expect(reused).resolves.toEqual(expected1)
     expect(unref).toHaveBeenCalledOnce()
+  })
+
+  it('offloads every strip when workers are explicitly requested after a CPU bake', async () => {
+    // A prior main-thread bake leaves the hybrid encoder available for default callers.
+    await loadCpuEncoder()
+    const width = 512
+    const height = 512
+    const pxRange = 12
+    const rgba = new Uint8ClampedArray(width * height * 4)
+    rgba[(256 * width + 125) * 4 + 3] = 255 // Right at the strip boundary.
+    const canvas = document.createElement('canvas')
+    vi.spyOn(canvas, 'getContext').mockReturnValue({
+      getImageData: () => ({ data: rgba.slice() }),
+    } as unknown as CanvasRenderingContext2D)
+    const source = { canvas, width, height, pxRange, bakeSize: 96, glyphs: new Map() }
+    const starts: number[] = []
+    class StripWorker extends FakeWorker {
+      override postMessage = vi.fn((data: unknown, transfer?: Transferable[]) => {
+        const strip = structuredClone(data, transfer ? { transfer } : undefined) as {
+          rgba: Uint8ClampedArray
+          height: number
+          outStart: number
+          outEnd: number
+        }
+        starts.push(strip.outStart)
+        const result = encodeSdfFromRgba(
+          new Uint8ClampedArray(strip.rgba),
+          width,
+          strip.height,
+          pxRange,
+          strip.outStart,
+          strip.outEnd,
+        )
+        queueMicrotask(() => this.onmessage?.(new MessageEvent('message', { data: result })))
+      })
+    }
+    vi.stubGlobal('Worker', StripWorker)
+    vi.stubGlobal('navigator', { hardwareConcurrency: 4 })
+
+    const expected = encodeSdfFromRgba(rgba, width, height, pxRange)
+    for (const options of [{ cpuWorker: true }, {}]) {
+      starts.length = 0
+      const atlas = await buildCpuSdfAtlas(source, options)
+      const output = (atlas.texture as DataTexture).image.data as Uint8Array
+      atlas.dispose()
+      // Only the first worker strip starts at zero. The second has a 7-row halo.
+      expect(starts).toEqual(options.cpuWorker ? [0, 7] : [7])
+      expect(output.every((value, index) => value === expected[index])).toBe(true)
+    }
   })
 
   it('splits large atlases into haloed horizontal strips across pooled workers and cleans up on abort', async () => {

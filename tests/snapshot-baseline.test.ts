@@ -214,6 +214,46 @@ describe('captured baselines', () => {
     ])
   })
 
+  it("measures a generic family in the font of the text's language, not the page's", () => {
+    browser()
+    // One text box height, three fonts: Japanese, the default, and the page's own language.
+    const fonts: Record<'ja' | '' | 'inherit', readonly [number, number]> = {
+      ja: [18, 2],
+      '': [16, 4],
+      inherit: [11, 9],
+    }
+    const context = {
+      font: '',
+      lang: 'inherit' as keyof typeof fonts,
+      measureText: (text: string) => ({
+        width: text.length * 10,
+        fontBoundingBoxAscent: fonts[context.lang][0],
+        fontBoundingBoxDescent: fonts[context.lang][1],
+      }),
+    }
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(
+      context as unknown as CanvasRenderingContext2D,
+    )
+    const root = layout([20, 20], { height: 20 })
+    for (const [i, lang] of ['ja', 'en'].entries()) {
+      const block = root.children[i] as HTMLElement
+      block.style.fontFamily = 'sans-serif'
+      block.style.textDecorationLine = 'underline'
+      block.lang = lang
+    }
+    const snapshot = collectDomSnapshot(root, { includeRootBackground: false })
+    expect(baselines(snapshot)).toEqual([2, 2, 2, 4, 4, 4])
+    // Underlines lie 2 px under those baselines.
+    expect(snapshot.glyphs.map((g) => g.decorations?.[0]?.offset)).toEqual([0, 0, 0, 2, 2, 2])
+
+    // Fonts named without a generic one are drawn in no language, but laid out in the page's.
+    for (const block of root.children) (block as HTMLElement).style.fontFamily = 'Missing'
+    fonts.inherit = [17, 3]
+    expect(baselines(collectDomSnapshot(root, { includeRootBackground: false }))).toEqual([
+      3, 3, 3, 3, 3, 3,
+    ])
+  })
+
   it('does not ask for a canvas where there is none to measure with', () => {
     const { getContext } = installCanvas()
     expect(baselines(capture([20]))).toEqual([undefined, undefined, undefined])

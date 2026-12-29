@@ -2,14 +2,8 @@ import type { WebGPURenderer } from 'three/webgpu'
 
 import type { DomSdfOptions, TextClass, TextCss, TextOptions } from '../types.js'
 import { DomSdf, estimateAtlasTexels, type DomSdfRebuildOptions } from './DomSdf.js'
-import { allFontsLoaded } from './fontCanvas.js'
-import {
-  classNames,
-  copyTextOptions,
-  createTextSource,
-  cssDeclarations,
-  waitForHostFonts,
-} from './textHost.js'
+import { allFontsLoaded, settleFonts } from './fontCanvas.js'
+import { classNames, copyTextOptions, createTextSource, cssDeclarations } from './textHost.js'
 
 export class Text extends DomSdf {
   declare readonly options: Readonly<TextOptions>
@@ -93,6 +87,7 @@ export class Text extends DomSdf {
         const opts = this.options
         if (
           revision === 0 &&
+          !opts.signal?.aborted &&
           (doc.fonts as FontFaceSet | undefined)?.status === 'loading' &&
           (opts.textBackend ?? 'sdf') === 'sdf' &&
           !opts.sharedAtlas &&
@@ -105,16 +100,14 @@ export class Text extends DomSdf {
               padding,
               quality: opts.quality ?? 'standard',
               expectedTexels: estimateAtlasTexels(this.source, opts.bakeSize ?? 96, padding),
-              signal: opts.signal ? AbortSignal.any([this.#a.signal, opts.signal]) : this.#a.signal,
+              // An outside abort ends the wait below, which disposes this text.
+              signal: this.#a.signal,
             })
           } catch {
             // Prewarming is speculative; rendering falls back to lazy initialization.
           }
         }
-        await waitForHostFonts(doc, [
-          this.#a.signal,
-          ...(this.options.signal ? [this.options.signal] : []),
-        ])
+        await settleFonts(doc, [this.#a.signal, this.options.signal])
       }
     } while (revision !== this.#r)
     return revision

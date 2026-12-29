@@ -460,7 +460,8 @@ describe('Ultra-Slug preprocessing and runtime', () => {
         expect(beautyFragment).toContain('let a = (c3 - c2) + b;')
         expect(beautyFragment).toContain('rx = fma(fma(a.x, t, -2.0 * b.x), t, c1.x - xLo);')
         expect(beautyFragment).toContain('let u = saturate(rx * invDiam);')
-        expect(beautyFragment).toContain('let wx = wx2 * wx2;')
+        expect(beautyFragment).toContain('saturate(fma(xc.y-yc.y,16.0,0.5))')
+        expect(beautyFragment).toContain('select(min(ax,ay),mix(ay,ax,w),max(xc.y,yc.y)>0.0)')
         expect(beautyFragment).not.toContain('16.0 /')
         expect(beautyFragment).not.toContain('* 4.0')
         expect(beautyFragment).not.toContain('slug_evaluate_shadow')
@@ -981,10 +982,9 @@ describe('Ultra-Slug preprocessing and runtime', () => {
       }
       const ax = Math.abs(xcX)
       const ay = Math.abs(ycX)
-      const wx = xcY * xcY
-      const wy = ycY * ycY
-      const weighted = (ax * wx + ay * wy) / Math.max(wx + wy, 1e-12)
-      return { cov: Math.min(Math.max(weighted, Math.min(ax, ay)), 1), skipped: false }
+      const weight = Math.min(1, Math.max(0, 0.5 + 16 * (xcY - ycY)))
+      const coverage = xcY || ycY ? ay + weight * (ax - ay) : Math.min(ax, ay)
+      return { cov: Math.min(coverage, 1), skipped: false }
     }
 
     // Multi-bar capital E with horizontal edges spanning the interior + exterior.
@@ -1842,7 +1842,7 @@ describe('Ultra-Slug preprocessing and runtime', () => {
       }),
     ).toThrow(/unitsPerEm must be positive/)
 
-    // 17-bit band start limit still throws RangeError when relocating precomputed rows.
+    // 17-bit band start limit still throws RangeError when relocating precomputed rows, with advice.
     expect(() =>
       preprocessSlugGlyphsBatch(
         [{ request: reqA, outline: outRect }],
@@ -1850,7 +1850,7 @@ describe('Ultra-Slug preprocessing and runtime', () => {
         (1 << 17) * 4,
         0,
       ),
-    ).toThrow(/17-bit band start limit/)
+    ).toThrow(/17-bit band start limit \(\d+\): too many .* Split it into several texts/)
 
     // Empty glyph past 17-bit offset clamps empty row to 0 without throwing, matching buildSlugBands.
     const emptyPastLimit = preprocessSlugGlyphsBatch(

@@ -65,6 +65,7 @@ function installCanvas(): void {
 
 afterEach(() => {
   document.body.replaceChildren()
+  vi.unstubAllGlobals()
   vi.restoreAllMocks()
 })
 
@@ -163,6 +164,43 @@ describe('vertical writing', () => {
     const narrow = reflowSnapshot(snapshot, 30)
     expect(narrow.glyphs.map(({ originX }) => originX)).toEqual([78, 78, 82, 82, 78])
     expect(narrow.glyphs.map(({ lineBottom }) => lineBottom)).toEqual([184, 164, 160, 148, 120])
+  })
+
+  it('starts a bracket above its box when the browser trims the empty half', () => {
+    installCanvas()
+    // Widths are measured on an OffscreenCanvas, which a browser has and jsdom lacks.
+    vi.stubGlobal(
+      'OffscreenCanvas',
+      class {
+        getContext() {
+          return document.createElement('canvas').getContext('2d')
+        }
+      },
+    )
+    const root = document.body.appendChild(document.createElement('section'))
+    root.innerHTML =
+      '<p data-sdf-block style="writing-mode: vertical-rl; font: 20px Test; color: #fff">。「あ</p>'
+    const block = root.firstElementChild as HTMLElement
+    for (const element of [root, block]) {
+      vi.spyOn(element, 'getBoundingClientRect').mockReturnValue(
+        domRect({ left: 0, top: 0, width: 100, height: 200 }),
+      )
+    }
+    installLayout(
+      new Map([
+        [
+          block.firstChild as Text,
+          [
+            { left: 76, top: 0, width: 24, height: 20 },
+            { left: 76, top: 20, width: 24, height: 10 },
+            { left: 76, top: 30, width: 24, height: 20 },
+          ],
+        ],
+      ]),
+    )
+    const { glyphs } = collectDomSnapshot(root, { includeRootBackground: false })
+    // The bracket is turned, so its pen is the top of its em: 10 above the box.
+    expect(glyphs.map(({ lineBottom }) => lineBottom)).toEqual([184, 190, 154])
   })
 
   it('turns every glyph of sideways-lr text counter-clockwise from the foot of its advance', () => {

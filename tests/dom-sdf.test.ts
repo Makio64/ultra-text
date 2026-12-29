@@ -85,7 +85,7 @@ vi.mock('../src/atlas/gpuAtlas.js', () => ({
 }))
 
 import { disposeCpuWorkerPool } from '../src/atlas/cpuWorker.js'
-import * as domAnalytic from '../src/dom/domAnalytic.js'
+import * as domAnalytic from '../src/windfoil/mixed.js'
 import { DomSdf } from '../src/dom/DomSdf.js'
 import { prepareSdfText } from '../src/dom/prepareSdfText.js'
 import * as domTone from '../src/dom/tone.js'
@@ -2840,7 +2840,7 @@ describe('DomSdf atlas appends', () => {
   })
 
   it('preloads analytic, backend, and traced outline modules before awaiting rebuild microtask for explicit slug/windfoil', async () => {
-    const spy = vi.spyOn(domAnalytic, 'buildDomAnalyticBackend')
+    const spy = vi.spyOn(domAnalytic, 'buildAnalytic')
     domMocks.snapshot.mockReturnValue(snapshot())
     domMocks.buildWindfoil.mockResolvedValue(windfoilBackend())
     const slugGpu = {

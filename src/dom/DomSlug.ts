@@ -30,6 +30,7 @@ import type * as TracedOutlinesModule from '../windfoil/tracedOutlines.js'
 import type { PrewarmedTraceWorkers, TracedOutlines } from '../windfoil/tracedOutlines.js'
 import type * as DomExtrasModule from './domExtras.js'
 import type { ContentExtrasController, StagedExtras } from './domExtras.js'
+import { lateFonts, readFirstLayout } from './fontCanvas.js'
 import { DEFAULT_RECT_SELECTOR, resolveAnchorFactor, withImmutableCapture } from './markup.js'
 import { collectDomSnapshot } from './snapshot.js'
 import { snapshotsEqual } from './snapshotsEqual.js'
@@ -460,7 +461,9 @@ export class DomSlug extends Group {
   #f = 0
   #t = 0
   #dl = 0
-  #fa = false
+  /** Font arrivals the outlines still have to be read again for. */
+  #fa = 0
+  #lc = lateFonts
   #ro: ResizeObserver | null = null
   #mo: MutationObserver | null = null
   #uf: (() => void) | null = null
@@ -633,7 +636,9 @@ export class DomSlug extends Group {
     let nextRetained: StandaloneSlugBackend | null = null
     let ownsNextRetained = false
     let nextContent: SlugContentBundle | null = null
-    const forceOutlines = rebuildOptions.outlines === true || rebuildOptions.atlas === true
+    const pendingFa = this.#fa
+    const forceOutlines =
+      rebuildOptions.outlines === true || rebuildOptions.atlas === true || pendingFa > 0
     let reflowPromise: Promise<unknown> | null = null
     let finished = false
 
@@ -671,10 +676,16 @@ export class DomSlug extends Group {
         opts.svg && !this.#sm ? import('./svgCapture.js').then((m) => (this.#sm = m)) : null
       void svgPromise?.catch(() => undefined)
 
-      const layoutStarted = now()
-      const rawSnapshot = withImmutableCapture(() =>
-        collectDomSnapshot(this.source, opts as unknown as DomSdfOptions),
-      )
+      let layoutStarted = 0
+      const read = (): DomLayoutSnapshot | Promise<DomLayoutSnapshot> => {
+        layoutStarted = now()
+        return withImmutableCapture(() =>
+          collectDomSnapshot(this.source, opts as unknown as DomSdfOptions),
+        )
+      }
+      const rawSnapshot = this.snapshot
+        ? read()
+        : readFirstLayout(this.source, read, controller.signal)
       const snapshot = rawSnapshot instanceof Promise ? await rawSnapshot : rawSnapshot
       const rootStyle =
         opts.tone === false ? undefined : capturedRootStyles.get(snapshot.glyphs)?.[1]
@@ -828,6 +839,8 @@ export class DomSlug extends Group {
       this.#pa(activeContent.g, snapshot.width, snapshot.height)
       this.#as = snapshot.atlasSignature
       this.#cm = true
+      // Only now: the build that supersedes this one has to read them again too.
+      this.#fa -= pendingFa
       if (opts.svg) this.#om()
       if (this.#to && snapshot.requests !== previousSnapshot?.requests) {
         this.#to.retain(snapshot.requests.map((request) => request.key))
@@ -923,7 +936,7 @@ export class DomSlug extends Group {
 
   #sr(forceOutlines = false, lazy = false): void {
     if (this.#d) return
-    this.#fa ||= forceOutlines
+    if (forceOutlines) this.#fa++
     const view = this.source.ownerDocument.defaultView
     if (!view) return
     if (lazy && !this.#f) {
@@ -948,9 +961,7 @@ export class DomSlug extends Group {
   }
 
   #rr(): void {
-    const outlines = this.#fa
-    this.#fa = false
-    void this.rebuild({ outlines }).catch((error: unknown) => {
+    void this.rebuild().catch((error: unknown) => {
       if (error instanceof DOMException && error.name === 'AbortError') return
       this.options.onError?.(error)
     })
@@ -994,6 +1005,8 @@ export class DomSlug extends Group {
       this.#uf = () => {
         fonts.removeEventListener('loadingdone', onFontsLoaded)
       }
+      // The first draw did not wait for a font that has arrived since.
+      if (this.#lc !== lateFonts && fonts.status !== 'loading') onFontsLoaded()
     }
   }
 

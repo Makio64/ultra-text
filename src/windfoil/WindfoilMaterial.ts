@@ -1,3 +1,4 @@
+import { PROFILE_MAX_PX } from './skirt.js'
 import {
   createWindfoilCoverage,
   lazyFloat,
@@ -105,7 +106,7 @@ export class WindfoilMaterial extends GlyphTextMaterial {
   }
 
   /** @internal */
-  protected override supportsBatchedKeepGlyph(): boolean {
+  protected override batchedKeep(): boolean {
     return false
   }
 
@@ -246,7 +247,10 @@ export class WindfoilMaterial extends GlyphTextMaterial {
       const integral = float(0).toVar('windfoilIntegral')
       // Glyphs of a few pixels use their ink profile, whatever the dilation; the test keeps the pixel's own size.
       If(
-        metrics.xy.mul(3.7).greaterThanEqual(fragmentBounds.zw.sub(fragmentBounds.xy)).all(),
+        metrics.xy
+          .mul(PROFILE_MAX_PX)
+          .greaterThanEqual(fragmentBounds.zw.sub(fragmentBounds.xy))
+          .all(),
         () => {
           integral.assign(profileFace(band, fragmentBounds, center, size))
         },

@@ -360,6 +360,29 @@ describe('Windfoil composite layer tree', () => {
     expect(tree.integrals).toBeLessThan(full.integrals / 2)
     expect(tree.solid).toBeGreaterThan(1000)
   })
+  it('retains the counter of a three-pixel full stop and profiles subpixel marks', () => {
+    // A hollow ideographic stop. The middle pixel lies wholly inside the hole.
+    const stop: WindfoilGlyphOutline = {
+      unitsPerEm: 100,
+      ascent: 100,
+      descent: 0,
+      bbox: [0, 0, 30, 30],
+      quadratics: [],
+      layers: [
+        {
+          quadratics: [...rect(0, 0, 30, 30), ...rect(9, 9, 21, 21, true)],
+          paint: { type: 'solid', color: [0, 0, 0, 1] },
+        },
+      ],
+    }
+    const { tables } = build({ stop })
+    const counters = walkCounters()
+    expect(layerCoverage(tables, 0, 15, 15, 10, 10, counters)).toBeCloseTo(0, 5)
+    expect(layerCoverage(tables, 0, 5, 15, 10, 10, counters)).toBeCloseTo(0.9, 5)
+    expect(counters.integrals).toBe(2)
+    expect(layerCoverage(tables, 0, 15, 15, 40, 40, counters)).toBeGreaterThan(0)
+    expect(counters.profiles).toBe(1)
+  })
   it('leaves open contours and profile-sized layers to the per-pixel test', () => {
     const open = {
       unitsPerEm: 100,

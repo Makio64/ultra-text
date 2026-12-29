@@ -182,6 +182,10 @@ export function srgbAttributeToWorking(node: Node<'vec3'>): Node<'vec3'> {
   return vec3(colorSpaceToWorking(node, SRGBColorSpace) as unknown as Node<'vec3'>)
 }
 
+/** Whether `material` is the one three derives for a shadow map. */
+const isShadowPass = (material: unknown): boolean =>
+  (material as { isShadowPassMaterial?: boolean } | undefined)?.isShadowPassMaterial === true
+
 class PassNode extends Node {
   static readonly type: string = 'UltraTextPassNode'
 
@@ -194,17 +198,11 @@ class PassNode extends Node {
 
   // generateNodeType, not getNodeType: three caches the result per builder.
   override generateNodeType(builder: NodeBuilder): string {
-    return (
-      (builder.material as { isShadowPassMaterial?: boolean }).isShadowPassMaterial
-        ? this.shadowNode
-        : this.beautyNode
-    ).getNodeType(builder)
+    return this.setup(builder).getNodeType(builder)
   }
 
   override setup(builder: NodeBuilder): Node {
-    return (builder.material as { isShadowPassMaterial?: boolean }).isShadowPassMaterial
-      ? this.shadowNode
-      : this.beautyNode
+    return isShadowPass(builder.material) ? this.shadowNode : this.beautyNode
   }
 }
 
@@ -221,13 +219,12 @@ export function blendsWithoutDiscard(
     depthWrite?: boolean
     wireframe?: boolean
     transparent?: boolean
-    isShadowPassMaterial?: boolean
   }
   return (
     drawn.transparent !== false &&
     !drawn.depthWrite &&
     !drawn.wireframe &&
-    !drawn.isShadowPassMaterial &&
+    !isShadowPass(drawn) &&
     material.maskNode !== material.maskShadowNode &&
     !builder.renderer.getRenderTarget()?.textures[1]
   )
@@ -374,7 +371,7 @@ class ClipSpaceNode extends Node {
 function canUseFastClipSpace(builder: NodeBuilder | undefined, material: Material): boolean {
   const b = builder as
     | {
-        readonly material?: { readonly isShadowPassMaterial?: boolean; readonly fog?: boolean }
+        readonly material?: { readonly fog?: boolean }
         readonly fogNode?: Node | null
         readonly scene?: { readonly fog?: unknown } | null
         readonly renderer?: { readonly logarithmicDepthBuffer?: boolean }
@@ -388,7 +385,7 @@ function canUseFastClipSpace(builder: NodeBuilder | undefined, material: Materia
   const c = b?.clippingContext
   return (
     m === material &&
-    !m.isShadowPassMaterial &&
+    !isShadowPass(m) &&
     !((b!.fogNode ?? b!.scene?.fog) && m.fog) &&
     !b!.renderer?.logarithmicDepthBuffer &&
     !(c && (c.unionPlanes.length || c.intersectionPlanes.length))
@@ -402,9 +399,26 @@ type BuilderGeometry = {
   [UNIFORM_DEPTH]?: number
 } | null
 
-const lazy = <T>(make: () => T): (() => T) => {
+/** @internal */
+export const lazy = <T>(make: () => T): (() => T) => {
   let cached: T | undefined
   return () => (cached ??= make())
+}
+
+/** @internal The `sdfGroupTransforms` buffer of whichever batched geometry draws. */
+export function createGroupTransformsNode(): StorageBufferNode<'vec4'> {
+  const placeholder = new StorageBufferAttribute(new Float32Array(8), 4)
+  const node: StorageBufferNode<'vec4'> = attributeStorage(placeholder, 'vec4')
+    .toReadOnly()
+    .setName('sdfGroupTransforms')
+    .onObjectUpdate(({ object }) => {
+      const next =
+        ((object as { geometry?: BuilderGeometry } | null)?.geometry?.attributes?.[
+          'sdfGroupTransforms'
+        ] as StorageBufferAttribute | undefined) ?? placeholder
+      return node.value === next ? undefined : next
+    })
+  return node
 }
 
 const geomOf = (builder: NodeBuilder | undefined): BuilderGeometry | undefined =>
@@ -418,8 +432,8 @@ const hasGeomAttr = (builder: NodeBuilder | undefined, name: string): boolean =>
 /** `solid`, giving way to `lines` when the material draws wireframe. */
 function outsideWireframe<T extends Node>(solid: T, makeLines: () => T): T {
   return new ConditionalBranchNode(solid, makeLines, (builder) => {
-    const m = builder.material as { wireframe?: boolean; isShadowPassMaterial?: boolean }
-    return m.wireframe === true && !m.isShadowPassMaterial
+    const m = builder.material as { wireframe?: boolean }
+    return m.wireframe === true && !isShadowPass(m)
   }) as Node as T
 }
 
@@ -524,7 +538,7 @@ export class GlyphTextMaterial extends MeshBasicNodeMaterial {
     return false
   }
   /** @internal Analytic materials exceed 8 VBs with batched geometry + `keepGlyph`. */
-  protected supportsBatchedKeepGlyph(): boolean {
+  protected batchedKeep(): boolean {
     return true
   }
   /** @internal Optional pre-computed clip-space node emitted by subclasses (Slug / Windfoil). */
@@ -538,10 +552,9 @@ export class GlyphTextMaterial extends MeshBasicNodeMaterial {
   }
 
   override setupPositionView(builder: NodeBuilder): Node {
-    const mat = builder.material as { isShadowPassMaterial?: boolean } | undefined
     if (
       this.#bb !== true ||
-      mat?.isShadowPassMaterial ||
+      isShadowPass(builder.material) ||
       (this.#cs && this.positionNode === this.castShadowPositionNode)
     ) {
       return super.setupPositionView(builder)
@@ -587,17 +600,14 @@ export class GlyphTextMaterial extends MeshBasicNodeMaterial {
     const billboard = (this.#bb = options.billboard ?? false)
     const sizeAttenuation = (this.#sa = options.sizeAttenuation ?? true)
     const hasCustomPlacement = billboard !== false || !sizeAttenuation
-    if (animated) {
-      const m = this.#motion()
-      m[0].value = 1
-      m[1].value = modeCode('none')
-    }
+    // Another material (an override, or three's shadow material) draws this graph's positions.
+    const drawsShadow = (builder?: NodeBuilder): boolean =>
+      !!builder && (builder.material !== this || isShadowPass(builder.material))
+    if (animated) this.#motion()[0].value = 1
     this.lights = false
     this.transparent = true
     this.depthWrite = false
-    this.depthTest = true
-    this.side = options.side ?? FrontSide
-    this.shadowSide = this.side
+    this.side = this.shadowSide = options.side ?? FrontSide
     this.forceSinglePass = this.side === DoubleSide
     this.toneMapped = false
     this.maxSequence.value = options.maxSequence ?? 0
@@ -646,7 +656,6 @@ export class GlyphTextMaterial extends MeshBasicNodeMaterial {
       // own `sdfGroupTransforms` storage buffer via `onObjectUpdate`.
       let groupIndexAttr: Node<'uint'> | null = null
       let groupTransformsNode: StorageBufferNode<'vec4'> | null = null
-      let placeholderTransforms: StorageBufferAttribute | null = null
       const loadGroupTransform = (
         builder: NodeBuilder | undefined,
       ): { readonly pos: Node<'vec4'>; readonly rot: Node<'vec4'> } | null => {
@@ -657,18 +666,7 @@ export class GlyphTextMaterial extends MeshBasicNodeMaterial {
         if (isAvailable && !isAvailable.call(builder, 'storageBuffer')) {
           throw new Error('ultra-text: batched glyph geometry requires WebGPU storage buffers')
         }
-        if (!groupTransformsNode) {
-          placeholderTransforms = new StorageBufferAttribute(new Float32Array(8), 4)
-          groupTransformsNode = attributeStorage(placeholderTransforms, 'vec4')
-            .toReadOnly()
-            .setName('sdfGroupTransforms')
-            .onObjectUpdate(({ object }) => {
-              const attr = (object as { geometry?: BuilderGeometry } | null)?.geometry
-                ?.attributes?.['sdfGroupTransforms'] as StorageBufferAttribute | undefined
-              const next = attr ?? placeholderTransforms!
-              return groupTransformsNode!.value === next ? undefined : next
-            })
-        }
+        groupTransformsNode ??= createGroupTransformsNode()
         const idx = (groupIndexAttr ??= attribute<'uint'>('sdfGroupIndex', 'uint'))
         const slot = idx.mul(uint(2)).toConst()
         return {
@@ -852,12 +850,7 @@ export class GlyphTextMaterial extends MeshBasicNodeMaterial {
         const builderRec = builder as (NodeBuilder & Record<symbol, unknown>) | undefined
         if (builderRec) Reflect.deleteProperty(builderRec, MVP_COLUMNS_KEY)
 
-        const matForShadow = builder?.material as { isShadowPassMaterial?: boolean } | undefined
-        const isShadowPassVertex = Boolean(
-          hasCustomPlacement &&
-          builder &&
-          (builder.material !== this || matForShadow?.isShadowPassMaterial),
-        )
+        const isShadowPassVertex = hasCustomPlacement && drawsShadow(builder)
 
         const emitBody = (
           group: { readonly pos: Node<'vec4'>; readonly rot: Node<'vec4'> } | null,
@@ -881,24 +874,27 @@ export class GlyphTextMaterial extends MeshBasicNodeMaterial {
           else if (this.#fn) writeReadVarying(localVarying, drawnPosition)
           if (onDrawn?.(drawnPosition)) return null
           const localPosition = vec3(drawnPosition, depth)
-          const finalLocal = options.vertex
-            ? options.vertex({
-                position: localPosition,
-                center: center!,
-                uv: uvValue,
-                glyphIndex: glyphIndex ?? idxOf(),
-                sequence: metaNode ? metaNode.x : float(0),
-                rect: glyphRect,
-                clip: clipOf(builder),
-              })
-            : localPosition
-          return applyPlacement(finalLocal, group, isShadowPassVertex)
+          const vertex = options.vertex
+          if (!vertex) return applyPlacement(localPosition, group, isShadowPassVertex)
+          const place = () =>
+            vertex({
+              position: localPosition,
+              center: center!,
+              uv: uvValue,
+              glyphIndex: glyphIndex ?? idxOf(),
+              sequence: metaNode ? metaNode.x : float(0),
+              rect: glyphRect,
+              clip: clipOf(builder),
+            })
+          // On r188 a nested hook must expose its return value to TSL before
+          // the size-switch stack analyzes writes inside the hook's branches.
+          return applyPlacement(keepGlyph ? Fn(place)() : place(), group, isShadowPassVertex)
         }
 
         if (!center || !keepGlyph) return emitBody(loadGroupTransform(builder))!
 
         const batched = isBatchedGlyphGeometry(geomOf(builder))
-        if (batched && !this.supportsBatchedKeepGlyph()) {
+        if (batched && !this.batchedKeep()) {
           throw new Error(
             'ultra-text: batched glyph geometry does not support analytic size switching',
           )
@@ -917,11 +913,7 @@ export class GlyphTextMaterial extends MeshBasicNodeMaterial {
           ...(builder ? { builder } : {}),
           ...(group ? { groupTransform: group } : {}),
         })
-        const mat = builder?.material as
-          { isShadowPassMaterial?: boolean; wireframe?: boolean } | undefined
-        const isShadow = Boolean(
-          builder && (builder.material !== this || mat?.isShadowPassMaterial),
-        )
+        const isShadow = drawsShadow(builder)
         If(keep, () => {
           const placed = emitBody(group, (drawnPosition) => {
             if (isShadow) {
@@ -929,7 +921,11 @@ export class GlyphTextMaterial extends MeshBasicNodeMaterial {
             } else {
               const workingColor = srgbAttributeToWorking(vec3(glyphColor.rgb)).toConst()
               this.#cv.assign(vec4(workingColor, glyphColor.a))
-              if (this.#gt && !this.#fn && !mat?.wireframe) {
+              if (
+                this.#gt &&
+                !this.#fn &&
+                !(builder?.material as { wireframe?: boolean } | undefined)?.wireframe
+              ) {
                 this.#gt.assign(this.tone!.inkTerms(workingColor))
               }
             }
@@ -1074,10 +1070,7 @@ export class GlyphTextMaterial extends MeshBasicNodeMaterial {
           billboard === true
             ? Fn<Node<'vec3'>>((builder?: NodeBuilder) => {
                 const local = positionNode
-                const mat = builder?.material as { isShadowPassMaterial?: boolean } | undefined
-                if (mat?.isShadowPassMaterial || (builder && builder.material !== this)) {
-                  return local
-                }
+                if (drawsShadow(builder)) return local
                 const group = loadGroupTransform(builder)
                 return modelWorldMatrixInverse
                   .mul(cameraWorldMatrix.mul(vec4(this.#bv!(local, group), 1)))

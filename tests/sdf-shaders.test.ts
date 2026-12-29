@@ -130,6 +130,8 @@ function generate(options: Partial<SdfTextMaterialOptions>, variant: Variant = {
       forceWebGL: variant.webgl === true,
     }),
   )
+  // An app that draws shadows, where a text that casts one needs the full graph.
+  renderer.shadowMap.enabled = true
   vi.spyOn(renderer, 'hasFeature').mockReturnValue(false)
   const atlas: SdfAtlas = {
     // The atlas `buildSdfAtlas` returns by default: level 0 only.
@@ -430,7 +432,7 @@ describe('SDF shader text by tone', () => {
     'evaluates only the shadow coverage in a shadow pass of %s',
     (_, options, variant, beautyLookups, lookups) => {
       const sampled = (shader: string): number =>
-        shader.match(/= textureSample(Grad)?\(/g)?.length ?? 0
+        shader.match(/= textureSample(?:Grad|Level)?\(/g)?.length ?? 0
       const pass = generate(options, { ...variant, shadow: 'pass' }).fragment
       // As many field lookups as the shadow mask alone, and never the colour band's texels.
       expect(sampled(generate(options, variant).fragment)).toBe(beautyLookups)
@@ -552,12 +554,32 @@ describe('SDF shader text by tone', () => {
     expect(varyings(vertex)).toEqual(varyings(plain.vertex))
   })
 
+  it('shares high-quality colour shaders across card and hero atlas ranges', () => {
+    const draw = (pxRange: number) =>
+      generate(
+        { quality: 'high', motion: { mode: 'slide-up' }, pxRange },
+        { layer: true, mipmaps: true },
+      )
+    const card = draw(12)
+    const hero = draw(32)
+    expect(hero.vertex).toBe(card.vertex)
+    expect(hero.fragment).toBe(card.fragment)
+  })
+
   it('supersamples high-quality contours over a 4-rook rotated grid (±1/8, ±3/8 px)', () => {
     const high = generate({ quality: 'high' }).fragment
-    expect(high).toMatch(/dpdx\( vUltraSdfUv \) \* vec2<f32>\( 0\.125 \)/)
-    expect(high).toMatch(/dpdy\( vUltraSdfUv \) \* vec2<f32>\( 0\.125 \)/)
-    expect(high.match(/\* vec2<f32>\( 3\.0 \)/g)).toHaveLength(4)
-    expect(high).toContain('2.9')
+    expect(high).toContain('vec2<f32>( 0.125 )')
+    for (const offsets of ['-1.0, -3.0', '3.0, -1.0', '-3.0, 1.0', '1.0, 3.0']) {
+      expect(high).toContain(`vec2<f32>( ${offsets} )`)
+    }
+    const levels = [...high.matchAll(/textureSampleLevel\( [^;]+, (\w+) \)/g)]
+    expect(levels).toHaveLength(4)
+    expect(new Set(levels.map((sample) => sample[1])).size).toBe(1)
+    expect(high.match(/log2\(/g)).toHaveLength(1)
+    expect(generate({ quality: 'high' }, { shadow: true }).fragment).not.toContain(
+      'textureSampleLevel',
+    )
+    expect(generate({}).fragment).not.toContain('textureSampleLevel')
   })
 
   it("measures the footprint by the length of each UV axis's screen gradient", () => {
@@ -1150,6 +1172,10 @@ describe('SDF beauty discard-free, saturate, and varying reduction', () => {
       const { fragment } = generate(opts)
       expect(fragment.match(/\bdpd[xy]\(/g) ?? []).toHaveLength(2)
       expect(fragment.match(/\binverseSqrt\(/g) ?? []).toHaveLength(1)
+      // Explicit gradients avoid unstable edge samples on mobile GPUs when an
+      // effect clips some of the four taps. The drop shadow uses a second set.
+      expect(fragment.match(/textureSampleGrad\(/g)).toHaveLength(8)
+      expect(fragment).not.toContain('textureSampleLevel(')
       expect(redeclared(fragment)).toEqual([])
       // Every derivative call must happen before any `if (` conditional branch.
       const firstIf = fragment.indexOf('if (')
@@ -1195,6 +1221,7 @@ describe('SDF beauty discard-free, saturate, and varying reduction', () => {
     const renderer = readyForShaderGeneration(
       new WebGPURenderer({ canvas: document.createElement('canvas') }),
     )
+    renderer.shadowMap.enabled = true
     vi.spyOn(renderer, 'hasFeature').mockReturnValue(false)
     const atlas: SdfAtlas = {
       texture: levelZero(),

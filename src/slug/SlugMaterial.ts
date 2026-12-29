@@ -104,7 +104,7 @@ export class SlugMaterial extends GlyphTextMaterial {
   }
 
   /** @internal */
-  protected override supportsBatchedKeepGlyph(): boolean {
+  protected override batchedKeep(): boolean {
     return false
   }
 

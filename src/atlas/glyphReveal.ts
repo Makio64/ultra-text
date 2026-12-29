@@ -1,6 +1,22 @@
+import { verticalForm } from '../dom/vertical.js'
 import type { GlyphLayout, GlyphSlot } from '../types.js'
 
 let segmenter: Intl.Segmenter | undefined
+
+// White space, soft hyphens, break hints, joiners and direction marks have no glyph.
+const UNDRAWN = /[\s\p{Default_Ignorable_Code_Point}]/u
+const DRAWN = /[^\s\p{Default_Ignorable_Code_Point}]/u
+
+// Only single-unit graphemes. Combining kana marks, variation selectors, Thai,
+// surrogate pairs and CRLF all go through the browser's grapheme segmenter.
+function simpleSteps(source: string): boolean {
+  return (
+    !/[\u0300-\uffff\r]/.test(source) ||
+    /^[\t\n\x20-\u02ff\u3000-\u301f\u3041-\u3096\u30a1-\u30ff\u3400-\u9fff\uff01-\uff5e]*$/.test(
+      source,
+    )
+  )
+}
 
 /**
  * UTF-16 end offsets for a grapheme-safe typewriter. Entry n is the boundary
@@ -8,13 +24,14 @@ let segmenter: Intl.Segmenter | undefined
  * Whitespace advances the clock. A multi-code-point grapheme appears together.
  */
 export function createTextReveal(source: string): Uint32Array {
+  if (!simpleSteps(source)) return segmentedSteps(source)
   const offsets = new Uint32Array(source.length + 1)
-  // Latin text below the first combining mark has one step per code unit.
-  // CRLF is a single grapheme, so let the segmenter handle carriage returns.
-  if (!/\r|[\u0300-\uffff]/.test(source)) {
-    for (let i = 1; i < offsets.length; i++) offsets[i] = i
-    return offsets
-  }
+  for (let i = 1; i < offsets.length; i++) offsets[i] = i
+  return offsets
+}
+
+function segmentedSteps(source: string): Uint32Array {
+  const offsets = new Uint32Array(source.length + 1)
   segmenter ??= new Intl.Segmenter(undefined, { granularity: 'grapheme' })
   let count = 0
   for (const { segment, index } of segmenter.segment(source)) {
@@ -25,8 +42,8 @@ export function createTextReveal(source: string): Uint32Array {
 }
 
 /**
- * Map packed glyphs to the source code-point counts that reveal them. Whitespace
- * consumes time even when it has no quad. Wrapped lines never restart the count.
+ * Map packed glyphs to the source code-point counts that reveal them. Whitespace and
+ * invisible characters such as soft hyphens consume time although they have no quad. Wrapped lines never restart the count.
  * A grapheme reveals as a unit, including when it spans multiple glyphs.
  *
  * Pass the displayed source in capture order. For reordered, transformed or
@@ -38,7 +55,7 @@ export function createGlyphReveal(
   snapshot: { readonly glyphs: readonly Pick<GlyphLayout, 'glyphKey'>[] },
   atlas: { readonly glyphs: ReadonlyMap<string, Pick<GlyphSlot, 'character'>> },
 ): Uint32Array {
-  const offsets = createTextReveal(source)
+  const offsets = simpleSteps(source) ? null : segmentedSteps(source)
   let step = 0
   const result = new Uint32Array(snapshot.glyphs.length)
   let cursor = 0
@@ -47,18 +64,19 @@ export function createGlyphReveal(
   for (let i = 0; i < result.length; i++) {
     const text = atlas.glyphs.get(snapshot.glyphs[i]!.glyphKey)?.character
     if (!text) throw mismatch()
-    while (
-      cursor < source.length &&
-      /\s/u.test(source[cursor]!) &&
-      !source.startsWith(text, cursor)
-    ) {
+    // Vertical text draws the corner punctuation in its vertical form.
+    while (!source.startsWith(text, cursor) && verticalForm(source.charAt(cursor)) !== text) {
+      if (!UNDRAWN.test(source.charAt(cursor))) throw mismatch()
       cursor++
     }
-    if (!source.startsWith(text, cursor)) throw mismatch()
     cursor += text.length
-    while (offsets[step]! < cursor) step++
-    result[i] = step
+    if (offsets) {
+      while (offsets[step]! < cursor) step++
+      result[i] = step
+    } else {
+      result[i] = cursor
+    }
   }
-  if (source.slice(cursor).trim()) throw mismatch()
+  if (DRAWN.test(source.slice(cursor))) throw mismatch()
   return result
 }

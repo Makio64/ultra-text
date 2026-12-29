@@ -48,11 +48,17 @@ import type {
   TextClass,
   TextCss,
 } from '../types.js'
-import { allFontsLoaded } from './fontCanvas.js'
+import { allFontsLoaded, lateFonts, settleFonts } from './fontCanvas.js'
 import { resolveAnchorFactor, snapshotFlags, withImmutableCapture } from './markup.js'
-import { collectDomSnapshot } from './snapshot.js'
+import {
+  collectDomSnapshot,
+  CJK_GLYPH,
+  familyLanguage,
+  languageOf,
+  localizedFont,
+} from './snapshot.js'
 import type * as TabularModule from './tabular.js'
-import { classNames, cssDeclarations, waitForHostFonts } from './textHost.js'
+import { classNames, cssDeclarations } from './textHost.js'
 
 // A face's descriptors are mutable without loading a different font file. The
 // sizeAdjust descriptor is supported by some browsers but missing from lib.dom.
@@ -123,14 +129,8 @@ async function waitFontsAndHelpers(
   signal: AbortSignal,
   helpersPromise?: Promise<typeof TabularModule | null>,
 ): Promise<typeof TabularModule | null> {
-  const fontsReady = allFontsLoaded(doc)
-  if (helpersPromise) {
-    if (fontsReady) return helpersPromise
-    const [helpers] = await Promise.all([helpersPromise, waitForHostFonts(doc, [signal])])
-    return helpers
-  }
-  if (!fontsReady) await waitForHostFonts(doc, [signal])
-  return batchHelpersMod
+  if (!allFontsLoaded(doc)) await settleFonts(doc, [signal])
+  return helpersPromise ?? batchHelpersMod
 }
 
 const EMPTY_SNAPSHOT: DomLayoutSnapshot = Object.freeze({
@@ -219,7 +219,7 @@ function mergeClassNames(baseClass: string, itemClass: TextClass | undefined): s
   const extra = classNames(itemClass)
   if (!baseClass) return extra
   if (!extra) return baseClass
-  return [...new Set(`${baseClass} ${extra}`.split(/\s+/).filter(Boolean))].join(' ')
+  return classNames([baseClass, extra])
 }
 
 function copyDefined(target: Record<string, unknown>, source: object, keys: string): void {
@@ -256,10 +256,10 @@ function setElementText(el: HTMLElement, text: string): string {
 
 function splitGraphemes(text: string): string[] {
   const clusters =
-    typeof Intl !== 'undefined' && typeof Intl.Segmenter === 'function'
+    typeof (globalThis as { Intl?: typeof Intl }).Intl?.Segmenter === 'function'
       ? Array.from(new Intl.Segmenter().segment(text), ({ segment }) => segment)
-      : Array.from(text)
-  return [...new Set(clusters.filter((ch) => !/^\s$/u.test(ch)))]
+      : text
+  return [...new Set(clusters)].filter((ch) => !/^\s$/u.test(ch))
 }
 
 function makeSlotAndPlacement(
@@ -369,7 +369,8 @@ interface BatchSlot {
 
 /**
  * Retained high-level controller for rendering many independently placed,
- * live-editable labels in a single GPU draw call.
+ * live-editable labels in a single GPU draw call. Labels wait at most 3 s for a web font,
+ * then take its CSS fallback and are drawn again when the font arrives.
  */
 export class TextBatch extends Group {
   readonly renderer: WebGPURenderer
@@ -404,6 +405,7 @@ export class TextBatch extends Group {
   #ta: TabularModule.TabularLayout | undefined
   #fl: TabularModule.BatchFlatCapture | undefined
   #dc = 0
+  #lc = lateFonts
   #ec: readonly string[]
   #ab = new AbortController()
   #ea: (() => void) | undefined
@@ -507,19 +509,15 @@ export class TextBatch extends Group {
   ): Promise<TextBatch> {
     const frozen = freezeOptions(options)
     if (frozen.layout !== undefined && !['dom', 'tabular'].includes(frozen.layout)) {
-      throw new RangeError('TextBatch: layout must be "dom" or "tabular"')
+      throw new RangeError('TextBatch: invalid layout')
     }
-    const parent =
-      frozen.parent ??
-      (typeof globalThis.document === 'undefined' ? undefined : globalThis.document.body)
+    const parent = frozen.parent ?? (globalThis as { document?: Document }).document?.body
     if (!parent?.isConnected) {
-      throw new Error(
-        'TextBatch: parent must be connected; create batch after document.body is available',
-      )
+      throw new Error('TextBatch: parent must be connected')
     }
     const pixelsPerUnit = frozen.pixelsPerUnit ?? 1
     if (!Number.isFinite(pixelsPerUnit) || pixelsPerUnit <= 0) {
-      throw new RangeError('TextBatch: pixelsPerUnit must be a positive finite number')
+      throw new RangeError('TextBatch: invalid pixelsPerUnit')
     }
     const defaultAnchor = frozen.anchor ?? 'center'
     resolveAnchorFactor(defaultAnchor)
@@ -538,9 +536,7 @@ export class TextBatch extends Group {
     }
 
     const externalSignal = frozen.signal
-    if (externalSignal?.aborted) {
-      throw externalSignal.reason ?? abortError()
-    }
+    if (externalSignal) throwIfAborted(externalSignal)
 
     const controller = new AbortController()
     const forwardAbort = (): void => {
@@ -603,6 +599,7 @@ export class TextBatch extends Group {
       }
 
       parent.append(host)
+      const late = lateFonts
       const helpers = await waitFontsAndHelpers(doc, controller.signal, helpersPromise)
       throwIfAborted(controller.signal)
 
@@ -679,7 +676,7 @@ export class TextBatch extends Group {
             probe.remove()
           }
         }
-        TextBatch.#ae(fonts.values(), extraChars, requestMap, frozen.colorGlyphs)
+        TextBatch.#ae(host, fonts.values(), extraChars, requestMap, frozen.colorGlyphs)
       }
       const layoutReadMs = now() - layoutStarted
       throwIfAborted(controller.signal)
@@ -781,6 +778,7 @@ export class TextBatch extends Group {
       batch.#af = atlasFonts
       batch.#ta = tabular
       batch.#fl = tabular ? undefined : flat
+      if (late !== lateFonts) batch.#lf()
       if (externalSignal) {
         if (externalSignal.aborted) {
           batch.#ab.abort(externalSignal.reason ?? abortError())
@@ -960,7 +958,7 @@ export class TextBatch extends Group {
       this.#aa()
       const count = pending.size
       if (!count) return this
-      const signal = this.#os()
+      const signal = this.#ab.signal
       throwIfAborted(signal)
       const indices = new Array<number>(count)
       const texts = new Array<string>(count)
@@ -969,11 +967,11 @@ export class TextBatch extends Group {
       let k = 0
       for (const [index, text] of pending) {
         if (!Number.isInteger(index) || index < 0 || index >= this.#sl.length) {
-          throw new RangeError(`TextBatch.setText: index ${String(index)} is out of bounds`)
+          throw new RangeError(`TextBatch: index ${index} out of bounds`)
         }
         const slot = this.#sl[index]!
         if (!slot.active || !slot.el) {
-          throw new RangeError(`TextBatch.setText: item ${String(index)} has been removed`)
+          throw new RangeError(`TextBatch: item ${index} removed`)
         }
         indices[k] = index
         texts[k] = text
@@ -1125,7 +1123,7 @@ export class TextBatch extends Group {
       this.#aa()
       if (item.anchor !== undefined) resolveAnchorFactor(item.anchor)
       const style = mergeCssText(this.#do, this.options.css, this.#bc, item.css)
-      const opSignal = this.#os()
+      const opSignal = this.#ab.signal
       const el = makeBlockEl(this.#do, mergeClassNames(this.#bn, item.cssClass), style, item.text)
       this.#ta?.sync()
       this.#ho.append(el)
@@ -1227,7 +1225,7 @@ export class TextBatch extends Group {
       this.options.signal?.removeEventListener('abort', this.#ea)
       this.#ea = undefined
     }
-    this.#ab.abort(abortError('The TextBatch instance was disposed'))
+    this.#ab.abort(abortError('TextBatch disposed'))
     if (this.#rb) {
       this.#rb.remove(this.mesh)
       this.#rb.removeFromParent()
@@ -1255,7 +1253,7 @@ export class TextBatch extends Group {
   }
 
   #aa(): void {
-    if (this.#di) throw new Error('TextBatch: this instance is disposed')
+    if (this.#di) throw new Error('TextBatch: disposed')
   }
 
   #as(index: number): BatchSlot | undefined {
@@ -1264,18 +1262,13 @@ export class TextBatch extends Group {
     return slot?.active ? slot : undefined
   }
 
-  #os(): AbortSignal {
-    const ext = this.options.signal
-    if (!ext) return this.#ab.signal
-    return AbortSignal.any([this.#ab.signal, ext])
-  }
-
   #en<T>(fn: () => Promise<T>): Promise<T> {
     const next = this.#qu.then(fn, fn)
-    this.#qu = next.then(
-      () => undefined,
-      () => undefined,
-    )
+    // The operation may have waited for a web font that is still on its way.
+    const done = (): void => {
+      if (this.#lc !== lateFonts) this.#lf()
+    }
+    this.#qu = next.then(done, done)
     return next
   }
 
@@ -1415,7 +1408,7 @@ export class TextBatch extends Group {
       for (const req of snapshot.requests) requestMap.set(req.key, req)
     }
     if (this.#ec.length > 0) {
-      TextBatch.#ae(fonts.values(), this.#ec, requestMap, this.options.colorGlyphs)
+      TextBatch.#ae(this.#ho, fonts.values(), this.#ec, requestMap, this.options.colorGlyphs)
     }
     return TextBatch.#ba(
       this.renderer,
@@ -1451,9 +1444,11 @@ export class TextBatch extends Group {
     signal: AbortSignal,
     transaction: { published: boolean },
     addition?: { slot: BatchSlot; placement: BatchedGlyphPlacement },
+    redraw = false,
   ): Promise<void> {
     const prevAtlas = this.#at
-    let nextAtlas = prevAtlas
+    // Without its glyphs the atlas covers nothing, so every one is drawn again.
+    let nextAtlas: SdfAtlas = redraw ? { ...prevAtlas, glyphs: new Map() } : prevAtlas
     let atlasBuildMs = 0
     let fonts = this.#fo
     let fontsCloned = false
@@ -1582,6 +1577,30 @@ export class TextBatch extends Group {
     }
   }
 
+  /** Draws every text again in a new atlas, once the web fonts it did not wait for are in. */
+  #lf = (): void => {
+    this.#lc = lateFonts
+    const { fonts } = this.#do
+    if (fonts.status === 'loading') {
+      // Adding the same listener twice adds it once.
+      fonts.addEventListener('loadingdone', this.#lf, { once: true, signal: this.#ab.signal })
+      return
+    }
+    void this.#en(async () => {
+      this.#aa()
+      this.#ta?.sync()
+      const edits: CapturedEdit[] = []
+      this.#sl.forEach(({ el, anchor }, index) => {
+        if (el) {
+          edits.push({ index, snapshot: TextBatch.#ca(el, el.textContent, anchor, this.#so) })
+        }
+      })
+      await this.#cg(edits, 0, this.#ab.signal, { published: false }, undefined, true)
+      this.#fl = undefined
+      this.#af = sameBatchFonts(this.#do)
+    }).catch(() => undefined)
+  }
+
   #dp(): boolean {
     return !this.#an && !this.options.vertex && !this.#rb
   }
@@ -1612,14 +1631,21 @@ export class TextBatch extends Group {
   }
 
   static #ae(
+    host: HTMLElement,
     fonts: Iterable<FontStyleSnapshot>,
     chars: readonly string[],
     requestMap: Map<string, GlyphRequest>,
     colorGlyphs: DomSdfOptions['colorGlyphs'],
   ): void {
-    for (const font of fonts) {
-      const emojiFont = /\bemoji\b/i.test(font.family)
+    const language = languageOf(host)
+    for (const { language: tag, ...base } of fonts) {
+      // Range tags CJK variants only. A batch may have captured either form first.
+      if (tag) base.key = base.key.slice(0, -tag.length - '|lang='.length)
+      const cjk = localizedFont(base, language)
+      const latin = localizedFont(base, familyLanguage(base.family, host))
+      const emojiFont = /\bemoji\b/i.test(base.family)
       for (const character of chars) {
+        const font = CJK_GLYPH.test(character) ? cjk : latin
         const key = `${font.key}\u0000${character}`
         if (requestMap.has(key)) continue
         const req: GlyphRequest = { key, character, font }

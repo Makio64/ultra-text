@@ -2,6 +2,7 @@ import type { WindfoilCompositeHeader } from './compositeGeometry.js'
 import { windfoilCompositeBox } from './compositeGeometry.js'
 import { floatBits, type NormalizedPaint } from './paint.js'
 import { throwIfAborted } from './abortable.js'
+import { PROFILE_MAX_PX } from './skirt.js'
 
 /** Shader descent bound: the builder never splits a cell deeper than this. */
 export const WINDFOIL_TREE_DEPTH = 12
@@ -592,7 +593,8 @@ function makeCell(
     cy0Tol = cy0 - tol,
     cx1Tol = cx1 + tol,
     cy1Tol = cy1 + tol,
-    widest = spanSize * 3.71
+    // Round outwards so the grid never resolves a layer still using the row profile.
+    widest = spanSize * (PROFILE_MAX_PX + 0.01)
   let diff = false,
     outLen = 0,
     keyCount = 0

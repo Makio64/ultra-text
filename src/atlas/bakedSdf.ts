@@ -72,15 +72,14 @@ function fields(g: VanillaGlyphInstances, reveal?: Uint32Array) {
 export function encodeBakedSdf(
   atlas: Pick<VanillaSdfAtlas, 'data' | 'width' | 'height' | 'pxRange' | 'bakeSize' | 'colorLayer'>,
   layouts: readonly BakedSdfLayout[],
-): Uint8Array {
+): Uint8Array<ArrayBuffer> {
   const { width, height, pxRange, bakeSize, data } = atlas
+  if (!data || atlas.colorLayer)
+    throw new RangeError(
+      "encodeBakedSdf: needs a CPU atlas without colour glyphs (atlasMode: 'cpu', colorGlyphs: 'none')",
+    )
   const start = HEADER + plane(width, height, pxRange, bakeSize)
-  check(
-    !atlas.colorLayer &&
-      data instanceof Uint8Array &&
-      data.length === width * height &&
-      uint(layouts.length),
-  )
+  check(data instanceof Uint8Array && data.length === width * height && uint(layouts.length))
   let bytes = start
   const packed = layouts.map(({ glyphs: g, reveal }) => {
     const arrays = fields(g, reveal)

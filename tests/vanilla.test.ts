@@ -53,11 +53,7 @@ import {
   poolSizeClass,
   trimDeviceGpuPool,
 } from '../src/atlas/gpuUpload.js'
-import {
-  canUseSpdMips,
-  encodeSpdMipmapChain,
-  getDeviceSpdMipPipeline,
-} from '../src/atlas/gpuMipmaps.js'
+import { canUseSpdMips, encodeSpdMips, getSpdMips } from '../src/atlas/gpuMipmaps.js'
 import * as vanilla from '../src/vanilla.js'
 import { getGlyphDirtyRanges } from '../src/atlas/vanillaCore.js'
 import { isImmutableCapture, markUnclippedSnapshot } from '../src/dom/markup.js'
@@ -85,6 +81,7 @@ import {
   type VanillaGpuDevice,
   type VanillaGpuTexture,
 } from '../src/vanilla.js'
+import { FakeFontSet } from './helpers/fake-fonts.js'
 
 const font = {
   key: 'face',
@@ -781,6 +778,58 @@ describe('VanillaDomText and VanillaText lifecycle', () => {
     element.remove()
   })
 
+  it('draws its own atlas again, from nothing, when a web font arrives late', async () => {
+    const fonts = FakeFontSet.install()
+    const frames: FrameRequestCallback[] = []
+    vi.stubGlobal('requestAnimationFrame', (run: FrameRequestCallback) => frames.push(run))
+    try {
+      const { device } = makeMockGpuDevice()
+      const instance = await VanillaDomText.create(element, { device })
+      const { atlas } = instance
+      await instance.rebuild()
+      expect(domMocks.rasterize).toHaveBeenCalledOnce()
+
+      fonts.settle(fonts.request('Late'), 'loaded')
+      frames.shift()!(0)
+      await vi.waitFor(() => {
+        expect(instance.atlas).not.toBe(atlas)
+      })
+      expect(domMocks.rasterize).toHaveBeenCalledTimes(2)
+      expect(domMocks.rasterize.mock.calls[1]![2]?.previousAtlas).toBeUndefined()
+      await instance.rebuild()
+      expect(domMocks.rasterize).toHaveBeenCalledTimes(2)
+      instance.dispose()
+    } finally {
+      vi.unstubAllGlobals()
+      Reflect.deleteProperty(document, 'fonts')
+    }
+  })
+
+  it('reads its first layout in the web font that laying it out asks for', async () => {
+    const fonts = FakeFontSet.install()
+    try {
+      const { device } = makeMockGpuDevice()
+      fonts.settle(fonts.request('Unused'), 'error')
+      const asked: ReturnType<FakeFontSet['request']>[] = []
+      vi.spyOn(element, 'getBoundingClientRect').mockImplementation(() => {
+        if (!asked.length) asked.push(fonts.request('Web'))
+        return new DOMRect()
+      })
+      const created = VanillaDomText.create(element, { device }, { observe: false })
+      await vi.waitFor(() => {
+        expect(asked).toHaveLength(1)
+      })
+      await new Promise((resolve) => setTimeout(resolve, 5))
+      expect(domMocks.snapshot).not.toHaveBeenCalled()
+      fonts.settle(asked[0]!, 'loaded')
+      const instance = await created
+      expect(domMocks.snapshot).toHaveBeenCalledOnce()
+      instance.dispose()
+    } finally {
+      Reflect.deleteProperty(document, 'fonts')
+    }
+  })
+
   it('uses packed geometry as the baseline after exposing a snapshot to JavaScript', async () => {
     const instance = await VanillaDomText.create(element, null, {
       cpuWorker: false,
@@ -989,7 +1038,7 @@ describe('VanillaDomText and VanillaText lifecycle', () => {
     }).device
     expect(canUseSpdMips(lowTexDevice, true, 16)).toBe(false)
 
-    const spd = getDeviceSpdMipPipeline(device)
+    const spd = getSpdMips(device)
     const pool = getDeviceGpuPool(device)
     const uniforms: number[][] = []
     device.queue.writeBuffer = vi.fn((_b: unknown, _o: number, data: ArrayBufferView) => {
@@ -1015,7 +1064,7 @@ describe('VanillaDomText and VanillaText lifecycle', () => {
       finish: vi.fn(() => ({})),
     } as unknown as ReturnType<VanillaGpuDevice['createCommandEncoder']>
 
-    encodeSpdMipmapChain(device, encoder, tex, 2048, 2048, 12, spd, pool)
+    encodeSpdMips(device, encoder, tex, 2048, 2048, 12, spd, pool)
     // 2048->128 (4 mips), 128->8 (4 mips), 8->1 (3 mips) in one compute pass.
     expect(
       (encoder.beginComputePass as unknown as { mock: { calls: unknown[] } }).mock.calls,
@@ -1034,7 +1083,7 @@ describe('VanillaDomText and VanillaText lifecycle', () => {
     // NPOT 980x184 (10 mips): 980->245x46 (count=2), then 7 single-level polyphase odd dispatches.
     dispatches.length = 0
     uniforms.length = 0
-    encodeSpdMipmapChain(device, encoder, tex, 980, 184, 10, spd, pool)
+    encodeSpdMips(device, encoder, tex, 980, 184, 10, spd, pool)
     expect(uniforms).toHaveLength(8)
     expect(uniforms).toEqual([
       [980, 184, 2],

@@ -8,14 +8,8 @@ import type {
   TextCss,
 } from '../types.js'
 import { DomSlug } from './DomSlug.js'
-import { allFontsLoaded } from './fontCanvas.js'
-import {
-  classNames,
-  copyTextOptions,
-  createTextSource,
-  cssDeclarations,
-  waitForHostFonts,
-} from './textHost.js'
+import { allFontsLoaded, settleFonts } from './fontCanvas.js'
+import { classNames, copyTextOptions, createTextSource, cssDeclarations } from './textHost.js'
 
 export class SlugText extends DomSlug {
   declare readonly options: Readonly<SlugTextOptions>
@@ -95,10 +89,7 @@ export class SlugText extends DomSlug {
         this.options.signal?.throwIfAborted()
       } else {
         this.source.getBoundingClientRect()
-        await waitForHostFonts(doc, [
-          this.#a.signal,
-          ...(this.options.signal ? [this.options.signal] : []),
-        ])
+        await settleFonts(doc, [this.#a.signal, this.options.signal])
       }
     } while (revision !== this.#r)
     return revision

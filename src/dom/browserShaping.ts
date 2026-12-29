@@ -5,7 +5,11 @@ import type {
   GlyphRequest,
   TextDecorationLayout,
 } from '../types.js'
-import { createSharedMeasureContext, isNativeMeasureBrowser } from './fontCanvas.js'
+import {
+  createSharedMeasureContext,
+  isNativeMeasureBrowser,
+  setCanvasLanguage,
+} from './fontCanvas.js'
 import { precedingCharacter, transformText, type TextTransform } from './textTransform.js'
 
 interface InlineStyle {
@@ -59,6 +63,29 @@ interface CaptureContext {
   ) => void
 }
 
+// A single text node can reuse the ordered line boxes returned by the initial
+// Range. Fragmented lines, columns and very small boxes can make that order
+// ambiguous. Rotation or skew can change a box's height when the Range shrinks.
+function canReuseLineBoxes(node: Text, rects: DOMRectList, context: CaptureContext): boolean {
+  if (rects.length < 4 || node.assignedSlot || node.getRootNode() !== node.ownerDocument)
+    return false
+  for (let i = 0; i < rects.length; i++) {
+    const r = rects[i]!
+    if (r.width <= 0 || r.height <= 0.5 || (i > 0 && r.top < rects[i - 1]!.bottom)) return false
+  }
+  for (let el = node.parentElement; el; el = el.parentElement) {
+    const css = context.style(el)
+    if (
+      (css.transform && css.transform !== 'none') ||
+      (css.rotate && css.rotate !== 'none') ||
+      (css.offsetPath && css.offsetPath !== 'none') ||
+      el.assignedSlot
+    )
+      return false
+  }
+  return true
+}
+
 /** Applied only by the opt-in atlas path; ordinary glyphs also reset shared Canvas state. */
 export function setShapingContext(context: CanvasRenderingContext2D, request: GlyphRequest): void {
   const slice = request.shaping?.slice
@@ -66,9 +93,7 @@ export function setShapingContext(context: CanvasRenderingContext2D, request: Gl
     throw new RangeError('Browser shaping slices must satisfy 0 <= start < end <= 1')
   }
   context.direction = request.shaping?.direction ?? 'inherit'
-  const language = request.shaping?.language ?? ''
-  if (context.canvas.lang !== language) context.canvas.lang = language
-  if ('lang' in context) context.lang = request.shaping?.language ?? 'inherit'
+  setCanvasLanguage(context, request.shaping?.language ?? request.font.language)
   const size = request.shaping
     ? Number.parseFloat(/[\d.]+px/.exec(request.font.canvasFont)?.[0] ?? '0')
     : 0
@@ -183,7 +208,7 @@ export function createBrowserCapture(document: Document) {
               }
               if ('lang' in measureCtx) measureCtx.lang = lang || 'inherit'
               measureCtx.font =
-                inline.layoutFont ??
+                inline.layoutFont?.split('\u0000')[0] ??
                 request.font.canvasFont.replace(/[\d.]+px/, `${inline.font.size}px`)
               d = measureCtx.measureText(request.character).fontBoundingBoxDescent
               byText.set(mk, d)
@@ -636,10 +661,8 @@ function captureBrowserRuns(
       if (status === 0) return false
 
       const segStarts: number[] = []
-      const segEnds: number[] = []
       for (const part of getSegmenter().segment(source.slice(sliceStart, sliceEnd))) {
         segStarts.push(sliceStart + part.index)
-        segEnds.push(sliceStart + part.index + part.segment.length)
       }
       const segCount = segStarts.length
       if (segCount <= 1) {
@@ -647,13 +670,17 @@ function captureBrowserRuns(
         return true
       }
 
+      segStarts.push(sliceEnd)
+      let ordered = nodeCount === 1 && canReuseLineBoxes(nodes[0]!, rects, context)
+      let line = 0
+      let hint = Math.ceil(segCount / rects.length)
       let gStart = 0
       let tailRects: DOMRectList | null = rects
       while (gStart < segCount) {
         context.signal?.throwIfAborted()
         while (gStart < segCount) {
           const s = segStarts[gStart]!
-          const e = segEnds[gStart]!
+          const e = segStarts[gStart + 1]!
           const c0 = source.charCodeAt(s)
           if (
             c0 <= 32 &&
@@ -666,14 +693,15 @@ function captureBrowserRuns(
           break
         }
         if (gStart >= segCount) break
-        if (!tailRects) {
-          setRange(segStarts[gStart]!, segEnds[segCount - 1]!)
+        const known = ordered && line < rects.length - 1 ? rects[line] : undefined
+        if (!known && !tailRects) {
+          setRange(segStarts[gStart]!, sliceEnd)
           tailRects = range.getClientRects()
           if (tailRects.length === 0) {
             runPerGrapheme(segStarts[gStart]!, sliceEnd)
             return true
           }
-          const done = emitSingleRects(segStarts[gStart]!, segEnds[segCount - 1]!, tailRects)
+          const done = emitSingleRects(segStarts[gStart]!, sliceEnd, tailRects)
           if (done === 1) break
           if (done === 0) {
             runPerGrapheme(segStarts[gStart]!, sliceEnd)
@@ -681,13 +709,15 @@ function captureBrowserRuns(
           }
         }
 
-        let line1Top = Infinity
-        let line1Bottom = 0
-        for (let i = 0, len = tailRects.length; i < len; i++) {
-          const r = tailRects[i]!
-          if (r.width > 0 && r.height > 0 && r.top < line1Top) {
-            line1Top = r.top
-            line1Bottom = r.bottom
+        let line1Top = known?.top ?? Infinity
+        let line1Bottom = known?.bottom ?? 0
+        if (tailRects && !known) {
+          for (let i = 0, len = tailRects.length; i < len; i++) {
+            const r = tailRects[i]!
+            if (r.width > 0 && r.height > 0 && r.top < line1Top) {
+              line1Top = r.top
+              line1Bottom = r.bottom
+            }
           }
         }
         if (line1Top === Infinity) {
@@ -698,9 +728,14 @@ function captureBrowserRuns(
         let lo = gStart + 1
         let hi = segCount - 1
         let best = gStart
+        // Wrapped lines often fit a similar number of graphemes. Probe near the last
+        // break, expanding until the browser brackets this one, then bisect the gap.
+        let probe = Math.min(hi, gStart + hint)
+        let step = 1
+        let bestRects: DOMRectList | undefined
         while (lo <= hi) {
-          const mid = (lo + hi) >>> 1
-          setRange(segStarts[gStart]!, segEnds[mid - 1]!)
+          const mid = known && lo <= probe && probe <= hi ? probe : (lo + hi) >>> 1
+          setRange(segStarts[gStart]!, segStarts[mid]!)
           const midRects = range.getClientRects()
           let ok = true
           for (let i = 0, len = midRects.length; i < len; i++) {
@@ -713,20 +748,31 @@ function captureBrowserRuns(
           }
           if (ok) {
             best = mid
+            bestRects = midRects
             lo = mid + 1
+            probe = mid + step
           } else {
             hi = mid - 1
+            probe = mid - step
           }
+          step *= 2
         }
 
-        if (best <= gStart) {
+        if (!bestRects) {
+          if (known) {
+            // Skipping whitespace can skip a box. Retry from the actual suffix.
+            ordered = false
+            tailRects = null
+            continue
+          }
           runPerGrapheme(segStarts[gStart]!, sliceEnd)
           return true
         }
+        hint = best - gStart
         let trimEnd = best
         while (trimEnd > gStart) {
           const s = segStarts[trimEnd - 1]!
-          const e = segEnds[trimEnd - 1]!
+          const e = segStarts[trimEnd]!
           const c0 = source.charCodeAt(s)
           if (
             c0 <= 32 &&
@@ -738,16 +784,20 @@ function captureBrowserRuns(
           break
         }
         if (trimEnd > gStart) {
-          setRange(segStarts[gStart]!, segEnds[trimEnd - 1]!)
-          const lineRects = range.getClientRects()
+          let lineRects = bestRects
+          if (trimEnd !== best) {
+            setRange(segStarts[gStart]!, segStarts[trimEnd]!)
+            lineRects = range.getClientRects()
+          }
           if (
             lineRects.length === 0 ||
-            emitSingleRects(segStarts[gStart]!, segEnds[trimEnd - 1]!, lineRects) !== 1
+            emitSingleRects(segStarts[gStart]!, segStarts[trimEnd]!, lineRects) !== 1
           ) {
             runPerGrapheme(segStarts[gStart]!, sliceEnd)
             return true
           }
         }
+        line++
         gStart = best
         tailRects = null
       }

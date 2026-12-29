@@ -328,6 +328,7 @@ export function getGpuPoolStats(device: CommonJfaDeviceLike): AtlasGpuPoolStats 
 }
 
 const jfaParamsI32 = new Int32Array(8)
+const jfaShortParams = jfaParamsI32.subarray(0, 4)
 const jfaParamsF32 = new Float32Array(jfaParamsI32.buffer)
 const VIEW_SYM = Symbol('ultraTexView')
 const viewOf = (texture: CommonTextureLike, desc?: { mipLevelCount: number }): unknown => {
@@ -342,10 +343,6 @@ export interface PreparedJfaUpload {
   readonly alongX: boolean
   readonly axisLen: number
   readonly tileSpan: number
-  readonly dx: number
-  readonly dy: number
-  readonly ex: number
-  readonly ey: number
 }
 
 function writeJfaUniforms(
@@ -374,7 +371,7 @@ function writeJfaUniforms(
   device.queue.writeBuffer(
     slot.buffer,
     slot.offset,
-    paramBytes === 32 ? jfaParamsI32 : jfaParamsI32.subarray(0, 4),
+    paramBytes === 32 ? jfaParamsI32 : jfaShortParams,
   )
   return { buffer: slot.buffer, offset: slot.offset, size: paramBytes }
 }
@@ -444,11 +441,10 @@ export function prepareJfaFirstUpload(
   )
   transient.push(upload)
   const uploadView = viewOf(upload)
-  const end = Math.min(axisLen, tileSpan)
-  const ex = isTiled && alongX ? end : width
-  const ey = isTiled && !alongX ? end : height
+  const ex = alongX ? tileSpan : width
+  const ey = alongX ? height : tileSpan
   uploadSliceTexture(device, canvas, upload, width, height, strip, 0, 0, ex, ey)
-  return { upload, uploadView, strip, alongX, axisLen, tileSpan, dx: 0, dy: 0, ex, ey }
+  return { upload, uploadView, strip, alongX, axisLen, tileSpan }
 }
 
 export function encodeJfaWork(
@@ -470,18 +466,16 @@ export function encodeJfaWork(
 ): CommonTextureLike {
   const { mode, workgroupDim, directStore, layouts } = pipelines
   const [first, second] = pipelines.passes as readonly [CommonPipelineLike, CommonPipelineLike?]
-  const isSecond = pipelines.passes.length > 1
   let seed: CommonBufferLike | undefined
   let seedBytes = 0
   let paramsBinding: { buffer: unknown; offset: number; size: number } | undefined
-  const allocSep = () => {
-    seedBytes = width * height * SEED_BYTES_PER_TEXEL
-    seed = pool.buffer(seedBytes, buffers.STORAGE)
-    paramsBinding = writeJfaUniforms(device, width, height, pxRange, radius, 16, buffers, pool)
-  }
-  if (!prepared && isSecond) allocSep()
   let initial: PreparedJfaUpload
   try {
+    if (second) {
+      seedBytes = width * height * SEED_BYTES_PER_TEXEL
+      seed = pool.buffer(seedBytes, buffers.STORAGE)
+      paramsBinding = writeJfaUniforms(device, width, height, pxRange, radius, 16, buffers, pool)
+    }
     initial =
       prepared ??
       prepareJfaFirstUpload(
@@ -513,7 +507,7 @@ export function encodeJfaWork(
             { binding: 1, resource: r0 },
           ]
     return device.createBindGroup({
-      layout: layouts?.[`${kind}Group`] ?? pipeline.getBindGroupLayout(0),
+      layout: layouts?.group(kind) ?? pipeline.getBindGroupLayout(0),
       entries,
     })
   }
@@ -531,22 +525,20 @@ export function encodeJfaWork(
       const last = !strip || end >= axisLen
       const enc = last ? encoder : device.createCommandEncoder!()
       const pass = enc.beginComputePass()
-      if (start > 0 || !paramsBinding) {
-        paramsBinding = writeJfaUniforms(
-          device,
-          width,
-          height,
-          pxRange,
-          radius,
-          paramBytes,
-          buffers,
-          pool,
-          dx,
-          dy,
-          ex,
-          ey,
-        )
-      }
+      paramsBinding = writeJfaUniforms(
+        device,
+        width,
+        height,
+        pxRange,
+        radius,
+        paramBytes,
+        buffers,
+        pool,
+        dx,
+        dy,
+        ex,
+        ey,
+      )
       if (start > 0) {
         uploadSliceTexture(device, canvas, upload, width, height, strip, dx, dy, ex, ey)
       }
@@ -562,10 +554,6 @@ export function encodeJfaWork(
     return upload
   }
 
-  if (!seed) {
-    allocSep()
-    transient.push(seed!)
-  }
   const seedBinding = { buffer: seed, offset: 0, size: seedBytes }
   const groupsX = Math.ceil(width / workgroupDim)
   const groupsY = Math.ceil(height / workgroupDim)

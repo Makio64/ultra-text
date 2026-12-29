@@ -260,6 +260,50 @@ afterEach(() => {
 })
 
 describe('TextBatch', () => {
+  it.each([
+    ['骨', '7', 'Arial'],
+    ['7', '骨', 'Arial'],
+    ['骨A', '7骨', 'Arial'],
+    ['骨A', '7骨', 'sans-serif'],
+  ])('shares reserved keys across scripts when editing %s to %s (%s)', async (text, next, face) => {
+    const { collectDomSnapshot } =
+      await vi.importActual<typeof SnapshotModule>('../src/dom/snapshot.js')
+    mocks.snapshot.mockImplementation((el) =>
+      collectDomSnapshot(el, { includeRootBackground: false }),
+    )
+    const parent = document.body.appendChild(document.createElement('section'))
+    parent.lang = 'ja'
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(
+      () => new DOMRect(0, 0, 300, 50),
+    )
+    const create = document.createRange.bind(document)
+    vi.spyOn(document, 'createRange').mockImplementation(() => {
+      const range = create()
+      range.getBoundingClientRect = () =>
+        new DOMRect(range.startOffset * 10, 0, (range.endOffset - range.startOffset) * 10, 16)
+      return range
+    })
+    const batch = await TextBatch.create(makeRenderer(), [{ text }], {
+      parent,
+      extraGlyphs: next,
+      css: `font: 16px ${face}`,
+    })
+    try {
+      const reserved = mocks.rasterize.mock.calls[0]![1]
+      expect(reserved).toHaveLength(new Set(text + next).size)
+      expect(reserved.find((r) => r.character === '骨')?.font.language).toBe('ja')
+      // The language picks the font of a generic family for every letter.
+      expect(reserved.find((r) => r.character === '7')?.font.language).toBe(
+        face === 'Arial' ? undefined : 'ja',
+      )
+      await batch.setText(0, next)
+      expect(mocks.appendGlyphs).not.toHaveBeenCalled()
+      expect(mocks.rasterize).toHaveBeenCalledTimes(1)
+    } finally {
+      batch.dispose()
+    }
+  })
+
   it('keeps ordinary DOM measurement by default and validates the layout mode', async () => {
     const batch = await TextBatch.create(makeRenderer(), [{ text: '12' }], {
       extraGlyphs: tabular.extraGlyphs,

@@ -77,8 +77,7 @@ export function createTextSource(
   const parent =
     options.parent ??
     (typeof globalThis.document === 'undefined' ? undefined : globalThis.document.body)
-  if (!parent?.isConnected)
-    throw new Error('Text: parent must be connected; create text after document.body is available')
+  if (!parent?.isConnected) throw new Error('Text: parent must be connected')
   const document = parent.ownerDocument
   const host = document.createElement('div')
   host.setAttribute('data-ultra-text-host', '')
@@ -94,33 +93,4 @@ export function createTextSource(
   if (options.cssClass !== undefined) source.className = classNames(options.cssClass)
   host.append(source)
   return [parent, host, source]
-}
-
-export function waitForHostFonts(
-  document: Document,
-  signals: readonly AbortSignal[],
-): Promise<void> {
-  return new Promise((resolve, reject) => {
-    const cleanup = () => {
-      for (const s of signals) s.removeEventListener('abort', aborted)
-    }
-    const aborted = () => {
-      cleanup()
-      // eslint-disable-next-line @typescript-eslint/prefer-promise-reject-errors
-      reject(
-        signals.find((s) => s.aborted)?.reason ??
-          new DOMException('Text initialization was aborted', 'AbortError'),
-      )
-    }
-    if (signals.some((s) => s.aborted)) {
-      aborted()
-      return
-    }
-    for (const s of signals) s.addEventListener('abort', aborted, { once: true })
-    void Promise.resolve((document.fonts as FontFaceSet | undefined)?.ready)
-      .finally(cleanup)
-      .then(() => {
-        resolve()
-      }, reject)
-  })
 }

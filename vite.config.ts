@@ -77,7 +77,8 @@ function firstFrameCompileHints(): Plugin {
     name: 'first-frame-compile-hints',
     apply: 'build',
     outputOptions(options) {
-      return { ...options, banner: (chunk) => firstFrameBanner(chunk.fileName) }
+      // The compile hint must follow minification, which discards ordinary banners.
+      return { ...options, postBanner: (chunk) => firstFrameBanner(chunk.fileName) }
     },
     generateBundle: {
       order: 'post',
@@ -153,6 +154,10 @@ export default defineConfig({
       external: (id) =>
         id === 'three' || id.startsWith('three/') || id.startsWith('@chenglou/pretext/'),
       output: {
+        // Compact native ESM downloads, keeping debug names and the annotations a
+        // consuming bundler needs to tree-shake unused exports. Source maps stay on.
+        minify: { compress: true, mangle: { keepNames: true } },
+        comments: { annotation: true, legal: true, jsdoc: false },
         paths: { '@chenglou/pretext/rich-inline': './pretext.js' },
         preserveModules: true,
         preserveModulesRoot: fileURLToPath(new URL('./src', import.meta.url)),

@@ -29,41 +29,41 @@ export const SNAPSHOT_FLAG_UNCLIPPED = 8
 /** Per-snapshot bitmask stamped by `collectDomSnapshotSync` for O(1) motion and immutability checks. */
 export const snapshotFlags = new WeakMap<DomLayoutSnapshot, number>()
 
+const flagsOf = (snapshot: DomLayoutSnapshot): number => snapshotFlags.get(snapshot) ?? 0
+
 /** Whether a snapshot needs shared animation centres and drawable ordinals. */
 export function needsRunMotion(snapshot: DomLayoutSnapshot): boolean {
   const flags = snapshotFlags.get(snapshot)
   if (flags !== undefined) return (flags & SNAPSHOT_FLAG_RUN_MOTION) !== 0
   if (snapshot.textShaping === 'browser') return true
-  const glyphs = snapshot.glyphs
-  for (let i = 0, len = glyphs.length; i < len; i++) {
-    if (glyphs[i]!.motionOrigin !== undefined) return true
+  for (const glyph of snapshot.glyphs) {
+    if (glyph.motionOrigin !== undefined) return true
   }
   return false
 }
 
 /** Whether a snapshot came unmodified from `collectDomSnapshotSync` (safe for pointer-skip caches). */
 export function isDomSnapshot(snapshot: DomLayoutSnapshot): boolean {
-  return ((snapshotFlags.get(snapshot) ?? 0) & SNAPSHOT_FLAG_IMMUTABLE_DOM) !== 0
+  return (flagsOf(snapshot) & SNAPSHOT_FLAG_IMMUTABLE_DOM) !== 0
 }
 
 /** Whether every block in a captured snapshot used `overflow: visible`. */
 export function isUnclippedSnapshot(snapshot: DomLayoutSnapshot): boolean {
   return (
     (snapshot as { readonly unclipped?: true }).unclipped === true ||
-    ((snapshotFlags.get(snapshot) ?? 0) & SNAPSHOT_FLAG_UNCLIPPED) !== 0
+    (flagsOf(snapshot) & SNAPSHOT_FLAG_UNCLIPPED) !== 0
   )
 }
 
 export function markUnclippedSnapshot(snapshot: DomLayoutSnapshot): void {
-  snapshotFlags.set(snapshot, (snapshotFlags.get(snapshot) ?? 0) | SNAPSHOT_FLAG_UNCLIPPED)
+  snapshotFlags.set(snapshot, flagsOf(snapshot) | SNAPSHOT_FLAG_UNCLIPPED)
 }
 
 /** Whether any glyph in a snapshot carries inline text decorations. */
 export function hasDecorations(snapshot: DomLayoutSnapshot): boolean {
-  const flags = snapshotFlags.get(snapshot)
-  if (flags !== undefined && (flags & SNAPSHOT_FLAG_NO_DECORATIONS) !== 0) return false
+  if ((flagsOf(snapshot) & SNAPSHOT_FLAG_NO_DECORATIONS) !== 0) return false
   for (const glyph of snapshot.glyphs) {
-    if (glyph.decorations && glyph.decorations.length > 0) return true
+    if (glyph.decorations?.length) return true
   }
   return false
 }
@@ -108,8 +108,6 @@ export function resolveAnchorFactor(anchor: TextAnchor | undefined): readonly [n
   if (
     !Array.isArray(anchor) ||
     (anchor as readonly unknown[]).length !== 2 ||
-    typeof anchor[0] !== 'number' ||
-    typeof anchor[1] !== 'number' ||
     !Number.isFinite(anchor[0]) ||
     !Number.isFinite(anchor[1])
   ) {

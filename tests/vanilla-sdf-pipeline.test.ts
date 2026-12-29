@@ -71,6 +71,14 @@ describe('createTextReveal', () => {
     expect([...createTextReveal('A B\nC')]).toEqual([0, 1, 2, 3, 4, 5])
     expect([...createTextReveal('A\r\nB')]).toEqual([0, 1, 1, 3, 4])
   })
+  it('counts Han and kana directly while preserving joined marks and supplementary glyphs', () => {
+    const text = '清晨，花園。朝の庭にカタカナ！'
+    expect([...createTextReveal(text)]).toEqual(
+      Array.from({ length: text.length + 1 }, (_, i) => i),
+    )
+    expect([...createTextReveal('か\u3099木\ufe00𠮷')]).toEqual([0, 0, 2, 2, 4, 6])
+    expect([...createTextReveal('นี้')]).toEqual([0, 0, 0, 3])
+  })
   it('keeps combining marks, emoji modifiers and joined emoji intact', () => {
     const text = 'a\u0301👋🏽👩‍💻!'
     const offsets = createTextReveal(text)
@@ -88,6 +96,29 @@ describe('createGlyphReveal', () => {
       2, 5, 9, 9, 12,
     ])
     expect(createGlyphReveal(' \n', { glyphs: [] }, lookup)).toHaveLength(0)
+  })
+  it('preserves whitespace steps and multi-character slots for Chinese and Japanese lines', () => {
+    const chars = ['花園', '。', '朝', 'の', '庭']
+    const source = { glyphs: chars.map((glyphKey) => ({ glyphKey })) }
+    const data = { glyphs: new Map(chars.map((character) => [character, { character }])) }
+    expect([...createGlyphReveal(' 花園。\n朝の庭', source, data)]).toEqual([3, 4, 6, 7, 8])
+  })
+  it('steps over characters that draw nothing and accepts vertical punctuation', () => {
+    const draw = (chars: string[]) =>
+      [
+        { glyphs: chars.map((glyphKey) => ({ glyphKey })) },
+        { glyphs: new Map(chars.map((character) => [character, { character }])) },
+      ] as const
+    // Soft hyphen, zero-width space, right-to-left mark, word joiner.
+    expect([...createGlyphReveal('A\u00adB\u200bA\u200f\u2060', ...draw(['A', 'B', 'A']))]).toEqual(
+      [1, 3, 5],
+    )
+    // A soft hyphen that breaks its line is drawn.
+    expect([...createGlyphReveal('A\u00adB', ...draw(['A', '\u00ad', 'B']))]).toEqual([1, 2, 3])
+    expect([
+      ...createGlyphReveal('春、夏。，', ...draw(['春', '\ufe11', '夏', '\ufe12', '\ufe10'])),
+    ]).toEqual([1, 2, 3, 4, 5])
+    expect(() => createGlyphReveal('春、', ...draw(['春', '\ufe12']))).toThrow(/differ/)
   })
   it('rejects missing slots, missing source characters, and leftover ink', () => {
     expect(() => createGlyphReveal('A', snapshot, lookup)).toThrow(/differ/)

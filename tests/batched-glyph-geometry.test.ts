@@ -798,7 +798,7 @@ describe('batched glyph geometry', () => {
     expect(attr.updateRanges).toEqual([{ start: 0, count: 8 * 320 + 8 }])
 
     // StorageBufferAttribute gap-aware multi-range upload via updateBatchedGlyphPlacement (> 1024 B apart)
-    const count = 40
+    const count = 9 * 39
     const texts = Array.from({ length: count }, () => first)
     const placements = Array.from({ length: count }, (_, i) => ({
       position: [i * 100, 0, 0] as const,
@@ -808,11 +808,21 @@ describe('batched glyph geometry', () => {
     transforms.clearUpdateRanges()
     // Index 0 (floats 0..8) and index 39 (floats 312..320) have gap 304 floats = 1216 B > 1024 B -> 2 ranges!
     expect(updateBatchedGlyphPlacement(geometry, 0, { position: [5, 0, 0] })).toBe(true)
+    const pooled = transforms.updateRanges[0]!
     expect(updateBatchedGlyphPlacement(geometry, 39, { position: [3905, 0, 0] })).toBe(true)
     expect(transforms.updateRanges).toEqual([
       { start: 0, count: 3 },
       { start: 39 * 8, count: 3 },
     ])
+    // The ninth scattered edit collapses the ranges. Subsequent moves inside that
+    // span should use the same object, just as consecutive moves do.
+    for (let i = 2; i <= 8; i++) {
+      updateBatchedGlyphPlacement(geometry, i * 39, { position: [i, 5, 0] })
+    }
+    expect(transforms.updateRanges).toEqual([{ start: 0, count: 8 * 39 * 8 + 3 }])
+    expect(transforms.updateRanges[0]).toBe(pooled)
+    updateBatchedGlyphPlacement(geometry, 4, { position: [10, 5, 0] })
+    expect(transforms.updateRanges[0]).toBe(pooled)
     geometry.dispose()
   })
 
@@ -909,7 +919,7 @@ describe('batched glyph geometry', () => {
   })
 
   it('restricts SPD mipmaps on dirtyRect and skips DataTexture staging when targetGpu is absent', async () => {
-    const { encodeSpdMipmapChain } = await import('../src/atlas/gpuMipmaps.js')
+    const { encodeSpdMips } = await import('../src/atlas/gpuMipmaps.js')
     const { encodeGpuColorBleedPatch } = await import('../src/atlas/gpuColorBleed.js')
     const { applyDataTextureRuns } = await import('../src/atlas/appendAtlas.js')
     const { DataTexture, RGBAFormat, UnsignedByteType } = await import('three/webgpu')
@@ -961,9 +971,9 @@ describe('batched glyph geometry', () => {
     const tex = {
       createView: () => ({}),
     } as unknown as GPUTexture
-    encodeSpdMipmapChain(
-      device as unknown as Parameters<typeof encodeSpdMipmapChain>[0],
-      encoder as unknown as Parameters<typeof encodeSpdMipmapChain>[1],
+    encodeSpdMips(
+      device as unknown as Parameters<typeof encodeSpdMips>[0],
+      encoder as unknown as Parameters<typeof encodeSpdMips>[1],
       tex,
       512,
       512,
@@ -1442,6 +1452,99 @@ describe('batched glyph geometry', () => {
     geometry.dispose()
   })
 
+  it.each([0, 18])('skips unchanged typed positions with %i px of motion padding', (pad) => {
+    const count = 128
+    const { geometry } = createBatchedGlyphGeometry(
+      Array(count).fill(first),
+      atlas,
+      Array(count).fill({}),
+      pad,
+    )
+    const transforms = geometry.getAttribute('sdfGroupTransforms') as StorageBufferAttribute
+    const xyz = Float32Array.from({ length: 3 * count }, (_, i) => i + 1)
+    updateBatchedGlyphPositions(geometry, xyz)
+    const version = transforms.version
+    expect(transforms.updateRanges).toEqual([{ start: 0, count: count * 8 }])
+
+    // A replay before the draw must retain pending changes. After the draw it is a no-op.
+    updateBatchedGlyphPositions(geometry, xyz.slice())
+    expect(transforms.updateRanges).toEqual([{ start: 0, count: count * 8 }])
+    transforms.clearUpdateRanges()
+    updateBatchedGlyphPositions(geometry, xyz)
+    expect(transforms.version).toBe(version)
+    expect(transforms.updateRanges).toEqual([])
+
+    // The same packet may be edited in place, sliced or include a signed zero.
+    xyz[3 * 64] = -0
+    updateBatchedGlyphPositions(geometry, xyz.subarray(24), 8, count - 16)
+    expect(transforms.updateRanges).toEqual([{ start: 64 * 8, count: 8 }])
+    expect(placementTransform(geometry, 64)[0]).toBe(-0)
+    transforms.clearUpdateRanges()
+    xyz[3 * 64] = 0
+    xyz[3 * 90 + 1] = NaN
+    xyz[3 * 100] = 800
+    expect(() => updateBatchedGlyphPositions(geometry, xyz)).toThrow(RangeError)
+    expect(transforms.updateRanges).toEqual([{ start: 64 * 8, count: (90 - 64) * 8 }])
+    expect(placementTransform(geometry, 64)[0]).toBe(0)
+    expect(placementTransform(geometry, 100)[0]).toBe(301)
+
+    // Restoring unit identity still matters when every XYZ component already matches.
+    xyz[3 * 90 + 1] = 272
+    xyz[3 * 100] = 301
+    updateBatchedGlyphPlacement(geometry, 0, { position: [1, 2, 3], scale: 2 })
+    transforms.clearUpdateRanges()
+    updateBatchedGlyphPositions(geometry, xyz)
+    expect(placementTransform(geometry, 0)[3]).toBe(1)
+    expect(transforms.updateRanges).toEqual([{ start: 0, count: count * 8 }])
+    geometry.dispose()
+  })
+
+  it('keeps distant bulk edits separate, merges pending writes and caps upload ranges', () => {
+    const { geometry } = createBatchedGlyphGeometry(
+      Array(513).fill(first),
+      atlas,
+      Array(513).fill({}),
+    )
+    const transforms = geometry.getAttribute('sdfGroupTransforms') as StorageBufferAttribute
+    const ids = new Uint32Array([512, 0, 65, 64, 512])
+    const xyz = Float32Array.from({ length: 15 }, (_, i) => i + 1)
+    updateBatchedGlyphPositions(geometry, xyz, ids)
+    expect(transforms.version).toBe(1)
+    expect(placementTransform(geometry, 512).slice(0, 3)).toEqual([13, 14, 15])
+    expect([...transforms.updateRanges].sort((a, b) => a.start - b.start)).toEqual([
+      { start: 0, count: 3 },
+      { start: 64 * 8, count: 11 },
+      { start: 512 * 8, count: 3 },
+    ])
+    updateBatchedGlyphPositions(geometry, [3, 2, 1, 4, 5, 6], [66, 0])
+    expect(transforms.version).toBe(2)
+    expect(transforms.updateRanges).toContainEqual({ start: 64 * 8, count: 19 })
+    transforms.clearUpdateRanges()
+
+    // Flush only successful writes when a later position is invalid.
+    xyz[6] = Infinity
+    expect(() => updateBatchedGlyphPositions(geometry, xyz, ids)).toThrow(RangeError)
+    expect(transforms.version).toBe(3)
+    expect(transforms.updateRanges).toEqual([
+      { start: 512 * 8, count: 3 },
+      { start: 0, count: 3 },
+    ])
+    transforms.clearUpdateRanges()
+    const scattered = Uint32Array.from({ length: 9 }, (_, i) => i * 64)
+    const moves = new Float32Array(27).fill(7)
+    updateBatchedGlyphPositions(geometry, moves, scattered, 8)
+    expect(transforms.updateRanges).toHaveLength(8)
+    expect(transforms.version).toBe(4)
+    transforms.clearUpdateRanges()
+    updateBatchedGlyphPositions(geometry, moves, scattered)
+    expect(transforms.updateRanges).toEqual([{ start: 0, count: 512 * 8 + 3 }])
+    transforms.clearUpdateRanges()
+    transforms.needsUpdate = true
+    updateBatchedGlyphPositions(geometry, moves, scattered, 8)
+    expect(transforms.updateRanges).toEqual([{ start: 0, count: transforms.array.length }])
+    geometry.dispose()
+  })
+
   it('bulk-writes scattered positions in packet order and keeps unselected transforms intact', () => {
     const { geometry } = createBatchedGlyphGeometry([first, second, first, second], atlas, [
       {},
@@ -1569,6 +1672,41 @@ describe('batched glyph geometry', () => {
       27,
     ])
     expect(transforms.updateRanges).toEqual([{ start: 8, count: 8 }])
+    geometry.dispose()
+  })
+
+  it('preserves tight padded bounds for mixed labels, repeated indices and a replaced box', () => {
+    const padding = 18.12
+    const small = snapshot([{ ...glyph(0, 0), z: -7 }], 30, 25)
+    const { geometry } = createBatchedGlyphGeometry(
+      [first, small, second],
+      atlas,
+      [{}, { position: [10, 10, 0] }, { position: [300, 40, 2] }],
+      padding,
+    )
+    const initial = geometry.boundingBox!.clone()
+    // The small label fits even where the largest label would protrude.
+    updateBatchedGlyphPositions(geometry, [5, 10, 0, 340, 10, 0], [1, 1])
+    expect(geometry.boundingBox).toEqual(initial)
+    // The earlier write still expands the conservative box until the next refit.
+    updateBatchedGlyphPositions(geometry, [-8, -12, -10, 20, 10, 0], [1, 1])
+    expect(geometry.boundingBox!.min.toArray()).toEqual([
+      -8 - padding,
+      -12 - padding,
+      -10 + (-7 - padding),
+    ])
+    refitBatchedGlyphBounds(geometry)
+    expect(geometry.boundingBox).toEqual(initial)
+
+    // The safe envelope cached for the previous box must not suppress this expansion.
+    geometry.boundingBox = new Box3()
+    updateBatchedGlyphPositions(geometry, [20, 10, 0], 1)
+    expect(geometry.boundingBox.min.toArray()).toEqual([20 - padding, 10 - padding, -7 - padding])
+    expect(geometry.boundingBox.max.toArray()).toEqual([
+      20 + (small.width + padding),
+      10 + (small.height + padding),
+      padding, // The local depth interval also includes the baseline at z = 0.
+    ])
     geometry.dispose()
   })
 

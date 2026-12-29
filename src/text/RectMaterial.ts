@@ -1,5 +1,4 @@
 import {
-  FrontSide,
   LightingModel,
   MeshBasicNodeMaterial,
   NodeMaterial,
@@ -88,13 +87,10 @@ class CssShadowNodeMaterial extends NodeMaterial {
  */
 export function createRectMaterial(lit: boolean, shadowFloor = 0.24): NodeMaterial {
   const material = lit ? new CssShadowNodeMaterial(shadowFloor) : new MeshBasicNodeMaterial()
-  material.name = lit ? 'ultra-text TSL rounded shadow receiver' : 'ultra-text TSL rounded DOM rect'
+  material.name = `ultra-text TSL rounded ${lit ? 'shadow receiver' : 'DOM rect'}`
   // Unlit rects keep their CSS colour, so the scene's lights stay out of their shader.
   material.lights = lit
   material.transparent = true
-  material.depthWrite = true
-  material.depthTest = true
-  material.side = FrontSide
   // A flat rect shows one face at a time: set DoubleSide, it draws once without culling
   // instead of a back pass and a front pass.
   material.forceSinglePass = true

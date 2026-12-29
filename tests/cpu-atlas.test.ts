@@ -207,12 +207,14 @@ describe('buildCpuSdfAtlas', () => {
     vi.stubGlobal('Worker', DetachingFailingWorker)
 
     try {
-      const raster = await rasterizeGlyphAtlas(document, [emoji], { padding: 4 })
-      expect(read).toHaveBeenCalledTimes(2)
+      // The canvas of an atlas with letters was read whole. Emoji alone are kept apart from it.
+      const letter = { ...emoji, key: 'face\u0000A', character: 'A' }
+      const raster = await rasterizeGlyphAtlas(document, [letter, emoji], { padding: 4 })
+      const reads = read.mock.calls.length
 
       const atlas = await buildCpuSdfAtlas(raster, { cpuWorker: true })
       // Initial readPixels consumed cached RGBA (0 extra reads), then fallback recaptured once.
-      expect(read).toHaveBeenCalledTimes(3)
+      expect(read).toHaveBeenCalledTimes(reads + 1)
       const data = (atlas.texture as DataTexture).image.data as Uint8Array
       expect(data).toHaveLength(raster.width * raster.height)
       expect(data[2 * raster.width + 2]).toBeGreaterThan(128)
@@ -366,6 +368,90 @@ describe('buildCpuSdfAtlas', () => {
       else delete (navigator as unknown as { gpu?: unknown }).gpu
       if (imageDataDesc) Object.defineProperty(globalThis, 'ImageData', imageDataDesc)
       else delete (globalThis as unknown as { ImageData?: unknown }).ImageData
+    }
+  })
+
+  // The emoji come from the pixels that were read to tell their colours, not from the canvas.
+  it.each([
+    ['beside text', 'A😀', true, false],
+    ['with room for later ones, as an edit leaves', 'A😀', 'headroom', false],
+    ['when a worker takes the pixels and fails', 'A😀', true, true],
+    ['alone when a worker takes the pixels and fails', '😀', true, true],
+  ] as const)('encodes an emoji %s', async (_, text, appendable, cpuWorker) => {
+    const original = Object.getOwnPropertyDescriptor(HTMLCanvasElement.prototype, 'getContext')!
+    class FailingWorker {
+      onerror: ((event: ErrorEvent) => void) | null = null
+      postMessage(message: unknown, transfer: Transferable[]): void {
+        structuredClone(message, { transfer })
+        queueMicrotask(() => this.onerror?.(new ErrorEvent('error')))
+      }
+      terminate(): void {
+        this.onerror = null
+      }
+    }
+    vi.stubGlobal('Worker', FailingWorker)
+    // No mock, as in a browser: a canvas gives back what was drawn on it, an emoji as one blue dot.
+    Object.defineProperty(HTMLCanvasElement.prototype, 'getContext', {
+      configurable: true,
+      writable: true,
+      value: function (this: HTMLCanvasElement & { ctx?: object }) {
+        let dots: [number, number][] = []
+        let { width } = this
+        if (!this.ctx)
+          Object.defineProperty(this, 'width', {
+            get: () => width,
+            // A new size clears a canvas.
+            set: (value: number) => {
+              width = value
+              dots = []
+            },
+          })
+        return (this.ctx ??= {
+          measureText: () => ({
+            width: 30,
+            actualBoundingBoxLeft: 0,
+            actualBoundingBoxRight: 30,
+            actualBoundingBoxAscent: 30,
+            actualBoundingBoxDescent: 2,
+            fontBoundingBoxAscent: 30,
+            fontBoundingBoxDescent: 2,
+          }),
+          clearRect: () => (dots = []),
+          fillText: (text: string, x: number, y: number) => {
+            if (text === '😀') dots.push([Math.round(x) + 10, Math.round(y) - 10])
+          },
+          getImageData: (x0: number, y0: number, w: number, h: number) => {
+            const data = new Uint8ClampedArray(w * h * 4)
+            for (const [x, y] of dots)
+              if (x >= x0 && x < x0 + w && y >= y0 && y < y0 + h)
+                data.set([40, 120, 220, 255], ((y - y0) * w + x - x0) * 4)
+            return { data }
+          },
+        })
+      },
+    })
+    try {
+      const font = { key: 'face', canvasFont: '400 32px serif', family: 'serif', size: 16 }
+      const requests = Array.from(text, (character) => ({
+        key: `face\u0000${character}`,
+        character,
+        font: font as GlyphRequest['font'],
+      }))
+      const raster = await rasterizeGlyphAtlas(document, requests, { padding: 4, appendable })
+      const { v0, v1, color } = raster.glyphs.get('face\u0000😀')!
+      expect(color).toBe(true)
+      const atlas = await buildCpuSdfAtlas(raster, { cpuWorker })
+      const field = (atlas.texture as DataTexture).image.data as Uint8Array
+      const rows = field.subarray(
+        Math.floor(v0 * raster.height) * raster.width,
+        Math.ceil(v1 * raster.height) * raster.width,
+      )
+      expect(Math.max(...rows)).toBeGreaterThan(127)
+      atlas.dispose()
+    } finally {
+      Object.defineProperty(HTMLCanvasElement.prototype, 'getContext', original)
+      vi.unstubAllGlobals()
+      disposeCpuWorkerPool()
     }
   })
 

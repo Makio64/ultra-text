@@ -63,21 +63,14 @@ export class TextTone {
   readonly dilation: UniformNode<'vec3', Vector3> = uniform(new Vector3())
   /** Whether the graph was built for a dilating model, which adds nodes the others lack. */
   readonly dilates: boolean
-  resolved: ResolvedTextTone
+  resolved!: ResolvedTextTone
   #b = true
   #attached = false
-  #lastRenderer: ToneFrameRenderer | null | false = false
-  #lastScene: ToneFrameScene | null = null
-  #lastAlpha?: boolean | undefined
-  #lastTarget?: ReturnType<ToneFrameRenderer['getRenderTarget']> | undefined
-  #lastTargetPost?: boolean | undefined
-  #lastClearAlpha = 0
-  #lastBg?: unknown
-  #lastBgNode?: unknown
+  /** What the last frame's answer was read from; empty when it has to be read again. */
+  #last: unknown[] = []
 
   constructor(tone: ResolvedTextTone) {
     this.dilates = tone.dilationPx > 0
-    this.resolved = null as unknown as ResolvedTextTone
     this.update(tone)
   }
 
@@ -101,39 +94,34 @@ export class TextTone {
   frame(renderer: ToneFrameRenderer | null, scene: ToneFrameScene | null): void {
     if (this.resolved.framed === true) {
       this.#detachRenderUpdate()
-      this.#lastRenderer = false
+      this.#last = []
       if (!this.#b) {
         this.#b = true
         this.#w()
       }
       return
     }
-    const target = renderer ? renderer.getRenderTarget() : null
+    const target = renderer?.getRenderTarget() ?? null
     const alpha = renderer?.alpha
     const targetPost = target?.isPostProcessingRenderTarget
-    const clearAlpha = renderer ? renderer.getClearAlpha() : 0
+    const clearAlpha = renderer?.getClearAlpha() ?? 0
     const bg = scene?.background
     const bgNode = scene?.backgroundNode
+    const last = this.#last
     if (
-      renderer === this.#lastRenderer &&
-      scene === this.#lastScene &&
-      alpha === this.#lastAlpha &&
-      target === this.#lastTarget &&
-      targetPost === this.#lastTargetPost &&
-      clearAlpha === this.#lastClearAlpha &&
-      bg === this.#lastBg &&
-      bgNode === this.#lastBgNode
+      last.length &&
+      renderer === last[0] &&
+      scene === last[1] &&
+      alpha === last[2] &&
+      target === last[3] &&
+      targetPost === last[4] &&
+      clearAlpha === last[5] &&
+      bg === last[6] &&
+      bgNode === last[7]
     ) {
       return
     }
-    this.#lastRenderer = renderer
-    this.#lastScene = scene
-    this.#lastAlpha = alpha
-    this.#lastTarget = target
-    this.#lastTargetPost = targetPost
-    this.#lastClearAlpha = clearAlpha
-    this.#lastBg = bg
-    this.#lastBgNode = bgNode
+    this.#last = [renderer, scene, alpha, target, targetPost, clearAlpha, bg, bgNode]
     const blended =
       !renderer ||
       clearAlpha >= 1 ||
@@ -159,7 +147,7 @@ export class TextTone {
   update(tone: ResolvedTextTone): void {
     if (tone === this.resolved) return
     this.resolved = tone
-    this.#lastRenderer = false
+    this.#last = []
     if (tone.framed === true) {
       if (this.#b) this.#detachRenderUpdate()
     } else {

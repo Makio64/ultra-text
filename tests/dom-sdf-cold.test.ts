@@ -7,10 +7,15 @@ import type { DomLayoutSnapshot } from '../src/types.js'
 const cold = vi.hoisted(() => ({
   snapshot: vi.fn<() => Promise<DomLayoutSnapshot>>(),
   mixed: vi.fn(),
+  slug: vi.fn(),
   color: vi.fn(),
   rasterize: vi.fn(),
 }))
 vi.mock('../src/dom/snapshot.js', () => ({ collectDomSnapshot: cold.snapshot }))
+vi.mock('../src/slug/runtime.js', () => {
+  cold.slug()
+  return { buildSlugBackend: vi.fn() }
+})
 vi.mock('../src/windfoil/mixed.js', () => {
   cold.mixed()
   return {}
@@ -39,6 +44,7 @@ it('loads analytic geometry during capture even for supplied outlines without a 
   reject(new Error('stop capture'))
   await expect(pending).rejects.toThrow('stop capture')
   expect(cold.mixed).toHaveBeenCalledOnce()
+  expect(cold.slug).toHaveBeenCalledOnce()
   expect(started).toBe(1)
   expect(cold.color).not.toHaveBeenCalled()
 })
@@ -81,4 +87,5 @@ it('loads the colour texture helper while rasterizing an emoji', async () => {
   await expect(pending).rejects.toThrow('stop raster')
   expect(cold.color).toHaveBeenCalledOnce()
   expect(cold.mixed).not.toHaveBeenCalled()
+  expect(cold.slug).not.toHaveBeenCalled()
 })

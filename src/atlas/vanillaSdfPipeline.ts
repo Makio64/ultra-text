@@ -32,7 +32,10 @@ struct Vertex { @builtin(position) pos: vec4f, @location(0) uv: vec2f, @location
 `
 
 export interface VanillaSdfPipelineOptions {
-  /** Color attachment format. Defaults to bgra8unorm. */
+  /**
+   * Color attachment format. Defaults to bgra8unorm. The `-srgb` formats receive linear
+   * colors, all others (rgba16float included) the sRGB values of the CSS colors.
+   */
   format?: string
   /** Match an existing multisampled render pass. */
   sampleCount?: number
@@ -58,10 +61,10 @@ export interface VanillaSdfDevice extends Pick<
   createRenderPipelineAsync?(descriptor: object): Promise<VanillaSdfPipeline['pipeline']>
   createBindGroup(descriptor: object): unknown
   readonly queue: {
-    writeBuffer(buffer: unknown, offset: number, data: ArrayBufferView): void
+    writeBuffer(buffer: unknown, offset: number, data: BufferSource & ArrayBufferView): void
     writeTexture(
       destination: object,
-      data: ArrayBufferView,
+      data: BufferSource & ArrayBufferView,
       layout: object,
       size: [number, number],
     ): void
@@ -104,7 +107,7 @@ const STRIDE = 40
 
 // Bake clips and support trims into the static quad once. Keep UVs in float
 // after clipping so a subtexel trim does not shift the contours.
-function vertices(glyphs: VanillaGlyphInstances): Uint8Array {
+function vertices(glyphs: VanillaGlyphInstances): Uint8Array<ArrayBuffer> {
   const { count, rects, uvRects, clips, colors, trims, metadata, metaItemSize, uniformZ } = glyphs
   const bytes = new Uint8Array(count * STRIDE)
   const values = new Float32Array(bytes.buffer)
@@ -259,7 +262,8 @@ function wrap(
             })
             shared = { texture, refs: 1 }
             uploads.set(atlas, shared)
-            device.queue.writeTexture({ texture }, data!, { bytesPerRow: width }, [width, height])
+            const texels = data as Uint8Array<ArrayBuffer>
+            device.queue.writeTexture({ texture }, texels, { bytesPerRow: width }, [width, height])
           }
         }
         // GPUBufferUsage.COPY_DST | UNIFORM / VERTEX

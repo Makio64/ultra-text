@@ -57,12 +57,29 @@ export const C2 = 0.682171111
 export const C3 = 0.305306011
 export const LUMINANCE = [0.2126, 0.7152, 0.0722] as const
 
-const NAMED_COLORS: Record<string, number> = {}
-for (const entry of 'black:0,white:ffffff,red:ff0000,green:8000,blue:ff,gray:808080,grey:808080,silver:c0c0c0,yellow:ffff00,cyan:ffff,aqua:ffff,magenta:ff00ff,fuchsia:ff00ff,orange:ffa500,purple:800080,rebeccapurple:663399,navy:80,teal:8080,maroon:800000,olive:808000,lime:ff00'.split(
-  ',',
-)) {
-  const [name, hex] = entry.split(':')
-  NAMED_COLORS[name!] = parseInt(hex!, 16)
+// A literal keeps callers that only read capturedRootStyles free of colour parsing.
+const NAMED_COLORS: Record<string, number> = {
+  black: 0x000000,
+  white: 0xffffff,
+  red: 0xff0000,
+  green: 0x008000,
+  blue: 0x0000ff,
+  gray: 0x808080,
+  grey: 0x808080,
+  silver: 0xc0c0c0,
+  yellow: 0xffff00,
+  cyan: 0x00ffff,
+  aqua: 0x00ffff,
+  magenta: 0xff00ff,
+  fuchsia: 0xff00ff,
+  orange: 0xffa500,
+  purple: 0x800080,
+  rebeccapurple: 0x663399,
+  navy: 0x000080,
+  teal: 0x008080,
+  maroon: 0x800000,
+  olive: 0x808000,
+  lime: 0x00ff00,
 }
 
 const clamp01 = (v: number): number => Math.min(1, Math.max(0, v))
@@ -84,7 +101,7 @@ const lightnessRgb = (r: number, g: number, b: number): number =>
       LUMINANCE[2] * srgbToLinear(b),
   )
 const lightnessOf = (c: Rgb): number => lightnessRgb(c[0], c[1], c[2])
-const rgbFromInt = (hex: number): Rgba => {
+const rgbFromInt = (hex: number): [number, number, number, number] => {
   const n = Math.floor(hex)
   return [((n >> 16) & 255) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255, 1]
 }
@@ -98,7 +115,7 @@ const chVal = (c: string | undefined, max: number, def = 0): number =>
 function parseStringColor(value: string): [number, number, number, number] | null {
   const s = value.trim().toLowerCase()
   const named = NAMED_COLORS[s]
-  if (named !== undefined) return [...rgbFromInt(named)] as [number, number, number, number]
+  if (named !== undefined) return rgbFromInt(named)
   if (s.startsWith('#')) {
     const n = s.length - 1
     let hex = n === 3 || n === 4 || n === 6 || n === 8 ? Number('0x' + s.slice(1)) : NaN

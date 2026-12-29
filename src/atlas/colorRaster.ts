@@ -239,7 +239,7 @@ export function createColorRaster(
       CanvasRenderingContext2D | null,
       RasterPainter | undefined,
     ],
-  ): void {
+  ): void | Promise<void> {
     downscaleProbe =
       tested.length > 0 &&
       measuredCount > tested.length &&
@@ -270,14 +270,18 @@ export function createColorRaster(
         for (const glyph of probeGlyphs) targetPainter.draw(glyph, false, fill)
         return targetContext.getImageData(0, 0, sw, sh).data
       }
-      dark = probePass('#000')
-      targetContext.clearRect(0, 0, sw, sh)
-      light = probePass('#fff')
-      const probeColored = classifyColorBandSlots(light, dark, sw, probeGlyphs)
-      for (let i = 0; i < probeGlyphs.length; i++) {
-        if (probeColored[i]) testedPassed++
-        else tested[i]!.flags = 2
+      const finish = (): void => {
+        targetContext.clearRect(0, 0, sw, sh)
+        light = probePass('#fff')
+        const probeColored = classifyColorBandSlots(light, dark!, sw, probeGlyphs)
+        for (let i = 0; i < probeGlyphs.length; i++) {
+          if (probeColored[i]) testedPassed++
+          else tested[i]!.flags = 2
+        }
       }
+      dark = probePass('#000')
+      if (options.yieldColorProbe) return options.yieldColorProbe().then(finish)
+      finish()
     }
   }
 
@@ -474,13 +478,20 @@ export function createColorRaster(
       colorBand = { top: bandTop, height: bandHeight, data: bandData }
     }
     if (!rasterRgbaCache.has(canvas) && !deferredBleed) {
-      if (bandTop === 0 && bleedHeight === ch) {
-        rasterRgbaCache.set(canvas, white)
-      } else if (cpuPixelRead && bleedHeight === bandHeight) {
-        const top =
-          bandTop > 0 ? context.getImageData(0, 0, cw, bandTop).data : new Uint8ClampedArray(0)
-        rasterRgbaCache.set(canvas, { top, bottom: white })
-      }
+      if (cpuPixelRead) {
+        // The canvas has no copied emoji on it. All its rows are kept here, those left free for
+        // later emoji too, and in two parts: a worker may take a joined copy and then fail.
+        let bottom = white
+        if (bleedHeight < bandHeight) {
+          bottom = new Uint8ClampedArray(cw * bandHeight * 4)
+          bottom.set(white)
+        }
+        rasterRgbaCache.set(canvas, {
+          top:
+            bandTop > 0 ? context.getImageData(0, 0, cw, bandTop).data : new Uint8ClampedArray(0),
+          bottom,
+        })
+      } else if (bandTop === 0 && bleedHeight === ch) rasterRgbaCache.set(canvas, white)
     }
     return colorBand
   }

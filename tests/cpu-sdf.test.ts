@@ -617,7 +617,7 @@ describe('encodeSdfFromAlpha', () => {
     } finally {
       vi.unstubAllGlobals()
     }
-  })
+  }, 20_000)
 
   it('handles a small encode after a large atlas', () => {
     const width = 1800

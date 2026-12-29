@@ -1,7 +1,7 @@
 import { withImmutableCapture } from '../dom/markup.js'
 import { collectDomSnapshot } from '../dom/snapshot.js'
-import { waitForHostFonts } from '../dom/textHost.js'
 import type { GlyphRequest } from '../types.js'
+import { abortable } from '../windfoil/abortable.js'
 import { encodeBakedSdf } from './bakedSdf.js'
 import { createGlyphReveal } from './glyphReveal.js'
 import { rasterizeGlyphAtlas, releaseCanvas, type RasterizeOptions } from './rasterize.js'
@@ -26,7 +26,7 @@ export interface BakeSdfLinesOptions extends Pick<
 export async function bakeSdfLines(
   elements: readonly HTMLElement[],
   options: BakeSdfLinesOptions = {},
-): Promise<Uint8Array> {
+): Promise<Uint8Array<ArrayBuffer>> {
   const { signal, bakeSize = 96 } = options
   signal?.throwIfAborted()
   const first = elements[0]
@@ -34,8 +34,8 @@ export async function bakeSdfLines(
   const doc = first.ownerDocument
   // Flush style once so web fonts used by newly mounted captions start loading.
   first.getBoundingClientRect()
-  await waitForHostFonts(doc, signal ? [signal] : [])
-  signal?.throwIfAborted()
+  const fonts = doc.fonts as FontFaceSet | undefined
+  await abortable(Promise.resolve(fonts?.ready), signal)
 
   const requests = new Map<string, GlyphRequest>()
   const lines = elements.map((element, index) => {
@@ -63,8 +63,16 @@ export async function bakeSdfLines(
   if (!lines.some(({ reveal }) => reveal.length))
     throw new Error('bakeSdfLines: at least one layout must contain visible text')
 
+  // Live text settles for the fallback of a web font that fails. A file is kept, so it must not.
+  const texts = new Map<string, string>()
+  for (const { font, character } of requests.values())
+    texts.set(font.canvasFont, (texts.get(font.canvasFont) ?? '') + character)
+  if (fonts) await abortable(Promise.all(Array.from(texts, (args) => fonts.load(...args))), signal)
+
   const raster = await rasterizeGlyphAtlas(doc, [...requests.values()], {
     ...options,
+    // A file keeps the size that was asked for: glyphs that do not fit are an error.
+    adaptiveBakeSize: false,
     colorGlyphs: 'none',
     trimSideBearings: true,
     gpuUpload: false,

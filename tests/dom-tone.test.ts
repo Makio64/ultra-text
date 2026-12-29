@@ -1603,6 +1603,11 @@ describe('the tone option of DomSdf and Text', () => {
 
   it('parses named, hex, rgb, and hsl colors without invoking canvas probing', () => {
     const getContext = vi.spyOn(HTMLCanvasElement.prototype, 'getContext')
+    expect(parseCssColor(document, 'black')).toEqual([0, 0, 0, 1])
+    expect(parseCssColor(document, 'GREEN')).toEqual([0, 128 / 255, 0, 1])
+    expect(parseCssColor(document, 'gray')).toEqual(parseCssColor(document, 'grey'))
+    expect(parseCssColor(document, 'aqua')).toEqual(parseCssColor(document, 'cyan'))
+    expect(parseCssColor(document, 'fuchsia')).toEqual(parseCssColor(document, 'magenta'))
     expect(parseCssColor(document, 'rebeccapurple')).toEqual([
       0x66 / 255,
       0x33 / 255,

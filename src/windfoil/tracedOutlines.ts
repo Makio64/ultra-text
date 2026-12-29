@@ -309,8 +309,7 @@ export function createTracedOutlineProvider(
       : null
   const cache = new Map<string, WindfoilGlyphOutline | null>()
   let epoch = 0
-  let cachedCanvas: HTMLCanvasElement | null = null
-  let cachedContext: CanvasRenderingContext2D | null = null
+  let idle: { canvas: HTMLCanvasElement; context: CanvasRenderingContext2D } | null = null
   /** The batches still open to requests of this task, by signal. */
   const open = new Map<AbortSignal, Batch>()
   const earlyListeners = new Map<AbortSignal, EarlyMissingListener>()
@@ -409,31 +408,26 @@ export function createTracedOutlineProvider(
         if (ready) cache.set(request.key, outline)
       }
 
-      let canvas: HTMLCanvasElement
-      let context: CanvasRenderingContext2D | null
-      if (cachedCanvas?.ownerDocument === document && cachedContext) {
-        canvas = cachedCanvas
-        canvas.width = 1
-        canvas.height = 1
-        // An earlier batch's shaped language; the size reset cleared the rest.
-        canvas.removeAttribute('lang')
-        document.documentElement.append(canvas)
-        context = cachedContext
-      } else {
-        canvas = createCanvas(document)
-        context = canvas.getContext('2d', { willReadFrequently: true })
-        if (context) {
-          cachedCanvas = canvas
-          cachedContext = context
-        }
-      }
+      // Separate signals can overlap while tracing. Only a finished batch lends its canvas.
+      let cached = idle?.canvas.ownerDocument === document ? idle : null
+      idle = null
+      const canvas = cached?.canvas ?? createCanvas(document)
       try {
+        if (cached) {
+          canvas.width = 1
+          canvas.height = 1
+          // An earlier batch's shaped language; the size reset cleared the rest.
+          canvas.lang = ''
+          document.documentElement.append(canvas)
+        }
+        const context = cached?.context ?? canvas.getContext('2d', { willReadFrequently: true })
         if (!context) {
           // Not cached: the whole capture falls back to SDF, and a later build may try again.
           for (const [list] of groups.values())
             for (const request of list) results.set(request.key, null)
           return results
         }
+        cached ??= { canvas, context }
         let current: FontStyleSnapshot | null = null
         const accepted = new Map<FontStyleSnapshot, boolean>()
         /** Applies a request's font as the rasterizer does; false when the canvas rejected it. */
@@ -493,6 +487,7 @@ export function createTracedOutlineProvider(
           }
           // The SDF slot's metrics, measured at the captured font's own size.
           const scale = size / bake
+          shapeAs(list[0]!)
           const { fontBoundingBoxAscent: fa0, fontBoundingBoxDescent: fd0 } = context.measureText(
             list[0]!.character,
           )
@@ -980,8 +975,18 @@ export function createTracedOutlineProvider(
                 for (const shard of shards)
                   if (shard.length > 0) packedSheets.push(...packSkyline(shard))
               }
+              // A shard may spill into a short sheet. Start the heavier sheets first while
+              // the main thread is still drawing. Leave the small spill sheets to the end.
+              if (shardCount > 1 && packedSheets.length > shardCount) {
+                packedSheets.sort((a, b) => b[1] * b[2] - a[1] * a[2])
+              }
               resizeSheets(packedSheets)
               for (let sheetIndex = 0; sheetIndex < packedSheets.length; sheetIndex++) {
+                // Spills reuse the prepared workers, including when the caller disables yields.
+                if (shardCount > 1 && sheetIndex >= shardCount) {
+                  await inFlight[sheetIndex - shardCount]
+                  throwIfAborted(signal)
+                }
                 const sheet = packedSheets[sheetIndex]!
                 const pending = flushSheet(sheet[0], sheet[1], sheet[2])
                 if (pending) await pending
@@ -996,10 +1001,6 @@ export function createTracedOutlineProvider(
                 await finishGlyph(item[0], item[1], false)
               }
             }
-            for (const glyph of retries) {
-              throwIfAborted(signal)
-              await finishGlyph(glyph, boxOf(glyph[3], margin + size / 2), true)
-            }
           } catch (error) {
             if (inFlight.length > 0) await Promise.allSettled(inFlight)
             throw error
@@ -1009,6 +1010,11 @@ export function createTracedOutlineProvider(
             notifyEarlyMissing()
             await Promise.all(inFlight)
           }
+          // Workers and their main-thread fallback can report clipping after the last post.
+          for (const glyph of retries) {
+            throwIfAborted(signal)
+            await finishGlyph(glyph, boxOf(glyph[3], margin + size / 2), true)
+          }
         }
         return results
       } finally {
@@ -1017,6 +1023,7 @@ export function createTracedOutlineProvider(
         canvas.width = 0
         canvas.height = 0
         canvas.remove()
+        if (cached) idle = cached
       }
     } finally {
       earlyListeners.delete(signal)

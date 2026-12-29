@@ -1,5 +1,16 @@
-import { Group, InstancedBufferAttribute, Mesh, type InstancedBufferGeometry } from 'three/webgpu'
-import type { AnalyticContentBundle, DomExtrasModuleType } from '../dom/domAnalytic.js'
+import {
+  Group,
+  InstancedBufferAttribute,
+  Mesh,
+  type InstancedBufferGeometry,
+  type WebGPURenderer,
+} from 'three/webgpu'
+import type {
+  AnalyticBuildCallbacks,
+  AnalyticContentBundle,
+  AnalyticRetainedResult,
+  DomExtrasModuleType,
+} from '../dom/domAnalytic.js'
 import type * as ReflowModule from '../text/reflow.js'
 import type { ReflowState } from '../text/reflow.js'
 import type { ResolvedTextTone } from '../text/tone.js'
@@ -12,8 +23,10 @@ import type {
   SdfDropShadowOptions,
   SdfMotionOptions,
   SdfOutlineOptions,
+  WindfoilOptions,
 } from '../types.js'
-import type { WindfoilBackend } from './runtime.js'
+import type { TracedOutlines } from './tracedOutlines.js'
+import type { WindfoilBackend, WindfoilBuildOptions } from './runtime.js'
 import type { WindfoilGlyphHeader } from './preprocess.js'
 import type { GlyphTextMaterial, GlyphKeepHook } from '../text/GlyphTextMaterial.js'
 import { isAnimatedMotion } from '../text/GlyphTextMaterial.js'
@@ -53,6 +66,99 @@ export type PatchMatchesPrev = (
   patch: SnapshotIncrementalPatch,
   prev: DomLayoutSnapshot | null,
 ) => boolean
+
+export async function buildAnalytic(
+  renderer: WebGPURenderer,
+  doc: Document,
+  snapshot: DomLayoutSnapshot,
+  opts: DomSdfOptions,
+  backendKind: 'windfoil' | 'slug',
+  analytic: WindfoilOptions,
+  headroom: boolean,
+  existingTraced: TracedOutlines | null,
+  resetAtlas: boolean,
+  signal: AbortSignal,
+  throwIfAborted: (s: AbortSignal) => void,
+  callbacks: AnalyticBuildCallbacks,
+): Promise<AnalyticRetainedResult> {
+  let provider = analytic.outlineProvider
+  if (provider !== undefined && typeof provider !== 'function') {
+    throw new TypeError(
+      `DomSdf: textBackend "${backendKind}" requires ${backendKind}.outlineProvider`,
+    )
+  }
+  let traced = existingTraced
+  const createdTraced = !traced && !provider
+  let resolved: WindfoilBuildOptions
+  if (provider) {
+    resolved = { ...analytic, outlineProvider: provider }
+  } else {
+    if (!traced) {
+      const { createTracedOutlineProvider } =
+        (await callbacks.preloadTraced) ?? (await callbacks.loadTraced())
+      throwIfAborted(signal)
+      traced ??= createTracedOutlineProvider(
+        doc,
+        opts.colorGlyphs === undefined ? {} : { colorGlyphs: opts.colorGlyphs },
+      )
+    } else if (resetAtlas) traced.clear()
+    provider = traced.provider
+    resolved = {
+      ...analytic,
+      fallback: analytic.fallback ?? 'sdf-glyphs',
+      outlineProvider: provider,
+    }
+  }
+  try {
+    const build = (await callbacks.preloadBackend) ?? (await callbacks.loadBackend(backendKind))
+    return {
+      retained: await build(renderer, snapshot.requests, resolved, signal, {
+        build: callbacks.buildAtlas,
+        ...(callbacks.appendAtlas ? { append: callbacks.appendAtlas } : {}),
+        effects: opts,
+        headroom,
+      }),
+      traced,
+    }
+  } catch (error) {
+    if (createdTraced) traced?.dispose?.()
+    throw error
+  }
+}
+
+export async function applyAnalyticContent(
+  snapshot: DomLayoutSnapshot,
+  backend: WindfoilBackend,
+  options: DomSdfOptions,
+  motion: SdfMotionOptions,
+  tone: ResolvedTextTone | null,
+  currentContent: AnalyticContentBundle | null,
+  canUpdateInPlace: boolean,
+  extrasMod: DomExtrasModuleType | null,
+  signal: AbortSignal,
+  throwIfAborted: (s: AbortSignal) => void,
+  patch?: AnalyticIncrementalPatch | null,
+  patchMatchesPrev?: PatchMatchesPrev | null,
+): Promise<AnalyticContentBundle | null> {
+  const wantGlyphEm = !!tone?.dilationPx
+  const prevGlyphEm = currentContent ? !!currentContent.m.tone?.dilates : null
+  if (canUpdateInPlace && currentContent) {
+    backend.setGlyphEm(wantGlyphEm)
+    let updated: boolean
+    try {
+      updated = currentContent.u(snapshot, backend, motion, tone, patch, patchMatchesPrev)
+    } catch (error) {
+      backend.setGlyphEm(prevGlyphEm!)
+      throw error
+    }
+    if (updated) return null
+    backend.setGlyphEm(prevGlyphEm!)
+  }
+  // Keep the cancellation boundary before allocating a replacement mesh.
+  await Promise.resolve()
+  throwIfAborted(signal)
+  return createAnalytic(snapshot, backend, options, motion, tone, extrasMod, prevGlyphEm)
+}
 
 export function syncMergedRects(
   ext: ReturnType<typeof createExtraTextParts> | undefined,
@@ -1020,7 +1126,7 @@ export function createExtraTextParts(
 
 const hasGeomAttr = (g: InstancedBufferGeometry, n: string): boolean => g.hasAttribute(n)
 
-export function createAnalyticContentBundle(
+export function createAnalytic(
   snapshot: DomLayoutSnapshot,
   backend: WindfoilBackend,
   options: DomSdfOptions,

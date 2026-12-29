@@ -498,6 +498,99 @@ describe("Hybrid SDF<->Slug backend (textBackend: 'auto')", () => {
     domSdf.dispose()
   })
 
+  it.each([
+    [32, 64, 'sdf'],
+    [63.999, 64, 'slug'], // In the transition overlap, keep both.
+    [64, 64, 'slug'],
+    [80, 64, 'slug'],
+    [80, 96, 'sdf'],
+  ] as const)(
+    'resolves a %ipx upper bound with a %ipx switch to %s',
+    async (maxProjectedEmPx, sdfBelowPx, expected) => {
+      stubCanvas2d()
+      const source = document.body.appendChild(document.createElement('div'))
+      source.setAttribute('data-text-block', '')
+      source.textContent = 'AB'
+      mockRangeBoxes(source)
+      const backend = Object.assign(Object.create(WebGPUBackend.prototype) as object, {
+        isWebGPUBackend: true,
+        has: () => false,
+        destroyAttribute: () => undefined,
+      })
+      const gpu = {
+        initialized: true,
+        backend,
+        info: { destroyAttribute: () => undefined },
+      } as unknown as WebGPURenderer
+      const provider = vi.fn(() => ({
+        unitsPerEm: 10,
+        ascent: 10,
+        descent: 0,
+        bbox: [0, 0, 10, 10] as const,
+        quadratics: [
+          0, 0, 5, 0, 10, 0, 10, 0, 10, 5, 10, 10, 10, 10, 5, 10, 0, 10, 0, 10, 0, 5, 0, 0,
+        ],
+      }))
+      const text = await DomSdf.create(gpu, source, {
+        textBackend: 'auto',
+        maxProjectedEmPx,
+        bakeSize: 128,
+        windfoil: { sdfBelowPx: 160 },
+        slug: { outlineProvider: provider, sdfBelowPx },
+        atlasMode: 'cpu',
+        cpuWorker: false,
+        observe: false,
+      })
+      expect(text.options.textBackend).toBe('auto')
+      expect(text.stats.textBackend).toBe(expected)
+      expect(text.atlasTexture).not.toBeNull()
+      await text.rebuild({ atlas: true })
+      expect(text.stats.textBackend).toBe(expected)
+      expect(provider.mock.calls.length > 0).toBe(expected === 'slug')
+      text.dispose()
+    },
+  )
+
+  it('validates the maximum only for auto and respects an explicit Slug backend', async () => {
+    stubCanvas2d()
+    const source = document.body.appendChild(document.createElement('div'))
+    source.setAttribute('data-text-block', '')
+    source.textContent = 'A'
+    mockRangeBoxes(source)
+    const backend = Object.assign(Object.create(WebGPUBackend.prototype) as object, {
+      isWebGPUBackend: true,
+      has: () => false,
+      destroyAttribute: () => undefined,
+    })
+    const gpu = {
+      initialized: true,
+      backend,
+      info: { destroyAttribute: () => undefined },
+    } as unknown as WebGPURenderer
+    for (const maxProjectedEmPx of [0, -2, NaN, Infinity]) {
+      await expect(
+        DomSdf.create(gpu, source, {
+          textBackend: 'auto',
+          maxProjectedEmPx,
+          observe: false,
+          atlasMode: 'cpu',
+          cpuWorker: false,
+        }),
+      ).rejects.toThrow(/maxProjectedEmPx/)
+    }
+    const provider = vi.fn(() => null)
+    const text = await DomSdf.create(gpu, source, {
+      textBackend: 'slug',
+      maxProjectedEmPx: 1,
+      slug: { outlineProvider: provider, fallback: 'sdf-glyphs' },
+      atlasMode: 'cpu',
+      cpuWorker: false,
+      observe: false,
+    })
+    expect(provider).toHaveBeenCalled()
+    text.dispose()
+  })
+
   it('probes WebGPU and initializes uninitialized renderer before resolving auto to slug or sdf', async () => {
     stubCanvas2d()
     const source = document.body.appendChild(document.createElement('div'))

@@ -38,18 +38,21 @@ import {
   fastWStart,
   fastWWidth,
   fastXs,
+  fontParts,
   fontRequestKey,
   fontsReadyState,
-  formatCanvasFont,
+  familyLanguage,
   getSharedReqEntry,
   inset,
   isHidden,
   isNativeFn,
   kernFastWords,
+  languageOf,
   offLayoutGrid,
   parsePx,
   pendingMultiRoots,
   physicalAlign,
+  readFont,
   resolveSingleBlockTarget,
   runFastTextNode,
   runSlowRangeTextNode,
@@ -147,6 +150,7 @@ type MultiBlockEntry = [
   sd: CSSStyleDeclaration | undefined,
   nw: NowrapBlockMetrics | null,
   hc: boolean,
+  language: string | undefined,
 ]
 
 type MultiBlockCache = readonly [
@@ -167,13 +171,7 @@ type MultiBlockCache = readonly [
     width: number,
     height: number,
   ],
-  rmeta: readonly [
-    attrCount: number,
-    styleAttr: string | null,
-    className: string,
-    id: string,
-    depthAttr: string | null,
-  ],
+  rmeta: RootMeta,
   sig: string,
   rs: CSSStyleDeclaration | undefined,
   rss: StyleSnapshot | undefined,
@@ -235,7 +233,7 @@ type SingleBlockCache = readonly [
   osc: unknown,
   ds: number,
   cr: readonly [number, number, number, number, number, number],
-  rm: readonly [number, string | null, string, string, string | null],
+  rm: RootMeta,
   sig: string,
   rs: CSSStyleDeclaration | undefined,
   rvs: StyleSnapshot | undefined,
@@ -489,12 +487,16 @@ function resolveRootInvariant(
     : [false, null]
 }
 
-const elMetaOf = (el: Element): readonly [number, string | null, string, string, string | null] => [
+/** A root as its capture found it: attribute count, style, class, id, depth, inherited language. */
+type RootMeta = readonly [number, string | null, string, string, string | null, string]
+
+const elMetaOf = (el: Element): RootMeta => [
   el.attributes.length,
   el.getAttribute('style'),
   el.className,
   el.id,
   depthAttrOf(el),
+  languageOf(el),
 ]
 
 const rootBgOf = (
@@ -606,7 +608,7 @@ function validIncEnv(
   fss: number,
   osc: unknown,
   ds: number,
-  rm: readonly [number, string | null, string, string, string | null],
+  rm: RootMeta,
   ss: string,
   rs: CSSStyleDeclaration | undefined,
   rvs: StyleSnapshot | undefined,
@@ -633,6 +635,7 @@ function validIncEnv(
     root.className !== rm[2] ||
     root.id !== rm[3] ||
     depthAttrOf(root) !== rm[4] ||
+    languageOf(root) !== rm[5] ||
     stylesheetSignature(root) !== ss ||
     (rs &&
       (rs.backgroundColor !== rbg[1] ||
@@ -920,17 +923,11 @@ export function hydrateMultiBlockCache(
       ownStyle,
       nowrap,
       block.hasAttribute('class'),
+      tmpl[26],
     ]
   }
   const [rootBoxInvariant, rootParentMeta] = resolveRootInvariant(root, rootStyle, rootRect, view)
-  const extraRequests = options.extraGlyphs
-    ? collectExtraRequests(
-        options.extraGlyphs,
-        entries.map((e) => e[12][1]),
-        options.textBackend,
-        reqMap,
-      )
-    : undefined
+  const extraRequests = collectExtraRequests(options.extraGlyphs, reqMap)
   const cache: MultiBlockCache = [
     root,
     optKey,
@@ -1074,7 +1071,6 @@ function runZeroLayoutNowrapBlock(
     color,
     z,
   ] = inline
-  me[5]()
   const wordCount = scanFastWords(textData, layoutFont, letterSpacing, widths, asciiWidths, me[2])
   if (wordCount <= 0 || fastHasConsecSpace) return null
   kernWords(
@@ -1090,7 +1086,7 @@ function runZeroLayoutNowrapBlock(
     pairWidths,
     textData,
     me,
-    me[7]() ? me[1] : undefined,
+    me[6]() ? me[1] : undefined,
   )
 
   const spaceCss =
@@ -1216,34 +1212,11 @@ function buildInlineFromStyle(
   textDepth: number,
   textBackend: DomTextBackend | undefined,
   me: ReturnType<typeof createMeasureEnv>,
+  element: Element,
 ): InlineStyle {
-  const family = style.fontFamily
-  const size = parsePx(style.fontSize, 16)
-  const weight = style.fontWeight || '400'
-  const fontStyle = style.fontStyle || 'normal'
-  const stretch = style.fontStretch || 'normal'
-  const rawVariant = style.fontVariant
-  const variant = rawVariant || style.fontVariantCaps || 'normal'
-  const kerning = style.fontKerning || 'auto'
-  const featureSettings = style.fontFeatureSettings || 'normal'
-  const variationSettings = style.fontVariationSettings || 'normal'
-  const opticalSizing = style.fontOpticalSizing || 'auto'
-  const key = `${family}|${weight}|${fontStyle}|${stretch}|${variant}|${kerning}|${featureSettings}|${variationSettings}|${opticalSizing}`
-  const font: FontStyleSnapshot = {
-    key,
-    canvasFont: formatCanvasFont(family, weight, fontStyle, rawVariant, bakeSize),
-    family,
-    weight,
-    style: fontStyle,
-    stretch,
-    variant,
-    kerning,
-    featureSettings,
-    variationSettings,
-    opticalSizing,
-    size,
-  }
-  const layoutFont = formatCanvasFont(family, weight, fontStyle, rawVariant, size)
+  const parts = fontParts(style)
+  const [font, layoutFont] = readFont(style, parts, bakeSize, familyLanguage(parts[0], element))
+  const size = font.size
   let wt = sharedWidthTables.get(layoutFont)
   if (!wt) {
     if (sharedWidthTables.size >= MAX_SHARED_FONT_CACHES) sharedWidthTables.clear()
@@ -1313,21 +1286,14 @@ function makeIncGrid(trackBlock: boolean, rootLeft: number, deviceScale: number)
 
 function collectExtraRequests(
   extraGlyphs: string | undefined,
-  fonts: Iterable<FontStyleSnapshot>,
-  textBackend: DomTextBackend | undefined,
   reqMap: ReadonlyMap<string, GlyphRequest>,
 ): readonly GlyphRequest[] | undefined {
   if (!extraGlyphs) return undefined
-  const extra = new Map<string, GlyphRequest>()
-  for (const ch of glyphClusters(extraGlyphs)) {
-    if (/^\s$/u.test(ch)) continue
-    for (const font of fonts) {
-      const key = `${fontRequestKey(font, textBackend)}\u0000${ch}`
-      const req = reqMap.get(key)
-      if (req && !extra.has(key)) extra.set(key, req)
-    }
-  }
-  return extra.size > 0 ? Array.from(extra.values()) : undefined
+  // Keep each localized variant, without rebuilding keys from the base inline font.
+  const chars = new Set(glyphClusters(extraGlyphs))
+  return Array.from(reqMap.values()).filter(
+    (r) => !r.shaping && !r.rotation && chars.has(r.character),
+  )
 }
 
 function rebuildIncrementalRequests(
@@ -1774,7 +1740,17 @@ export function hydrateSingleBlockCache(
     if (!inl) {
       const pStyle = styleByEl.get(parent)!
       const pOp = opByEl.get(parent)!
-      inl = buildInlineFromStyle(doc, pStyle, pOp, bakeSize, invScale, textDepth, textBackend, me)
+      inl = buildInlineFromStyle(
+        doc,
+        pStyle,
+        pOp,
+        bakeSize,
+        invScale,
+        textDepth,
+        textBackend,
+        me,
+        parent,
+      )
       inlineByEl.set(parent, inl)
     }
     const builtRun = makeSingleRunFromNode(
@@ -1797,14 +1773,7 @@ export function hydrateSingleBlockCache(
   if (cursor !== glyphs.length) return
 
   const reqMap = new Map(snapshot.requests.map((r) => [r.key, r] as const))
-  const extraRequests = options.extraGlyphs
-    ? collectExtraRequests(
-        options.extraGlyphs,
-        runs.map((r) => r[3][1]),
-        textBackend,
-        reqMap,
-      )
-    : undefined
+  const extraRequests = collectExtraRequests(options.extraGlyphs, reqMap)
   const g0Clip = glyphs[0]?.clip ?? [0, 0, 0, 0]
   const nextCache: SingleBlockCache = [
     root,
@@ -1841,7 +1810,7 @@ export function hydrateSingleBlockCache(
 }
 
 /** @internal Hydrates incremental cache for single- or multi-block snapshots. */
-export function hydrateIncrementalCache(
+export function hydrateCache(
   snapshot: DomLayoutSnapshot,
   root: HTMLElement,
   options: DomSdfOptions,
@@ -2073,7 +2042,6 @@ function runSingleBlockIncremental(
   const liveTmplPrefix = tmplPrefixOf(rootRect.height, rootLeft, deviceScale, invScale, options)
   const snapEpoch = allocateSnapEpoch()
   const me = createMeasureEnv(document, view, true, true)
-  me[5]()
   const [range, reusedRange] = createRangeForRead(document, true)
   const st = createSequenceTracker()
   let knownRequests = knownRequestsByCache.get(cache)
@@ -2108,6 +2076,7 @@ function runSingleBlockIncremental(
   const immutable = isImmutableCapture()
 
   const builtRuns: MutableGlyph[] = []
+  const replayed = new Map<string, GlyphRequest>()
   const rs = makeIncRangeCtx(
     options,
     snapEpoch,
@@ -2120,7 +2089,7 @@ function runSingleBlockIncremental(
     liveTmplPrefix,
     range,
     builtRuns,
-    new Map(),
+    replayed,
     grid,
     me,
     st,
@@ -2142,7 +2111,13 @@ function runSingleBlockIncremental(
   let extraLineCount = 0
   let fallback = false
   let syncedAt = runCount
-  const rebuiltList: (readonly [number, Text, number, number, number])[] = []
+  const rebuiltList: (readonly [
+    k: number,
+    node: Text,
+    from: number,
+    to: number,
+    ...freshOrReplayed: (CachedFastTextGlyphs | undefined)[],
+  ])[] = []
   let syncedSuffixRun:
     | readonly [
         k: number,
@@ -2163,6 +2138,7 @@ function runSingleBlockIncremental(
     syncedAt = fromIdx
     for (let m = fromIdx; m < runCount; m++) {
       const mr = runs[m]!
+      if (!mr[4]) continue
       const ml = mr[11].length
       if (ml > 0) extraLineCount += mr[18] > 0 ? ml - 1 : ml
       const sb = mr[14]
@@ -2177,10 +2153,11 @@ function runSingleBlockIncremental(
     const txt = tn.data
     const runStart = builtRuns.length
     const ncIdx = rs[22].length
+    const replays = rs[23].length
     if (!runFastTextNode(rs, run[3], tn, txt, runStart)) return false
     if (builtRuns.length > runStart && run[9] > 0 && rs[53] !== run[9]) return false
     applyRunBo(builtRuns, runStart, run[8])
-    rebuiltList.push([k, tn, runStart, builtRuns.length, rs[22].length > ncIdx ? ncIdx : -1])
+    rebuiltList.push([k, tn, runStart, builtRuns.length, rs[22][ncIdx]?.[1], rs[23][replays]?.[0]])
     return true
   }
 
@@ -2200,36 +2177,37 @@ function runSingleBlockIncremental(
         relBlockRect[1] !== blockRelRect[1] ||
         relBlockRect[2] !== blockRelRect[2]
       let prefixRunEnd = blockShifted ? 0 : firstDirtyRun
+      // A piece that the last edit moved has no line boxes yet: lay out again from there on. Any
+      // other can move while its neighbors stay, as a cell does when a column of a table grows.
+      const moved = (k: number): boolean => {
+        const run = runs[k]!
+        if (!run[4]) return run[7] > run[6]
+        range.selectNodeContents(liveNodes[k]!)
+        return !rectsMatchExact(range.getClientRects(), run[10])
+      }
+      for (let k = 0; k < prefixRunEnd; k++) if (moved(k)) prefixRunEnd = k
       if (prefixRunEnd > 0) {
         const lastPrefix = runs[prefixRunEnd - 1]!
-        range.selectNodeContents(liveNodes[prefixRunEnd - 1]!)
-        const rects = range.getClientRects()
-        if (!lastPrefix[4] || !rectsMatchExact(rects, lastPrefix[10])) {
+        if (!lastPrefix[4]) {
           prefixRunEnd = 0
         } else {
           prefixGlyphEnd = lastPrefix[7]
           dirtyStart = prefixGlyphEnd
           if (prefixGlyphEnd > 0) {
             const pGlyph = prevGlyphs[prefixGlyphEnd - 1]!
-            const lastLineKey = Math.round(lastPrefix[10][(lastPrefix[11].length - 1) * 4 + 1]! * 4)
-            st[3](lastLineKey, pGlyph.sequence + 1)
-            const seenPrefixLines = new Set<number>()
             for (let pk = 0; pk < prefixRunEnd; pk++) {
               const pr = runs[pk]!
-              const prRects = pr[10]
+              if (!pr[4]) continue
+              // Every line goes on counting: after a bigger font the text returns to the one before.
               for (let pli = 0; pli < pr[11].length; pli++) {
-                const lk = Math.round(prRects[pli * 4 + 1]! * 4)
-                if (lk !== lastLineKey) seenPrefixLines.add(lk)
+                st[3](Math.round(pr[10][pli * 4 + 1]! * 4), pr[11][pli])
               }
-              const cn = pr[4]
-              if (cn) addBounds(cn[27], cn[28], cn[29], cn[30])
+              const sb = pr[14]
+              addBounds(sb[0]!, sb[1]!, sb[2]!, sb[3]!)
               if (pr[19]) grid[2] = true
               if (pr[20]) grid[3] = true
             }
-            extraLineCount += seenPrefixLines.size
-            builtRuns.push(
-              shiftY !== 0 ? { ...pGlyph, lineBottom: pGlyph.lineBottom + shiftY } : { ...pGlyph },
-            )
+            builtRuns.push({ ...pGlyph, lineBottom: pGlyph.lineBottom + shiftY, clip })
             hasSentinelPrefix = true
             const lCn = lastPrefix[4]
             rs[44] = true
@@ -2244,9 +2222,8 @@ function runSingleBlockIncremental(
           }
         }
       }
-      if (firstDirtyRun === runCount && prefixRunEnd === 0) {
-        lastDirtyRun = runCount - 1
-      }
+      // Only the size changed: a piece kept as the beginning must not be kept again as the end.
+      if (firstDirtyRun === runCount) lastDirtyRun = runCount - 1
 
       for (let k = prefixRunEnd; k <= lastDirtyRun; k++) {
         if (!runRebuilt(k)) {
@@ -2259,7 +2236,7 @@ function runSingleBlockIncremental(
         let synced = lastDirtyRun === runCount - 1
         let lastNonSync = -1
         for (let k = runCount - 1; k > lastDirtyRun; k--) {
-          if (!runs[k]![4] && runs[k]![7] > runs[k]![6]) {
+          if (moved(k)) {
             lastNonSync = k
             break
           }
@@ -2297,7 +2274,7 @@ function runSingleBlockIncremental(
               inline[9],
               txt,
               me,
-              me[7]() ? me[1] : undefined,
+              me[6]() ? me[1] : undefined,
             )
             word[13] = true
           }
@@ -2546,7 +2523,18 @@ function runSingleBlockIncremental(
               fallback = true
               break
             }
-            rebuiltList.push([k, tn, suffixBuiltStart, builtRuns.length, -1])
+            rebuiltList.push([k, tn, suffixBuiltStart, builtRuns.length])
+            // The next piece breaks and spaces its words against the end of this one.
+            const last = clientRects[lineLen - 1]!
+            rs[44] = true
+            rs[45] = last.top
+            rs[46] = last.bottom
+            rs[47] = last.height
+            rs[42] = Math.round(last.top * 4)
+            rs[38] = trailSpace ? space : 0
+            rs[37] = trailSpace
+            rs[41] = !trailSpace
+            if (!trailSpace) rs[39] = false
           }
           if (synced) break
         }
@@ -2639,6 +2627,13 @@ function runSingleBlockIncremental(
     rtlReflow,
   )
 
+  // A node replays the glyphs an earlier capture read, also one superseded before it was shown.
+  // Its new letters never went through `requestKey`.
+  for (const [key, request] of replayed) {
+    if (requestMap.has(key)) continue
+    needsReqRebuild = true
+    ensureKnownRequests().set(key, request)
+  }
   const [nextRequestList, nextAtlasSignature, nextRequestMap] = finalizeIncRequests(
     needsReqRebuild,
     prevSnapshot,
@@ -2717,20 +2712,23 @@ function runSingleBlockIncremental(
       nextRuns[idx] = nr
     }
   }
-  for (const [k, tn, runStart, runEnd, ncIdx] of rebuiltList) {
+  for (const [k, tn, runStart, runEnd, fresh, replayed] of rebuiltList) {
     const r = runs[k]!
     const ngFrom = dirtyStart + runStart - sliceOffset
     const ngTo = dirtyStart + runEnd - sliceOffset
-    if (ncIdx >= 0) {
-      const entry = rs[22][ncIdx]![1]
-      entry[0] = liveClipCopy
-      entry[5] = ngFrom
-      entry[6] = ngTo
-      entry[7] = r[8]
-      setTmplSlice(entry, nextGlyphs, ngFrom, ngTo, immutable, liveClipCopy)
-      entry[2] = undefined
-      entry[4] = nextRequestMap
-      cachedFastGlyphs.set(tn, entry)
+    if (fresh) {
+      fresh[0] = liveClipCopy
+      fresh[5] = ngFrom
+      fresh[6] = ngTo
+      fresh[7] = r[8]
+      setTmplSlice(fresh, nextGlyphs, ngFrom, ngTo, immutable, liveClipCopy)
+      fresh[2] = undefined
+      fresh[4] = nextRequestMap
+      cachedFastGlyphs.set(tn, fresh)
+    }
+    // A piece back at its old place, as after a letter taken back, keeps the line boxes from there.
+    const entry = fresh ?? replayed
+    if (entry) {
       const built = makeSingleRunFromNode(
         tn,
         r[1],
@@ -2750,7 +2748,8 @@ function runSingleBlockIncremental(
     const nr = [...r] as [...SingleBlockRun]
     nr[0] = tn
     nr[2] = tn.data
-    nr[4] = ncIdx >= 0 || ngTo === ngFrom ? null : r[4]
+    // Its line boxes are those of the layout before: lay it out again at the next edit.
+    nr[4] = null
     nr[6] = ngFrom
     nr[7] = ngTo
     nextRuns[k] = nr
@@ -2848,7 +2847,7 @@ export function collectDomSnapshotIncremental(
 ): DomLayoutSnapshot {
   const fullCapture = () => {
     const snap = collectDomSnapshotSync(root, options)
-    hydrateIncrementalCache(snap, root, options)
+    hydrateCache(snap, root, options)
     return snap
   }
   if (!prevSnapshot) return fullCapture()
@@ -2857,7 +2856,7 @@ export function collectDomSnapshotIncremental(
   let singleCache = singleBlockCaches.get(prevSnapshot)
   let cache = singleCache ? undefined : multiBlockCaches.get(prevSnapshot)
   if (!singleCache && !cache) {
-    hydrateIncrementalCache(prevSnapshot, root, options)
+    hydrateCache(prevSnapshot, root, options)
     singleCache = singleBlockCaches.get(prevSnapshot)
     if (!singleCache) cache = multiBlockCaches.get(prevSnapshot)
   }
@@ -2943,6 +2942,7 @@ export function collectDomSnapshotIncremental(
     entry: MultiBlockEntry,
     fc: ChildNode,
   ): number => {
+    if (entry[23] !== undefined && entry[23] !== languageOf(el)) return 1
     const tn = fc as Text
     const tc = tn.data !== entry[2]
     const lac = el.attributes.length
@@ -3298,7 +3298,6 @@ export function collectDomSnapshotIncremental(
       ? tmplPrefix
       : tmplPrefixOf(liveRootHeight, rootLeft, deviceScale, invScale, options)
   const me = createMeasureEnv(document, view, true, nativeCanvas)
-  me[5]()
   let st: ReturnType<typeof createSequenceTracker> | undefined
   let range: Range | undefined
   let reusedRange = false
@@ -3328,6 +3327,7 @@ export function collectDomSnapshotIncremental(
     offCssGrid: boolean,
     offDevGrid: boolean,
     reqList: readonly GlyphRequest[],
+    language?: string | undefined,
   ]
   const results: DirtyResult[] = []
   let nextOffCssCount = offCssCount
@@ -3478,6 +3478,7 @@ export function collectDomSnapshotIncremental(
         grid[2],
         grid[3],
         reqList.length > 0 ? reqList : [],
+        rs[57],
       ])
     }
     if (nextOffCssCount > 0 !== offCssCount > 0 || nextOffDevCount > 0 !== offDevCount > 0) {
@@ -3515,6 +3516,7 @@ export function collectDomSnapshotIncremental(
       occ,
       odc,
       reqList,
+      language,
     ] = res
     const updatedEntry: MultiBlockEntry = [...prevEntry] as MultiBlockEntry
     updatedEntry[1] = tn
@@ -3525,6 +3527,7 @@ export function collectDomSnapshotIncremental(
     updatedEntry[17] = occ
     updatedEntry[18] = odc
     updatedEntry[19] = rel
+    updatedEntry[23] = language ?? prevEntry[23]
     const prevTmpl = cachedBlockTemplates.get(prevEntry[0])
     if (prevTmpl) {
       const tmpl: typeof prevTmpl = [...prevTmpl]
@@ -3540,6 +3543,7 @@ export function collectDomSnapshotIncremental(
       tmpl[19] = bh
       tmpl[20] = lineCount
       tmpl[21] = blockLayout
+      tmpl[26] = updatedEntry[23]
       setTmplSlice(tmpl, glyphs, 0, glyphs.length, immutable, clip)
       cachedBlockTemplates.set(prevEntry[0], tmpl)
     }

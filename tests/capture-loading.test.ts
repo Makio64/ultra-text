@@ -169,12 +169,13 @@ describe('optional capture loading', () => {
     vi.doMock('../src/atlas/shapeRaster.js', loadShapes)
     Object.defineProperty(document, 'fonts', {
       configurable: true,
-      value: { load: () => Promise.reject(new Error('stop before drawing')) },
+      value: { load: () => Promise.resolve([]) },
     })
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null)
     const { rasterizeGlyphAtlas } = await import('../src/atlas/rasterize.js')
     await expect(
       rasterizeGlyphAtlas(document, [{ key: 'A', character: 'A', font }]),
-    ).rejects.toThrow('stop before drawing')
+    ).rejects.toThrow('Canvas 2D is unavailable')
     expect(loadShaping).not.toHaveBeenCalled()
     expect(loadShapes).not.toHaveBeenCalled()
   })

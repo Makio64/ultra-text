@@ -205,7 +205,10 @@ const SLUG_ALL_LINEAR_BIT = 0x4000
 const SLUG_LINEAR_EPS = 1e-6
 
 function throwBandStartLimit(curveStart: number, vec4Curves: boolean): never {
-  throw new RangeError(`Slug ${vec4Curves ? 17 : 18}-bit band start limit (${curveStart})`)
+  throw new RangeError(
+    `Slug ${vec4Curves ? 17 : 18}-bit band start limit (${curveStart}): too many different glyphs ` +
+      'for one Slug text. Split it into several texts, or use the default SDF text of ultra-text.',
+  )
 }
 
 function packEmptyRow(curveStart: number, vec4Curves: boolean): number {

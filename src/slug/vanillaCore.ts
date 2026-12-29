@@ -7,6 +7,7 @@ import {
 } from '../atlas/vanillaBounds.js'
 import type * as VanillaExtras from '../atlas/vanillaExtras.js'
 import { packRectInstances, updateRectInstances } from '../atlas/vanillaRects.js'
+import { allFontsLoaded, lateFonts, settleFonts } from '../dom/fontCanvas.js'
 import {
   hasDecorations,
   isDomSnapshot,
@@ -357,6 +358,11 @@ async function resolveVanillaSlugOutlines(
   return resolved
 }
 
+/**
+ * Packs glyph outlines for Slug, traced from the page's own fonts without an `outlineProvider`.
+ * Glyphs of a web font that failed or did not answer within 3 s are traced from its CSS
+ * fallback; build again once the font is there.
+ */
 export async function buildVanillaSlugAtlas(
   deviceOrRenderer: VanillaSlugGpuDeviceSource,
   requests: readonly GlyphRequest[],
@@ -1320,7 +1326,7 @@ export function updateSlugGlyphInstances(
  * Standalone WGSL vertex + fragment shader implementing Ultra-Text's dual-ray
  * SoA GPU Slug evaluator (`slugVert` + `slugFrag`) with perspective-safe
  * Jacobian quad skirting, single-word packed band headers, De Casteljau clipped
- * endpoint early-out, and Lengyel ray reliability weighting.
+ * endpoint early-out, and a linear transition between the two ray estimates.
  *
  * Bind group 0 layout:
  * - `@binding(0) var<uniform> slugUniforms: SlugUniforms` (96 bytes: `mvp`, `viewportAndSkirt`, `tintAndFlags`)
@@ -1442,11 +1448,8 @@ return vec3f(cw, touched);
 fn slug_combine_rays(xc: vec2f, yc: vec2f) -> f32 {
 let ax = abs(xc.x);
 let ay = abs(yc.x);
-let wx2 = xc.y * xc.y;
-let wy2 = yc.y * yc.y;
-let wx = wx2 * wx2;
-let wy = wy2 * wy2;
-return saturate(max(fma(ax, wx, ay * wy) / max(wx + wy, 1e-24), min(ax, ay)));
+let w = saturate(fma(xc.y - yc.y, 16.0, 0.5));
+return saturate(select(min(ax, ay), mix(ay, ax, w), max(xc.y, yc.y) > 0.0));
 }
 @fragment
 fn slugFrag(input: SlugVSOut) -> @location(0) vec4f {
@@ -1945,36 +1948,6 @@ function linkAbortSignals(...signals: (AbortSignal | undefined)[]): [AbortContro
   ]
 }
 
-async function waitForDocumentFonts(document: Document, signal?: AbortSignal): Promise<void> {
-  signal?.throwIfAborted()
-  const fonts = document.fonts as FontFaceSet | undefined
-  if (!fonts) return
-  if (!signal) {
-    await Promise.resolve(fonts.ready)
-    return
-  }
-  await new Promise<void>((resolve, reject) => {
-    const onAbort = (): void => {
-      reject(
-        signal.reason instanceof Error
-          ? signal.reason
-          : makeAbortError(String(signal.reason ?? '')),
-      )
-    }
-    signal.addEventListener('abort', onAbort, { once: true })
-    void Promise.resolve(fonts.ready).then(
-      () => {
-        signal.removeEventListener('abort', onAbort)
-        resolve()
-      },
-      (error: unknown) => {
-        signal.removeEventListener('abort', onAbort)
-        reject(error instanceof Error ? error : new Error(String(error)))
-      },
-    )
-  })
-}
-
 const SNAPSHOT_OPTION_KEYS = [
   'colorGlyphs',
   'svg',
@@ -2025,6 +1998,10 @@ export class VanillaDomSlug {
   #ro: ResizeObserver | null = null
   #mo: MutationObserver | null = null
   #uf: (() => void) | null = null
+  // #fg counts the web font arrivals, #ag is that count when the private atlas was traced.
+  #fg = 0
+  #ag = 0
+  #lc = lateFonts
   #f: number | null = null
   #ac: AbortController | null = null
   #rv = 0
@@ -2223,7 +2200,9 @@ export class VanillaDomSlug {
     const [controller, unlinkSignals] = linkAbortSignals(this.options.signal, rebuildOptions.signal)
     this.#ac = controller
     const { signal } = controller
-    const forceOutlines = rebuildOptions.outlines === true || rebuildOptions.atlas === true
+    const fontRound = this.#fg
+    const forceOutlines =
+      rebuildOptions.outlines === true || rebuildOptions.atlas === true || this.#ag !== fontRound
 
     let nextAtlas: VanillaSlugAtlas | undefined
     let nextOwnsAtlas = true
@@ -2253,8 +2232,10 @@ export class VanillaDomSlug {
         : null
 
       const doc = this.element.ownerDocument
+      // Layout is what asks for a web font, and this text needs the layout of that font.
+      if (!allFontsLoaded(doc)) this.element.getBoundingClientRect()
       if ((doc.fonts as FontFaceSet | undefined)?.status !== 'loaded') {
-        await waitForDocumentFonts(doc, signal)
+        await settleFonts(doc, [signal])
       }
       signal.throwIfAborted()
 
@@ -2445,6 +2426,7 @@ export class VanillaDomSlug {
       this.#h = snapshot.height
       if (!canUseSharedAtlas && !canReusePrivateAtlas) {
         this.#as = snapshot.atlasSignature
+        this.#ag = fontRound
       }
       this.#av = version
       if (this.#to && snapshot.requests !== previousRequests) {
@@ -2591,24 +2573,24 @@ export class VanillaDomSlug {
 
   protected setupObservers(): void {
     if (this.options.observe === false || this.#d) return
-    const schedule = (forceOutlines = false): void => {
+    const schedule = (): void => {
       if (this.#d || this.#f !== null) return
       if (typeof requestAnimationFrame === 'function') {
         this.#f = requestAnimationFrame(() => {
           this.#f = null
           if (this.#d || !this.element.isConnected) return
-          void this.rebuild(forceOutlines ? { outlines: true } : {}).catch((error: unknown) => {
+          void this.rebuild().catch((error: unknown) => {
             if (!isAbortError(error)) this.options.onError?.(error)
           })
         })
       }
     }
     if (typeof ResizeObserver !== 'undefined') {
-      this.#ro = new ResizeObserver(() => schedule(false))
+      this.#ro = new ResizeObserver(schedule)
       this.#ro.observe(this.element)
     }
     if (typeof MutationObserver !== 'undefined') {
-      this.#mo = new MutationObserver(() => schedule(false))
+      this.#mo = new MutationObserver(schedule)
       this.#mo.observe(this.element, {
         subtree: true,
         childList: true,
@@ -2621,12 +2603,15 @@ export class VanillaDomSlug {
     if (fonts && typeof fonts.addEventListener === 'function') {
       const onFonts = (): void => {
         this.#to?.clear()
-        schedule(true)
+        this.#fg++
+        schedule()
       }
       fonts.addEventListener('loadingdone', onFonts)
       this.#uf = (): void => {
         fonts.removeEventListener('loadingdone', onFonts)
       }
+      // The first draw did not wait for a font that has arrived since.
+      if (this.#lc !== lateFonts && fonts.status !== 'loading') onFonts()
     }
   }
 }

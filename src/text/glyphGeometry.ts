@@ -104,28 +104,31 @@ function packSlot(slot: GlyphSlot): PackedSlot {
     const pv1 = (slot.v1 * 65535 + 0.5) | 0
     const pu1 = (slot.u1 * 65535 + 0.5) | 0
     const pv0 = (slot.v0 * 65535 + 0.5) | 0
+    const u0 = (pu0 | (pv1 << 16)) >>> 0
+    const u1 = (pu1 | (pv0 << 16)) >>> 0
     const s = slot.support
-    const pt0 = s ? clamp16(Math.floor(s.u0 * 65535)) : pu0
-    const pt1 = s ? clamp16(Math.ceil(s.v1 * 65535)) : pv1
-    const pt2 = s ? clamp16(Math.ceil(s.u1 * 65535)) : pu1
-    const pt3 = s ? clamp16(Math.floor(s.v0 * 65535)) : pv0
     packed = {
       x0: slot.planeX0,
       y0: slot.planeY0,
       x1: slot.planeX1,
       y1: slot.planeY1,
       d: slot.descent,
-      u0: (pu0 | (pv1 << 16)) >>> 0,
-      u1: (pu1 | (pv0 << 16)) >>> 0,
-      t0: (pt0 | (pt1 << 16)) >>> 0,
-      t1: (pt2 | (pt3 << 16)) >>> 0,
+      u0,
+      u1,
+      t0: s
+        ? (clamp16(Math.floor(s.u0 * 65535)) | (clamp16(Math.ceil(s.v1 * 65535)) << 16)) >>> 0
+        : u0,
+      t1: s
+        ? (clamp16(Math.ceil(s.u1 * 65535)) | (clamp16(Math.floor(s.v0 * 65535)) << 16)) >>> 0
+        : u1,
     }
     packedSlotCache.set(slot, packed)
   }
   return packed
 }
 
-export const batchSummary: [number, number, number, number, number, number, number] = [
+/** Glyphs drawn, last sequence, z range, whether one was clipped, first z, whether z varies. */
+export let batchSummary: readonly [number, number, number, number, number, number, number] = [
   0, 0, 0, 0, 0, 0, 0,
 ]
 export const headroomGeometries = /* @__PURE__ */ new WeakMap<InstancedBufferGeometry, true>()
@@ -216,6 +219,31 @@ export function writeDirty4(
   }
 }
 
+/** The same for the first `size` of three floats. */
+function writeDirtyFloats(
+  arr: Float32Array,
+  o: number,
+  size: number,
+  a: number,
+  b: number,
+  c: number,
+  dirty: Int32Array,
+  slot: number,
+): void {
+  a = Math.fround(a)
+  b = Math.fround(b)
+  c = Math.fround(c)
+  if (arr[o] !== a || (size > 1 && arr[o + 1] !== b) || (size > 2 && arr[o + 2] !== c)) {
+    arr[o] = a
+    if (size > 1) arr[o + 1] = b
+    if (size > 2) arr[o + 2] = c
+    markDirty(dirty, slot, o, size)
+  }
+}
+
+const u32View = (array: ArrayBufferView): Uint32Array =>
+  new Uint32Array(array.buffer, array.byteOffset, array.byteLength >>> 2)
+
 function writeFastPackedGlyphs(
   snapshots: readonly DomLayoutSnapshot[],
   atlas: SdfAtlas,
@@ -233,9 +261,9 @@ function writeFastPackedGlyphs(
 ): boolean {
   const atlasGlyphs = atlas.glyphs
   const invBakeSize = 1 / atlas.bakeSize
-  const uv32 = new Uint32Array(uvRects.buffer, uvRects.byteOffset, uvRects.byteLength >>> 2)
-  const tr32 = new Uint32Array(trims.buffer, trims.byteOffset, trims.byteLength >>> 2)
-  const col32 = new Uint32Array(colors.buffer, colors.byteOffset, colors.byteLength >>> 2)
+  const uv32 = u32View(uvRects)
+  const tr32 = u32View(trims)
+  const col32 = u32View(colors)
   const sLen = snapshots.length
   const slotCache =
     sLen > 1 ||
@@ -338,13 +366,7 @@ function writeFastPackedGlyphs(
       boxes[b + 3] = snapMaxZ
     }
   }
-  batchSummary[0] = count
-  batchSummary[1] = maxSequence
-  batchSummary[2] = minZ
-  batchSummary[3] = maxZ
-  batchSummary[4] = sawClipped
-  batchSummary[5] = firstZ
-  batchSummary[6] = varyZ
+  batchSummary = [count, maxSequence, minZ, maxZ, sawClipped, firstZ, varyZ]
   return true
 }
 
@@ -569,10 +591,10 @@ export function writeGlyphBatch(
       if (hasClips) {
         if (clip !== prevClip) {
           prevClip = clip
-          fc0 = dirty ? Math.fround(clip[0]) : clip[0]
-          fc1 = dirty ? Math.fround(clip[1]) : clip[1]
-          fc2 = dirty ? Math.fround(clip[2]) : clip[2]
-          fc3 = dirty ? Math.fround(clip[3]) : clip[3]
+          fc0 = Math.fround(clip[0])
+          fc1 = Math.fround(clip[1])
+          fc2 = Math.fround(clip[2])
+          fc3 = Math.fround(clip[3])
         }
         if (dirty) {
           writeDirty4(clips, offset, fc0, fc1, fc2, fc3, dirty, 2)
@@ -590,7 +612,6 @@ export function writeGlyphBatch(
         sawClipped = 1
       }
 
-      const mOff = index * metaItemSize
       const seq = glyph.sequence
       const z = glyph.z
       if (packUvs) {
@@ -638,28 +659,14 @@ export function writeGlyphBatch(
         }
       }
       if (hasMeta) {
-        if (!dirty) {
-          metadata[mOff] = seq
-          if (packUvs) {
-            metadata[mOff + 1] = z
-            if (metaItemSize === 3) metadata[mOff + 2] = glyph.switchEm ?? 0
-          }
+        const mOff = index * metaItemSize
+        const size = packUvs ? metaItemSize : 1
+        if (dirty) {
+          writeDirtyFloats(metadata, mOff, size, seq, z, glyph.switchEm ?? 0, dirty, 4)
         } else {
-          const m0 = Math.fround(seq)
-          const m1 = packUvs ? Math.fround(z) : 0
-          const m2 = packUvs && metaItemSize === 3 ? Math.fround(glyph.switchEm ?? 0) : 0
-          if (
-            metadata[mOff] !== m0 ||
-            (packUvs &&
-              (metadata[mOff + 1] !== m1 || (metaItemSize === 3 && metadata[mOff + 2] !== m2)))
-          ) {
-            metadata[mOff] = m0
-            if (packUvs) {
-              metadata[mOff + 1] = m1
-              if (metaItemSize === 3) metadata[mOff + 2] = m2
-            }
-            markDirty(dirty, 4, mOff, packUvs ? metaItemSize : 1)
-          }
+          metadata[mOff] = seq
+          if (size > 1) metadata[mOff + 1] = z
+          if (size > 2) metadata[mOff + 2] = glyph.switchEm ?? 0
         }
       }
 
@@ -669,20 +676,12 @@ export function writeGlyphBatch(
         const motionIndex = origin?.[2] ?? motionOrdinals?.[ordinal] ?? ordinal - groupRepeats
         const x = origin ? origin[0] : (r0 + r2) * 0.5
         const y = origin ? origin[1] : (r1 + r3) * 0.5
-        if (!dirty) {
+        if (dirty) {
+          writeDirtyFloats(runMotion, rOff, 3, x, y, motionIndex, dirty, 12)
+        } else {
           runMotion[rOff] = x
           runMotion[rOff + 1] = y
           runMotion[rOff + 2] = motionIndex
-        } else {
-          const fx = Math.fround(x)
-          const fy = Math.fround(y)
-          const fz = Math.fround(motionIndex)
-          if (runMotion[rOff] !== fx || runMotion[rOff + 1] !== fy || runMotion[rOff + 2] !== fz) {
-            runMotion[rOff] = fx
-            runMotion[rOff + 1] = fy
-            runMotion[rOff + 2] = fz
-            markDirty(dirty, 12, rOff, 3)
-          }
         }
       }
       if (seq > maxSequence) maxSequence = seq
@@ -694,13 +693,7 @@ export function writeGlyphBatch(
       }
     }
   }
-  batchSummary[0] = count
-  batchSummary[1] = maxSequence
-  batchSummary[2] = minZ
-  batchSummary[3] = maxZ
-  batchSummary[4] = sawClipped
-  batchSummary[5] = firstZ
-  batchSummary[6] = varyZ
+  batchSummary = [count, maxSequence, minZ, maxZ, sawClipped, firstZ, varyZ]
   if (cache !== null && startOrdinal === 0 && endOrdinal === total) {
     if (dom && count === total) prevBatchCache.set(cache, [glyphs, root!, atlas.bakeSize, flags])
     else prevBatchCache.delete(cache)
@@ -713,14 +706,14 @@ function setInstancedAttr(
   name: string,
   array: Float32Array | Uint32Array | Uint16Array | Uint8Array,
   count: number,
-  total: number,
   size: number,
-  normalized: boolean,
+  normalized = false,
 ): void {
+  const length = count * size
   geometry.setAttribute(
     name,
     new InstancedBufferAttribute(
-      count === total ? array : array.subarray(0, count * size),
+      array.length === length ? array : array.subarray(0, length),
       size,
       normalized,
     ),
@@ -751,22 +744,14 @@ function finishGlyphAttributes(
   snapshots: readonly DomLayoutSnapshot[],
   atlas: SdfAtlas,
   count: number,
-  capacity: number,
-  rects: Float32Array,
-  uvRects: Uint16Array,
-  clips: Float32Array | null,
+  attrCount: number,
+  arrays: ReturnType<typeof allocateGlyphArrays>,
   sawClipped: boolean | number,
-  colors: Uint8Array,
-  metadata: Float32Array | null,
   meta: number,
   constZ: number | null,
-  runMotion: Float32Array | null,
-  trims: Uint16Array | null,
-  keepCapacity = false,
 ): void {
-  const attrCount = keepCapacity ? capacity : count
-  let resolvedClips = clips
-  let resolvedMeta = metadata
+  let resolvedClips = arrays.clips
+  let resolvedMeta = arrays.metadata
   const needClips = !resolvedClips && Boolean(sawClipped)
   const needMeta = !resolvedMeta && constZ === null
   if (needClips || needMeta) {
@@ -783,36 +768,20 @@ function finishGlyphAttributes(
     prevBatchCache.delete(geometry)
   }
   setUnitQuad(geometry)
-  setInstancedAttr(geometry, 'sdfRect', rects, attrCount, capacity, 4, false)
-  setInstancedAttr(geometry, 'sdfUvRect', uvRects, attrCount, capacity, 4, true)
-  if (resolvedClips) {
-    setInstancedAttr(
-      geometry,
-      'sdfClip',
-      resolvedClips,
-      attrCount,
-      clips || keepCapacity ? capacity : count,
-      4,
-      false,
-    )
-  }
-  setInstancedAttr(geometry, 'sdfColor', colors, attrCount, capacity, 4, true)
-  if (resolvedMeta) {
-    setInstancedAttr(
-      geometry,
-      'sdfMeta',
-      resolvedMeta,
-      attrCount,
-      metadata || keepCapacity ? capacity : count,
-      meta,
-      false,
-    )
-  } else {
-    ;(geometry as DepthGeometry)[UNIFORM_DEPTH] = constZ!
-  }
-  if (runMotion)
-    setInstancedAttr(geometry, 'sdfRunMotion', runMotion, attrCount, capacity, 3, false)
-  if (trims) setInstancedAttr(geometry, 'sdfTrim', trims, attrCount, capacity, 4, true)
+  const set = (
+    name: string,
+    array: Float32Array | Uint16Array | Uint8Array | null,
+    size: number,
+    normalized?: boolean,
+  ) => array && setInstancedAttr(geometry, name, array, attrCount, size, normalized)
+  set('sdfRect', arrays.rects, 4)
+  set('sdfUvRect', arrays.uvRects, 4, true)
+  set('sdfClip', resolvedClips, 4)
+  set('sdfColor', arrays.colors, 4, true)
+  set('sdfMeta', resolvedMeta, meta)
+  if (!resolvedMeta) (geometry as DepthGeometry)[UNIFORM_DEPTH] = constZ!
+  set('sdfRunMotion', arrays.runMotion, 3)
+  set('sdfTrim', arrays.trims, 4, true)
   geometry.instanceCount = count
 }
 
@@ -832,7 +801,7 @@ export function createGlyphGeometry(
   const wantOmitMeta = options?.omitZeroMeta === true && meta === 2
   const knownConstZ = wantOmitMeta ? options.constZ : null
   const omitMeta = wantOmitMeta && knownConstZ !== null
-  const { rects, uvRects, clips, colors, metadata, runMotion, trims } = allocateGlyphArrays(
+  const arrays = allocateGlyphArrays(
     cap,
     options?.omitUnclipped === true,
     omitMeta ? null : meta,
@@ -844,48 +813,36 @@ export function createGlyphGeometry(
   writeGlyphBatch(
     snapshot,
     atlas,
-    rects,
-    clips,
-    metadata,
+    arrays.rects,
+    arrays.clips,
+    arrays.metadata,
     meta,
-    runMotion,
+    arrays.runMotion,
     motionOrdinals,
-    uvRects,
-    trims,
-    colors,
+    arrays.uvRects,
+    arrays.trims,
+    arrays.colors,
     Infinity,
     null,
     geometry,
   )
-  const constZ = omitMeta ? (knownConstZ ?? (batchSummary[6] ? null : batchSummary[5])) : null
+  const [count, maxSequence, minZ, maxZ, sawClipped, firstZ, varyZ] = batchSummary
+  const constZ = omitMeta ? (knownConstZ ?? (varyZ ? null : firstZ)) : null
   geometry.name = 'ultra-text instanced glyph quads'
+  const attrCount = keepCapacity ? cap : count
   finishGlyphAttributes(
     geometry,
     [snapshot],
     atlas,
-    batchSummary[0],
-    cap,
-    rects,
-    uvRects,
-    clips,
-    batchSummary[4],
-    colors,
-    metadata,
+    count,
+    attrCount,
+    arrays,
+    sawClipped,
     meta,
     constZ,
-    runMotion,
-    trims,
-    keepCapacity,
   )
-  setBounds(
-    geometry,
-    snapshot.width,
-    snapshot.height,
-    motionPadding,
-    batchSummary[2],
-    batchSummary[3],
-  )
-  return { geometry, maxSequence: batchSummary[1] }
+  setBounds(geometry, snapshot.width, snapshot.height, motionPadding, minZ, maxZ)
+  return { geometry, maxSequence }
 }
 
 /**
@@ -932,12 +889,6 @@ interface BatchedData {
   sp: Sphere | null
   sd: boolean
   box: Box3 | null
-  x0: number
-  y0: number
-  z0: number
-  x1: number
-  y1: number
-  z1: number
   s0: number
   s1: number
   s2: number
@@ -955,9 +906,12 @@ type BatchedGeometry = InstancedBufferGeometry & {
   [BATCHED_DATA]?: BatchedData
 }
 
+const PLACEMENT_ERR =
+  'ultra-text: a batched glyph placement must be finite, with a non-zero quaternion'
+
 const finite3 = (x: number, y: number, z: number): void => {
   if ((x + y + z) * 0 !== 0) {
-    throw new RangeError('ultra-text: a batched glyph placement must be finite')
+    throw new RangeError(PLACEMENT_ERR)
   }
 }
 
@@ -978,22 +932,6 @@ function resolvePlacement(
   const pz = position ? Math.fround(position[2]) : 0
   const scale = Math.fround(placement?.scale ?? 1)
   finite3(px + scale, py, pz)
-  if (!quaternion && scale === 1) {
-    const p0 = out[at]!
-    const p1 = out[at + 1]!
-    const p2 = out[at + 2]!
-    const wasId = isUnitId(out, at)
-    out[at] = px
-    out[at + 1] = py
-    out[at + 2] = pz
-    if (!wasId) {
-      out[at + 3] = 1
-      out[at + 4] = out[at + 5] = out[at + 6] = 0
-      out[at + 7] = 1
-      return true
-    }
-    return out[at] !== p0 || out[at + 1] !== p1 || out[at + 2] !== p2
-  }
   let qx = 0
   let qy = 0
   let qz = 0
@@ -1007,9 +945,7 @@ function resolvePlacement(
     if (lenSq !== 1) {
       const length = Math.sqrt(lenSq)
       if (!Number.isFinite(length) || length === 0) {
-        throw new RangeError(
-          'ultra-text: a batched glyph placement must be finite, with a non-zero quaternion',
-        )
+        throw new RangeError(PLACEMENT_ERR)
       }
       const inv = 1 / length
       qx *= inv
@@ -1035,10 +971,10 @@ function resolvePlacement(
   out[at + 6] = qz
   out[at + 7] = qw
   return (
-    out[at] !== p0 ||
-    out[at + 1] !== p1 ||
-    out[at + 2] !== p2 ||
-    out[at + 3] !== p3 ||
+    px !== p0 ||
+    py !== p1 ||
+    pz !== p2 ||
+    scale !== p3 ||
     out[at + 4] !== p4 ||
     out[at + 5] !== p5 ||
     out[at + 6] !== p6 ||
@@ -1136,57 +1072,26 @@ function expandTextBounds(
     maxZ = rcz + ehz
   }
 
-  const bmin = box.min
-  const bmax = box.max
-  let grown = false
-  if (minX < bmin.x) {
-    bmin.x = minX
-    grown = true
-  }
-  if (minY < bmin.y) {
-    bmin.y = minY
-    grown = true
-  }
-  if (minZ < bmin.z) {
-    bmin.z = minZ
-    grown = true
-  }
-  if (maxX > bmax.x) {
-    bmax.x = maxX
-    grown = true
-  }
-  if (maxY > bmax.y) {
-    bmax.y = maxY
-    grown = true
-  }
-  if (maxZ > bmax.z) {
-    bmax.z = maxZ
-    grown = true
+  const { min, max } = box
+  const grown =
+    minX < min.x || minY < min.y || minZ < min.z || maxX > max.x || maxY > max.y || maxZ > max.z
+  if (grown) {
+    min.set(Math.min(min.x, minX), Math.min(min.y, minY), Math.min(min.z, minZ))
+    max.set(Math.max(max.x, maxX), Math.max(max.y, maxY), Math.max(max.z, maxZ))
   }
   return grown
 }
 
 function syncBatchedBoxCache(data: BatchedData, box: Box3): void {
-  const minX = box.min.x
-  const minY = box.min.y
-  const minZ = box.min.z
-  const maxX = box.max.x
-  const maxY = box.max.y
-  const maxZ = box.max.z
+  const { min, max } = box
   const pad = data.p
   data.box = box
-  data.x0 = minX
-  data.y0 = minY
-  data.z0 = minZ
-  data.x1 = maxX
-  data.y1 = maxY
-  data.z1 = maxZ
-  data.s0 = minX + pad
-  data.s1 = minY + pad
-  data.s2 = minZ + pad - data.lz
-  data.s3 = maxX - pad - data.mw
-  data.s4 = maxY - pad - data.mh
-  data.s5 = maxZ - pad - data.hz
+  data.s0 = min.x + pad
+  data.s1 = min.y + pad
+  data.s2 = min.z + pad - data.lz
+  data.s3 = max.x - pad - data.mw
+  data.s4 = max.y - pad - data.mh
+  data.s5 = max.z - pad - data.hz
 }
 
 function setBatchedBounds(geometry: InstancedBufferGeometry, data: BatchedData): void {
@@ -1253,12 +1158,8 @@ export function createBatchedGlyphGeometry(
   }
   const omitClip = options?.omitUnclipped ?? motionPadding === 0
   const omitMeta = (options?.omitZeroMeta ?? motionPadding === 0) && meta === 2
-  const { rects, uvRects, clips, colors, metadata, runMotion, trims } = allocateGlyphArrays(
-    capacity,
-    omitClip,
-    omitMeta ? null : meta,
-    hasRunMotion,
-  )
+  const arrays = allocateGlyphArrays(capacity, omitClip, omitMeta ? null : meta, hasRunMotion)
+  const { rects, uvRects, clips, colors, metadata, runMotion, trims } = arrays
   const groupIndices = new Uint32Array(capacity)
   const ranges = new Int32Array(texts * 2)
   const boxes = new Float32Array(texts * 4)
@@ -1368,19 +1269,13 @@ export function createBatchedGlyphGeometry(
     snapshots,
     atlas,
     count,
-    capacity,
-    rects,
-    uvRects,
-    clips,
+    count,
+    arrays,
     sawClipped,
-    colors,
-    metadata,
     meta,
     resolvedZ,
-    runMotion,
-    trims,
   )
-  setInstancedAttr(geometry, 'sdfGroupIndex', groupIndices, count, capacity, 1, false)
+  setInstancedAttr(geometry, 'sdfGroupIndex', groupIndices, count, 1)
   const transformBuffer = new StorageBufferAttribute(transforms, 4) as StorageBufferAttribute & {
     array: Float32Array
   }
@@ -1403,12 +1298,6 @@ export function createBatchedGlyphGeometry(
     sp: sphere,
     sd: false,
     box: null,
-    x0: 0,
-    y0: 0,
-    z0: 0,
-    x1: 0,
-    y1: 0,
-    z1: 0,
     s0: 0,
     s1: 0,
     s2: 0,
@@ -1436,6 +1325,7 @@ export function createBatchedGlyphGeometry(
   return { geometry, maxSequence }
 }
 
+/** `expandTextBounds` for a text at scale 1 without rotation or padding: a cheap test first. */
 function expandZeroPadBounds(
   data: BatchedData,
   box: Box3,
@@ -1446,48 +1336,19 @@ function expandZeroPadBounds(
 ): boolean {
   const b = index * 4
   const boxes = data.b
-  const x1 = fx + boxes[b]!
-  const y1 = fy + boxes[b + 1]!
-  const z0 = fz + boxes[b + 2]!
-  const z1 = fz + boxes[b + 3]!
-  let grown = false
-  if (fx < data.x0) {
-    data.x0 = fx
-    data.s0 = fx
-    box.min.x = fx
-    grown = true
-  }
-  if (fy < data.y0) {
-    data.y0 = fy
-    data.s1 = fy
-    box.min.y = fy
-    grown = true
-  }
-  if (z0 < data.z0) {
-    data.z0 = z0
-    data.s2 = z0 - data.lz
-    box.min.z = z0
-    grown = true
-  }
-  if (x1 > data.x1) {
-    data.x1 = x1
-    data.s3 = x1 - data.mw
-    box.max.x = x1
-    grown = true
-  }
-  if (y1 > data.y1) {
-    data.y1 = y1
-    data.s4 = y1 - data.mh
-    box.max.y = y1
-    grown = true
-  }
-  if (z1 > data.z1) {
-    data.z1 = z1
-    data.s5 = z1 - data.hz
-    box.max.z = z1
-    grown = true
-  }
-  return grown
+  const { min, max } = box
+  if (
+    fx >= min.x &&
+    fy >= min.y &&
+    fz + boxes[b + 2]! >= min.z &&
+    fx + boxes[b]! <= max.x &&
+    fy + boxes[b + 1]! <= max.y &&
+    fz + boxes[b + 3]! <= max.z
+  )
+    return false
+  expandTextBounds(box, index, boxes, data.ta, 0)
+  syncBatchedBoxCache(data, box)
+  return true
 }
 
 /**
@@ -1563,11 +1424,87 @@ export function updateBatchedGlyphPlacement(
   return true
 }
 
+// Skip equal ends of a dense packet. Object.is preserves signed zero, and a non-finite
+// value must still reach the writer so it throws after committing the valid prefix.
+function findChangedPosition(
+  positions: Float32Array,
+  transforms: Float32Array,
+  start: number,
+  i: number,
+  end: number,
+  step: number,
+): number {
+  for (
+    let src = i * 3, at = (start + i) * 8;
+    i !== end;
+    i += step, src += step * 3, at += step * 8
+  ) {
+    const x = positions[src]!
+    const y = positions[src + 1]!
+    const z = positions[src + 2]!
+    if (
+      !Object.is(x, transforms[at]) ||
+      !Object.is(y, transforms[at + 1]) ||
+      !Object.is(z, transforms[at + 2]) ||
+      !Number.isFinite(x + y + z)
+    )
+      break
+  }
+  return i
+}
+
+// Match flushAttributeUpdate's 1 KiB gap and eight-range cap. Keep seven completed
+// runs in scratch space and one open run. The validated indices are stable here.
+const sparseSpans = new Uint32Array(14)
+
+function flushPositions(
+  data: BatchedData,
+  indices: ArrayLike<number> | null,
+  count: number,
+  first: number,
+  last: number,
+  width: number,
+): void {
+  // Avoid another pass over dense packets. Empty labels have no upload and are
+  // already excluded from first/last, so retain that span for mixed batches.
+  if (indices && data.ne && last - first > 32 && count * 2 < last - first) {
+    let lo = indices[0]!
+    let hi = lo
+    let used = 0
+    for (let k = 1; k < count; k++) {
+      const id = indices[k]!
+      if (id < lo - 32 || id > hi + 32) {
+        if (used === sparseSpans.length) {
+          flushStorageUpdate(data, first * 8, (last - first) * 8 + width)
+          return
+        }
+        sparseSpans[used++] = lo
+        sparseSpans[used++] = hi
+        lo = hi = id
+      } else if (id > hi) hi = id
+      else if (id < lo) lo = id
+    }
+    // Coalesce pending and overlapping edits, bumping the version just once per packet.
+    for (let k = 0; k < used; k += 2) {
+      flushAttributeUpdate(
+        data.t,
+        sparseSpans[k]! * 8,
+        sparseSpans[k + 1]! * 8 + width,
+        data.u0,
+        true,
+      )
+    }
+    first = lo
+    last = hi
+  }
+  flushStorageUpdate(data, first * 8, (last - first) * 8 + width)
+}
+
 /**
  * Bulk-writes `(x, y, z)` triples from a flat `ArrayLike<number>` into a batched geometry's
  * per-text storage buffer as unit-identity placements. Pass a numeric start for consecutive
  * texts, or one text index per triple for scattered writes. Repeated indices take the last
- * supplied position. Pending changes share one upload range.
+ * supplied position. Nearby edits share an upload range.
  * Returns false if the geometry is not a batch or the index/count range is invalid.
  */
 export function updateBatchedGlyphPositions(
@@ -1581,7 +1518,7 @@ export function updateBatchedGlyphPositions(
   const indexed = typeof startIndex !== 'number'
   let indices = indexed ? startIndex : null
   const start = indexed ? 0 : startIndex
-  const length = count ?? positions.length / 3
+  let length = count ?? positions.length / 3
   if (
     !Number.isInteger(start) ||
     start < 0 ||
@@ -1623,17 +1560,38 @@ export function updateBatchedGlyphPositions(
     positions = Float32Array.from(positions)
   const box = geometry.boundingBox
   const fast = data.p === 0 && box !== null && box === data.box
-  const { x0: minX, s3: safeMaxX, y0: minY, s4: safeMaxY, s2: safeMinZ, s5: safeMaxZ } = data
+  const { s0: minX, s3: safeMaxX, s1: minY, s4: safeMaxY, s2: safeMinZ, s5: safeMaxZ } = data
   const reset = !data.ui
   let first = data.n
   let last = -1
   let grown = false
   let i = 0
+  // Only inspect ordinary packed inputs out of order. Generic accessors and shared
+  // memory retain their single forward read, and non-identity transforms still reset.
+  // When both endpoint X values moved, the full span is dirty and no scan is needed.
+  if (
+    length >= 32 &&
+    !indices &&
+    !reset &&
+    data.ne &&
+    box &&
+    box === data.box &&
+    ArrayBuffer.isView(positions) &&
+    positions instanceof Float32Array &&
+    positions.buffer instanceof ArrayBuffer &&
+    (positions[0] === transforms[start * 8] ||
+      positions[length * 3 - 3] === transforms[(start + length - 1) * 8])
+  ) {
+    i = findChangedPosition(positions, transforms, start, 0, length, 1)
+    if (i === length) return true
+    length = findChangedPosition(positions, transforms, start, length - 1, i, -1) + 1
+  }
+  const from = i
   // Keep the contiguous identity path as a strided copy without per-label index lookups.
   const contiguous = !indices && data.ne && !reset && fast
   try {
     if (contiguous) {
-      for (let at = start * 8, src = 0; i < length; i++, at += 8, src += 3) {
+      for (let at = (start + i) * 8, src = i * 3; i < length; i++, at += 8, src += 3) {
         const x = Math.fround(positions[src]!)
         const y = Math.fround(positions[src + 1]!)
         const z = Math.fround(positions[src + 2]!)
@@ -1661,14 +1619,15 @@ export function updateBatchedGlyphPositions(
         transforms[at + 2] = z
         if (reset) {
           transforms[at + 3] = 1
-          transforms[at + 4] = 0
-          transforms[at + 5] = 0
-          transforms[at + 6] = 0
+          transforms[at + 4] = transforms[at + 5] = transforms[at + 6] = 0
           transforms[at + 7] = 1
         }
         if (!data.ne && data.r[index * 2 + 1] === data.r[index * 2]) continue
         if (index < first) first = index
         if (index > last) last = index
+        // For motion-padded labels, test the largest local extents before doing an exact
+        // fit. Keep the padding arithmetic in the same order as expandTextBounds, and
+        // check the stored scale and rotation in case a caller edited the buffer.
         if (fast) {
           if (
             (x < minX ||
@@ -1680,21 +1639,31 @@ export function updateBatchedGlyphPositions(
             expandZeroPadBounds(data, box, index, x, y, z)
           )
             grown = true
-        } else if (box && expandTextBounds(box, index, data.b, transforms, data.p)) grown = true
+        } else if (
+          box &&
+          (!isUnitId(transforms, at) ||
+            x - data.p < box.min.x ||
+            x + (data.mw + data.p) > box.max.x ||
+            y - data.p < box.min.y ||
+            y + (data.mh + data.p) > box.max.y ||
+            z + (data.lz - data.p) < box.min.z ||
+            z + (data.hz + data.p) > box.max.z) &&
+          expandTextBounds(box, index, data.b, transforms, data.p)
+        )
+          grown = true
       }
     }
   } finally {
     if (contiguous) {
-      first = start
+      first = start + from
       last = start + i - 1
     } else if (!fast && box && (grown || box !== data.box)) syncBatchedBoxCache(data, box)
     if (!indices && start === 0 && i === data.n) data.ui = true
-    if (last >= first)
-      flushStorageUpdate(data, first * 8, (last - first) * 8 + (indices && !reset ? 3 : 8))
+    if (last >= first) flushPositions(data, indices, i, first, last, indices && !reset ? 3 : 8)
     if (grown) data.sd = true
   }
   // The valid prefix has already been written and its pending upload and bounds updated.
-  if (i !== length) throw new RangeError('ultra-text: a batched glyph placement must be finite')
+  if (i !== length) throw new RangeError(PLACEMENT_ERR)
   return true
 }
 
@@ -1810,10 +1779,8 @@ export function patchBatchedGlyphs(
       Boolean(elemPerU32) &&
       IS_LITTLE_ENDIAN &&
       ((rawDst.byteOffset | rawDst.byteLength | src.byteOffset) & 3) === 0
-    const dst = use32
-      ? new Uint32Array(rawDst.buffer, rawDst.byteOffset, rawDst.byteLength >>> 2)
-      : rawDst
-    const s = use32 ? new Uint32Array(src.buffer, src.byteOffset, src.byteLength >>> 2) : src
+    const dst = use32 ? u32View(rawDst) : rawDst
+    const s = use32 ? u32View(src) : src
     const shift = use32 ? (elemPerU32 === 4 ? 0 : 1) : 2
     let offset = 0,
       lo = Infinity,
@@ -1867,14 +1834,8 @@ function getStaticBatchedPatchTarget(geometry: BatchedGeometry): StaticBatchedPa
   const rawTrim = trimAttr.array as Uint16Array
   if (!IS_LITTLE_ENDIAN || ((rawUv.byteOffset | rawTrim.byteOffset) & 3) !== 0) return null
   const { data, depth } = target
-  const uv32 =
-    data.uv32?.buffer === rawUv.buffer
-      ? data.uv32
-      : (data.uv32 = new Uint32Array(rawUv.buffer, rawUv.byteOffset, rawUv.byteLength >>> 2))
-  const tr32 =
-    data.tr32?.buffer === rawTrim.buffer
-      ? data.tr32
-      : (data.tr32 = new Uint32Array(rawTrim.buffer, rawTrim.byteOffset, rawTrim.byteLength >>> 2))
+  const uv32 = data.uv32?.buffer === rawUv.buffer ? data.uv32 : (data.uv32 = u32View(rawUv))
+  const tr32 = data.tr32?.buffer === rawTrim.buffer ? data.tr32 : (data.tr32 = u32View(rawTrim))
   return { data, depth, rectAttr, uvAttr, trimAttr, rects, uv32, tr32 }
 }
 

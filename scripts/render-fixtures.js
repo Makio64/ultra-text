@@ -1,6 +1,6 @@
 import { readPixels } from './render-pixels.js'
 import { OrthographicCamera, Scene, WebGPURenderer } from 'three/webgpu'
-import { DomText, TextBatch } from 'ultra-text'
+import { DomText, Text, TextBatch } from 'ultra-text'
 import { createTrueTypeOutlineProvider } from 'ultra-text/slug'
 
 const { document, innerWidth: width, innerHeight: height, devicePixelRatio } = globalThis
@@ -140,6 +140,74 @@ export async function checkRender(fallback, current) {
     }
   }
 
+  // The default shadow-casting graph binds a specific atlas. Keep a different
+  // atlas alive while building the same sample again to catch cross-object reuse.
+  async function languages(textShaping) {
+    const root = document.createElement('section')
+    root.style.cssText =
+      'position:fixed;left:0;top:0;width:320px;font:22px/40px sans-serif;color:#13285a;-webkit-text-size-adjust:none;text-size-adjust:none'
+    for (const [lang, text] of [
+      ['zh-Hans', '清晨，花园里的花开了。'],
+      ['zh-Hant', '清晨，花園裡的花開了。'],
+      ['ja', '朝の庭に花が咲きました。'],
+      ['th', 'เช้านี้ดอกไม้บานในสวน'],
+    ]) {
+      const line = root.appendChild(document.createElement('div'))
+      line.setAttribute('data-text-block', '')
+      line.lang = lang
+      line.textContent = text
+    }
+    const other = document.createElement('div')
+    other.style.cssText = 'position:fixed;left:0;top:0;font:26px/40px TestFont;color:#13285a'
+    other.textContent = digits
+    document.body.append(root, other)
+    const options = { observe: false, textBackend: 'sdf', textShaping }
+    const label = 'languages/' + textShaping
+    const create = (source) => DomText.create(renderer, source, options)
+    let single, first, second
+    try {
+      await document.fonts.ready
+      single = await create(root)
+      const expected = await frame(single, label, false)
+      single.dispose()
+      single = null
+      first = await create(other)
+      const before = await frame(first, label + '/other', false)
+      second = await create(root)
+      if ((await frame(second, label + '/second', false)) !== expected)
+        throw Error(label + ' shared the first text atlas')
+      if ((await frame(first, label + '/again', false)) !== before)
+        throw Error(label + ' changed the first text atlas')
+      if (textShaping === 'auto') {
+        // Check repeated draws of the same mesh. Unstable sampling at effect
+        // boundaries can make individual pixels flicker on mobile GPUs.
+        const effects = await DomText.create(renderer, root, {
+          ...options,
+          quality: 'high',
+          outline: { width: 0.9, color: '#da6014' },
+          dropShadow: { offsetX: 2, offsetY: -3, blur: 1, color: '#16828b', opacity: 0.75 },
+        })
+        try {
+          const effectLabel = label + '/effects'
+          const hash = await frame(effects, effectLabel, false)
+          if (hash === expected) throw Error(effectLabel + ' invisible')
+          for (let i = 0; i < 3; i++) {
+            if ((await frame(effects, effectLabel, false)) !== hash)
+              throw Error(effectLabel + ' changed between identical draws')
+          }
+        } finally {
+          effects.dispose()
+        }
+      }
+    } finally {
+      second?.dispose()
+      first?.dispose()
+      single?.dispose()
+      root.remove()
+      other.remove()
+    }
+  }
+
   async function batch(quality, proportional = false) {
     const label = 'batch/' + quality + (proportional ? '/proportional' : '')
     // Fix first-occurrence order so fresh and incremental atlases use the same slot positions.
@@ -188,6 +256,10 @@ export async function checkRender(fallback, current) {
   }
 
   try {
+    if (current) {
+      await languages('auto')
+      await languages('browser')
+    }
     if (fallback) {
       await blocks('auto', 'auto', 'standard')
     } else {
@@ -199,6 +271,8 @@ export async function checkRender(fallback, current) {
       await batch('high')
       await batch('standard', true)
     }
+    // The published baseline still has this fault.
+    if (current) await siblings(renderer, frame)
     await device?.queue.onSubmittedWorkDone()
     if (errors.length) throw Error(errors.join('\n'))
     if (document.querySelector('[data-ultra-text-host]')) throw Error('Leaked text host')
@@ -209,5 +283,37 @@ export async function checkRender(fallback, current) {
     }
   } finally {
     await renderer.dispose()
+  }
+}
+
+// Texts with default options and different letters keep their own atlas in one renderer.
+async function siblings(renderer, frame) {
+  const words = ['First title', 'Second heading', 'Price 42,90']
+  const create = (text, i) =>
+    Text.create(text, {
+      renderer,
+      css: { font: '32px/1.2 TestFont', color: '#13285a', width: 340 },
+      name: 'sibling-' + i,
+    })
+  const texts = []
+  try {
+    const alone = []
+    for (const [i, word] of words.entries()) {
+      const text = await create(word, i)
+      text.position.set(10, 200, 0)
+      alone.push(await frame(text, 'alone/' + i, false))
+      text.dispose()
+    }
+    for (const [i, word] of words.entries()) {
+      const text = await create(word, i)
+      text.position.set(10, 200, 0)
+      texts.push(text)
+    }
+    for (const [i, text] of texts.entries()) {
+      if ((await frame(text, 'siblings/' + i, false)) !== alone[i])
+        throw Error(`Text ${i} drew with another text's atlas`)
+    }
+  } finally {
+    for (const text of texts) text.dispose()
   }
 }

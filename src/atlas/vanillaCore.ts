@@ -13,6 +13,7 @@ import type {
   TextClass,
   TextCss,
 } from '../types.js'
+import { allFontsLoaded, lateFonts, settleFonts } from '../dom/fontCanvas.js'
 import { isUnclippedSnapshot, withImmutableCapture } from '../dom/markup.js'
 import { collectDomSnapshot } from '../dom/snapshot.js'
 import { snapshotsEqual } from '../dom/snapshotsEqual.js'
@@ -100,7 +101,7 @@ function prepareAtlasPasses(
     void import('./gpuMipmaps.js')
       .then((mipMod) =>
         mipMod.canUseSpdMips(device, directStore, workgroupDim)
-          ? mipMod.prepareSpdMipPipelineAsync(device)
+          ? mipMod.prepareSpdMips(device)
           : mipMod.prepareMipPipelineAsync(device, 'r8unorm'),
       )
       .catch(() => undefined)
@@ -162,9 +163,10 @@ export async function buildVanillaGpuSdfAtlas(
   const strip = shouldUseTiledStrips(device, mode, width, height)
   const useSpdMips = !!mipMod?.canUseSpdMips(device, directStore, workgroupDim)
   const jfaCache = getJfaDeviceCache(device, workgroupDim, directStore)
-  let prebuiltJfa = strip ? jfaCache?.stripBuilt : jfaCache?.built[mode]
+  const key = strip ? 'tiledStrip' : mode
+  let prebuiltJfa = jfaCache?.built[key]
   const jfaInFlight =
-    (strip ? jfaCache?.stripPending : jfaCache?.pending[mode]) ??
+    jfaCache?.pending[key] ??
     (!prebuiltJfa && supportsAsyncAtlasPipelines(device, directStore)
       ? startAsyncJfaPipelines(device, workgroupDim, directStore, mode, strip)
       : undefined)
@@ -172,10 +174,10 @@ export async function buildVanillaGpuSdfAtlas(
     jfaInFlight,
     mipMod
       ? useSpdMips
-        ? mipMod.prepareSpdMipPipelineAsync(device)
+        ? mipMod.prepareSpdMips(device)
         : mipMod.prepareMipPipelineAsync(device, 'r8unorm')
       : undefined,
-    bleedMod ? bleedMod.prepareBleedPipelinesAsync(device) : undefined,
+    bleedMod ? bleedMod.prepareBleed(device) : undefined,
     raster.colorBand && mipMod
       ? mipMod.prepareMipPipelineAsync(device, 'rgba8unorm-srgb')
       : undefined,
@@ -223,14 +225,14 @@ export async function buildVanillaGpuSdfAtlas(
     )
 
     if (useSpdMips) {
-      mipMod!.encodeSpdMipmapChain(
+      mipMod!.encodeSpdMips(
         device,
         encoder,
         outputTexture,
         width,
         height,
         mipLevelCount,
-        mipMod!.getDeviceSpdMipPipeline(device),
+        mipMod!.getSpdMips(device),
         pool,
       )
     } else {
@@ -1163,32 +1165,6 @@ function linkAbortSignals(...signals: (AbortSignal | undefined)[]): [AbortContro
   ]
 }
 
-async function waitForDocumentFonts(document: Document, signal?: AbortSignal): Promise<void> {
-  signal?.throwIfAborted()
-  const fonts = document.fonts as FontFaceSet | undefined
-  if (!fonts) return
-  if (!signal) {
-    await Promise.resolve(fonts.ready)
-    return
-  }
-  await new Promise<void>((resolve, reject) => {
-    const onAbort = (): void => {
-      reject(makeAbortError(signal.reason))
-    }
-    signal.addEventListener('abort', onAbort, { once: true })
-    void Promise.resolve(fonts.ready).then(
-      () => {
-        signal.removeEventListener('abort', onAbort)
-        resolve()
-      },
-      (error: unknown) => {
-        signal.removeEventListener('abort', onAbort)
-        reject(error instanceof Error ? error : new Error(String(error)))
-      },
-    )
-  })
-}
-
 function hasAllGlyphs(
   atlas: VanillaSdfAtlas,
   snapshot: DomLayoutSnapshot,
@@ -1325,6 +1301,10 @@ export class VanillaDomText {
   #ro: ResizeObserver | null = null
   #mo: MutationObserver | null = null
   #uf: (() => void) | null = null
+  // #fg counts the web font arrivals, #ag is that count when the private atlas was drawn.
+  #fg = 0
+  #ag = 0
+  #lc = lateFonts
   #f: number | null = null
   #ac: AbortController | null = null
   #rv = 0
@@ -1607,12 +1587,12 @@ export class VanillaDomText {
           : undefined
       void reflowPromise?.catch(() => undefined)
       const doc = this.element.ownerDocument
+      // Layout is what asks for a web font, and this text needs the layout of that font.
+      if (!allFontsLoaded(doc)) this.element.getBoundingClientRect()
       if ((doc.fonts as FontFaceSet | undefined)?.status !== 'loaded') {
-        await waitForDocumentFonts(doc, signal)
-        signal.throwIfAborted()
-      } else {
-        signal.throwIfAborted()
+        await settleFonts(doc, [signal])
       }
+      signal.throwIfAborted()
 
       const { device } = this
       const sharedAtlas = opts.sharedAtlas
@@ -1669,8 +1649,11 @@ export class VanillaDomText {
       const reuseShared = Boolean(
         sharedAtlas && hasAllGlyphs(sharedAtlas, snapshot, opts.colorGlyphs),
       )
+      const fontRound = this.#fg
+      const sameFonts = this.#ag === fontRound
       const reusePrivate = Boolean(
         !reuseShared &&
+        sameFonts &&
         currentAtlas &&
         this.#o &&
         (this.#as === snapshot.atlasSignature ||
@@ -1723,7 +1706,7 @@ export class VanillaDomText {
         const raster = await rasterizeGlyphAtlas(this.element.ownerDocument, snapshot.requests, {
           ...opts,
           trimSideBearings: !highQuality,
-          previousAtlas: currentAtlas !== sharedAtlas ? currentAtlas : undefined,
+          previousAtlas: sameFonts && currentAtlas !== sharedAtlas ? currentAtlas : undefined,
           gpuUpload,
           ...(gpuUpload ? { deferColorBleed: true } : {}),
           signal,
@@ -1825,6 +1808,7 @@ export class VanillaDomText {
       this.#h = snapshot.height
       if (!reusedAtlas) {
         this.#as = snapshot.atlasSignature
+        this.#ag = fontRound
       }
       this.#av = version
 
@@ -2000,10 +1984,16 @@ export class VanillaDomText {
     }
     const fonts = this.element.ownerDocument.fonts as FontFaceSet | undefined
     if (fonts && typeof fonts.addEventListener === 'function') {
-      fonts.addEventListener('loadingdone', schedule)
-      this.#uf = (): void => {
-        fonts.removeEventListener('loadingdone', schedule)
+      const onFonts = (): void => {
+        this.#fg++
+        schedule()
       }
+      fonts.addEventListener('loadingdone', onFonts)
+      this.#uf = (): void => {
+        fonts.removeEventListener('loadingdone', onFonts)
+      }
+      // The first draw did not wait for a font that has arrived since.
+      if (this.#lc !== lateFonts && fonts.status !== 'loading') onFonts()
     }
   }
 }

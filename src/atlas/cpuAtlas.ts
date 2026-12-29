@@ -84,7 +84,8 @@ export async function buildCpuSdfAtlas(
           pxRange,
           signal,
           preparedWorker,
-          loadedEncoder,
+          // Only the default policy may run strip zero on the caller after a prior CPU bake.
+          cpuWorker === true ? undefined : loadedEncoder,
         )
       } catch {
         signal?.throwIfAborted()

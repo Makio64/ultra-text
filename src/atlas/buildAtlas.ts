@@ -11,7 +11,7 @@ import type {
 import { prefersColdCpu } from './coldAtlas.js'
 import type { PreparedCpuWorker } from './cpuWorker.js'
 import { prepareAtlasPasses } from './gpuAtlas.js'
-import { peekDeferredColorBleed, TILED_MAX_TEXELS } from './gpuCommon.js'
+import { peekDeferredColorBleed, takeReadyGpuColorTexture, TILED_MAX_TEXELS } from './gpuCommon.js'
 // Keep the first GPU atlas in the static graph. A deferred import stalls first draw on mobile.
 import { buildGpuSdfAtlas } from './gpuEncode.js'
 import type { RasterizeOptions } from './rasterize.js'
@@ -144,6 +144,8 @@ async function withColorLayer(
     try {
       atlas.dispose()
     } finally {
+      // A failure before createColorLayer consumes the texture leaves it unowned.
+      takeReadyGpuColorTexture(raster.colorBand!.data)?.destroy()
       colorLayer?.texture.dispose()
     }
     throw error
@@ -282,6 +284,8 @@ export async function buildSdfAtlas(
       if (resolved !== stagedAtlas) stagedColorLayer?.texture.dispose()
       atlas = retainAtlas(resolved, options.signal)
     } catch (error) {
+      // A late abort can discard the field before the colour layer is attached.
+      if (isDeferredBleed) takeReadyGpuColorTexture(raster.colorBand!.data)?.destroy()
       provisional?.rollback()
       ;(stagedAtlas ?? stagedColorLayer?.texture)?.dispose()
       if (mode === 'gpu') throw error

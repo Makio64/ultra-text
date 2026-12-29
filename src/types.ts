@@ -151,9 +151,8 @@ export type SdfAtlasMode = 'auto' | 'gpu' | 'cpu'
 /** Which glyphs keep the colours Canvas 2D paints. */
 export type ColorGlyphMode = 'emoji' | 'all' | 'none'
 /**
- * Text sampling quality. `high` adds four-tap sampling, atlas mipmaps, and up
- * to 4× anisotropy for cleaner small or minified text; `standard` uses one
- * sample and no mips for the fastest and smallest retained path.
+ * Text sampling quality. `high` adds atlas mipmaps and four subpixel samples
+ * in Three.js. `standard` uses one sample and no mips.
  */
 export type SdfTextQuality = 'standard' | 'high'
 /**
@@ -205,6 +204,8 @@ export interface SdfMotionOptions {
 }
 
 export interface FontStyleSnapshot {
+  /** Language for locale-specific CJK glyph forms, included in the font key. */
+  readonly language?: string
   readonly key: string
   readonly canvasFont: string
   readonly family: string
@@ -519,7 +520,8 @@ export interface GlyphLayout {
    * before every word after whitespace in a justified block, whose measured gaps hold the
    * justification. Reflow justifies a line over these breaks only. In a justified block the
    * glyph after a no-break space (U+00A0) records one too, with `breakBefore: 'none'`: reflow
-   * widens that space as CSS does, but never breaks a line there.
+   * widens that space as CSS does, but never breaks a line there. A negative gap pulls an
+   * opening bracket back over the empty half a browser trims after other punctuation (`。「`).
    */
   readonly gapBefore?: number
   readonly breakBefore: GlyphBreak
@@ -719,6 +721,13 @@ export interface DomSdfOptions {
    * captured fonts.
    */
   textBackend?: DomTextBackend
+  /**
+   * With `textBackend: 'auto'`, an upper bound on the largest projected em in physical
+   * framebuffer pixels, including device scale, zoom and motion. A finite positive bound
+   * safely below the size switch skips all curve preparation. Omit it for unrestricted
+   * zoom. This is a promise about all views, not a cap on the rendered font size.
+   */
+  maxProjectedEmPx?: number
   /** Configuration used only when `textBackend` is `'windfoil'` (or as fallback for `'slug'`). */
   windfoil?: WindfoilOptions
   /** Configuration used when `textBackend` is `'slug'`. */
@@ -805,9 +814,9 @@ export interface DomSdfOptions {
   /** Canvas font raster size in pixels; minimum `16`. Defaults to `96`. */
   bakeSize?: number
   /**
-   * Retry overflowing atlases at a smaller bake size, down to 16px. Defaults to `false`, or to
-   * `true` when the capture has shaped text, whose slots are syllables and words wide. Fitting
-   * atlases keep their requested resolution.
+   * Bake smaller glyphs, down to 16px, when they overflow `maxAtlasSize`, as more than about
+   * 300 different Chinese or Japanese characters do at the default sizes. Defaults to `true`;
+   * `false` rejects the build instead. Fitting atlases keep their requested resolution.
    */
   adaptiveBakeSize?: boolean
   /**
@@ -841,10 +850,11 @@ export interface DomSdfOptions {
   padding?: number
   /**
    * Maximum atlas dimension in texels; minimum `64`. Defaults to `2048`.
-   * Overflow rejects the build instead of silently dropping glyphs. Text, monochrome SVG
-   * shapes and colour glyphs are packed in rows of their own, one kind below the other, so a
-   * capture that mixes them can need a shelf row more than its glyphs alone: near the limit,
-   * raise it or set `adaptiveBakeSize`.
+   * Glyphs that overflow it are baked smaller (`adaptiveBakeSize`), so raise it for sharper
+   * text. If they do not fit at 16px either, the build rejects instead of silently dropping
+   * glyphs. Text, monochrome SVG shapes and colour glyphs are packed in rows of their own, one
+   * kind below the other, so a capture that mixes them can need a shelf row more than its
+   * glyphs alone.
    */
   maxAtlasSize?: number
   /**
@@ -852,7 +862,7 @@ export interface DomSdfOptions {
    * Can choose CPU for a small, cold monochrome atlas on Windows.
    */
   atlasMode?: SdfAtlasMode
-  /** Bake CPU distance fields in a Worker when available. Defaults to `true`. */
+  /** Set true to offload all CPU encoding strips when workers are available. Omit for automatic scheduling. */
   cpuWorker?: boolean
   /**
    * SDF value treated as the glyph edge, in the atlas's `0..1` encoding.
@@ -872,9 +882,9 @@ export interface DomSdfOptions {
    */
   shadowFloor?: number
   /**
-   * `high` uses four derivative-offset SDF samples, atlas mipmaps, and up to
-   * 4× anisotropy for cleaner small/minified text. Defaults to `standard`
-   * (one sample, no mips) for the fastest and smallest retained path.
+   * `high` samples the SDF at four subpixel offsets for cleaner small or angled text.
+   * Plain glyphs share a mip level across taps. Effects use explicit gradients.
+   * Defaults to `standard` (one sample, no mips).
    */
   quality?: SdfTextQuality
   /**
@@ -911,7 +921,8 @@ export interface DomSdfOptions {
   /**
    * Observe root resize, subtree mutation, and completed font loads, and
    * schedule coalesced rebuilds. Defaults to `true`; set to `false` for manual
-   * `rebuild()` control.
+   * `rebuild()` control. A build waits at most 3 s for a web font, then draws its CSS
+   * fallback; without observers that stays until `rebuild({ atlas: true })`.
    */
   observe?: boolean
   /**
@@ -940,6 +951,7 @@ export interface DomSdfOptions {
  */
 export type PrepareSdfTextOptions = Omit<
   DomSdfOptions,
+  | 'maxProjectedEmPx'
   | 'textBackend'
   | 'windfoil'
   | 'slug'
@@ -978,7 +990,7 @@ export interface PreparedSdfText {
 }
 
 export interface BuildSdfAtlasOptions {
-  /** Use a module Worker for CPU encoding, falling back when unavailable. Defaults to `true`. */
+  /** Set true to offload all strips when workers are available. False keeps CPU encoding on the main thread. */
   cpuWorker?: boolean
   /**
    * Generator selection. `'gpu'` fails without a real WebGPU backend, or on a
@@ -1249,6 +1261,7 @@ export interface DomSlugOptions extends Omit<
   | 'sharedAtlas'
   | 'slug'
   | 'stemDarkening'
+  | 'maxProjectedEmPx'
   | 'textBackend'
   | 'threshold'
   | 'windfoil'
@@ -1347,11 +1360,14 @@ export interface TextBatchOptions {
   bakeSize?: number | undefined
   /** Glyph slot padding in atlas texels; minimum `2`. Defaults to `12`. */
   padding?: number | undefined
-  /** Maximum atlas dimension in texels; minimum `64`. Defaults to `2048`. */
+  /**
+   * Maximum atlas dimension in texels; minimum `64`. Defaults to `2048`. Glyphs that overflow
+   * it are baked smaller, down to 16px.
+   */
   maxAtlasSize?: number | undefined
   /** How the distance field is generated (`'auto'`, `'gpu'`, `'cpu'`). Defaults to `'auto'`. */
   atlasMode?: SdfAtlasMode | undefined
-  /** Bake CPU distance fields in a Worker when available. Defaults to `true`. */
+  /** Set true to offload all CPU encoding strips when workers are available. Omit for automatic scheduling. */
   cpuWorker?: boolean | undefined
   /** SDF colour detection (`'emoji'`, `'all'`, `'none'`). Defaults to `'emoji'`. */
   colorGlyphs?: ColorGlyphMode | undefined
@@ -1377,7 +1393,10 @@ export interface TextBatchOptions {
   renderBundle?: boolean | undefined
   /** Aborts initial creation and pending async content operations. */
   signal?: AbortSignal | undefined
-  /** Invoked after build or publication. A nonempty `setTexts` group emits one `setText` change. */
+  /**
+   * Invoked after build or publication. A nonempty `setTexts` group emits one `setText` change,
+   * and so does the redraw for a web font that arrived after the batch stopped waiting for it.
+   */
   onChange?: ((batch: TextBatch, reason: TextBatchChangeReason) => void) | undefined
 }
 

@@ -7,6 +7,20 @@ import { SdfTextMaterial } from '../src/text/SdfTextMaterial.js'
 import type { TextVertexContext } from '../src/types.js'
 import { traversePass } from './helpers/pass-graph.js'
 
+// TextureNode.grad() and .level() retain a base node for the binding.
+// That reference is not an extra GPU lookup.
+function samples(atlas: Texture, graph: Node, pass: 'beauty' | 'shadow' = 'beauty'): Node[] {
+  const result: Node[] = []
+  const references = new Set<unknown>()
+  traversePass(graph, pass, (node) => {
+    if ('value' in node && node.value === atlas) {
+      result.push(node)
+      if ('referenceNode' in node) references.add(node.referenceNode)
+    }
+  })
+  return result.filter((node) => !references.has(node))
+}
+
 describe('TSL materials', () => {
   it('filters fills, outlines, and drop shadows equally without supersampling scene shadows', () => {
     const atlas = new Texture()
@@ -19,27 +33,14 @@ describe('TSL materials', () => {
       outline: { width: 1.2 },
       dropShadow: { offsetX: 4 },
     })
-    const samples = (graph: Node, pass: 'beauty' | 'shadow' = 'beauty'): object[] => {
-      const result = new Set<object>()
-      const references = new Set<unknown>()
-      traversePass(graph, pass, (node) => {
-        if ('value' in node && node.value === atlas) {
-          result.add(node)
-          // TextureNode.grad() retains a base node for the texture binding;
-          // that reference is not another GPU lookup.
-          if ('referenceNode' in node) references.add(node.referenceNode)
-        }
-      })
-      return [...result].filter((node) => !references.has(node))
-    }
-    const beauty = samples(material.colorNode!)
+    const beauty = samples(atlas, material.colorNode!)
     // The fill and the outline's silhouette share their four taps; the drop shadow has four.
     expect(beauty).toHaveLength(8)
-    const cast = samples(material.maskShadowNode!)
+    const cast = samples(atlas, material.maskShadowNode!)
     expect(cast).toHaveLength(2)
     // Three builds a shadow pass from the colour graph's alpha as well as from the mask.
     // There the graph shows the mask's own two lookups: no beauty contour is evaluated.
-    const pass = samples(material.colorNode!, 'shadow')
+    const pass = samples(atlas, material.colorNode!, 'shadow')
     expect(pass).toHaveLength(2)
     expect(new Set(pass)).toEqual(new Set(cast))
     // Mip selection must use the unclamped glyph UV footprint at cell borders.
@@ -207,24 +208,15 @@ describe('TSL materials', () => {
       if (node.getChildren().includes(material.shadowCutoff)) shadowCutoffReferences++
     })
     expect(shadowCutoffReferences).toBe(2)
-    // The toned coverage is read several times; a lookup is one node however often it is.
-    const beautyAtlasSamples = new Set<object>()
-    const shadowAtlasSamples = new Set<object>()
-    traversePass(material.colorNode!, 'beauty', (node) => {
-      if ('value' in node && node.value === atlas) beautyAtlasSamples.add(node)
-    })
-    material.maskShadowNode!.traverse((node) => {
-      if ('value' in node && node.value === atlas) shadowAtlasSamples.add(node)
-    })
-    expect(beautyAtlasSamples.size).toBe(4)
-    expect(shadowAtlasSamples.size).toBe(1)
-    // The pass three derives for a shadow map reads the colour graph's alpha: at high
-    // quality too, that is the mask's single lookup and none of the four beauty ones.
-    const passAtlasSamples = new Set<object>()
-    traversePass(material.colorNode!, 'shadow', (node) => {
-      if ('value' in node && node.value === atlas) passAtlasSamples.add(node)
-    })
-    expect(passAtlasSamples).toEqual(shadowAtlasSamples)
+    const beauty = samples(atlas, material.colorNode!)
+    expect(beauty).toHaveLength(4)
+    const levels = beauty.map((node) => 'levelNode' in node && node.levelNode)
+    expect(levels[0]).toBeTruthy()
+    expect(new Set(levels).size).toBe(1)
+    // The shadow pass must still use the mask's single lookup.
+    const shadow = samples(atlas, material.maskShadowNode!)
+    expect(shadow).toHaveLength(1)
+    expect(samples(atlas, material.colorNode!, 'shadow')).toEqual(shadow)
 
     const positionNode = material.positionNode
     material.setMotion({ enabled: true, mode: 'offset', strength: -1, speed: -2, stagger: -3 })
@@ -319,11 +311,7 @@ describe('TSL materials', () => {
     })
     expect(twinThresholdReferences).toBe(2)
     // The atlas itself is shared on purpose; its metrics came through the options.
-    const twinAtlasSamples = new Set<object>()
-    traversePass(twin.colorNode!, 'beauty', (node) => {
-      if ('value' in node && node.value === atlas) twinAtlasSamples.add(node)
-    })
-    expect(twinAtlasSamples.size).toBe(4)
+    expect(samples(atlas, twin.colorNode!)).toHaveLength(4)
     expect(twin.quality).toBe('high')
     expect(twin.unitRange.value.toArray()).toEqual([8 / 128, 8 / 64])
     // Options, uniform mutations and material flags all carried.

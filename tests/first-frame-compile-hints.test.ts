@@ -1,6 +1,8 @@
 // @vitest-environment node
 import { existsSync } from 'node:fs'
+import { SourceMap, type SourceMapPayload } from 'node:module'
 import { fileURLToPath } from 'node:url'
+import { build } from 'vite'
 import { describe, expect, it } from 'vitest'
 import {
   COMPILE_HINT,
@@ -39,6 +41,30 @@ describe('first-frame compile hints', () => {
     expect(firstFrameBanner('dom/pretextLayout.js')).toBe('')
     expect(firstFrameBanner('snapshot.js')).toBe('')
   })
+
+  it('preserves names, annotations and source locations in the compact library build', async () => {
+    const result = await build({
+      logLevel: 'silent',
+      build: { write: false, emptyOutDir: false },
+    })
+    const bundle = Array.isArray(result) ? result[0]! : result
+    if (!('output' in bundle)) throw new Error('Expected a single build, received a watcher')
+    const chunk = bundle.output.find((file) => file.fileName === 'dom/DomSdf.js')
+    if (chunk?.type !== 'chunk' || !chunk.map) throw new Error('Missing DomSdf module or map')
+    expect(chunk.code.startsWith(`${COMPILE_HINT}\n`)).toBe(true)
+    expect(chunk.code).toContain('__PURE__')
+    const at = chunk.code.indexOf('class DomSdf')
+    expect(at).toBeGreaterThan(0)
+
+    // A banner inserted after compression can put every generated line off by one.
+    const lines = chunk.code.slice(0, at).split('\n')
+    const map = new SourceMap(JSON.parse(chunk.map.toString()) as SourceMapPayload)
+    const entry = map.findEntry(lines.length - 1, lines.at(-1)!.length)
+    if (!('originalLine' in entry)) throw new Error('Missing source location for DomSdf')
+    expect(entry.originalSource).toMatch(/dom\/DomSdf\.ts$/)
+    expect(map.payload.sourcesContent[0]!.split('\n')[entry.originalLine]).toContain('class DomSdf')
+    // A whole build takes 2 seconds, and more on a busy machine.
+  }, 60_000)
 
   it('names the modules a build emitted without the hint', () => {
     const bundle = hintedBundle()

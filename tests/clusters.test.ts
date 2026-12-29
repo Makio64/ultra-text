@@ -50,6 +50,14 @@ describe('glyphClusters', () => {
       segment.mockRestore()
     }
   })
+  it.each([
+    ['မြန်မာစာ', ['မြ', 'န်', 'မာ', 'စာ']],
+    ['သားများ', ['သား', 'များ']],
+    ['ကောင်းပါတယ်', ['ကော', 'င်း', 'ပါ', 'တ', 'ယ်']],
+    ['က \u102c\n\u1038', ['က', ' ', '\u102c', '\n', '\u1038']],
+  ])('keeps Burmese vowels and visarga with their letter in %j', (text, clusters) => {
+    expect([...glyphClusters(text, true)]).toEqual(clusters)
+  })
   it('keeps the joining edges of accented Latin, Japanese and Korean runs with mixed emoji', () => {
     const text = 'café 한글과 カフェ。ひらがな、日本語！'.repeat(60)
     const source = '\u1100가' + text + '가\u11a8👩🏽‍💻' + text + '1️⃣'
@@ -126,6 +134,14 @@ describe('glyphClusters with shaping', () => {
     ['ܫܠܡܐ ܥܠܡܐ', ['ܫܠܡܐ', ' ', 'ܥܠܡܐ']],
   ])('keeps the syllables, marks and joined words of %s whole', (text, clusters) => {
     expect(shaped(text)).toEqual(clusters)
+  })
+
+  it.each([
+    ['คำกำ', ['คำ', 'กำ']],
+    ['ｶﾞﾊﾟ', ['ｶﾞ', 'ﾊﾟ']],
+  ])('groups spacing marks with their base in %s only when shaping is enabled', (text, units) => {
+    expect(shaped(text)).toEqual(units)
+    expect([...glyphClusters(text, false)]).toEqual(Array.from(text))
   })
 
   it('links syllables where the segmenter splits conjuncts, within one script only', () => {

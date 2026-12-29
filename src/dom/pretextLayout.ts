@@ -169,6 +169,8 @@ export function createPretextCapture(
       }
     }
     layoutScale = resolveLayoutScale(context)
+    // That measured glyphs in their own language, and all else here is in the page's.
+    if ('lang' in context) context.lang = 'inherit'
   }
   const pretextScale = layoutScale ?? 1
 

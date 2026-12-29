@@ -1040,6 +1040,49 @@ describe('buildGpuSdfAtlas', () => {
     },
   )
 
+  it('keeps validation errors with their own atlas during concurrent pipeline compilation', async () => {
+    vi.stubGlobal('GPUTextureUsage', { ...TEXTURE_USAGE, STORAGE_BINDING: 8 })
+    vi.stubGlobal('ImageData', undefined)
+    const h = rendererHarness()
+    Object.assign(h.renderer, { initialized: true })
+    let release!: () => void
+    const compiling = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    Object.assign(h.device, {
+      features: { has: (name: string) => name === 'texture-formats-tier1' },
+      createComputePipelineAsync: (desc: Parameters<typeof h.device.createComputePipeline>[0]) =>
+        compiling.then(() => h.device.createComputePipeline(desc)),
+    })
+    // WebGPU reports the error when the scope active at the first copy is popped.
+    let failedScope = -1
+    h.device.queue.copyExternalImageToTexture.mockImplementationOnce(() => {
+      failedScope = h.scopes.lastIndexOf('validation')
+    })
+    h.report.mockImplementation((filter) => {
+      if (filter !== 'validation' || failedScope !== h.scopes.length) return Promise.resolve(null)
+      failedScope = -1
+      return Promise.resolve({ message: 'first upload failed' })
+    })
+
+    const first = buildGpuSdfAtlas(h.renderer, raster(17, 33))
+    const second = buildGpuSdfAtlas(h.renderer, raster(18, 34))
+    const activeScopes = h.scopes.length
+    const copies = h.device.queue.copyExternalImageToTexture.mock.calls.length
+    release()
+    const [, atlas] = await Promise.all([
+      expect(first).rejects.toThrow('first upload failed'),
+      second,
+    ])
+    expect(atlas.width).toBe(18)
+    expect(copies).toBe(2)
+    expect(activeScopes).toBe(0)
+    expect(h.scopes).toEqual([])
+    expect(output(h).destroy).toHaveBeenCalledOnce()
+    atlas.dispose()
+    destroyDeviceGpuPool(h.device)
+  })
+
   it('rejects when the device cannot report on the passes', async () => {
     const h = rendererHarness()
     h.report.mockRejectedValue(new Error('device lost'))
@@ -1055,6 +1098,20 @@ describe('buildGpuSdfAtlas', () => {
     const atlas = await buildGpuSdfAtlas(h.renderer, raster(17, 33))
     expect(atlas.mode).toBe('gpu')
     atlas.dispose()
+  })
+
+  it('releases the separable seed buffer if the first uniform write fails', async () => {
+    const h = rendererHarness()
+    h.device.queue.writeBuffer.mockImplementationOnce(() => {
+      throw new Error('failed to upload uniforms')
+    })
+    await expect(buildGpuSdfAtlas(h.renderer, raster(17, 33))).rejects.toThrow(
+      'failed to upload uniforms',
+    )
+    expect(h.scopes).toEqual([])
+    expect(h.buffers[0]!.usage).toBe(BUFFER_USAGE.STORAGE)
+    for (const made of [...h.buffers, ...h.textures]) expect(made.destroy).toHaveBeenCalledOnce()
+    expect(h.device.queue.submit).not.toHaveBeenCalled()
   })
 
   it('closes its scopes and releases everything when a call throws', async () => {
@@ -1566,6 +1623,41 @@ describe('atlas GPU resource pool and explicit layouts', () => {
     expect(getDeviceGpuPool(hExplicit.device).stats().idle).toBe(0)
     destroyDeviceGpuPool(hExplicit.device)
   })
+
+  it.each(['the build aborts', 'wrapping fails'] as const)(
+    'releases a deferred GPU colour texture when %s before attachment',
+    async (failure) => {
+      const h = rendererHarness()
+      const controller = new AbortController()
+      const reason = new Error('capture interrupted')
+      if (failure === 'the build aborts') {
+        h.report.mockImplementationOnce(() => {
+          controller.abort(reason)
+          return Promise.resolve(null)
+        })
+      } else {
+        vi.spyOn(h.renderer, 'getMaxAnisotropy').mockImplementation(() => {
+          throw reason
+        })
+      }
+      const data = new Uint8Array(16 * 8 * 4)
+      registerDeferredColorBleed(data, {
+        white: new Uint8ClampedArray(data.length),
+        black: new Uint8ClampedArray(data.length),
+        width: 16,
+        height: 8,
+        pxRange: 4,
+        applyCpu: vi.fn(),
+      })
+      const mask = { ...raster(16, 16), colorBand: { top: 8, height: 8, data } }
+      await expect(
+        buildSdfAtlas(h.renderer, mask, { mode: 'gpu', signal: controller.signal }),
+      ).rejects.toBe(reason)
+      expect(output(h).destroy).toHaveBeenCalledOnce()
+      expect(h.textures.find((t) => t.format === 'rgba8unorm-srgb')!.destroy).toHaveBeenCalledOnce()
+      destroyDeviceGpuPool(h.device)
+    },
+  )
 
   it('encodes deferred colour-band bleed on GPU into an sRGB ExternalTexture and falls back cleanly on CPU', async () => {
     const h = rendererHarness()

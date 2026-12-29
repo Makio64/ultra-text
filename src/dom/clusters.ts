@@ -12,20 +12,20 @@ const SIMPLE_RUN =
   /[ -~\u00c0-\u024f\u3000-\u301f\u3041-\u3096\u30a1-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7a3\uff01-\uff5e]{32,}/g
 // What a bake of one code point at a time draws wrong: combining marks (but the emoji
 // presentation selectors and the keycap), ZWNJ, conjoining jamo, and the joining scripts.
+// Thai sara am and halfwidth kana voicing marks belong to the preceding grapheme
+// even though their Unicode general category is Letter.
 const SHAPING_MARK =
-  /(?![\uFE0E\uFE0F\u20E3])\p{M}|[\u200C\u1100-\u11FF\uA960-\uA97F\uD7B0-\uD7FF]/u
-const NEEDS_SHAPING = new RegExp(
-  `${SHAPING_MARK.source}|[\\p{scx=Arab}\\p{scx=Syrc}\\p{scx=Nkoo}\\p{scx=Mong}\\p{scx=Mand}\\p{scx=Mani}\\p{scx=Phlp}\\p{scx=Adlm}\\p{scx=Rohg}\\p{scx=Sogd}\\p{scx=Chrs}\\p{scx=Phag}]`,
-  'u',
-)
+  /(?![\uFE0E\uFE0F\u20E3])\p{M}|[\u0E33\u1100-\u11FF\u200C\uA960-\uA97F\uD7B0-\uD7FF\uFF9E\uFF9F]/u
+// The other joining scripts, four letters each.
+const JOINING = 'SyrcNkooMongMandManiPhlpAdlmRohgSogdChrsPhag'
+let needsShaping: RegExp | undefined
+let otherJoining: RegExp | undefined
 const ARABIC_LETTER = /^(?:(?=\p{sc=Arab})\p{L}|\u0640)/u
 // Arabic letters that join only to the letter before them (joining type R)…
 const ARABIC_RIGHT =
   /^[\u0622-\u0625\u0627\u0629\u062F-\u0632\u0648\u0671-\u0673\u0675-\u0677\u0688-\u0699\u06C0\u06C3-\u06CB\u06CD\u06CF\u06D2\u06D3\u06D5\u06EE\u06EF\u0759-\u075B\u076B\u076C\u0771\u0773\u0774\u0778\u0779\u0870-\u0882\u088E\u08AA-\u08AC\u08AE\u08B1\u08B2\u08B9]/
 // …and to neither side (type U), with the presentation forms, which are shaped already.
 const ARABIC_ALONE = /^[\u0621\u0674\u0887\u0888\u08AD\uFB50-\uFDFF\uFE70-\uFEFF]/
-const OTHER_JOINING =
-  /^[\p{sc=Syrc}\p{sc=Nkoo}\p{sc=Mong}\p{sc=Mand}\p{sc=Mani}\p{sc=Phlp}\p{sc=Adlm}\p{sc=Rohg}\p{sc=Sogd}\p{sc=Chrs}\p{sc=Phag}]/u
 // Viramas and stackers that join the next consonant into one syllable, with an optional joiner.
 const LINKER_END =
   /[\u094D\u09CD\u0A4D\u0ACD\u0B4D\u0BCD\u0C4D\u0CCD\u0D3B\u0D3C\u0D4D\u0DCA\u0F84\u1039\u1714\u1715\u1734\u17D2\u1A60\u1B44\u1BAA\u1BAB\u1BF2\u1BF3\uA806\uA82C\uA8C4\uA953\uA9C0\uAAF6\uABED\u{10A3F}\u{11046}\u{11070}\u{1107F}\u{110B9}\u{11133}\u{11134}\u{111C0}\u{11235}\u{112EA}\u{1134D}\u{11442}\u{114C2}\u{115BF}\u{1163F}\u{116B6}\u{1172B}\u{11839}\u{1193D}\u{1193E}\u{119E0}\u{11A34}\u{11A47}\u{11A99}\u{11C3F}\u{11D44}\u{11D45}\u{11D97}\u{11F41}\u{11F42}][\u200C\u200D]?$/u
@@ -76,7 +76,9 @@ function appendShaped(result: string[], segmenter: Intl.Segmenter, text: string)
         ? 3
         : ARABIC_LETTER.test(segment)
           ? 1
-          : OTHER_JOINING.test(segment)
+          : (otherJoining ??= new RegExp(`^[${JOINING.replace(/..../g, '\\p{sc=$&}')}]`, 'u')).test(
+                segment,
+              )
             ? 2
             : 3
     // A virama links only a letter of its own script, which shares its 128-code-point block.
@@ -88,6 +90,8 @@ function appendShaped(result: string[], segmenter: Intl.Segmenter, text: string)
       (kind === 1
         ? joinsAfter(last) && !ARABIC_ALONE.test(segment)
         : kind === 2 ||
+          // Unicode cuts Burmese aa and visarga from their letter; alone they get a dotted circle.
+          (/^\p{M}/u.test(segment) && /^\p{L}/u.test(unit)) ||
           (linker !== undefined &&
             /^\p{L}/u.test(segment) &&
             segment.codePointAt(0)! >> 7 === linker.codePointAt(0)! >> 7))
@@ -116,7 +120,12 @@ export function glyphClusters(text: string, shape = false): Iterable<string> {
   if (!HAS_SHAPING_RANGE.test(text) || typeof Intl.Segmenter !== 'function') {
     return text
   }
-  const shaped = shape && NEEDS_SHAPING.test(text)
+  const shaped =
+    shape &&
+    (needsShaping ??= new RegExp(
+      `${SHAPING_MARK.source}|[\\p{scx=Arab}${JOINING.replace(/..../g, '\\p{scx=$&}')}]`,
+      'u',
+    )).test(text)
   if (!shaped && !EMOJI_SEQUENCE_HINT.test(text)) {
     return text
   }

@@ -10,6 +10,10 @@ import { renderGroup, uniform } from 'three/tsl'
 export const KERNEL_SKIRT_PX = 0.5625
 export const MULTISAMPLE_SKIRT_PX = 0.9375
 
+// The row profile loses horizontal detail. Integrate larger marks so the hole
+// in a three-pixel ideographic full stop remains transparent.
+export const PROFILE_MAX_PX = 2
+
 let kernelSkirt: UniformNode<'float', number> | undefined
 
 /**

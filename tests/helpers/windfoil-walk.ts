@@ -202,7 +202,7 @@ export function layerCoverage(
     bandH = floats[row + 2]!,
     invH = floats[row + 3]!
   let integral = 0
-  if (sx * 3.7 >= bx1 - bx0 && sy * 3.7 >= by1 - by0) {
+  if (sx * 2 >= bx1 - bx0 && sy * 2 >= by1 - by0) {
     if (counters) counters.profiles++
     const lx = x - sx / 2,
       hx = x + sx / 2,

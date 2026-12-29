@@ -98,6 +98,27 @@ describe('bakeSdfLines', () => {
     }
   })
 
+  it('rejects a web font that failed instead of keeping its fallback in the file', async () => {
+    const fonts = installFakeFonts()
+    const rasterize = vi.spyOn(raster, 'rasterizeGlyphAtlas')
+    const failure = new DOMException('A network error occurred.', 'NetworkError')
+    fonts.fonts.load.mockRejectedValueOnce(failure)
+    try {
+      await expect(bakeSdfLines([line('AB'), line('CA')], options)).rejects.toBe(failure)
+      expect(fonts.fonts.load).toHaveBeenCalledExactlyOnceWith(expect.any(String), 'ABC')
+      expect(rasterize).not.toHaveBeenCalled()
+    } finally {
+      fonts.restore()
+    }
+  })
+
+  it('rejects glyphs that do not fit the atlas instead of baking them smaller', async () => {
+    const encode = vi.spyOn(cpu, 'buildVanillaCpuSdfAtlas')
+    const small = { ...options, bakeSize: 96, maxAtlasSize: 64 }
+    await expect(bakeSdfLines([line('ABC')], small)).rejects.toThrow(/exceed the 64×64 atlas/)
+    expect(encode).not.toHaveBeenCalled()
+  })
+
   it('releases the raster on encoding failure and the atlas if a glyph is missing', async () => {
     const release = vi.spyOn(raster, 'releaseCanvas')
     const source = line('A')

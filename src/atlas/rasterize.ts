@@ -133,12 +133,17 @@ export function takeRasterSlices(canvas: HTMLCanvasElement): RasterRgbaSlices | 
   return cached
 }
 
-/** @internal Consumes and returns any full-canvas RGBA buffer cached during rasterization. */
+/**
+ * @internal The full-canvas RGBA buffer cached during rasterization, if any. Two slices are joined
+ * and stay cached: a worker may take the joined pixels and fail.
+ */
 export function takeRasterRgba(canvas: HTMLCanvasElement): Uint8ClampedArray | undefined {
   const cached = rasterRgbaCache.get(canvas)
   if (cached === undefined) return undefined
-  rasterRgbaCache.delete(canvas)
-  if (cached instanceof Uint8ClampedArray) return cached
+  if (cached instanceof Uint8ClampedArray) {
+    rasterRgbaCache.delete(canvas)
+    return cached
+  }
   const full = new Uint8ClampedArray(cached.top.length + cached.bottom.length)
   full.set(cached.top)
   full.set(cached.bottom, cached.top.length)
@@ -158,8 +163,8 @@ export interface RasterizeOptions {
   /** Canvas font raster size in pixels; must be at least `16`. Defaults to `96`. */
   bakeSize?: number
   /**
-   * Retry overflowing atlases at a smaller bake size, down to 16px. Defaults to `false`, or to
-   * `true` when a request has `shaping`. Fitting atlases keep their requested resolution.
+   * Bake smaller glyphs, down to 16px, when they overflow the atlas. Defaults to `true`; `false`
+   * throws instead. Fitting atlases keep their requested resolution.
    */
   adaptiveBakeSize?: boolean
   /**
@@ -173,6 +178,8 @@ export interface RasterizeOptions {
    * shapes and colour glyphs take rows of their own, one kind below the other.
    */
   maxAtlasSize?: number
+  /** @internal Give a live scene a paint between the two native colour probe reads. */
+  yieldColorProbe?: () => Promise<void>
   /** Aborts the rasterization between font waits and glyph draws. */
   signal?: AbortSignal
   /**
@@ -1041,6 +1048,9 @@ function softwareUploadCanvas(document: Document): boolean {
  * Rasterizes every required font-face/character or emoji-sequence pair into one tightly packed
  * alpha atlas. The output is a transient mask; the retained texture is a
  * single-channel distance field produced by the CPU or WebGPU compute backend.
+ *
+ * Waits for the web fonts first, for 3 s at most. Glyphs of a font that failed or is still
+ * loading then are drawn in the CSS fallback font; call it again once the font is there.
  */
 export async function rasterizeGlyphAtlas(
   document: Document,
@@ -1121,8 +1131,8 @@ export function releaseCanvas(canvas: HTMLCanvasElement): void {
  * Everything {@link rasterizeGlyphAtlas} does once fonts and modules are in, kept synchronous on
  * purpose: JavaScriptCore compiles a function whole on its first call, and an async function's
  * state machine makes that about five times dearer. As one async function this body cost Safari's
- * first frame about 1 ms on an iPhone 12 Pro Max. A promise comes back only for a retry at a
- * smaller bake size.
+ * first frame about 1 ms on an iPhone 12 Pro Max. Only a smaller-size retry or an explicit
+ * colour-probe yield returns a promise.
  */
 function rasterizeLoaded(
   document: Document,
@@ -1146,7 +1156,7 @@ function rasterizeLoaded(
   const willReadFrequently = !gpuUpload
   const softwareMain = willReadFrequently || softwareUploadCanvas(document)
   const sharedMeasure =
-    !needsShaping && !mockedCanvas ? createSharedMeasureContext(document, true) : null
+    !needsShaping && !mockedCanvas ? createSharedMeasureContext(document, true, requests) : null
   let canvas: HTMLCanvasElement | null = null
   let context: CanvasRenderingContext2D | null = null
   let painter: ReturnType<typeof glyphPainter> | undefined
@@ -1189,6 +1199,18 @@ function rasterizeLoaded(
         initCanvas,
       )
     : null
+  const packingLimit = maxAtlasSize - (maxAtlasSize % 4)
+  const skipEmojiCheck = colorMode !== 'none'
+  const monoOnly = !needsShapes && !needsColor
+  // Group measurements by font key when > 4 requests span multiple fonts so context styles set once per font.
+  const orderedRequests =
+    requests.length > 4 ? groupByFont(requests, (r) => (r.shape ? null : r.font.key)) : requests
+  const measured = new Array<MeasuredGlyph>(orderedRequests.length)
+  let multiFont = false
+  let totalArea = 0
+  let widestGlyph = 4
+  let exceedsLimit = false
+  let pending = false
   let returned = false
   try {
     if (!sharedMeasure) ensureMainCanvas()
@@ -1206,18 +1228,7 @@ function rasterizeLoaded(
       }
     }
 
-    const packingLimit = maxAtlasSize - (maxAtlasSize % 4)
-    const skipEmojiCheck = colorMode !== 'none'
-    const monoOnly = !needsShapes && !needsColor
-    // Group measurements by font key when > 4 requests span multiple fonts so context styles set once per font.
-    const orderedRequests =
-      requests.length > 4 ? groupByFont(requests, (r) => (r.shape ? null : r.font.key)) : requests
-    const measured = new Array<MeasuredGlyph>(orderedRequests.length)
     let lastFont: GlyphRequest['font'] | null = null
-    let multiFont = false
-    let totalArea = 0
-    let widestGlyph = 4
-    let exceedsLimit = false
     for (let i = 0; i < orderedRequests.length; i++) {
       const request = orderedRequests[i]!
       if (request.shape) {
@@ -1257,13 +1268,25 @@ function rasterizeLoaded(
       : undefined
     throwIfAborted(options.signal)
     if (tested?.length) {
-      color!.probe(tested, measured.length, packingLimit, ensureMainCanvas, () => [
+      const probe = color!.probe(tested, measured.length, packingLimit, ensureMainCanvas, () => [
         canvas,
         context,
         painter,
       ])
+      if (probe) {
+        // Keep both canvases alive across the yield, including a rejected or
+        // cancelled continuation. Ordinary captures stay synchronous.
+        const result = probe.then(pack).finally(release)
+        pending = true
+        return result
+      }
     }
+    return pack()
+  } finally {
+    if (!pending) release()
+  }
 
+  function pack(): RasterAtlas | Promise<RasterAtlas> {
     // Three kinds of rows, top to bottom: text, monochrome shapes, colour.
     let textRows: MeasuredGlyph[]
     let shapeRows: MeasuredGlyph[]
@@ -1317,8 +1340,8 @@ function rasterizeLoaded(
     }
 
     if (!best) {
-      // Shaped text's slots are words and syllables wide: it shrinks to fit unless told not to.
-      if ((options.adaptiveBakeSize ?? needsShaping) && bakeSize > 16) {
+      // Smaller glyphs rather than no text, unless told not to.
+      if (options.adaptiveBakeSize !== false && bakeSize > 16) {
         const nextSize = Math.max(16, Math.floor(bakeSize * 0.8))
         const scaled = requests.map((request) => ({
           ...request,
@@ -1363,7 +1386,7 @@ function rasterizeLoaded(
     const ch = best.height
     const bandTop = band.length ? topOf(band) : 0
     const glyphSlots = new Map<string, GlyphSlot>()
-    const existingCanvas = canvas as HTMLCanvasElement | null
+    const existingCanvas = canvas
     if (!existingCanvas) {
       ensureMainCanvas(cw, ch)
     } else {
@@ -1439,9 +1462,11 @@ function rasterizeLoaded(
       pxRange: padding,
       glyphs: glyphSlots,
     }
-  } finally {
+  }
+
+  function release(): void {
     color?.releaseBandCanvas()
-    const active = canvas as HTMLCanvasElement | null
+    const active = canvas
     if (active) {
       if (returned) active.remove()
       else releaseCanvas(active)

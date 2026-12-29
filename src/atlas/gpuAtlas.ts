@@ -233,7 +233,7 @@ export function prepareAtlasDevicePasses(
           if (
             mipMod.canUseSpdMips(device as unknown as VanillaGpuDevice, directStore, workgroupDim)
           ) {
-            return mipMod.prepareSpdMipPipelineAsync(device as unknown as VanillaGpuDevice)
+            return mipMod.prepareSpdMips(device as unknown as VanillaGpuDevice)
           }
           fallbackMipWarm?.()
           return undefined
