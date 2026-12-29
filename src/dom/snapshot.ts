@@ -421,6 +421,28 @@ function pushCachedSlice(
   return tGlyphs
 }
 
+/**
+ * @internal Replayed letters share their objects with the capture before, unless their block's clip
+ * changed.
+ */
+export function finishReplays(
+  replays: RangeSnapCtx[23],
+  glyphs: MutableGlyph[],
+  clip: MutableGlyph['clip'],
+): void {
+  for (const [cachedNode, from, to] of replays) {
+    if (sameBox(clip, cachedNode[0])) {
+      const last = glyphs[to - 1]!
+      const before = cachedNode[1]![to - from - 1]!
+      if (last.advance === before.advance && last.decorationWidth === before.decorationWidth) {
+        glyphs[to - 1] = before
+      }
+    } else {
+      for (let index = from; index < to; index++) glyphs[index] = { ...glyphs[index]!, clip }
+    }
+  }
+}
+
 function finalizeCachedSlice(
   entry: CachedSlice,
   glyphs: readonly MutableGlyph[],
@@ -1790,16 +1812,20 @@ export function runFastTextNode(
           patchPreviousAdvance(s, prevGlyph, tGlyphs[0]!.originX, !!(s[38] || s[37] || leadSpace))
         }
         pushCachedSlice(cachedNode, glyphs, requests, immutableHit, s[33])
-        // A spacer that followed at the time may have stretched the last one.
+        // What followed at the time gave the last letter the width up to there.
         const last = glyphs.pop()!
+        const own = last.advance === cachedNode[31] && last.decorationWidth === undefined
         glyphs.push(
-          last.decorationWidth || last.advance === cachedNode[31]
+          own
             ? last
-            : { ...last, advance: cachedNode[31] },
+            : {
+                ...last,
+                advance: cachedNode[31],
+                decorationWidth: undefined as unknown as number,
+              },
         )
-        s[27] = immutableHit
-          ? (s[23].push([cachedNode, runStart, glyphs.length]), glyphs.length)
-          : -1
+        s[27] = immutableHit && own ? glyphs.length : -1
+        if (immutableHit) s[23].push([cachedNode, runStart, glyphs.length])
         for (let li = 0, j = 0; li < lCounts.length; li++, j += 4) {
           st[3](Math.round(lRects[j + 1]! * 4), lCounts[li])
           if (measuresBaselines && !grid[0]) s[54](lRects[j]!, lRects[j + 3]!)
@@ -5973,16 +5999,8 @@ export function collectDomSnapshotSync(
         clip[1] = (rootBottom - maxBottom) * invScale
         clip[3] = (rootBottom - minTop) * invScale
       }
-      if (blockCachedNodes.length > 0) {
-        for (const [cachedNode, from, to] of blockCachedNodes) {
-          if (!sameBox(clip, cachedNode[0])) {
-            for (let gi = from; gi < to; gi++) {
-              glyphs[gi] = { ...glyphs[gi]!, clip }
-            }
-          }
-        }
-        blockCachedNodes.length = 0
-      }
+      finishReplays(blockCachedNodes, glyphs, clip)
+      blockCachedNodes.length = 0
       if (svgRunner) lineCount = svgRunner.finishBlock(blockStart, lineCountBefore, lineCount)
 
       blockLayouts[blockIndex] = computeBlockLayout(

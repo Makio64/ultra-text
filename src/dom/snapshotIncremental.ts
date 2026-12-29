@@ -32,6 +32,7 @@ import {
   createSequenceTracker,
   cssColorToSrgba,
   enterRun,
+  finishReplays,
   fastCharW,
   fastHasConsecSpace,
   fastSeenReq,
@@ -2212,8 +2213,15 @@ function runSingleBlockIncremental(
               if (pr[20]) grid[3] = true
             }
             const lCn = lastPrefix[4]
-            // Read from its line, as the text after it is: moved by shiftY it could be a rounding step off.
-            builtRuns.push({ ...pGlyph, lineBottom: (liveRootBottom - lCn[25]) * invScale, clip })
+            builtRuns.push({
+              ...pGlyph,
+              // The text after it, which may be gone or on another line, gave it the width up to there.
+              advance: lCn[31],
+              decorationWidth: undefined as unknown as number,
+              // Read from its line, as the text after it is: moved by shiftY it could be a rounding step off.
+              lineBottom: (liveRootBottom - lCn[25]) * invScale,
+              clip,
+            })
             hasSentinelPrefix = true
             rs[44] = true
             rs[45] = lCn[24]
@@ -2580,14 +2588,7 @@ function runSingleBlockIncremental(
   clip[2] = (rs[50] - rootLeft) * invScale
   clip[1] = (liveRootBottom - rs[52]) * invScale
   clip[3] = (liveRootBottom - rs[51]) * invScale
-  for (const [cachedNode, from, to] of rs[23]) {
-    const cc = cachedNode[0]
-    if (!sameBox4(clip, cc)) {
-      for (let gi = from; gi < to; gi++) {
-        builtRuns[gi] = { ...builtRuns[gi]!, clip }
-      }
-    }
-  }
+  finishReplays(rs[23], builtRuns, clip)
 
   let sliceOffset = 0
   if (hasSentinelPrefix) {

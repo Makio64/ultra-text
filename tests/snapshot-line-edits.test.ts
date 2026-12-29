@@ -7,6 +7,7 @@ import {
   hydrateCache,
   isIncrementalSnapshot,
 } from '../src/dom/snapshotIncremental.js'
+import type { DomLayoutSnapshot } from '../src/types.js'
 
 const CHAR = 10
 const LINE = 20
@@ -309,6 +310,30 @@ describe('text moved by an edit elsewhere on its line', () => {
     textsOf(root)[0]!.data = 'Beatrice'
     const { glyphs } = collectDomSnapshotIncremental(root, options, before)
     expect(glyphs).toEqual(capture(page(root.firstElementChild!.innerHTML)).glyphs)
+  })
+
+  it.each([
+    ['wraps', 'one two', ' four', 'eighteen letters on'],
+    ['goes away', 'one two', ' four', ' '],
+    ['loses its space', 'one two', ' four', 'five'],
+    ['moves on', 'one two', ' four', ' \u00a0four'],
+    ['comes', 'one two', ' ', ' four'],
+    ['is Japanese and goes away', 'one two', '\u65e5\u672c', ' '],
+  ])('measures the letter before a text anew once that %s', (_name, first, from, to) => {
+    const options = { includeRootBackground: false }
+    const { glyphs } = capture(page(`<b>${first}</b><i>${to}</i>`))
+    for (const take of [
+      capture,
+      (root: HTMLElement, before: DomLayoutSnapshot | null = null) =>
+        collectDomSnapshotIncremental(root, options, before),
+    ]) {
+      const root = page(`<b>${first}</b><i>${from}</i>`)
+      const before = withImmutableCapture(() => take(root))
+      const letters = before.glyphs.map((glyph) => ({ ...glyph }))
+      textsOf(root)[1]!.data = to
+      expect(withImmutableCapture(() => take(root, before)).glyphs).toEqual(glyphs)
+      expect(before.glyphs).toEqual(letters)
+    }
   })
 
   it.each(['<br>', '<i style="display: block"></i>'])(
