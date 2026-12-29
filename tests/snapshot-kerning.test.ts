@@ -154,6 +154,55 @@ describe('Range capture of kerned pairs', () => {
   })
 })
 
+describe('Range capture of a word', () => {
+  /** The place and the width of each letter of a word, whose letters have boxes of these widths. */
+  const lettersOf = (word: string, widths: readonly number[]): number[][] => {
+    const root = document.body.appendChild(document.createElement('section'))
+    root.innerHTML = `<h1 data-sdf-block style="font: 40px KernTest">${word}</h1>`
+    for (const element of [root, root.firstElementChild!]) {
+      vi.spyOn(element, 'getBoundingClientRect').mockReturnValue(domRect(0, 0, 400, 340))
+    }
+    let left = 0
+    const boxes = widths.map((width) => ({ left: (left += width) - width, width }))
+    installRangeBoxes(root.firstElementChild!.firstChild as Text, boxes)
+    const { glyphs } = collectDomSnapshot(root, { textSelector: 'h1', bakeSize: 64 })
+    return glyphs.map((glyph) => [glyph.originX, glyph.advance].map((x) => Number(x.toFixed(2))))
+  }
+
+  it('ends where the page ends it after a split legacy kern', () => {
+    installCanvas({ T: 24.44, o: 22.24 }, { To: -4.4 })
+    expect(lettersOf('To', [22.24, 20.04])).toEqual([
+      [0, 20.04],
+      [20.04, 22.24],
+    ])
+  })
+
+  it.each([
+    ['fl', 12.88, [0, 16.04]],
+    ['ffi', 13.04, [0, 13.28, 29.18]],
+  ])('puts the letters of a ligature that looks like %s where they are', (word, part, places) => {
+    // Chrome 153 on macOS, Hiragino Sans 40 px: every letter has the same part of the box.
+    installCanvas({ f: 17.36, l: 9.72, i: 9.94 }, { ff: -4.08, fl: -1.32, fi: -1.46 })
+    const letters = lettersOf(
+      word,
+      Array.from(word, () => part),
+    )
+    expect(letters.map(([left]) => left)).toEqual(places)
+    expect(letters.at(-1)![1]).toBeCloseTo(word === 'fl' ? 9.72 : 9.94)
+  })
+
+  it.each(['fo', 'fl'])('leaves "%s" in its boxes where the page is zoomed', (word) => {
+    // The canvas measures the letters at their size without the zoom of 1.13.
+    installCanvas({ f: 24, o: 24, l: 24 }, {})
+    expect(lettersOf(word, [27.12, 27.12]).map(([left]) => left)).toEqual([0, 27.12])
+  })
+
+  it('leaves a ligature that takes the whole room of its first letter in its boxes', () => {
+    installCanvas({ f: 24, i: 24 }, { fi: -24 })
+    expect(lettersOf('fi', [12, 12]).map(([left]) => left)).toEqual([0, 12])
+  })
+})
+
 describe('Range capture of trimmed punctuation', () => {
   /** Captures one line of text of 20 px, whose letters have boxes of these widths. */
   const captureLine = (text: string, css: string, widths: readonly number[]) => {

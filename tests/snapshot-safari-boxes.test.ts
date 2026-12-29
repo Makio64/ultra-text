@@ -152,6 +152,16 @@ function layOut({ data, parentElement }: Text): Layout {
   return [letters, boxes]
 }
 
+/** The first letter and the length of the ligature that the letter at `index` is part of. */
+const ligatureAt = (node: Text, index: number): [first: number, length: number] => {
+  if (!node.parentElement!.style.letterSpacing) {
+    for (const { 0: letters, index: first } of node.data.matchAll(/f?fi/g)) {
+      if (index >= first && index < first + letters.length) return [first, letters.length]
+    }
+  }
+  return [index, 1]
+}
+
 describe('Safari, which rounds the boxes of letters to whole pixels', () => {
   const layouts = new Map<Node, Layout>()
   const context = {
@@ -186,9 +196,14 @@ describe('Safari, which rounds the boxes of letters to whole pixels', () => {
         // Only the box of a whole line or word is exact. That of a letter ends no later.
         if (node !== startContainer || endOffset - startOffset === node.length)
           return boxes.map(([left, right, line]) => rect(left, line * LINE, right))
-        const letter = letters[startOffset]
+        // The letters of a ligature share its box, each the same part.
+        const [first, length] = ligatureAt(node, startOffset)
+        const letter = letters[first]
         if (!letter) return []
-        const [left, right, line] = letter
+        const [start, , line] = letter
+        const part = (letters[first + length - 1]![1] - start) / length
+        const left = start + (startOffset - first) * part
+        const right = left + part
         const box = boxes.findLast((other) => other[2] === line && other[0] <= left + 0.01)!
         return [rect(Math.floor(left), line * LINE, Math.min(Math.ceil(right), box[1]))]
       }
@@ -229,9 +244,12 @@ describe('Safari, which rounds the boxes of letters to whole pixels', () => {
       // Where the letter before it ends.
       else if (hyphen) exact.push(2 * box[0] - letters[i - 1]![0])
     }
-    const { glyphs } = collectDomSnapshot(root)
-    expect(glyphs).toHaveLength(exact.length)
-    return [glyphs.map((glyph) => glyph.originX), exact]
+    const read = (): number[] => collectDomSnapshot(root).glyphs.map((glyph) => glyph.originX)
+    const found = read()
+    expect(found).toHaveLength(exact.length)
+    // The next capture takes the places that the first one has read.
+    expect(read()).toEqual(found)
+    return [found, exact]
   }
   const farthest = ([found, exact]: [number[], number[]]): number =>
     Math.max(...found.map((x, i) => Math.abs(x - exact[i]!)))
@@ -267,6 +285,22 @@ describe('Safari, which rounds the boxes of letters to whole pixels', () => {
     expect(text).toBe('AVAmillifiAVAmillifiAVAmilli\u00adfiAVAmillifi')
     expect(glyphs[28]!.advance).toBeCloseTo(HYPHEN)
     expect(glyphs.at(-1)!.advance).toBeCloseTo(measure('i'))
+  })
+
+  it('ends a word where the space after it begins', () => {
+    const root = page('font-feature-settings: "ss01"', 'AVA wifi will find A fi in AVA (11) hi')
+    const text = root.firstElementChild!.firstChild as Text
+    const [letters, lines] = layOut(text)
+    const { glyphs } = collectDomSnapshot(root)
+    let glyph = 0
+    for (const [i, letter] of Array.from(text.data).entries()) {
+      if (letter === ' ') {
+        const { originX, advance, decorationWidth = advance } = glyphs[glyph - 1]!
+        // A line ends there, too.
+        const end = letters[i]?.[0] ?? lines[letters[i - 1]![2]]![1]
+        expect(originX + decorationWidth).toBeCloseTo(end)
+      } else glyph++
+    }
   })
 
   it('has the gap before the first letter of an element in the box of that letter', () => {
@@ -332,7 +366,9 @@ describe('Safari, which rounds the boxes of letters to whole pixels', () => {
   })
 
   it('keeps every letter in its box when the canvas measures another width', () => {
-    expect(farthest(places('white-space: pre-wrap; font-size-adjust: 0.6'))).toBeLessThan(1)
+    // The box of a ligature does not tell where its letters stand.
+    const text = TEXT.replaceAll('fi', 'f')
+    expect(farthest(places('white-space: pre-wrap; font-size-adjust: 0.6', text))).toBeLessThan(1)
   })
 
   it.each([

@@ -3448,22 +3448,30 @@ function createLetterReader(
     high += lead
     lead = 0
     gaps = gap ? 1 + inside : 0
-    // It stands in the first pixel of its box. The letters of a ligature share its box.
+    // It stands in the first pixel of its box. The letters of a ligature share its box, each the
+    // same part, and the last one ends with it. Signs without a width can have a part, too.
+    const after = data[endOffset]
+    const shared = '\xad\u200b\u2060'.includes(after!)
     const slack = joined && !letterSpacing && high - low < 0.1 ? own / 4 : 0
-    if (low > left + 1.03 + slack || high < left - 0.03 - slack) {
+    const ends = shared || Math.abs(left + room - low - own - 0.5) < 0.6
+    const first = left - 0.03 - (ends ? 1.3 * slack : slack)
+    const final = left + 1.03 + (ends ? 4 * slack : slack)
+    if (low > final || high < first) {
       low = left
       high = left + 1
     } else {
-      low = Math.max(low, left - 0.03 - slack)
-      high = Math.min(high, left + 1.03 + slack)
+      low = Math.max(low, first)
+      high = Math.min(high, final)
     }
     const place = (low + high) / 2
     const full = own + letterSpacing
     low += full
     high += full
-    // A gap after the letter belongs to its box.
-    const wide = gap && box ? Math.min(full + gaps * spread, box.right - place) : full
-    const whole = Math.abs(room - wide - 1) < 1.03 || '\xad\u200b\u2060'.includes(data[endOffset]!)
+    // A gap after the letter belongs to its box, and so does the kerning with a space.
+    const wide =
+      (gap && box ? Math.min(full + gaps * spread, box.right - place) : full) +
+      (after === ' ' ? kerning(text, after) : 0)
+    const whole = joined || shared || Math.abs(room - wide - 1) < 1.03
     return { left: place, top, bottom, width: whole ? wide : room, height }
   }
 }
@@ -3486,7 +3494,7 @@ export function runSlowRangeTextNode(
     rootBottom,
     invScale,
     cacheRangeRuns,
-    nativeBrowser,
+    ,
     ,
     measuresKerning,
     measuresBaselines,
@@ -3524,7 +3532,7 @@ export function runSlowRangeTextNode(
     layoutFont,
     widths,
     asciiWidths,
-    pairWidths,
+    ,
     letterSpacing,
     ,
     space,
@@ -3538,11 +3546,11 @@ export function runSlowRangeTextNode(
   let utf16Offset = 0
   let clusterIndex = 0
   let boxHeight = 0
-  let hasKernPrevious = false
+  const widthOf = (text: string): number => me[2](layoutFont, widths, asciiWidths, text)
   let kernPrevChar = ''
   let kernPrevLeft = 0
-  let kernPrevWidth = -1
-  let kernPrevCarry = 0
+  let kernPrevWidth = 0
+  let kernPrevEnd = 0
   let hit: CachedWidthRun | undefined
   let synced = false
   let syncSource: Float64Array | undefined
@@ -3693,8 +3701,8 @@ export function runSlowRangeTextNode(
     if (code === 10 && (inline[13] || inline[14])) s[39] = true
     if (!s[38] || inline[13]) s[38] += space
     if (after) s[37] = true
-    s[41] = hasKernPrevious = false
-    s[43] = ''
+    s[41] = false
+    s[43] = kernPrevChar = ''
     utf16Offset = nextOff
   }
   while (pos < totalItems) {
@@ -3741,14 +3749,14 @@ export function runSlowRangeTextNode(
         if (sc === 32 || sc <= 13 || (sc !== 0x2007 && sc !== 0x202f && sc !== 0xfeff)) {
           skipSpace(nextOffset, sc !== 160, sc)
         } else {
-          s[41] = hasKernPrevious = false
-          s[43] = ''
+          s[41] = false
+          s[43] = kernPrevChar = ''
           utf16Offset = nextOffset
         }
         continue
       }
       if (!share) {
-        hasKernPrevious = false
+        kernPrevChar = ''
         utf16Offset = nextOffset
         continue
       }
@@ -3882,7 +3890,7 @@ export function runSlowRangeTextNode(
       const partAscii = parts || shown ? -1 : asciiCode
       if (pWidth <= 0 || pHeight <= 0) {
         const previous = glyphs[glyphs.length - 1]
-        hasKernPrevious = false
+        kernPrevChar = ''
         if (character === '\u200b') s[43] = character
         if (!s[41] || !previous || blockStyle[14] || !/^\p{M}/u.test(character)) continue
         const key = s[55](font, keys, character, asciiKeys)
@@ -3957,7 +3965,7 @@ export function runSlowRangeTextNode(
           ),
         )
         s[42] = lineKey
-        hasKernPrevious = false
+        kernPrevChar = ''
         s[41] = true
         continue
       }
@@ -4009,38 +4017,30 @@ export function runSlowRangeTextNode(
       // An emoji's own box can reach below its line; that of the letter after it does not.
       const lineBottom =
         sameEmojiLine && emoji ? previous!.lineBottom : (rootBottom - pBottom) * invScale
-      const lineChanged = sameBlock && previous.lineBottom !== lineBottom
-      let kernShift = 0
+      const measured = measuresKerning && !parts && !emoji && !shaped
+      const charWidth = measured ? widthOf(character) : 0
       let kernCarry = 0
-      let charWidth = -1
-      if (hasKernPrevious && measuresKerning && !parts && !emoji && !shaped && !lineChanged) {
-        const firstWidth =
-          kernPrevWidth >= 0 ? kernPrevWidth : me[2](layoutFont, widths, asciiWidths, kernPrevChar)
-        const shownKern = pLeft - kernPrevLeft - letterSpacing - firstWidth - kernPrevCarry
-        if (Math.abs(shownKern) > (nativeBrowser ? 0.02 : 0.0025)) {
-          charWidth = me[2](layoutFont, widths, asciiWidths, character)
-          const pair =
-            me[3](
-              layoutFont,
-              widths,
-              pairWidths,
-              kernPrevChar + character,
-              kernPrevChar.length === 1 && character.length === 1 ? 1 : -1,
-            ) -
-            firstWidth -
-            charWidth
+      if (kernPrevChar && measured && previous!.lineBottom === lineBottom) {
+        const shownKern = pLeft - kernPrevEnd
+        if (Math.abs(shownKern) > 0.02) {
+          const both = kernPrevChar + character
+          const pair = widthOf(both) - kernPrevWidth - charWidth
           if (
-            Math.abs(pair) > 0.01 &&
             // Keep the browser's midpoint caret when a ligature absorbs the first letter.
-            firstWidth + pair > 0.04 &&
-            Math.abs(shownKern - pair / 2) <= Math.min(0.25, Math.abs(pair) / 4)
+            kernPrevWidth + pair > 0.04 &&
+            (Math.abs(shownKern - pair / 2) <= Math.min(0.25, Math.abs(pair) / 4) ||
+              // Each letter of a ligature has the same part of its box.
+              (kernPrevChar === 'f' &&
+                Math.abs(pLeft - kernPrevLeft - pWidth) < 0.04 &&
+                [both, 'f' + both, both + 'i', both + 'l'].some(
+                  (text) => Math.abs(widthOf(text) - text.length * pWidth) < 0.04,
+                )))
           ) {
             kernCarry = pair - shownKern
-            kernShift = kernCarry
           }
         }
       }
-      const originX = (pLeft - rootLeft + kernShift) * invScale
+      const originX = (pLeft - rootLeft + kernCarry) * invScale
       boxHeight ||= pHeight
       if (pixelSnap) {
         const lt = s[17]
@@ -4054,20 +4054,16 @@ export function runSlowRangeTextNode(
       s[47] = pHeight
       s[48] = emoji
       const isCjkSoft = cjk && canBreakCjk(s[43], character)
-      let lone: number
-      if (measuresKerning && !parts && !emoji && !shaped) {
-        if (charWidth < 0) charWidth = me[2](layoutFont, widths, asciiWidths, character)
-        lone = charWidth + letterSpacing
-      } else {
-        lone = pWidth
-      }
+      const lone = measured ? charWidth + letterSpacing : pWidth
+      // The letter moved within its box, whose end stays.
+      const room = pWidth - kernCarry
       pushRangeGlyph(
         s,
         key,
         inline,
         originX,
         lineBottom,
-        (Math.abs(lone - pWidth) < 0.04 ? lone : pWidth) * invScale,
+        (Math.abs(lone - room) < 0.04 ? lone : room) * invScale,
         sequence,
         s[37],
         s[38],
@@ -4077,16 +4073,11 @@ export function runSlowRangeTextNode(
       if (trimmed && isCjkSoft) glyphs[glyphs.length - 1]!.gapBefore = -trimmed * invScale
       s[38] = 0
       s[39] = false
-      if (parts || emoji || shaped) {
-        hasKernPrevious = false
-      } else {
-        // Letters that stand exactly where the page paints them have their whole kerning.
-        hasKernPrevious = !readLetter
-        kernPrevChar = character
-        kernPrevLeft = pLeft
-        kernPrevWidth = charWidth
-        kernPrevCarry = kernCarry
-      }
+      // Letters that stand exactly where the page paints them have their whole kerning.
+      kernPrevChar = measured && !rounded ? character : ''
+      kernPrevLeft = pLeft
+      kernPrevWidth = charWidth
+      kernPrevEnd = pLeft + kernCarry + charWidth + letterSpacing
       s[37] = false
       if (cjk) s[43] = character
       s[42] = lineKey

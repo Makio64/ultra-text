@@ -185,13 +185,14 @@ describe('letters of a ligature shared by elements', () => {
   const ligatures = { ffi: 24, ffl: 24, ff: 18, fi: 17, fl: 17, fj: 17 }
 
   it.each([
-    ['one letter, then two', '<a>f</a><span>fi</span>x', ['f@0', 'f@8', 'i@16', 'x@24']],
+    // After an "f" of its own element, a letter stands where the kerning of the two puts it.
+    ['one letter, then two', '<a>f</a><span>fi</span>x', ['f@0', 'f@8', 'i@15', 'x@24']],
     ['two letters, then one', '<a>ff</a><span>i</span>x', ['f@0', 'f@8', 'i@16', 'x@24']],
     ['three elements', '<a>f</a><span>f</span><u>l</u>x', ['f@0', 'f@8', 'l@16', 'x@24']],
     [
       'a word cut in its middle',
       'of<span>fice</span>',
-      ['o@0', 'f@10', 'f@18', 'i@26', 'c@34', 'e@44'],
+      ['o@0', 'f@10', 'f@18', 'i@25', 'c@34', 'e@44'],
     ],
     [
       'a word cut after two',
