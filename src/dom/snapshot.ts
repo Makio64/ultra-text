@@ -1828,19 +1828,15 @@ export function runFastTextNode(
   }
   const singleW0 =
     lineLen === 1 && !preLineNl ? sumFastWords(wordCount, wWidthArr, spaceAdvanceCss) : 0
+  // Kerning can take as much room as a space gives: a width shows that there is none only where it is
+  // clear which spaces take room. Those at the ends of a block take none.
+  const endsBlock = (sibling: Node | null): boolean => !sibling && textNode.parentNode === s[28]
+  const spare = singleW0 + (hasLeadGap ? spaceAdvanceCss : 0) - lr0.width
   if (
-    !skipWordKern &&
     singleW0 > 0 &&
-    lr0.width > 0 &&
-    lr0.height > 0 &&
-    matchLineW(
-      singleW0,
-      lr0.width - (hasLeadGap ? spaceAdvanceCss : 0),
-      0.04,
-      trailSpace,
-      spaceAdvanceCss,
-      letterSpacing,
-    )
+    (hasLeadGap || !leadSpace || endsBlock(textNode.previousSibling)) &&
+    (Math.abs(spare + (trailSpace ? spaceAdvanceCss : 0)) <= 0.04 ||
+      (trailSpace && Math.abs(spare) <= 0.04 && endsBlock(textNode.nextSibling)))
   ) {
     skipWordKern = true
   }

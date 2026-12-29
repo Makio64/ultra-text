@@ -182,6 +182,9 @@ All notable changes to this project are documented here. The format follows
   `pixelsPerUnit: 100`, at their own width.
 - Text after an icon, an image, a checkbox or a badge starts where the page puts it. It could sit
   one space too far left, and after a float one space too far right.
+- Text before a link keeps its kerning even when that is as wide as the space between them, as in
+  “AVAILABLE TODAY” in the Mac system font at 16 px. Its letters stood up to 10 px beside their
+  places.
 - An emoji after larger or smaller text stands where the page puts it. It was a few pixels too high
   or too low, and with a very tight line height it could sit on the line above.
 - In Firefox the first letter of a link or a bold word after an emoji no longer stands 2 px lower than

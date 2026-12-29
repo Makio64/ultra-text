@@ -9329,6 +9329,42 @@ describe('dom-reader capture optimizations', () => {
     }
   })
 
+  it.each([
+    ['behind it', 'AVA now <b>more</b>', [0, 5, 10, 30, 40, 50]],
+    ['in front of it', '<i style="display: inline-block"></i> AVA now', [10, 15, 20, 40, 50, 60]],
+  ])('kerns a text whose kerning is as wide as the space %s', (_name, html, places) => {
+    const width = (text: string) =>
+      text.length * 10 - 5 * (text.match(/A(?=V)|V(?=A)/g)?.length ?? 0)
+    const env = installNativeEnv((text) => ({ width: width(text) }))
+    const root = document.body.appendChild(document.createElement('div'))
+    root.style.cssText = 'font: 16px WideKerningFont'
+    root.innerHTML = `<p data-sdf-block>${html}</p>`
+    setBox(root, { left: 0, top: 0, width: 600, height: 24 })
+    setBox(root.firstElementChild!, { left: 0, top: 0, width: 600, height: 24 })
+    const createRange = document.createRange.bind(document)
+    vi.spyOn(document, 'createRange').mockImplementation(() => {
+      const range = createRange()
+      const box = (letter: boolean) => () => {
+        const { data } = range.startContainer as Text
+        const before = letter ? width(data.slice(0, range.startOffset + 1)) - 10 : 0
+        const left = (data === 'more' ? 70 : 0) + before
+        return domRect({ left, top: 0, width: letter ? 10 : width(data), height: 24 })
+      }
+      return Object.defineProperties(range, {
+        getBoundingClientRect: { value: box(true) },
+        getClientRects: { value: () => [box(false)()] },
+      })
+    })
+    try {
+      const options = { includeRootBackground: false }
+      const { glyphs } = collectDomSnapshotIncremental(root, options, null)
+      expect(glyphs.slice(0, 6).map(({ originX }) => originX)).toEqual(places)
+    } finally {
+      env.restore()
+      root.remove()
+    }
+  })
+
   it('measures preformatted monospace lines in runs while retaining fractional Range positions', () => {
     const advance = 7.82666015625
     const env = installNativeEnv((text) => ({ width: text.length * advance }))
