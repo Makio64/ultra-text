@@ -3143,6 +3143,166 @@ function tryPreMonoTextNode(
   }
 }
 
+type LetterBox = Pick<DOMRect, 'left' | 'top' | 'bottom' | 'width' | 'height'>
+
+/**
+ * Safari rounds the box of a part of a text outward to whole pixels, but not that of a whole line:
+ * from there on, its letters stand where a canvas puts them. Reads the letter in the range, which
+ * the page shows as `text`, the cluster number `index`.
+ */
+function createLetterReader(
+  s: RangeSnapCtx,
+  inline: InlineStyle,
+  node: Text,
+  shown: readonly string[] | undefined,
+  lines: ArrayLike<DOMRect>,
+): (text: string, index: number) => LetterBox {
+  const range = s[13]
+  const me = s[24]
+  const { data } = node
+  const layoutFont = inline[6]
+  const letterSpacing = inline[10]
+  const wordSpacing = inline[11]
+  const keepsSpaces = inline[13]
+  const keepsLines = keepsSpaces || inline[14]
+  const width = (text: string): number => me[2](layoutFont, inline[7], inline[8], text)
+  let end = 0
+  let before = ''
+  // The letters "f" right before this one: "ffi" is one ligature, not as wide as its pairs.
+  let run = ''
+  // The spaces before the next letter, their room, and what justified text adds to each.
+  let spaces = 0
+  let lead = 0
+  let spread = 0
+  // The letter stands somewhere from `low` to `high`: at one place, until a width is not the page's.
+  let low = 0
+  let high = 0
+  let line: number | undefined
+
+  /** Moves on to `text`, and says whether it can be part of a ligature. */
+  const enter = (text: string): boolean => {
+    const joined = !!run && /^[bfh-l]$/.test(text)
+    if (joined) before = run
+    // Spaced letters are never joined, though the canvas measures "fi" and "fl" as ligatures.
+    if (
+      before &&
+      text < '\u2e80' &&
+      inline[1].kerning !== 'none' &&
+      !(joined && letterSpacing && /[il]/.test(text))
+    ) {
+      const ascii = before.length === 1 && text.length === 1 ? 1 : -1
+      const pair = me[3](layoutFont, inline[7], inline[9], before + text, ascii)
+      lead += pair - width(before) - width(text)
+    }
+    before = text
+    run = text === 'f' ? run + text : ''
+    return joined
+  }
+
+  return (text, index) => {
+    const { startOffset, endOffset } = range
+    const { left, top, bottom, width: room, height } = range.getBoundingClientRect()
+    for (let space of data.slice(end, startOffset).match(/\s/g) ?? []) {
+      if (space === '\n' && keepsLines) {
+        before = run = ''
+        lead = spaces = spread = 0
+        continue
+      }
+      if (space < ' ') space = ' '
+      // Spaces that collapse take the room of one.
+      if (space === ' ' && before === space && !keepsSpaces) continue
+      enter(space)
+      lead += width(space) + letterSpacing + wordSpacing + spread
+      spaces++
+    }
+    end = endOffset
+    const own = width(text)
+    if (!own || !room) {
+      // A soft hyphen has half the box of the letter before, up to the hyphen that ends a line.
+      const place = line === undefined ? left : (low + high) / 2
+      const hyphen = left + room - place
+      return { left: place, top, bottom, width: room && hyphen > 1.03 ? hyphen : 0, height }
+    }
+    const joined = enter(text)
+    low += lead
+    high += lead
+    // Two spaces in a row, or a line break in the source, start another box on the same line.
+    const middle = top + height / 2
+    let next = line ?? 0
+    let box = lines[next]
+    while (
+      box &&
+      (box.top > middle || box.bottom < middle || box.left > left + 1.1 || box.right < left + 1)
+    ) {
+      box = lines[++next]
+    }
+    if (box && next !== line) {
+      line = next
+      // The box of a text that begins with spaces begins with them.
+      const first = box.left < left - 0.1 ? spaces : 0
+      low = box.left + (first && lead)
+      spread = 0
+      if (s[36]) {
+        // The last word that fits ends the line. Its spaces share the room that is left.
+        const { right } = box
+        const after = lines[next + 1]
+        const last = data.trimEnd().length
+        let rest = shown
+          ? shown.slice(index, index + 999).join('')
+          : data.slice(startOffset, startOffset + 999)
+        if (after && !keepsSpaces && after.top < middle && after.bottom > middle) {
+          rest = `${rest.split(/[\t-\r ]{2}/)[0]!} `
+        } else {
+          if (keepsLines) rest = rest.split('\n')[0]!
+          if (last < data.length) {
+            // Spaces at the end of the text have room only where the line goes on after them.
+            range.setEnd(node, data.length)
+            range.setStart(node, last)
+            const tail = range.getBoundingClientRect()
+            if (!tail.width || tail.left > right - 1.1) rest = rest.trimEnd()
+          }
+        }
+        const words = rest.split(keepsSpaces ? ' ' : /[\t-\r ]+/)
+        let gaps = first
+        rest = ''
+        for (let i = 0; i < words.length; i++) {
+          const word = words[i]!
+          rest += i ? ` ${word}` : word
+          gaps += word.split('\xa0').length - (i ? 0 : 1)
+          if (!word && i < words.length - 1) continue
+          const over =
+            right -
+            low -
+            me[1](layoutFont, rest) -
+            rest.length * letterSpacing -
+            (gaps - first) * wordSpacing
+          if (over < -0.1) break
+          if (gaps) spread = over / gaps
+        }
+        low += first * spread
+      }
+      high = low
+    }
+    lead = spaces = 0
+    // It stands in the first pixel of its box. The letters of a ligature share its box.
+    if (!joined || letterSpacing || high - low > 0.1) {
+      if (low > left + 1.03 || high < left - 0.03) {
+        low = left
+        high = left + 1
+      } else {
+        low = Math.max(low, left - 0.03)
+        high = Math.min(high, left + 1.03)
+      }
+    }
+    const place = (low + high) / 2
+    const full = own + letterSpacing
+    low += full
+    high += full
+    const whole = Math.abs(room - full - 1) < 1.03 || '\xad\u200b\u2060'.includes(data[endOffset]!)
+    return { left: place, top, bottom, width: whole ? full : room, height }
+  }
+}
+
 /** @internal */
 export function runSlowRangeTextNode(
   s: RangeSnapCtx,
@@ -3268,10 +3428,11 @@ export function runSlowRangeTextNode(
   const emojiText = hit?.[5] ?? isEmojiCandidate(textData)
   const clusters = hit?.[4] ?? glyphClusters(textData, shape)
   const rawString = typeof clusters === 'string'
+  let lines: ArrayLike<DOMRect> | undefined
   if (styleKey !== undefined) {
     // An edit elsewhere on a line can move the rest of it, so the cached glyph boxes count only
     // while every line box of this text, kept after them, is where it was.
-    let lines: ArrayLike<DOMRect> = []
+    lines = []
     let firstWidth = -1
     if (typeof range.getClientRects === 'function') {
       range.selectNodeContents(textNode)
@@ -3347,6 +3508,21 @@ export function runSlowRangeTextNode(
   let ci = -1
   // Text that can run in both directions. Without a layout, as in jsdom, letters have no boxes.
   const bidi = (s[35] || s[56]) && typeof range.getClientRects === 'function'
+  // Safari gives whole pixels for letters. In a scaled element a canvas measures other widths.
+  const rounded =
+    measuresKerning &&
+    !bidi &&
+    !blockStyle[14] &&
+    'GestureEvent' in globalThis &&
+    Math.abs((s[28] as HTMLElement).offsetWidth - relBlockRect[2]) < 1
+  let readLetter: ReturnType<typeof createLetterReader> | undefined
+  if (rounded && !synced) {
+    if (!lines) {
+      range.selectNodeContents(textNode)
+      lines = range.getClientRects()
+    }
+    readLetter = createLetterReader(s, inline, textNode, shown, lines)
+  }
   const skipSpace = (nextOff: number, after: boolean, code: number): void => {
     if (code === 10 && (inline[13] || inline[14])) s[39] = true
     if (!s[38] || inline[13]) s[38] += space
@@ -3435,7 +3611,9 @@ export function runSlowRangeTextNode(
       range.setStart(textNode, utf16Offset)
       // Where the direction changes, Safari can add an empty box at the end of the text before.
       const boxes = bidi ? range.getClientRects() : undefined
-      let d = boxes?.[0] ?? range.getBoundingClientRect()
+      let d: LetterBox =
+        boxes?.[0] ??
+        (readLetter ? readLetter(share, clusterIndex - 1) : range.getBoundingClientRect())
       const other = boxes?.[1]
       if (other?.width) d = d.width ? range.getBoundingClientRect() : other
       bLeft = d.left
@@ -3462,7 +3640,7 @@ export function runSlowRangeTextNode(
       }
     }
     utf16Offset = nextOffset
-    if (measuresBaselines && (!grid[0] || grid[1])) s[54](bLeft, bWidth)
+    if (measuresBaselines && !rounded && (!grid[0] || grid[1])) s[54](bLeft, bWidth)
     // Chromium gives the whole width of a ligature that spans elements to its letters in the first
     // one. Share it between all of them, so each keeps its own glyph, style and sequence.
     if (!bWidth && bHeight && s[41] && !s[35] && !letterSpacing && /^[bfh-l]$/.test(share)) {

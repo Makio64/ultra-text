@@ -211,6 +211,9 @@ All notable changes to this project are documented here. The format follows
   positions with `palt` or `vpal` in vertical text and `palt` or `halt` in justified text.
 - Browser-shaped text such as Arabic and Hindi follows the page's baseline in Safari. In Firefox,
   the baseline also matches for text with an empty `lang` on a page that specifies a language.
+- In Safari, letters no longer stand up to 1 px beside their places in `Text`, `TextBatch` and
+  `white-space: pre` or `pre-wrap`, nor in text that is justified, spaced or transformed or has font
+  features. Safari gives the box of a letter in whole pixels only.
 - Safari draws `monospace` text in the page's font. In Western languages it came out in Courier.
 - An edit that leaves only emoji in a text no longer makes it invisible where the CPU encodes the
   atlas, as in browsers without WebGPU.
