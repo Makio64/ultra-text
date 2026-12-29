@@ -79,8 +79,8 @@ const withOpticalSize = (settings: string, size: number | undefined): string =>
 const elementStyle = ({ canvas }: CanvasRenderingContext2D): CSSStyleDeclaration | undefined =>
   (canvas as Partial<HTMLCanvasElement> | undefined)?.style
 
-/** What a canvas takes from its element, and reads as `font` is set. */
-const elementSettings = (font: GlyphRequest['font']) =>
+/** @internal What a canvas takes from its element, and reads as `font` is set. */
+export const elementSettings = (font: GlyphRequest['font']) =>
   [
     ['font-feature-settings', font.featureSettings],
     ['font-variation-settings', withOpticalSize(font.variationSettings, font.opticalSize)],

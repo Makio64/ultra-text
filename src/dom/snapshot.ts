@@ -6,7 +6,14 @@ import { CJK_BREAKABLE, canBreakCjk } from '../text/lineBreaks.js'
 import { snapGlyph } from '../text/snap.js'
 import type * as BrowserShaping from './browserShaping.js'
 import { glyphClusters, isEmojiCandidate, isEmojiGrapheme, isShapedCluster } from './clusters.js'
-import { hasSettings, isNativeFn, measureOpticalSize, measureWidth } from './fontCanvas.js'
+import {
+  createCanvas,
+  elementSettings,
+  hasSettings,
+  isNativeFn,
+  measureOpticalSize,
+  measureWidth,
+} from './fontCanvas.js'
 import { MIRRORED, verticalForm, verticalMode, verticalTurn } from './vertical.js'
 import {
   DEFAULT_IGNORE_SELECTOR,
@@ -3145,6 +3152,57 @@ function tryPreMonoTextNode(
 
 type LetterBox = Pick<DOMRect, 'left' | 'top' | 'bottom' | 'width' | 'height'>
 
+/** Justified text has gaps at its spaces and on both sides of these signs. */
+const HAS_GAPS =
+  /[†‡‰※℃Ⅰ-Ⅻ①-⒒■-□▲△▼▽◆◇○◎●★☆♪\u2e80-\u302f\u3031-\u312f\u3190-\u4dbf\u4e00-\u9fff\uf900-\ufaff\ufe30-\ufe4f\uff00-\uff0c\uff0e-\uff1a\uff1d\uff1f-\uffef]/
+
+/**
+ * Where the layout of a line does not kern, though the page shows some of it: at tabs, line breaks
+ * in the source, signs without room, and between kana or Korean syllables.
+ */
+const PARTS =
+  /([\t-\r])|[\xad\u200b\u2060\ufeff]|(?<=[\u3041-\u30ff\uac00-\ud7a3])(?=[\u3041-\u3096\u30a1-\u30fa\u30fc\uac00-\ud7a3])/
+
+const isSpace = (text: string): boolean => text <= ' ' || text === '\xa0'
+
+type Measure = (text: string) => number
+type Measures = Map<string | undefined, Measure>
+
+/** The library replaces its fonts, and so forgets their widths, whenever the page loads others. */
+const pageMeasures = new WeakMap<FontStyleSnapshot, Measures>()
+
+/**
+ * Measures text as the page draws it. Safari picks the fonts of a language and kerns kana by it,
+ * and a canvas takes its language and the other settings only from its element in the page.
+ */
+function measureOf(font: FontStyleSnapshot, layoutFont: string, element: Element): Measure {
+  const language = element.closest<HTMLElement>('[lang]')?.lang
+  let languages = pageMeasures.get(font)
+  if (!languages) pageMeasures.set(font, (languages = new Map() as Measures))
+  let measure = languages.get(language)
+  if (!measure) {
+    const canvas = createCanvas(element.ownerDocument)
+    if (language === undefined) canvas.removeAttribute('lang')
+    else canvas.lang = language
+    for (const [name, value] of elementSettings({ ...font, opticalSize: 0 }))
+      canvas.style.setProperty(name, value, 'important')
+    const context = canvas.getContext('2d')!
+    context.font = layoutFont.split('\u0000')[0]!
+    canvas.remove()
+    const widths = new Map<string, number>()
+    measure = (text) => {
+      let width = widths.get(text)
+      if (width === undefined) {
+        width = context.measureText(text).width
+        cappedSet(widths, MAX_WIDTHS_PER_FONT, text, width)
+      }
+      return width
+    }
+    languages.set(language, measure)
+  }
+  return measure
+}
+
 /**
  * Safari rounds the box of a part of a text outward to whole pixels, but not that of a whole line:
  * from there on, its letters stand where a canvas puts them. Reads the letter in the range, which
@@ -3155,29 +3213,37 @@ function createLetterReader(
   inline: InlineStyle,
   node: Text,
   shown: readonly string[] | undefined,
-  lines: ArrayLike<DOMRect>,
+  boxes: ArrayLike<DOMRect>,
 ): (text: string, index: number) => LetterBox {
   const range = s[13]
-  const me = s[24]
   const { data } = node
-  const layoutFont = inline[6]
+  const parent = node.parentElement!
+  const width = measureOf(inline[1], inline[6], parent)
   const letterSpacing = inline[10]
   const wordSpacing = inline[11]
   const keepsSpaces = inline[13]
   const keepsLines = keepsSpaces || inline[14]
-  const width = (text: string): number => me[2](layoutFont, inline[7], inline[8], text)
   let end = 0
+  let seen = 0
   let before = ''
   // The letters "f" right before this one: "ffi" is one ligature, not as wide as its pairs.
   let run = ''
-  // The spaces before the next letter, their room, and what justified text adds to each.
-  let spaces = 0
+  // The room and the gaps between the last letter and the next, and what justified text adds to each.
   let lead = 0
+  let gaps = 0
   let spread = 0
+  // Whether there was a gap right before this place. A line begins as if there was.
+  let open = true
   // The letter stands somewhere from `low` to `high`: at one place, until a width is not the page's.
   let low = 0
   let high = 0
   let line: number | undefined
+  // The first tab stop and the room between two.
+  let origin = 0
+  let tab: number | undefined
+
+  const kerning = (first: string, second: string): number =>
+    width(first + second) - width(first) - width(second)
 
   /** Moves on to `text`, and says whether it can be part of a ligature. */
   const enter = (text: string): boolean => {
@@ -3186,120 +3252,200 @@ function createLetterReader(
     // Spaced letters are never joined, though the canvas measures "fi" and "fl" as ligatures.
     if (
       before &&
-      text < '\u2e80' &&
+      // Of Chinese and Japanese signs, only kana and punctuation have kerning.
+      (text < '\u2e80' || /[\u3001-\u30ff]/.test(before + text)) &&
       inline[1].kerning !== 'none' &&
       !(joined && letterSpacing && /[il]/.test(text))
     ) {
-      const ascii = before.length === 1 && text.length === 1 ? 1 : -1
-      const pair = me[3](layoutFont, inline[7], inline[9], before + text, ascii)
-      lead += pair - width(before) - width(text)
+      lead += kerning(before, text)
     }
     before = text
     run = text === 'f' ? run + text : ''
     return joined
   }
 
+  /** Counts the gap before `text`, and says whether another follows it. */
+  const hasGap = (text: string): boolean => {
+    const gap = HAS_GAPS.test(text)
+    if (gap && !open) gaps++
+    return (open = gap || isSpace(text))
+  }
+
+  /** The room of a tab at `place`: to the next tab stop, unless that is less than half a space off. */
+  const tabRoom = (place: number): number => {
+    if (tab === undefined) {
+      const tabSize = getComputedStyle(parent).tabSize || '8'
+      tab = Number.parseFloat(tabSize) * (tabSize.endsWith('px') ? 1 : width(' '))
+      origin = s[28].getBoundingClientRect().left + s[30][2]
+    }
+    const room = tab && tab - ((place - origin) % tab)
+    return (room < width(' ') / 2 ? room + tab : room) + letterSpacing
+  }
+
+  /** Whether there is a gap right before the text: a line begins as if there was. */
+  const followsGap = (middle: number): boolean => {
+    if (!s[44] || s[45] > middle || s[46] < middle) return true
+    const walker = node.ownerDocument.createTreeWalker(s[28], 4)
+    walker.currentNode = node
+    const last = walker.previousNode()?.nodeValue?.at(-1) ?? ' '
+    return isSpace(last) || HAS_GAPS.test(last)
+  }
+
+  /** What justified text adds to each gap in `box`, which has the letter at `start` first. */
+  const spreadOf = (box: DOMRect, start: number, index: number): number => {
+    const read = (at: number): DOMRect => {
+      range.setEnd(node, at + 1)
+      range.setStart(node, at)
+      return range.getBoundingClientRect()
+    }
+    const middle = (box.top + box.bottom) / 2
+    const onLine = ({ top, bottom }: DOMRect): boolean => top < middle && bottom > middle
+    const inBox = (rect: DOMRect): boolean => onLine(rect) && rect.left < box.right - 1.05
+    // Its last letter.
+    let last = start
+    for (let step = 256; step >= 1; step /= 2) {
+      let at = last + step
+      if (at >= data.length) continue
+      while (at > start && /\s/.test(data[at]!)) at--
+      if (inBox(read(at))) last += step
+    }
+    while (last > start && /\s/.test(data[last]!)) last--
+    const after = boxes[line! + 1]
+    const more = !!after?.width && onLine(after)
+    // With word spacing, a space is in the box of the next word. A space that hangs over the end of
+    // the line has a box of its own.
+    while (/\s/.test(data[++last] ?? '')) {
+      if (wordSpacing && (keepsSpaces ? data[last] === ' ' : data[last]! <= ' ')) break
+      const space = read(last)
+      if (!space.width || !inBox(space)) break
+    }
+    const letters = shown
+      ? shown.slice(index, index + last - start).join('')
+      : data.slice(start, last)
+    const sign = letters.at(-1)!
+    // What the box of the last letter has beside it: less than 2 px, from rounding.
+    const extra = (): number => read(last - 1).width - width(sign) - letterSpacing
+    let over = box.right - box.left - lead
+    // The second part of a broken word is as wide as what the first part left of the whole word.
+    const previous = shown ? shown[index - 1] : data[start - 1]
+    if (previous && /\S/.test(previous) && letters < '\u2e80')
+      over -= kerning(previous, letters[0]!)
+    // Spaced letters are not joined: "fi" and "fl" are as wide as their letters.
+    const parts = letterSpacing ? letters.replace(/f(?=[il])/g, 'f\xad') : letters
+    for (const part of parts.split(PARTS)) {
+      if (!part) continue
+      if (part >= ' ') over -= width(part) + Array.from(part).length * letterSpacing
+      else over -= keepsSpaces ? tabRoom(box.right - over) : width(' ') + letterSpacing
+    }
+    const ends = last < data.length
+    // A word is as wide as with the space after it, also where that starts another box or line.
+    if (data[last] === ' ') over -= kerning(sign, ' ')
+    // Or the hyphen that the browser adds.
+    if (ends && !more && /[\p{L}\xad]/u.test(sign) && extra() > 2.1) {
+      over -= width('-') + letterSpacing
+    }
+    const held = [gaps, open] as const
+    for (const text of letters) {
+      if (hasGap(text)) gaps++
+      if (isSpace(text)) over -= wordSpacing
+    }
+    // There is no gap at the end of a line, nor room for one in the box of its last letter.
+    if (open && !more && (ends || (!isSpace(sign) && extra() < over / gaps))) gaps--
+    const each = gaps > 0 ? Math.max(0, over / gaps) : 0
+    ;[gaps, open] = held
+    return each
+  }
+
   return (text, index) => {
     const { startOffset, endOffset } = range
     const { left, top, bottom, width: room, height } = range.getBoundingClientRect()
-    for (let space of data.slice(end, startOffset).match(/\s/g) ?? []) {
+    // Two spaces in a row, or a line break in the source, start another box on the same line.
+    const middle = top + height / 2
+    let next = line ?? 0
+    let box = boxes[next]
+    while (
+      box &&
+      (box.top > middle || box.bottom < middle || box.left > left + 1.1 || box.right < left + 1)
+    ) {
+      box = boxes[++next]
+    }
+    const fresh = box && next !== line ? box : undefined
+    if (fresh) {
+      if (line === undefined && s[36]) open = followsGap(middle)
+      else open = true
+      line = next
+      low = high = fresh.left
+      spread = 0
+    }
+    for (let space of shown ? shown.slice(seen, index) : data.slice(end, startOffset)) {
+      if (!/\s/.test(space)) continue
       if (space === '\n' && keepsLines) {
         before = run = ''
-        lead = spaces = spread = 0
+        lead = gaps = 0
+        open = true
+        continue
+      }
+      if (space === '\t' && keepsSpaces) {
+        // The letter before it is kerned as before a space.
+        enter(' ')
+        before = ''
+        lead += tabRoom(low + lead + gaps * spread)
+        if (hasGap(space)) gaps++
         continue
       }
       if (space < ' ') space = ' '
-      // Spaces that collapse take the room of one.
-      if (space === ' ' && before === space && !keepsSpaces) continue
+      const again = space === ' ' && before === space
       enter(space)
-      lead += width(space) + letterSpacing + wordSpacing + spread
-      spaces++
+      // With word spacing, each word has a box of its own. That begins with its space, not the spacing.
+      if (wordSpacing && space === ' ' && !again) {
+        lead = gaps = 0
+        open = true
+      } else if (isSpace(space)) lead += wordSpacing
+      lead += width(space) + letterSpacing
+      if (hasGap(space)) gaps++
     }
     end = endOffset
+    seen = index + 1
     const own = width(text)
+    const joined = !!own && !!room && enter(text)
+    if (fresh) {
+      // The box of a text that begins with spaces begins with them.
+      if (fresh.left > left - 0.1) lead = gaps = 0
+      if (s[36]) spread = spreadOf(fresh, startOffset, index)
+    }
+    // A gap before the first letter of an element lies in the box of that letter.
+    const inside = fresh && !open ? 1 : 0
+    const gap = hasGap(text)
     if (!own || !room) {
+      before = run = ''
       // A soft hyphen has half the box of the letter before, up to the hyphen that ends a line.
       const place = line === undefined ? left : (low + high) / 2
       const hyphen = left + room - place
       return { left: place, top, bottom, width: room && hyphen > 1.03 ? hyphen : 0, height }
     }
-    const joined = enter(text)
+    if (gap) gaps -= inside
+    lead += gaps * spread
     low += lead
     high += lead
-    // Two spaces in a row, or a line break in the source, start another box on the same line.
-    const middle = top + height / 2
-    let next = line ?? 0
-    let box = lines[next]
-    while (
-      box &&
-      (box.top > middle || box.bottom < middle || box.left > left + 1.1 || box.right < left + 1)
-    ) {
-      box = lines[++next]
-    }
-    if (box && next !== line) {
-      line = next
-      // The box of a text that begins with spaces begins with them.
-      const first = box.left < left - 0.1 ? spaces : 0
-      low = box.left + (first && lead)
-      spread = 0
-      if (s[36]) {
-        // The last word that fits ends the line. Its spaces share the room that is left.
-        const { right } = box
-        const after = lines[next + 1]
-        const last = data.trimEnd().length
-        let rest = shown
-          ? shown.slice(index, index + 999).join('')
-          : data.slice(startOffset, startOffset + 999)
-        if (after && !keepsSpaces && after.top < middle && after.bottom > middle) {
-          rest = `${rest.split(/[\t-\r ]{2}/)[0]!} `
-        } else {
-          if (keepsLines) rest = rest.split('\n')[0]!
-          if (last < data.length) {
-            // Spaces at the end of the text have room only where the line goes on after them.
-            range.setEnd(node, data.length)
-            range.setStart(node, last)
-            const tail = range.getBoundingClientRect()
-            if (!tail.width || tail.left > right - 1.1) rest = rest.trimEnd()
-          }
-        }
-        const words = rest.split(keepsSpaces ? ' ' : /[\t-\r ]+/)
-        let gaps = first
-        rest = ''
-        for (let i = 0; i < words.length; i++) {
-          const word = words[i]!
-          rest += i ? ` ${word}` : word
-          gaps += word.split('\xa0').length - (i ? 0 : 1)
-          if (!word && i < words.length - 1) continue
-          const over =
-            right -
-            low -
-            me[1](layoutFont, rest) -
-            rest.length * letterSpacing -
-            (gaps - first) * wordSpacing
-          if (over < -0.1) break
-          if (gaps) spread = over / gaps
-        }
-        low += first * spread
-      }
-      high = low
-    }
-    lead = spaces = 0
+    lead = 0
+    gaps = gap ? 1 + inside : 0
     // It stands in the first pixel of its box. The letters of a ligature share its box.
-    if (!joined || letterSpacing || high - low > 0.1) {
-      if (low > left + 1.03 || high < left - 0.03) {
-        low = left
-        high = left + 1
-      } else {
-        low = Math.max(low, left - 0.03)
-        high = Math.min(high, left + 1.03)
-      }
+    const slack = joined && !letterSpacing && high - low < 0.1 ? own / 4 : 0
+    if (low > left + 1.03 + slack || high < left - 0.03 - slack) {
+      low = left
+      high = left + 1
+    } else {
+      low = Math.max(low, left - 0.03 - slack)
+      high = Math.min(high, left + 1.03 + slack)
     }
     const place = (low + high) / 2
     const full = own + letterSpacing
     low += full
     high += full
-    const whole = Math.abs(room - full - 1) < 1.03 || '\xad\u200b\u2060'.includes(data[endOffset]!)
-    return { left: place, top, bottom, width: whole ? full : room, height }
+    // A gap after the letter belongs to its box.
+    const wide = gap && box ? Math.min(full + gaps * spread, box.right - place) : full
+    const whole = Math.abs(room - wide - 1) < 1.03 || '\xad\u200b\u2060'.includes(data[endOffset]!)
+    return { left: place, top, bottom, width: whole ? wide : room, height }
   }
 }
 
@@ -3513,6 +3659,7 @@ export function runSlowRangeTextNode(
     measuresKerning &&
     !bidi &&
     !blockStyle[14] &&
+    !inline[17]?.fullWidth &&
     'GestureEvent' in globalThis &&
     Math.abs((s[28] as HTMLElement).offsetWidth - relBlockRect[2]) < 1
   let readLetter: ReturnType<typeof createLetterReader> | undefined
@@ -3914,7 +4061,8 @@ export function runSlowRangeTextNode(
       if (parts || emoji || shaped) {
         hasKernPrevious = false
       } else {
-        hasKernPrevious = true
+        // Letters that stand exactly where the page paints them have their whole kerning.
+        hasKernPrevious = !readLetter
         kernPrevChar = character
         kernPrevLeft = pLeft
         kernPrevWidth = charWidth
