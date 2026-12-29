@@ -1,5 +1,5 @@
 export { alphaOfRgba, encodeSdfFromAlpha } from './atlas/cpuSdf.js'
-export { isColorCandidate, rasterizeGlyphAtlas, type RasterizeOptions } from './atlas/rasterize.js'
+export { isColorCandidate, type RasterizeOptions } from './atlas/rasterize.js'
 export * from './atlas/vanillaCore.js'
 export { buildVanillaCpuSdfAtlas } from './atlas/vanillaCpuAtlas.js'
 export {

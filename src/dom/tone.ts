@@ -23,6 +23,8 @@ export interface ResolvedTextTone {
    * applies in a render whose frame has a backdrop of its own; see `TextTone.frame`.
    */
   readonly framed?: boolean
+  /** Whether nobody knows the backdrop, and `backdrop` is the white that ink assumes then. */
+  readonly assumed?: boolean
 }
 
 /** What a caller knows about the page when the options say `'auto'`. */
@@ -191,7 +193,8 @@ export function resolveTextTone(
     dilationEm: macos ? 0.0058 : 0,
     dilationPx: macos ? 0.3 : 0,
     bigPx: macos ? 256 : 0,
-    framed: requestedBackdrop !== 'auto' || context?.framed === true,
+    framed: requestedBackdrop !== 'auto' || !!context?.framed,
+    assumed: backdrop == null,
   }
 }
 

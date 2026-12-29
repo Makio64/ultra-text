@@ -2,6 +2,7 @@ import { vec4 } from 'three/tsl'
 import {
   type BufferAttribute,
   BundleGroup,
+  DataTexture,
   Group,
   InstancedBufferGeometry,
   Mesh,
@@ -1499,6 +1500,7 @@ describe('TextBatch', () => {
     const renderer = readyForShaderGeneration(
       new WebGPURenderer({ canvas: document.createElement('canvas') }),
     )
+    vi.spyOn(renderer, 'init').mockResolvedValue(renderer)
     vi.spyOn(renderer, 'hasFeature').mockReturnValue(false)
     vi.spyOn(renderer, 'getPixelRatio').mockReturnValue(2)
 
@@ -2225,5 +2227,159 @@ describe('TextBatch', () => {
       vi.doUnmock('../src/dom/tabular.js')
       vi.resetModules()
     }
+  })
+})
+
+describe('TextBatch without storage buffers in vertex shaders (WebGPU compatibility mode)', () => {
+  /** A renderer whose device lets a vertex shader read this many storage buffers. */
+  function deviceRenderer(maxStorageBuffersInVertexStage?: number): WebGPURenderer {
+    const renderer = readyForShaderGeneration(
+      new WebGPURenderer({ canvas: document.createElement('canvas') }),
+    )
+    vi.spyOn(renderer, 'init').mockResolvedValue(renderer)
+    vi.spyOn(renderer, 'hasFeature').mockReturnValue(false)
+    Object.assign(renderer.backend, { device: { limits: { maxStorageBuffersInVertexStage } } })
+    return renderer
+  }
+
+  /** A mesh's first draw as three does it: builds the shader, then runs the updates of an object. */
+  function firstDraw(renderer: WebGPURenderer, mesh: Mesh) {
+    const material = mesh.material as Material
+    const scene = new Scene()
+    const camera = new OrthographicCamera(-400, 400, 300, -300, 0.1, 1000)
+    const builder = new WGSLNodeBuilder(mesh, renderer) as unknown as {
+      scene: Scene
+      camera: OrthographicCamera
+      material: Material
+      context: { material: Material }
+      build(): void
+      getBindings(): {
+        bindings: { isSampledTexture?: boolean; textureNode?: { value: Texture } }[]
+      }[]
+      updateNodes: { updateType?: string; update(frame: object): void }[]
+      vertexShader: string
+      fragmentShader: string
+    }
+    Object.assign(builder, { scene, camera, material })
+    builder.context.material = material
+    builder.build()
+    /** Draws `object` with this shader and returns the texture its transforms come from. */
+    const draw = (object: Mesh = mesh): DataTexture | undefined => {
+      for (const node of builder.updateNodes) {
+        if (node.updateType === 'object') {
+          node.update({ renderer, object, material: object.material, camera, scene })
+        }
+      }
+      return builder
+        .getBindings()
+        .flatMap((group) => group.bindings)
+        .filter((binding) => binding.isSampledTexture)
+        .map((binding) => binding.textureNode!.value)
+        .find((texture) => texture instanceof DataTexture)
+    }
+    return { shader: builder.vertexShader, draw }
+  }
+
+  const texels = (map: DataTexture | undefined, label: number): number[] =>
+    Array.from((map!.image.data as Float32Array).subarray(label * 8, label * 8 + 8))
+
+  beforeEach(() => {
+    vi.stubGlobal('GPUShaderStage', { VERTEX: 1, FRAGMENT: 2, COMPUTE: 4 })
+  })
+
+  it.each([
+    ['still text', {}],
+    ['labels that face the camera', { billboard: true, sizeAttenuation: false }],
+    ['text in motion', { motion: { mode: 'slide-up' } }],
+  ] as const)('reads the transforms of %s from a texture that follows them', async (_, options) => {
+    const renderer = deviceRenderer(0)
+    const batch = await TextBatch.create(
+      renderer,
+      [
+        { text: 'AB', position: [1, 2, 3] },
+        { text: 'CD', scale: 2 },
+      ],
+      options,
+    )
+    const { shader, draw } = firstDraw(renderer, batch.mesh)
+    expect(shader).not.toContain('var<storage')
+    expect(shader).toContain('textureLoad')
+
+    const map = draw()
+    expect([map!.image.width, map!.image.height]).toEqual([4, 1])
+    expect(texels(map, 0)).toEqual([1, 2, 3, 1, 0, 0, 0, 1])
+    expect(texels(map, 1)).toEqual(transformAt(batch, 1))
+
+    // It uploads what moved, once.
+    const { version } = map!
+    expect(draw()).toBe(map)
+    expect(map!.version).toBe(version)
+    batch.setPosition(1, 4, 5, 6)
+    batch.setVisible(0, false)
+    expect(draw()).toBe(map)
+    expect(map!.version).toBe(version + 1)
+    expect(texels(map, 0)).toEqual([1, 2, 3, 0, 0, 0, 0, 1])
+    expect(texels(map, 1)).toEqual([4, 5, 6, 2, 0, 0, 0, 1])
+
+    // An edit can need another geometry: its texture goes with it.
+    const disposed = vi.fn()
+    map!.addEventListener('dispose', disposed)
+    await batch.add({ text: 'A', position: [7, 8, 9] })
+    const grown = draw()
+    expect(grown).not.toBe(map)
+    expect(disposed).toHaveBeenCalledOnce()
+    expect(texels(grown, 1)).toEqual([4, 5, 6, 2, 0, 0, 0, 1])
+    expect(texels(grown, 2)).toEqual([7, 8, 9, 1, 0, 0, 0, 1])
+    batch.dispose()
+  })
+
+  it('keeps reading the texture after motion starts on still text', async () => {
+    const renderer = deviceRenderer(0)
+    const batch = await TextBatch.create(renderer, [{ text: 'AB', position: [1, 2, 3] }])
+    const still = batch.mesh.material
+    batch.setMotion({ mode: 'slide-up' })
+    expect(batch.mesh.material).not.toBe(still)
+    const { shader, draw } = firstDraw(renderer, batch.mesh)
+    expect(shader).not.toContain('var<storage')
+    expect(texels(draw(), 0)).toEqual([1, 2, 3, 1, 0, 0, 0, 1])
+    batch.dispose()
+  })
+
+  it('gives more than 1,024 labels further rows, and each batch its own texture', async () => {
+    const renderer = deviceRenderer(0)
+    const many = await TextBatch.create(
+      renderer,
+      Array.from({ length: 1500 }, (_, i) => ({ text: 'A', position: [i, 0, 0] as const })),
+    )
+    const one = await TextBatch.create(renderer, [{ text: 'B', position: [-5, 0, 0] }])
+    const { draw } = firstDraw(renderer, many.mesh)
+    const map = draw()!
+    expect([map.image.width, map.image.height]).toEqual([2048, 2])
+    expect(texels(map, 1400)).toEqual([1400, 0, 0, 1, 0, 0, 0, 1])
+    // Batches of one style share a shader, so the texture has to be that of the mesh drawn.
+    const other = draw(one.mesh)
+    expect(texels(other, 0)).toEqual([-5, 0, 0, 1, 0, 0, 0, 1])
+    expect(draw(many.mesh)).toBe(map)
+    many.dispose()
+    one.dispose()
+  })
+
+  it('leaves a renderer that cannot start to report that itself', async () => {
+    const init = vi.fn(() => Promise.reject(new Error('no adapter')))
+    const renderer = Object.assign(makeRenderer(), { initialized: false, init })
+    const batch = await TextBatch.create(renderer, [{ text: 'AB' }], { atlasMode: 'cpu' })
+    expect(init).toHaveBeenCalled()
+    expect(batch.stats.glyphs).toBe(2)
+    batch.dispose()
+  })
+
+  it.each([undefined, 8])('keeps the storage buffer of a full device (limit %s)', async (limit) => {
+    const renderer = deviceRenderer(limit)
+    const batch = await TextBatch.create(renderer, [{ text: 'AB', position: [1, 2, 3] }])
+    const { shader, draw } = firstDraw(renderer, batch.mesh)
+    expect(shader).toContain('var<storage')
+    expect(shader).not.toContain('textureLoad')
+    expect(draw()).toBeUndefined()
+    batch.dispose()
   })
 })

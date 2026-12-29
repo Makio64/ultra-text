@@ -1,12 +1,24 @@
 import { describe, expect, it, vi } from 'vitest'
-import { LinearFilter, LinearMipmapLinearFilter, RGBAFormat, SRGBColorSpace } from 'three/webgpu'
+import { float, vec2, vec3 } from 'three/tsl'
+import {
+  LinearFilter,
+  LinearMipmapLinearFilter,
+  NoColorSpace,
+  RedFormat,
+  RGBAFormat,
+  SRGBColorSpace,
+  type DataTexture,
+  type UniformNode,
+} from 'three/webgpu'
 import {
   classifyColorBandSlots,
   encodeColorBand,
   prewarmColorGlyphsWasm,
   slotHasColor,
+  splitOpacity,
 } from '../src/atlas/colorGlyphs.js'
 import { createColorLayer } from '../src/atlas/colorTexture.js'
+import { resolveTextTone, TextTone } from '../src/text/tone.js'
 import { encodeColorBand as referenceColorBand } from './helpers/color-band-reference.js'
 
 const pixels = (...values: number[][]) => new Uint8ClampedArray(values.flat())
@@ -329,6 +341,124 @@ describe('createColorLayer', () => {
     expect(layer.texture.minFilter).toBe(LinearMipmapLinearFilter)
     expect(layer.texture.anisotropy).toBe(4)
     expect(createColorLayer(band, 4, {}, 4).texture.minFilter).toBe(LinearFilter)
+  })
+
+  it('reads the opacity of see-through glyphs from a texture that is freed with the colours', () => {
+    const band = { top: 4, height: 2, data: new Uint8Array(4 * 2 * 4) }
+    const opacity = new Uint8Array(4 * 2).fill(255)
+    const layer = createColorLayer({ ...band, opacity }, 4, { mipmaps: true, anisotropy: 8 }, 4)
+    const read = new Set<DataTexture>()
+    layer.opacity!(vec2(0)).traverse((node) => {
+      const { isTextureNode, value } = node as { isTextureNode?: boolean; value?: DataTexture }
+      if (isTextureNode) read.add(value!)
+    })
+    expect(read.size).toBe(1)
+    const [map] = read
+    expect(map!.image.data).toBe(opacity)
+    expect(map!.format).toBe(RedFormat)
+    expect(map!.colorSpace).toBe(NoColorSpace)
+    expect(map!.flipY).toBe(false)
+    expect(map!.minFilter).toBe(LinearMipmapLinearFilter)
+    expect(map!.anisotropy).toBe(4)
+    const freed = vi.fn()
+    map!.addEventListener('dispose', freed)
+    layer.texture.dispose()
+    expect(freed).toHaveBeenCalledOnce()
+    // Solid glyphs need none.
+    expect(Object.keys(createColorLayer(band, 4, {}, 4))).toEqual(['texture', 'top', 'height'])
+  })
+
+  it('leans see-through ink on the backdrop only while somebody knows it', () => {
+    const data = new Uint8Array(4 * 2 * 4)
+    const layer = createColorLayer(
+      { top: 4, height: 2, data, opacity: new Uint8Array(8) },
+      4,
+      {},
+      4,
+    )
+    const tone = new TextTone(resolveTextTone(undefined)!)
+    const { rgb } = layer.ink!(vec2(0), vec3(0, 0, 1), float(1), tone)
+    const uniforms = new Set<UniformNode<'float', number>>()
+    rgb.traverse((node) => {
+      const uniform = node as UniformNode<'float', number>
+      if (uniform.updateType === 'render') uniforms.add(uniform)
+    })
+    uniforms.delete(tone.curve as never)
+    expect(uniforms.size).toBe(1)
+    const [known] = uniforms
+    const shown = (): number => {
+      known!.update({} as never)
+      return known!.value
+    }
+    // White is assumed. Leaning on it would make a dark blue shadow glow in a dark scene.
+    expect(shown()).toBe(0)
+    tone.update(resolveTextTone({ backdrop: '#000' })!)
+    expect(shown()).toBe(1)
+    tone.update(resolveTextTone(undefined, { backdrop: 1 })!)
+    expect(shown()).toBe(1)
+  })
+})
+
+describe('splitOpacity', () => {
+  // One 24 x 24 slot at x 8 of a 40 x 24 band, inked with `alphaAt`, and what the split makes of
+  // it: the outline left in both passes and the opacity, at a texel of the slot.
+  const W = 40
+  const H = 24
+  const split = (alphaAt: (x: number, y: number) => number) => {
+    const white = new Uint8ClampedArray(W * H * 4)
+    for (let y = 0; y < H; y++) {
+      for (let x = 0; x < 24; x++) white.set([40, 120, 220, alphaAt(x, y)], (y * W + 8 + x) * 4)
+    }
+    const black = white.slice()
+    const opacity = splitOpacity(white, black, W, H, 4, [{ x: 8, y: 0, width: 24, height: H }])
+    expect(black).toEqual(white)
+    return {
+      opacity,
+      at: (x: number, y: number) => [white[(y * W + 8 + x) * 4 + 3], opacity?.[y * W + 8 + x]],
+    }
+  }
+  const inside = (x: number, y: number, from: number, to: number) =>
+    x >= from && x <= to && y >= from && y <= to
+
+  it('gives a pane with smooth edges a solid outline and one opacity, also past its edge', () => {
+    const { at, opacity } = split((x, y) =>
+      inside(x, y, 6, 17) ? 128 : inside(x, y, 5, 18) ? 64 : 0,
+    )
+    expect(at(12, 12)).toEqual([255, 128])
+    // Half covered: the contour runs through this texel, and the opacity is the pane's.
+    expect(at(5, 12)).toEqual([128, 128])
+    expect(at(12, 18)).toEqual([128, 128])
+    expect(at(3, 12)).toEqual([0, 128])
+    // Nothing leaves the slot.
+    expect(opacity!.filter((_, index) => index % W < 8 || index % W > 31)).toEqual(
+      new Uint8Array(H * 16).fill(255),
+    )
+  })
+
+  it('leaves solid glyphs alone, with their smooth edges, soft rims and hairlines', () => {
+    for (const alphaAt of [
+      (x: number, y: number) => (inside(x, y, 6, 17) ? 255 : inside(x, y, 5, 18) ? 100 : 0),
+      (x: number, y: number) => (inside(x, y, 4, 19) ? (x % 3 === 0 ? 120 : 255) : 0),
+      (x: number, y: number) => (inside(x, y, 4, 19) ? Math.min(255, (x - 3) * 60) : 0),
+    ]) {
+      const { at, opacity } = split(alphaAt)
+      expect(opacity).toBeUndefined()
+      for (let x = 0; x < 24; x++) expect(at(x, 12)).toEqual([alphaAt(x, 12), undefined])
+    }
+  })
+
+  it('keeps soft rims as opacity: they have no contour', () => {
+    const ramp = [20, 60, 100, 140, 180]
+    const { at } = split((x, y) => (inside(x, y, 4, 19) ? (ramp[x - 4] ?? 180) : 0))
+    for (let x = 4; x < 12; x++) expect(at(x, 12)).toEqual([255, ramp[x - 4] ?? 180])
+  })
+
+  it('does not take the gap between a frame and its glass for an outside', () => {
+    const row = [255, 255, 255, 255, 255, 71, 0, 40, 40, 40, 40, 40, 40, 40, 40]
+    const { at } = split((x, y) => (inside(x, y, 4, 18) ? row[x - 4]! : 0))
+    expect(at(9, 12)).toEqual([255, 71])
+    expect(at(8, 12)).toEqual([255, 255])
+    expect(at(11, 12)).toEqual([255, 40])
   })
 })
 

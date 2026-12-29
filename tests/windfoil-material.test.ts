@@ -145,6 +145,7 @@ describe('Windfoil TSL material', () => {
       dilationPx: 0,
       bigPx: 0,
       framed: false,
+      assumed: true,
     })
     // A named backdrop is the caller's word that the scene draws it behind the text.
     expect(dark.tone!.resolved).toMatchObject({

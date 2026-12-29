@@ -101,6 +101,8 @@ const MACOS = resolveTextTone({ model: 'macos' }, { backdrop: 1 })!
 const WINDOWS = resolveTextTone({ model: 'windows' }, { backdrop: 1 })!
 /** What a backdrop that is certainly drawn in the frame adds: a named one, or an opaque rectangle. */
 const DRAWN = { framed: true } as const
+/** What stands for a backdrop nobody knows: white, without the ink table. */
+const GUESS = { table: 0, assumed: true } as const
 
 const stubbedNavigator: string[] = []
 
@@ -252,16 +254,19 @@ describe('resolveDomTextTone', () => {
       const orphan = detached.body.appendChild(detached.createElement('div'))
       orphan.style.backgroundColor = 'rgb(0, 0, 0)'
       expect(orphan.ownerDocument.defaultView).toBeNull()
-      expect(resolveDomTextTone(orphan, undefined)).toEqual(OUTLINE)
+      expect(resolveDomTextTone(orphan, undefined)).toEqual({ ...OUTLINE, ...GUESS })
 
       vi.spyOn(window, 'getComputedStyle').mockImplementation(() => {
         throw new Error('not implemented')
       })
-      expect(resolveDomTextTone(block(document.body, 'rgb(0, 0, 0)'), undefined)).toEqual(OUTLINE)
+      expect(resolveDomTextTone(block(document.body, 'rgb(0, 0, 0)'), undefined)).toEqual({
+        ...OUTLINE,
+        ...GUESS,
+      })
     })
 
     it('leaves the ink table off where the page behind the root cannot be read', () => {
-      const unknown = { ...WINDOWS, table: 0 }
+      const unknown = { ...WINDOWS, ...GUESS }
       const detached = document.implementation.createHTMLDocument()
       const orphan = detached.body.appendChild(detached.createElement('div'))
       expect(resolveDomTextTone(orphan, { model: 'windows' })).toEqual(unknown)
@@ -280,7 +285,7 @@ describe('resolveDomTextTone', () => {
         return real(element)
       })
       expect(resolveDomTextTone(root, { model: 'windows' })).toEqual(unknown)
-      expect(resolveDomTextTone(root, { model: 'macos' })).toEqual({ ...MACOS, table: 0 })
+      expect(resolveDomTextTone(root, { model: 'macos' })).toEqual({ ...MACOS, ...GUESS })
     })
 
     it('falls back to the outline when the window has no navigator', () => {
@@ -404,11 +409,11 @@ describe('resolveDomTextTone', () => {
       // A page that names no paper: white is the canvas default, and only a guess.
       document.documentElement.removeAttribute('style')
       const root = block(block())
-      expect(resolveDomTextTone(root, { model: 'windows' })).toEqual({ ...WINDOWS, table: 0 })
-      expect(resolveDomTextTone(root, { model: 'macos' })).toEqual({ ...MACOS, table: 0 })
+      expect(resolveDomTextTone(root, { model: 'windows' })).toEqual({ ...WINDOWS, ...GUESS })
+      expect(resolveDomTextTone(root, { model: 'macos' })).toEqual({ ...MACOS, ...GUESS })
       // A veil alone is a guess as well; the exact outline, which has no table, still uses it.
       const veil = block(document.body, 'rgba(0, 0, 0, 0.5)')
-      expect(resolveDomTextTone(veil, { model: 'windows' })).toEqual({ ...WINDOWS, table: 0 })
+      expect(resolveDomTextTone(veil, { model: 'windows' })).toEqual({ ...WINDOWS, ...GUESS })
       expect(resolveDomTextTone(veil, { model: 'outline' })!.backdrop).toBeCloseTo(0.5, 6)
       platform({ platform: 'Linux x86_64' })
       expect(resolveDomTextTone(veil, undefined)!.backdrop).toBeCloseTo(0.5, 6)
@@ -423,8 +428,8 @@ describe('resolveDomTextTone', () => {
       const hero = block()
       const root = block(hero)
       computed(new Map([[hero, { 'background-image': 'url("hero.jpg")' }]]))
-      expect(resolveDomTextTone(root, { model: 'windows' })).toEqual({ ...WINDOWS, table: 0 })
-      expect(resolveDomTextTone(root, { model: 'macos' })).toEqual({ ...MACOS, table: 0 })
+      expect(resolveDomTextTone(root, { model: 'windows' })).toEqual({ ...WINDOWS, ...GUESS })
+      expect(resolveDomTextTone(root, { model: 'macos' })).toEqual({ ...MACOS, ...GUESS })
       expect(resolveDomTextTone(root, { model: 'outline' })).toEqual(OUTLINE)
       // An image on the root itself is in front of the page too, whoever draws its colour.
       const capture = { glyphs: [], rects: [], rootRect: true }
@@ -651,8 +656,8 @@ describe('resolveDomTextTone', () => {
           { model: 'windows' },
           { glyphs: [light], rects, rootRect: true },
         )!
-      expect(capture([])).toEqual({ ...WINDOWS, table: 0 })
-      expect(capture([sheet([0, 0, 0, 0.5])])).toEqual({ ...WINDOWS, table: 0 })
+      expect(capture([])).toEqual({ ...WINDOWS, ...GUESS })
+      expect(capture([sheet([0, 0, 0, 0.5])])).toEqual({ ...WINDOWS, ...GUESS })
       expect(capture([sheet([0, 0, 0, 1])])).toEqual({ ...WINDOWS, ...DRAWN, backdrop: 0 })
     })
 
@@ -716,7 +721,7 @@ describe('resolveDomTextTone', () => {
         rects: readonly RectLayout[],
         option: Parameters<typeof resolveDomTextTone>[1] = { model: 'windows' },
       ) => resolveDomTextTone(block(), option, { glyphs, rects, rootRect: true, page: false })!
-      const UNKNOWN = { ...WINDOWS, table: 0 }
+      const UNKNOWN = { ...WINDOWS, ...GUESS }
 
       it('reads no page, and knows no backdrop without a rectangle behind the text', () => {
         document.body.style.backgroundColor = 'rgb(0, 0, 0)'
@@ -727,7 +732,7 @@ describe('resolveDomTextTone', () => {
         expect(styles).not.toHaveBeenCalled()
         // The model still comes from the platform and the root's computed CSS.
         platform({ brand: 'macOS' })
-        expect(hidden([glyphAt(20, 60)], [], {})).toEqual({ ...MACOS, table: 0 })
+        expect(hidden([glyphAt(20, 60)], [], {})).toEqual({ ...MACOS, ...GUESS })
         expect(styles).toHaveBeenCalled()
       })
 
@@ -1509,14 +1514,14 @@ describe('the tone option of DomSdf and Text', () => {
       expect(Object.isFrozen(text.options.tone)).toBe(true)
       const material = textMaterial(text)
       // The black parent holds the hidden source; the scene draws the text over anything.
-      expect(material.tone!.resolved).toEqual({ ...OUTLINE, strength: 0.5 })
+      expect(material.tone!.resolved).toEqual({ ...OUTLINE, ...GUESS, strength: 0.5 })
 
       // Default font smoothing on macOS needs the dilating graph: a new material, whose ink
       // table stays off while nobody knows the backdrop.
       text.setCss('')
       await text.rebuild()
       expect(textMaterial(text)).not.toBe(material)
-      expect(textMaterial(text).tone!.resolved).toEqual({ ...MACOS, strength: 0.5, table: 0 })
+      expect(textMaterial(text).tone!.resolved).toEqual({ ...MACOS, ...GUESS, strength: 0.5 })
       expect(textMaterial(text).tone!.dilates).toBe(true)
 
       // The source's own opaque background arrives as the capture's root rectangle, which
@@ -1532,7 +1537,7 @@ describe('the tone option of DomSdf and Text', () => {
       domMocks.snapshot.mockReturnValue(inked([sheet([0, 0, 0, 0.5])]))
       await text.rebuild()
       expect(textMaterial(text)).toBe(smoothed)
-      expect(smoothed.tone!.resolved).toEqual({ ...MACOS, strength: 0.5, table: 0 })
+      expect(smoothed.tone!.resolved).toEqual({ ...MACOS, ...GUESS, strength: 0.5 })
       expect(smoothed.tone!.ink.value.toArray()).toEqual([1, 0.5, 0])
       text.dispose()
     })
@@ -1545,7 +1550,7 @@ describe('the tone option of DomSdf and Text', () => {
       const text = new Text('Hi', { renderer, parent, observe: false })
       await text.ready
       // Windows text over a backdrop nobody knows: white is assumed, light ink stays exact.
-      expect(textMaterial(text).tone!.resolved).toEqual({ ...WINDOWS, table: 0 })
+      expect(textMaterial(text).tone!.resolved).toEqual({ ...WINDOWS, ...GUESS })
       expect(styles).not.toHaveBeenCalled()
       text.dispose()
     })

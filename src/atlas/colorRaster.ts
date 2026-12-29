@@ -2,7 +2,12 @@
 import type { GlyphRequest, GlyphSlot, RasterColorBand } from '../types.js'
 import { isEmojiGrapheme } from '../dom/clusters.js'
 import { registerDeferredColorBleed } from './gpuCommon.js'
-import { classifyColorBandSlots, encodeColorBand, takeConfirmedColorKeys } from './colorGlyphs.js'
+import {
+  classifyColorBandSlots,
+  encodeColorBand,
+  splitOpacity,
+  takeConfirmedColorKeys,
+} from './colorGlyphs.js'
 import {
   align4,
   isBetterPacking,
@@ -438,6 +443,17 @@ export function createColorRaster(
       width: glyph.width,
       height: glyph.height,
     }))
+    const opacity =
+      options.splitOpacity === false
+        ? undefined
+        : splitOpacity(white, black, cw, bandHeight, padding, bandSlots)
+    if (opacity && !cpuPixelRead) {
+      context.putImageData(
+        new ImageData(white as Uint8ClampedArray<ArrayBuffer>, cw, bleedHeight),
+        0,
+        bandTop,
+      )
+    }
     const encoded = deferBleed
       ? undefined
       : encodeColorBand(white, black, cw, bleedHeight, padding, bandSlots)
@@ -451,7 +467,7 @@ export function createColorRaster(
     }
     let deferredBleed = false
     let colorBand: RasterColorBand | undefined
-    if (colored.some(Boolean)) {
+    if (opacity || colored.some(Boolean)) {
       let bandData: Uint8Array
       if (encoded) {
         bandData = encoded.data
@@ -474,7 +490,12 @@ export function createColorRaster(
           },
         })
       }
-      colorBand = { top: bandTop, height: bandHeight, data: bandData }
+      colorBand = {
+        top: bandTop,
+        height: bandHeight,
+        data: bandData,
+        ...(opacity ? { opacity } : {}),
+      }
     }
     if (!rasterRgbaCache.has(canvas) && !deferredBleed) {
       if (cpuPixelRead) {

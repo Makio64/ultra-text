@@ -1,5 +1,5 @@
 import { readPixels } from './render-pixels.js'
-import { OrthographicCamera, Scene, WebGPURenderer } from 'three/webgpu'
+import { Color, OrthographicCamera, Scene, WebGPURenderer } from 'three/webgpu'
 import { DomText, Text, TextBatch } from 'ultra-text'
 import { createTrueTypeOutlineProvider } from 'ultra-text/slug'
 
@@ -32,21 +32,22 @@ export async function checkRender(fallback, current) {
   const scene = new Scene()
   const frames = {}
 
-  // Hash decoded RGBA rather than PNG bytes, which can change with the encoder. No thresholds
-  // for parity. Reject empty frames even if both paths produce the same image.
-  async function frame(object, label, record = true) {
+  async function draw(object) {
     scene.add(object)
     renderer.render(scene, camera)
     scene.remove(object)
-    let data
-    if (fallback) {
-      const gl = renderer.getContext()
-      const { drawingBufferWidth: w, drawingBufferHeight: h } = gl
-      data = new Uint8Array(w * h * 4)
-      gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, data)
-    } else {
-      data = await readPixels(renderer)
-    }
+    if (!fallback) return readPixels(renderer)
+    const gl = renderer.getContext()
+    const { drawingBufferWidth: w, drawingBufferHeight: h } = gl
+    const data = new Uint8Array(w * h * 4)
+    gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, data)
+    return data
+  }
+
+  // Hash decoded RGBA rather than PNG bytes, which can change with the encoder. No thresholds
+  // for parity. Reject empty frames even if both paths produce the same image.
+  async function frame(object, label, record = true) {
+    const data = await draw(object)
     let ink = 0
     for (let i = 0; i < data.length; i += 4) if (data[i] < 200 && data[i + 3]) ink++
     if (ink < 100 || ink > data.length / 8) throw Error(`${label} invalid ink coverage: ${ink}`)
@@ -271,8 +272,9 @@ export async function checkRender(fallback, current) {
       await batch('high')
       await batch('standard', true)
     }
-    // The published baseline still has this fault.
+    // The published baseline still has these faults.
     if (current) await siblings(renderer, frame)
+    if (current) await seeThrough(renderer, draw)
     await device?.queue.onSubmittedWorkDone()
     if (errors.length) throw Error(errors.join('\n'))
     if (document.querySelector('[data-ultra-text-host]')) throw Error('Leaked text host')
@@ -315,5 +317,68 @@ async function siblings(renderer, frame) {
     }
   } finally {
     for (const text of texts) text.dispose()
+  }
+}
+
+// Glass in an SVG that is drawn as a bitmap shows the backdrop as the browser's own blend does.
+async function seeThrough(renderer, draw) {
+  const root = document.createElement('div')
+  root.style.cssText = 'position:fixed;inset:0;font:20px/1 TestFont'
+  // The panes' colour, and their opacities: a group's, a fill's, and both.
+  const ink = [40, 120, 220]
+  const panes = [
+    [1, 1],
+    [0.5, 1],
+    [1, 0.3],
+    [0.6, 0.5],
+  ]
+  const size = 64
+  root.innerHTML =
+    '<div data-text-block>A' +
+    panes
+      .map(
+        ([group, fill], i) =>
+          `<svg width="${size}" height="${size}" viewBox="0 0 64 64" style="position:absolute;left:${20 + i * 80}px;top:40px"><g opacity="${group}"><rect x="4" y="4" width="56" height="56" fill="rgb(${ink})" fill-opacity="${fill}"/></g></svg>`,
+      )
+      .join('') +
+    '</div>'
+  document.body.append(root)
+  const stride = renderer.domElement.width
+  try {
+    for (const backdrop of [
+      [255, 255, 255],
+      [20, 22, 28],
+    ]) {
+      root.style.background = `rgb(${backdrop})`
+      renderer.setClearColor(new Color(`rgb(${backdrop})`))
+      for (const atlasMode of ['auto', 'cpu']) {
+        const text = await DomText.create(renderer, root, {
+          observe: false,
+          atlasMode,
+          svg: { render: 'bitmap' },
+        })
+        try {
+          const data = await draw(text)
+          for (const [i, [group, fill]] of panes.entries()) {
+            const x = Math.round((20 + i * 80 + size / 2) * devicePixelRatio)
+            const y = Math.round((40 + size / 2) * devicePixelRatio)
+            // WebGL reads its rows from the bottom.
+            const row = renderer.backend.isWebGLBackend ? renderer.domElement.height - 1 - y : y
+            const shown = [...data.subarray((row * stride + x) * 4, (row * stride + x) * 4 + 3)]
+            const opacity = group * fill
+            const wanted = ink.map((c, k) => Math.round(c * opacity + backdrop[k] * (1 - opacity)))
+            if (shown.some((c, k) => Math.abs(c - wanted[k]) > 4))
+              throw Error(
+                `see-through/${atlasMode} on ${backdrop}: opacity ${opacity} shows ${shown}, not ${wanted}`,
+              )
+          }
+        } finally {
+          text.dispose()
+        }
+      }
+    }
+  } finally {
+    root.remove()
+    renderer.setClearColor(0xffffff)
   }
 }

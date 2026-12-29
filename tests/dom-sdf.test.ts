@@ -263,6 +263,85 @@ function textMaterial(domSdf: DomSdf): SdfTextMaterial {
   return material
 }
 
+/** Text drawn by the real Windfoil backend, where the SDF companion takes the `fallback` letters. */
+async function curveText(
+  layout: DomLayoutSnapshot,
+  options: DomSdfOptions,
+  { device = renderer, fallback = '' } = {},
+) {
+  const actual = await vi.importActual<typeof WindfoilRuntime>('../src/windfoil/runtime.js')
+  domMocks.snapshot.mockResolvedValue(layout)
+  const companionDispose = vi.fn()
+  const companion = vi.fn((requests: readonly GlyphRequest[]) =>
+    Promise.resolve<SdfAtlas>({
+      texture: new Texture(),
+      width: 16,
+      height: 16,
+      pxRange: 4,
+      bakeSize: 32,
+      mode: 'cpu',
+      glyphs: new Map(
+        requests.map((request, index): [string, GlyphSlot] => [
+          request.key,
+          {
+            key: request.key,
+            character: request.character,
+            fontKey: 'face',
+            u0: index / 4,
+            v0: 0,
+            u1: (index + 1) / 4,
+            v1: 1,
+            planeX0: 0,
+            planeY0: 0,
+            planeX1: 20,
+            planeY1: 24,
+            descent: 0,
+            advance: 16,
+          },
+        ]),
+      ),
+      dispose: companionDispose,
+    }),
+  )
+  const windfoilDevice = {
+    init: () => Promise.resolve(),
+    backend: Object.assign(Object.create(WebGPUBackend.prototype) as object, {
+      has: () => false,
+    }),
+  } as unknown as WebGPURenderer
+  const square = [0, 0, 5, 0, 10, 0, 10, 0, 10, 5, 10, 10, 10, 10, 5, 10, 0, 10, 0, 10, 0, 5, 0, 0]
+  domMocks.buildWindfoil.mockImplementation((...args: unknown[]) => {
+    const [, requests, , signal, builder] = args as Parameters<typeof actual.buildWindfoilBackend>
+    return actual.buildWindfoilBackend(
+      windfoilDevice,
+      requests,
+      {
+        fallback: 'sdf-glyphs',
+        outlineProvider: ({ character }) =>
+          fallback.includes(character)
+            ? null
+            : {
+                unitsPerEm: 10,
+                ascent: 10,
+                descent: 0,
+                bbox: [0, 0, 10, 10],
+                quadratics: square,
+              },
+      },
+      signal,
+      { ...builder!, build: companion },
+    )
+  })
+  const source = document.body.appendChild(document.createElement('article'))
+  const domSdf = await DomSdf.create(device, source, {
+    textBackend: 'windfoil',
+    windfoil: { outlineProvider: vi.fn() },
+    observe: false,
+    ...options,
+  })
+  return { domSdf, companion, companionDispose }
+}
+
 beforeEach(() => {
   domMocks.snapshot.mockReset()
   domMocks.rasterize.mockReset()
@@ -870,74 +949,9 @@ describe('DomSdf', () => {
   })
 
   it('draws the effects underlay under analytic text at its render order and releases it once', async () => {
-    const actual = await vi.importActual<typeof WindfoilRuntime>('../src/windfoil/runtime.js')
-    domMocks.snapshot.mockResolvedValue(textSnapshot('AB'))
-    const companionDispose = vi.fn()
-    const companion = vi.fn((requests: readonly GlyphRequest[]) =>
-      Promise.resolve<SdfAtlas>({
-        texture: new Texture(),
-        width: 16,
-        height: 16,
-        pxRange: 4,
-        bakeSize: 32,
-        mode: 'cpu',
-        glyphs: new Map(
-          requests.map((request, index): [string, GlyphSlot] => [
-            request.key,
-            {
-              key: request.key,
-              character: request.character,
-              fontKey: 'face',
-              u0: index / 4,
-              v0: 0,
-              u1: (index + 1) / 4,
-              v1: 1,
-              planeX0: 0,
-              planeY0: 0,
-              planeX1: 20,
-              planeY1: 24,
-              descent: 0,
-              advance: 16,
-            },
-          ]),
-        ),
-        dispose: companionDispose,
-      }),
-    )
-    const device = {
-      init: () => Promise.resolve(),
-      backend: Object.assign(Object.create(WebGPUBackend.prototype) as object, {
-        has: () => false,
-      }),
-    } as unknown as WebGPURenderer
-    const square = [
-      0, 0, 5, 0, 10, 0, 10, 0, 10, 5, 10, 10, 10, 10, 5, 10, 0, 10, 0, 10, 0, 5, 0, 0,
-    ]
-    domMocks.buildWindfoil.mockImplementation((...args: unknown[]) => {
-      const [, requests, , signal, builder] = args as Parameters<typeof actual.buildWindfoilBackend>
-      return actual.buildWindfoilBackend(
-        device,
-        requests,
-        {
-          outlineProvider: () => ({
-            unitsPerEm: 10,
-            ascent: 10,
-            descent: 0,
-            bbox: [0, 0, 10, 10],
-            quadratics: square,
-          }),
-        },
-        signal,
-        { ...builder!, build: companion },
-      )
-    })
-    const source = document.body.appendChild(document.createElement('article'))
-    const domSdf = await DomSdf.create(renderer, source, {
-      textBackend: 'windfoil',
-      windfoil: { outlineProvider: vi.fn() },
+    const { domSdf, companion, companionDispose } = await curveText(textSnapshot('AB'), {
       outline: { width: 1 },
       dropShadow: {},
-      observe: false,
     })
     expect(companion.mock.calls.map(([requests]) => requests.length)).toEqual([2])
     const content = domSdf.children[0] as Group
@@ -2355,6 +2369,93 @@ describe('DomSdf atlas appends', () => {
     expect(bundle.children).toHaveLength(0)
     expect(bundle.parent).toBeNull()
     expect(sharedAtlas.dispose).not.toHaveBeenCalled()
+  })
+
+  /** A capture whose letters are underlined. */
+  function underlinedSnapshot(characters: string): DomLayoutSnapshot {
+    const text = textSnapshot(characters)
+    const line = { line: 'underline', thickness: 2, offset: 2, color: [1, 0, 0, 1] } as const
+    return { ...text, glyphs: text.glyphs.map((glyph) => ({ ...glyph, decorations: [line] })) }
+  }
+
+  // Three.js draws a bundle's children as they stand in the scene graph. Outside a bundle it sorts
+  // them, so they have to stand in the order of their render orders.
+  it('hands a render bundle the backgrounds before the text and its lines after it', async () => {
+    const gpu = { backend: { isWebGPUBackend: true } } as unknown as WebGPURenderer
+    domMocks.snapshot.mockReturnValue({
+      ...underlinedSnapshot('AB'),
+      rects: [true, false].map((receiveShadow) => ({
+        rect: [0, 0, 240, 120],
+        color: [1, 1, 1, 1],
+        radius: 0,
+        z: 0,
+        receiveShadow,
+      })),
+    })
+    const source = document.body.appendChild(document.createElement('article'))
+    const parts = async (options: DomSdfOptions): Promise<string[]> => {
+      const hud = await DomSdf.create(gpu, source, {
+        sharedAtlas: atlasWith('AB'),
+        observe: false,
+        ...options,
+      })
+      const names = hud.getObjectByName('ultra-text text')!.parent!.children.map(({ name }) => name)
+      hud.dispose()
+      return names
+    }
+    expect(await parts({ renderBundle: true })).toEqual([
+      'ultra-text DOM rectangles',
+      'ultra-text shadow receivers',
+      'ultra-text text',
+      'ultra-text text decorations',
+    ])
+    // Without the option the text stays the first child, as it always was.
+    expect((await parts({}))[0]).toBe('ultra-text text')
+  })
+
+  it('hands a render bundle the parts of curve text in order, also after a mode makes them again', async () => {
+    const gpu = { backend: { isWebGPUBackend: true } } as unknown as WebGPURenderer
+    const { domSdf } = await curveText(
+      underlinedSnapshot('ABC'),
+      { renderBundle: true, outline: { width: 1 }, motion: { mode: 'none' } },
+      { device: gpu, fallback: 'C' },
+    )
+    const content = domSdf.getObjectByName('ultra-text text')!.parent!
+    const order = () => content.children.map((child) => child.renderOrder)
+    expect(content.children.map((child) => child.name)).toEqual([
+      'ultra-text text effects',
+      'ultra-text text',
+      'ultra-text fallback glyphs',
+      'ultra-text text decorations',
+    ])
+    expect(order()).toEqual([2, 2, 2.5, 3])
+    const effects = content.getObjectByName('ultra-text text effects')
+    domSdf.setMotion({ mode: 'offset' })
+    expect(content.getObjectByName('ultra-text text effects')).not.toBe(effects)
+    expect(order()).toEqual([2, 2, 2.5, 3])
+    domSdf.dispose()
+  })
+
+  it('records a render bundle again when a motion mode changes the shader', async () => {
+    const gpu = { backend: { isWebGPUBackend: true } } as unknown as WebGPURenderer
+    domMocks.snapshot.mockReturnValue(textSnapshot('AB'))
+    const hud = await DomSdf.create(gpu, document.createElement('article'), {
+      renderBundle: true,
+      sharedAtlas: atlasWith('AB'),
+      observe: false,
+      motion: { mode: 'offset' },
+    })
+    const bundle = hud.children[0] as BundleGroup
+    const { material } = textMesh(hud) as Mesh<InstancedBufferGeometry, SdfTextMaterial>
+    const recorded = bundle.version
+    const shader = material.version
+    hud.setMotion({ strength: 4 })
+    expect([material.version, bundle.version]).toEqual([shader, recorded])
+    hud.setMotion({ mode: 'slide-up' })
+    expect(textMesh(hud).material).toBe(material)
+    expect(material.version).toBeGreaterThan(shader)
+    expect(bundle.version).toBeGreaterThan(recorded)
+    hud.dispose()
   })
 
   it('uses ordinary meshes for a HUD bundle request on the WebGL fallback', async () => {

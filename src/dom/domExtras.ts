@@ -17,6 +17,7 @@ export interface ExtrasOptions {
   readonly vertex?: unknown
   readonly castShadow?: boolean
   readonly shadowFloor?: number
+  readonly renderBundle?: boolean
 }
 
 export interface StagedExtras {
@@ -195,6 +196,9 @@ export function createContentExtras(
   if (initialDecorations[0]) commitDecorations(initialDecorations, motion, maxSequence)
   const plainRects = addRects(false, 'ultra-text DOM rectangles')
   const receivers = addRects(true, 'ultra-text shadow receivers')
+  // Three.js draws a render bundle's children as they stand here, without sorting them.
+  if (options.renderBundle)
+    group.children.sort((a, b) => a.renderOrder - b.renderOrder || a.id - b.id)
   const rectPairs: readonly (readonly [Mesh | null, boolean])[] = [
     [plainRects, false],
     [receivers, true],

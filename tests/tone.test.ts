@@ -25,15 +25,17 @@ const tone = (overrides: Partial<ResolvedTextTone> = {}): ResolvedTextTone => ({
   dilationPx: 0,
   bigPx: 0,
   framed: false,
+  assumed: false,
   ...overrides,
 })
+const unknown = tone({ assumed: true })
 const steps = (count: number): number[] => Array.from({ length: count + 1 }, (_, n) => n / count)
 
 describe('resolveTextTone', () => {
   it('defaults to the exact outline over white at full strength', () => {
-    expect(resolveTextTone(undefined)).toEqual(tone())
-    expect(resolveTextTone({})).toEqual(tone())
-    expect(resolveTextTone({ model: 'auto', backdrop: 'auto' })).toEqual(tone())
+    expect(resolveTextTone(undefined)).toEqual(unknown)
+    expect(resolveTextTone({})).toEqual(unknown)
+    expect(resolveTextTone({ model: 'auto', backdrop: 'auto' })).toEqual(unknown)
   })
 
   it('returns null for false and passes a resolved tone through', () => {
@@ -69,11 +71,11 @@ describe('resolveTextTone', () => {
 
   it('takes true as the default tone and rejects any other value that is not an object', () => {
     const loose = resolveTextTone as (options: unknown, context?: unknown) => unknown
-    expect(loose(true)).toEqual(tone())
+    expect(loose(true)).toEqual(unknown)
     expect(loose(true, { model: 'windows', backdrop: 0.25 })).toEqual(
       tone({ backdrop: 0.25, table: 1 }),
     )
-    expect(loose(null)).toEqual(tone())
+    expect(loose(null)).toEqual(unknown)
     for (const mistake of ['auto', 1, 0, '', Symbol('tone'), () => undefined])
       expect(() => loose(mistake), String(mistake)).toThrow(
         new TypeError('ultra-text: tone must be an options object or false'),
@@ -82,13 +84,13 @@ describe('resolveTextTone', () => {
 
   it('turns the ink table off while the backdrop is unknown, and keeps the dilation', () => {
     // Neither the options nor the context name a backdrop: white is only assumed.
-    const smoothed = tone({ dilationEm: 0.0058, dilationPx: 0.3, bigPx: 256 })
-    expect(resolveTextTone({ model: 'outline' })).toEqual(tone())
-    expect(resolveTextTone({ model: 'windows' })).toEqual(tone())
+    const smoothed = { ...unknown, dilationEm: 0.0058, dilationPx: 0.3, bigPx: 256 }
+    expect(resolveTextTone({ model: 'outline' })).toEqual(unknown)
+    expect(resolveTextTone({ model: 'windows' })).toEqual(unknown)
     expect(resolveTextTone({ model: 'macos' })).toEqual(smoothed)
     expect(resolveTextTone({ model: 'macos', backdrop: 'auto' })).toEqual(smoothed)
     expect(resolveTextTone(undefined, { model: 'macos' })).toEqual(smoothed)
-    expect(resolveTextTone({}, { model: 'windows', backdrop: undefined })).toEqual(tone())
+    expect(resolveTextTone({}, { model: 'windows', backdrop: undefined })).toEqual(unknown)
     // A white backdrop somebody named is known, though it is the same white.
     expect(resolveTextTone({ model: 'windows', backdrop: 0xffffff })!.table).toBe(1)
     expect(resolveTextTone({ model: 'windows' }, { backdrop: 1 })!.table).toBe(1)

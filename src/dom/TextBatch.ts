@@ -5,7 +5,6 @@ import {
   Mesh,
   type InstancedBufferGeometry,
   type Object3D,
-  type StorageBufferAttribute,
   type Texture,
   type WebGPURenderer,
 } from 'three/webgpu'
@@ -538,7 +537,7 @@ export class TextBatch extends Group {
     items: readonly TextBatchItem[] = [],
     options: TextBatchOptions = {},
   ): Promise<TextBatch> {
-    const frozen = freezeOptions(options)
+    let frozen = freezeOptions(options)
     if (frozen.layout !== undefined && !['dom', 'tabular'].includes(frozen.layout)) {
       throw new RangeError('TextBatch: invalid layout')
     }
@@ -720,17 +719,14 @@ export class TextBatch extends Group {
       const motion: SdfMotionOptions | false =
         frozen.motion === false ? false : { mode: 'none', ...frozen.motion }
       const animated = isMotionActive(motion)
-      const motionPadding = animated ? (motion === false ? 0 : (motion.strength ?? 18)) : 0
       const pack = (candidate: SdfAtlas) =>
-        createBatchedGlyphGeometry(
+        TextBatch.#pk(
           slots.map((s) => s.snapshot),
           candidate,
           initialPlacements,
-          motionPadding,
-          {
-            omitUnclipped: !animated && !frozen.vertex,
-            omitZeroMeta: !animated && !frozen.vertex,
-          },
+          motion,
+          animated,
+          frozen,
         )
       let stagedAtlas: SdfAtlas | undefined
       let stagedMs = 0
@@ -772,6 +768,18 @@ export class TextBatch extends Group {
       const atlasBuildMs = Math.max(0, geomStarted - atlasStarted - stagedMs)
       packed ??= pack(atlas)
       const { geometry, maxSequence } = packed
+      try {
+        await renderer.init()
+      } catch {
+        // The renderer reports this itself when it draws.
+      }
+      // Vertex shaders of a compatibility-mode device, which older Android phones get, cannot
+      // read the storage buffer that holds the labels' transforms.
+      const backend = renderer.backend as {
+        readonly device?: { readonly limits?: { readonly maxStorageBuffersInVertexStage?: number } }
+      } | null
+      if (backend?.device?.limits?.maxStorageBuffersInVertexStage === 0)
+        frozen = Object.freeze({ ...frozen, ...(await import('../text/transformTexture.js')) })
       material = TextBatch.#cm(frozen, atlas, maxSequence, motion, animated)
       throwIfAborted(controller.signal)
       const geometryBuildMs = stagedMs + (now() - geomStarted)
@@ -883,25 +891,12 @@ export class TextBatch extends Group {
     if (this.#hr > 0 || this.#cq) {
       const indexed = typeof startOrIndices !== 'number'
       const len = count ?? Math.floor(positions.length / 3)
-      const transforms = (this.#ge.getAttribute('sdfGroupTransforms') as StorageBufferAttribute)
-        .array as Float32Array
       for (let i = 0; i < len; i++) {
         const idx = indexed ? startOrIndices[i]! : startOrIndices + i
         const slot = this.#sl[idx]
         if (!slot) continue
         if (!slot.active || !slot.visible || slot.scale !== 1 || slot.quaternion) {
-          const at = idx * 8
-          updateBatchedGlyphPlacement(
-            this.#ge,
-            idx,
-            slotPlacement(
-              slot,
-              transforms[at]!,
-              transforms[at + 1]!,
-              transforms[at + 2]!,
-              slot.active && slot.visible,
-            ),
-          )
+          updateBatchedGlyphPlacement(this.#ge, idx, this.#pn(idx, slot.active && slot.visible))
         }
       }
     }
@@ -912,15 +907,7 @@ export class TextBatch extends Group {
   setVisible(index: number, visible: boolean): this {
     const slot = this.#as(index)
     if (!slot || slot.visible === visible) return this
-    const transforms = (this.#ge.getAttribute('sdfGroupTransforms') as StorageBufferAttribute)
-      .array as Float32Array
-    const at = index * 8
-    const ok = updateBatchedGlyphPlacement(
-      this.#ge,
-      index,
-      slotPlacement(slot, transforms[at]!, transforms[at + 1]!, transforms[at + 2]!, visible),
-    )
-    if (ok) {
+    if (updateBatchedGlyphPlacement(this.#ge, index, this.#pn(index, visible))) {
       slot.visible = visible
       if (!visible) this.#hr++
       else this.#hr--
@@ -1369,20 +1356,11 @@ export class TextBatch extends Group {
     }
   }
 
-  #cp(): BatchedGlyphPlacement[] {
-    const transforms = (this.#ge.getAttribute('sdfGroupTransforms') as StorageBufferAttribute)
-      .array as Float32Array
-    const placements = new Array<BatchedGlyphPlacement>(this.#sl.length)
-    for (let i = 0; i < this.#sl.length; i++) {
-      const slot = this.#sl[i]!
-      if (!slot.active) {
-        placements[i] = { scale: 0 }
-        continue
-      }
-      const at = i * 8
-      placements[i] = slotPlacement(slot, transforms[at]!, transforms[at + 1]!, transforms[at + 2]!)
-    }
-    return placements
+  /** The placement of item `index` where it is now. */
+  #pn(index: number, visible?: boolean): BatchedGlyphPlacement {
+    const at = index * 8
+    const { array } = this.#ge.getAttribute('sdfGroupTransforms')
+    return slotPlacement(this.#sl[index]!, array[at]!, array[at + 1]!, array[at + 2]!, visible)
   }
 
   #md(): void {
@@ -1410,15 +1388,29 @@ export class TextBatch extends Group {
     addition?: BatchedGlyphPlacement,
   ): { geometry: InstancedBufferGeometry; maxSequence: number } {
     this.#md()
-    const motionPadding = animated ? (motion === false ? 0 : (motion.strength ?? 18)) : 0
     const snapshots = this.#sl.map((s) => s.snapshot)
     if (edits) for (const edit of edits) snapshots[edit.index] = edit.snapshot
-    const placements = this.#cp()
+    const placements = this.#sl.map((s, i) => (s.active ? this.#pn(i) : { scale: 0 }))
     if (addition) placements.push(addition)
-    return createBatchedGlyphGeometry(snapshots, atlas, placements, motionPadding, {
-      omitUnclipped: !animated && !this.options.vertex,
-      omitZeroMeta: !animated && !this.options.vertex,
-    })
+    return TextBatch.#pk(snapshots, atlas, placements, motion, animated, this.options)
+  }
+
+  static #pk(
+    snapshots: readonly DomLayoutSnapshot[],
+    atlas: SdfAtlas,
+    placements: readonly BatchedGlyphPlacement[],
+    motion: SdfMotionOptions | false,
+    animated: boolean,
+    { vertex }: Readonly<TextBatchOptions>,
+  ): ReturnType<typeof createBatchedGlyphGeometry> {
+    const still = !animated && !vertex
+    return createBatchedGlyphGeometry(
+      snapshots,
+      atlas,
+      placements,
+      animated && motion ? (motion.strength ?? 18) : 0,
+      { omitUnclipped: still, omitZeroMeta: still },
+    )
   }
 
   async #ga(
@@ -1778,7 +1770,7 @@ export class TextBatch extends Group {
     copyDefined(
       opts as unknown as Record<string, unknown>,
       options,
-      'quality tone outline dropShadow fill vertex billboard sizeAttenuation',
+      'quality tone outline dropShadow fill vertex transforms billboard sizeAttenuation',
     )
     return new SdfTextMaterial(opts)
   }

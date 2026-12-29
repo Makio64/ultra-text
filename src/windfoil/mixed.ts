@@ -1219,6 +1219,15 @@ export function createAnalytic(
     group.add(text)
 
     const ownedMeshes: Mesh[] = [text]
+    const addParts = (meshes: readonly Mesh[]): void => {
+      for (const mesh of meshes) {
+        group.add(mesh)
+        ownedMeshes.push(mesh)
+      }
+      // Three.js draws a render bundle's children as they stand here, without sorting them.
+      if (options.renderBundle)
+        group.children.sort((a, b) => a.renderOrder - b.renderOrder || a.id - b.id)
+    }
     const disposeMeshes = (): void => {
       for (const mesh of ownedMeshes) {
         mesh.geometry.dispose()
@@ -1233,10 +1242,7 @@ export function createAnalytic(
       !!retained.companion?.glyphs.has(key)
     try {
       if (extras) {
-        for (const mesh of extras.meshes) {
-          group.add(mesh)
-          ownedMeshes.push(mesh)
-        }
+        addParts(extras.meshes)
         syncMergedRects(extras, snapshot, text.geometry)
       }
       if (hasDomExtras && extrasMod) {
@@ -1393,10 +1399,7 @@ export function createAnalytic(
             }
           }
           extras = rebuiltExtras
-          for (const newMesh of extras.meshes) {
-            group.add(newMesh)
-            ownedMeshes.push(newMesh)
-          }
+          addParts(extras.meshes)
           syncMergedRects(extras, latestSnapshot, text.geometry)
         } else if (rebuiltGeo && extras) {
           syncMergedRects(extras, latestSnapshot, text.geometry)

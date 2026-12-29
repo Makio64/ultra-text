@@ -7,6 +7,8 @@ export interface FakeGlyph {
   readonly advance: number
   /** Paints this colour whatever the fill, as a colour emoji does. */
   readonly color?: readonly [number, number, number]
+  /** Opacity of the ink, 0 to 1, as of glass; 1 by default. */
+  readonly alpha?: number
   /** The ink box `measureText` reports instead of the boxes' own, as metrics that miss ink. */
   readonly reported?: readonly [number, number, number, number]
 }
@@ -237,7 +239,8 @@ export function installFakeGlyphCanvas(
             ) {
               const w = Math.min(column + 1, right) - Math.max(column, left)
               const at = (row * width + column) * 4
-              const alpha = Math.min(255, pixels[at + 3]! + Math.round(w * h * 255))
+              const ink = Math.round(w * h * (glyph.alpha ?? 1) * 255)
+              const alpha = Math.min(255, pixels[at + 3]! + ink)
               pixels.set([r, g, b, alpha], at)
             }
           }
@@ -253,6 +256,16 @@ export function installFakeGlyphCanvas(
           )
         }
         return { data, width: w, height: h }
+      },
+      putImageData({ data, width: w, height: h }: ImageData, x: number, y: number) {
+        sync()
+        for (let row = 0; row < h; row++) {
+          pixels.set(data.subarray(row * w * 4, (row + 1) * w * 4), ((y + row) * width + x) * 4)
+        }
+      },
+      drawImage(source: HTMLCanvasElement, x: number, y: number) {
+        const { width: w, height: h } = source
+        context.putImageData(source.getContext('2d')!.getImageData(0, 0, w, h), x, y)
       },
     }
     return context as unknown as CanvasRenderingContext2D

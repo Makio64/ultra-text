@@ -10,6 +10,8 @@ import type {
 import type { DomSdf } from './dom/DomSdf.js'
 import type { DomSlug } from './dom/DomSlug.js'
 import type { TextBatch } from './dom/TextBatch.js'
+import type { GlyphPaint } from './text/GlyphTextMaterial.js'
+import type { TextTone } from './text/tone.js'
 
 /** Anchor origin inside the captured bounding box (`[0..1, 0..1]` or a named preset). */
 export type TextAnchor =
@@ -420,6 +422,8 @@ export interface RasterColorBand {
   readonly top: number
   readonly height: number
   readonly data: Uint8Array
+  /** Opacity of see-through glyphs, one byte per texel and 255 elsewhere; absent when none is. */
+  readonly opacity?: Uint8Array
 }
 
 /** Companion colour texture owned and disposed by its SdfAtlas. */
@@ -427,6 +431,19 @@ export interface SdfColorLayer {
   readonly texture: Texture
   readonly top: number
   readonly height: number
+  /**
+   * Present when a glyph is see-through (glass, steam, SVG group opacity). The distance field
+   * holds outlines only, so a shader multiplies its coverage by the opacity that this node
+   * function reads at an atlas UV: 1 where glyphs are solid.
+   */
+  readonly opacity?: (uv: Node<'vec2'>) => Node<'float'>
+  /** @internal The ink there, with that opacity, for a glyph shader's paint. */
+  readonly ink?: (
+    uv: Node<'vec2'>,
+    rgb: Node<'vec3'>,
+    weight: Node<'float'>,
+    tone: TextTone | null,
+  ) => GlyphPaint
 }
 
 export interface RasterAtlas {

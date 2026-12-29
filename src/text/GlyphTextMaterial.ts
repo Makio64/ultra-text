@@ -6,6 +6,7 @@ import {
   Node,
   SRGBColorSpace,
   StorageBufferAttribute,
+  type BufferGeometry,
   type NodeBuilder,
   type Side,
   type StorageBufferNode,
@@ -111,6 +112,13 @@ export interface GlyphTextMaterialOptions {
   billboard?: TextBillboardMode | undefined
   /** Whether screen size attenuates with perspective depth (`false` keeps constant CSS-pixel size). Defaults to `true`. */
   sizeAttenuation?: boolean | undefined
+  /** @internal Reads a batch's transforms where vertex shaders have no storage buffers. */
+  transforms?: (geometry: BufferGeometry) => GroupTransforms
+}
+
+/** @internal Two `vec4` a label: position and scale, then its quaternion. */
+export interface GroupTransforms {
+  element(slot: Node<'uint'>): Node<'vec4'>
 }
 
 export type GlyphMotionSource =
@@ -155,9 +163,14 @@ export type GlyphKeepHook = (
 ) => Node<'bool'>
 
 /** Fragment paint hook, evaluated before the caller's custom fill. */
-export type GlyphPaintExtension = (cssColor: Node<'vec3'>) => {
+export type GlyphPaintExtension = (cssColor: Node<'vec3'>, tone: TextTone | null) => GlyphPaint
+
+/** What a paint hook draws: the ink, and how much of it is the glyph's own colour. */
+export interface GlyphPaint {
   readonly rgb: Node<'vec3'>
   readonly weight: Node<'float'>
+  /** Takes the place of the caller's fill, if any: see-through ink has an alpha of its own. */
+  readonly fill?: (fill: Node<'vec4'> | null) => Node<'vec4'>
 }
 
 const MODES = 'none opacity scale offset slide-up slide-down slide-left slide-right all'.split(
@@ -434,17 +447,15 @@ export const lazy = <T>(make: () => T): (() => T) => {
 /** @internal The `sdfGroupTransforms` buffer of whichever batched geometry draws. */
 export function createGroupTransformsNode(): StorageBufferNode<'vec4'> {
   const placeholder = new StorageBufferAttribute(new Float32Array(8), 4)
-  const node: StorageBufferNode<'vec4'> = attributeStorage(placeholder, 'vec4')
+  return attributeStorage(placeholder, 'vec4')
     .toReadOnly()
     .setName('sdfGroupTransforms')
-    .onObjectUpdate(({ object }) => {
-      const next =
+    .onObjectUpdate(
+      ({ object }) =>
         ((object as { geometry?: BuilderGeometry } | null)?.geometry?.attributes?.[
           'sdfGroupTransforms'
-        ] as StorageBufferAttribute | undefined) ?? placeholder
-      return node.value === next ? undefined : next
-    })
-  return node
+        ] as StorageBufferAttribute | undefined) ?? placeholder,
+    )
 }
 
 const geomOf = (builder: NodeBuilder | undefined): BuilderGeometry | undefined =>
@@ -729,7 +740,7 @@ export class GlyphTextMaterial extends MeshBasicNodeMaterial {
       // unbatched geometries emit zero group-transform nodes and distinct batched meshes bind their
       // own `sdfGroupTransforms` storage buffer via `onObjectUpdate`.
       let groupIndexAttr: Node<'uint'> | null = null
-      let groupTransformsNode: StorageBufferNode<'vec4'> | null = null
+      let groupTransformsNode: GroupTransforms | null = null
       const loadGroupTransform = (
         builder: NodeBuilder | undefined,
       ): { readonly pos: Node<'vec4'>; readonly rot: Node<'vec4'> } | null => {
@@ -740,53 +751,42 @@ export class GlyphTextMaterial extends MeshBasicNodeMaterial {
         if (isAvailable && !isAvailable.call(builder, 'storageBuffer')) {
           throw new Error('ultra-text: batched glyph geometry requires WebGPU storage buffers')
         }
-        groupTransformsNode ??= createGroupTransformsNode()
-        const idx = (groupIndexAttr ??= attribute<'uint'>('sdfGroupIndex', 'uint'))
-        const slot = idx.mul(uint(2)).toConst()
+        groupTransformsNode ??= (options.transforms ?? createGroupTransformsNode)(
+          geometry as unknown as BufferGeometry,
+        )
+        groupIndexAttr ??= attribute<'uint'>('sdfGroupIndex', 'uint')
+        const slot = groupIndexAttr.mul(uint(2)).toConst()
         return {
           pos: groupTransformsNode.element(slot).toConst(),
           rot: groupTransformsNode.element(slot.add(uint(1))).toConst(),
         }
       }
-      const applyGroupTransform = (
-        position: Node<'vec3'>,
-        group: { readonly pos: Node<'vec4'>; readonly rot: Node<'vec4'> } | null,
-      ): Node<'vec3'> => {
-        if (!group) return position
-        // Scale, then rotate by the unit quaternion (u, w) as v + w t + u × t with t = 2 (u × v),
-        // then translate: the text's capture-local position into the batch's space.
-        const scaled = position.mul(group.pos.w).toConst()
-        const t = cross(group.rot.xyz, scaled).mul(2).toConst()
-        return scaled
-          .add(group.rot.w.mul(t))
-          .add(cross(group.rot.xyz, t))
-          .add(group.pos.xyz)
-          .toConst()
-      }
-
       type GroupTransform = { readonly pos: Node<'vec4'>; readonly rot: Node<'vec4'> } | null
+      const scaleBy = (local: Node<'vec3'>, group: GroupTransform): Node<'vec3'> =>
+        group ? local.mul(group.pos.w).toConst() : local
+      // By the unit quaternion (u, w), as v + w t + u × t with t = 2 (u × v).
+      const rotate = (v: Node<'vec3'>, rot: Node<'vec4'>): Node<'vec3'> => {
+        const t = cross(rot.xyz, v).mul(2).toConst()
+        return v.add(rot.w.mul(t)).add(cross(rot.xyz, t))
+      }
+      // Scale, rotate, then translate: the text's capture-local position into the batch's space.
       let applyPlacement = (
-        finalLocal: Node<'vec3'>,
+        local: Node<'vec3'>,
         group: GroupTransform,
-        _isShadow = false,
-      ): Node<'vec3'> => applyGroupTransform(finalLocal, group)
+        _isShadow?: boolean,
+      ): Node<'vec3'> =>
+        group ? rotate(scaleBy(local, group), group.rot).add(group.pos.xyz).toConst() : local
 
       if (hasCustomPlacement) {
         this.#gtf = loadGroupTransform
         const proj = cameraProjectionMatrix as unknown as Columns
-        const getPixelRatio = (): UniformNode<'float', number> => {
-          if (!this.#pr) {
-            const node = (this.#pr = uniform(1))
-            node.onObjectUpdate(({ renderer }) => {
-              const dpr =
-                (
-                  renderer as { getPixelRatio?: () => number } | null | undefined
-                )?.getPixelRatio?.() ?? 1
-              return node.value === dpr ? undefined : dpr
-            })
-          }
-          return this.#pr
-        }
+        const getPixelRatio = (): UniformNode<'float', number> =>
+          (this.#pr ??= uniform(1).onObjectUpdate(
+            ({ renderer }) =>
+              (
+                renderer as { getPixelRatio?: () => number } | null | undefined
+              )?.getPixelRatio?.() ?? 1,
+          ))
         const computeCssScale = (centerView: Node<'vec3'>): Node<'float'> => {
           const clipCenter = cameraProjectionMatrix.mul(vec4(centerView, 1)).toConst()
           const projY = max(abs(proj.element(1).y), 1e-6)
@@ -797,7 +797,10 @@ export class GlyphTextMaterial extends MeshBasicNodeMaterial {
             .div(projY.mul(max(viewportSize.y, 1)))
             .toConst()
         }
-        const rollXY = (xy: Node<'vec2'>, rot: Node<'vec4'>): Node<'vec2'> => {
+        // A label that faces the camera keeps its roll.
+        const rollOf = ({ xy }: Node<'vec3'>, group: GroupTransform): Node<'vec2'> => {
+          if (!group) return xy
+          const { rot } = group
           const rx = rot.w.mul(rot.w).sub(rot.z.mul(rot.z)).toConst()
           const ry = rot.w.mul(rot.z).mul(2).toConst()
           const lenSq = rx.mul(rx).add(ry.mul(ry)).toConst()
@@ -807,49 +810,45 @@ export class GlyphTextMaterial extends MeshBasicNodeMaterial {
           const s = hasRoll.select(ry.mul(invLen), float(0)).toConst()
           return vec2(xy.x.mul(c).sub(xy.y.mul(s)), xy.x.mul(s).add(xy.y.mul(c))).toConst()
         }
+        const centerOf = (group: GroupTransform): Node<'vec3'> =>
+          group ? mv.mul(vec4(group.pos.xyz, 1)).xyz.toConst() : mv.element(3).xyz
+        // Scales by the size a label keeps on screen, unless distance makes it smaller.
+        const sizer = (centerView: () => Node<'vec3'>) => {
+          const cssScale = sizeAttenuation ? null : computeCssScale(centerView())
+          return (n: Node<'float'>): Node<'float'> => (cssScale ? n.mul(cssScale) : n)
+        }
         const computeBillboardView = (local: Node<'vec3'>, group: GroupTransform): Node<'vec3'> => {
-          const scaled = group ? local.mul(group.pos.w).toConst() : local
-          const rolled = group ? rollXY(scaled.xy, group.rot) : scaled.xy
-          const centerView = group
-            ? mv.mul(vec4(group.pos.xyz, 1)).xyz.toConst()
-            : mv.element(3).xyz
+          const scaled = scaleBy(local, group)
+          const rolled = rollOf(scaled, group)
+          const centerView = centerOf(group)
           const worldScaleX = length(mv.element(0).xyz).toConst()
           const worldScaleY = length(mv.element(1).xyz).toConst()
-          const scaleFactor = !sizeAttenuation ? computeCssScale(centerView) : null
-          const offX = (scaleFactor ? rolled.x.mul(scaleFactor) : rolled.x).mul(worldScaleX)
-          const offY = (scaleFactor ? rolled.y.mul(scaleFactor) : rolled.y).mul(worldScaleY)
-          const offZ = (scaleFactor ? scaled.z.mul(scaleFactor) : scaled.z).mul(worldScaleX)
-          return centerView.add(vec3(offX, offY, offZ))
+          const size = sizer(() => centerView)
+          return centerView.add(
+            vec3(
+              size(rolled.x).mul(worldScaleX),
+              size(rolled.y).mul(worldScaleY),
+              size(scaled.z).mul(worldScaleX),
+            ),
+          )
         }
         if (billboard === true) {
           this.#bv = computeBillboardView
-          applyPlacement = (finalLocal, group, isShadow) =>
-            isShadow ? viewToLocal(computeBillboardView(finalLocal, group)) : finalLocal
+          applyPlacement = (local, group, isShadow) =>
+            isShadow ? viewToLocal(computeBillboardView(local, group)) : local
         } else if (billboard === 'y') {
-          applyPlacement = (finalLocal, group) => {
-            const scaled = group ? finalLocal.mul(group.pos.w).toConst() : finalLocal
-            const rolled = group ? rollXY(scaled.xy, group.rot) : scaled.xy
-            const centerLocal = group ? group.pos.xyz : vec3(0)
-            const scaleFactor = !sizeAttenuation
-              ? computeCssScale(
-                  group ? mv.mul(vec4(centerLocal, 1)).xyz.toConst() : mv.element(3).xyz,
-                )
-              : null
-            const sx = scaleFactor ? rolled.x.mul(scaleFactor) : rolled.x
-            const sy = scaleFactor ? rolled.y.mul(scaleFactor) : rolled.y
-            const sz = scaleFactor ? scaled.z.mul(scaleFactor) : scaled.z
-            const e0 = mv
-              .element(0)
-              .xyz.div(max(length(mv.element(0).xyz), 1e-6))
-              .toConst()
-            const e1 = mv
-              .element(1)
-              .xyz.div(max(length(mv.element(1).xyz), 1e-6))
-              .toConst()
-            const e2 = mv
-              .element(2)
-              .xyz.div(max(length(mv.element(2).xyz), 1e-6))
-              .toConst()
+          applyPlacement = (local, group) => {
+            const scaled = scaleBy(local, group)
+            const rolled = rollOf(scaled, group)
+            const size = sizer(() => centerOf(group))
+            const axis = (i: number) =>
+              mv
+                .element(i)
+                .xyz.div(max(length(mv.element(i).xyz), 1e-6))
+                .toConst()
+            const e0 = axis(0)
+            const e1 = axis(1)
+            const e2 = axis(2)
             const camRightLocal = vec3(e0.x, e1.x, e2.x)
             const camFwdLocal = vec3(e0.z, e1.z, e2.z)
             const xzRight = vec3(camRightLocal.x, 0, camRightLocal.z).toConst()
@@ -864,28 +863,20 @@ export class GlyphTextMaterial extends MeshBasicNodeMaterial {
               .select(rawAxis.mul(rawLenSq.max(1e-8).inverseSqrt()), vec3(1, 0, 0))
               .toConst()
             const localNormal = vec3(localRight.z.negate(), 0, localRight.x).toConst()
-            return centerLocal
-              .add(localRight.mul(sx))
-              .add(vec3(0, sy, 0))
-              .add(localNormal.mul(sz))
+            return (group ? group.pos.xyz : vec3(0))
+              .add(localRight.mul(size(rolled.x)))
+              .add(vec3(0, size(rolled.y), 0))
+              .add(localNormal.mul(size(scaled.z)))
               .toConst()
           }
         } else {
           // billboard === false && sizeAttenuation === false
-          applyPlacement = (finalLocal, group) => {
-            const scaled = group ? finalLocal.mul(group.pos.w).toConst() : finalLocal
-            const rotated = group
-              ? (() => {
-                  const t = cross(group.rot.xyz, scaled).mul(2).toConst()
-                  return scaled.add(group.rot.w.mul(t)).add(cross(group.rot.xyz, t)).toConst()
-                })()
-              : scaled
-            const centerLocal = group ? group.pos.xyz : vec3(0)
-            const centerView = group
-              ? mv.mul(vec4(centerLocal, 1)).xyz.toConst()
-              : mv.element(3).xyz
-            const cssScale = computeCssScale(centerView)
-            return centerLocal.add(rotated.mul(cssScale)).toConst()
+          applyPlacement = (local, group) => {
+            const scaled = scaleBy(local, group)
+            const rotated = group ? rotate(scaled, group.rot).toConst() : scaled
+            return (group ? group.pos.xyz : vec3(0))
+              .add(rotated.mul(computeCssScale(centerOf(group))))
+              .toConst()
           }
         }
       }
@@ -1142,10 +1133,10 @@ export class GlyphTextMaterial extends MeshBasicNodeMaterial {
               })()
             : positionNode
       }
-      const painted = paint?.(this.colorVarying.rgb)
+      const painted = paint?.(this.colorVarying.rgb, this.tone)
       this.#bc = painted?.rgb ?? this.colorVarying.rgb
       this.#cw = painted?.weight ?? float(0)
-      this.#fn =
+      const fill =
         options.fill && fillUv && fillIndex
           ? options.fill({
               uv: fillUv,
@@ -1155,6 +1146,7 @@ export class GlyphTextMaterial extends MeshBasicNodeMaterial {
               glyphIndex: fillIndex,
             })
           : null
+      this.#fn = painted?.fill ? painted.fill(fill) : fill
 
       // A quad's padding reaches past its block, so the clip would cut its wireframe's edges.
       this.#ic = new ConditionalBranchNode(
@@ -1188,11 +1180,10 @@ export class GlyphTextMaterial extends MeshBasicNodeMaterial {
 
   /** @internal */
   #initUniformDepth(): UniformNode<'float', number> {
-    const node = (this.#ud ??= uniform(0))
-    return node.onObjectUpdate(({ object }) => {
-      const z = (object as { geometry?: BuilderGeometry } | null)?.geometry?.[UNIFORM_DEPTH] ?? 0
-      return node.value === z ? undefined : z
-    })
+    return (this.#ud ??= uniform(0)).onObjectUpdate(
+      ({ object }) =>
+        (object as { geometry?: BuilderGeometry } | null)?.geometry?.[UNIFORM_DEPTH] ?? 0,
+    )
   }
 
   /**

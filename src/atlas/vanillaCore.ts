@@ -37,7 +37,7 @@ import {
   usableColorBleed,
 } from './gpuCommon.js'
 import { encodeJfaWork, getDeviceGpuPool } from './gpuUpload.js'
-import { isColorCandidate, rasterizeGlyphAtlas, type ShapeRows } from './rasterize.js'
+import { isColorCandidate, rasterizeGlyphAtlas as rasterize, type ShapeRows } from './rasterize.js'
 import type * as VanillaExtrasMod from './vanillaExtras.js'
 import {
   byte,
@@ -107,6 +107,14 @@ function prepareAtlasPasses(
     // Deferred to buildVanillaSdfAtlas error handling.
   }
 }
+
+/**
+ * Rasterizes every required glyph into one alpha atlas, as the Three.js entries do. The alpha of
+ * see-through colour glyphs stays in the mask here: the shaders that read this atlas are the
+ * caller's own and know nothing of `RasterColorBand.opacity`.
+ */
+export const rasterizeGlyphAtlas: typeof rasterize = (document, requests, options) =>
+  rasterize(document, requests, { ...options, splitOpacity: false })
 
 export async function buildVanillaGpuSdfAtlas(
   device: VanillaGpuDevice,

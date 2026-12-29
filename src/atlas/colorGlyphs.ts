@@ -702,3 +702,118 @@ export function encodeColorBand(
   spreadColors(words, white, light32, width, first, last)
   return { data, colored }
 }
+
+/** Alpha below this counts as empty beside an edge. */
+const FAINT = 5
+
+/** Whether the 3 x 3 pixels around `at` are all partly transparent, and about equally so. */
+function isFlat(pixels: Uint8ClampedArray, at: number, line: number): boolean {
+  let low = 255
+  let high = 0
+  for (let above = at - line; above <= at + line; above += line) {
+    for (let near = above - 4; near <= above + 4; near += 4) {
+      const value = pixels[near]!
+      if (value < FAINT || value > 250) return false
+      if (value < low) low = value
+      if (value > high) high = value
+    }
+  }
+  return high - low < 48
+}
+
+/**
+ * @internal Whether a colour glyph lets the page through: glass, steam, a group's opacity. Flat
+ * spots of partial alpha tell those from soft edges, seams and hairlines, which have none.
+ */
+export function isSeeThrough(
+  pixels: Uint8ClampedArray,
+  width: number,
+  { x, y, width: w, height: h }: ColorSlot,
+): boolean {
+  let left = (w * h) >> 10
+  for (let row = y + 1; row < y + h - 1; row++) {
+    for (let at = (row * width + x + 1) * 4 + 3, end = at + (w - 2) * 4; at < end; at += 4) {
+      const alpha = pixels[at]!
+      if (alpha >= FAINT && alpha <= 250 && isFlat(pixels, at, width * 4) && left-- <= 0) {
+        return true
+      }
+    }
+  }
+  return false
+}
+
+/**
+ * @internal Splits the alpha of see-through glyphs into two factors: the glyph's outline, which
+ * replaces the alpha in both passes and so reaches the distance field, and the opacity inside
+ * it. The opacities are returned, one byte per pixel and 255 for solid glyphs; undefined where
+ * every glyph is solid. A field holds one contour and no levels: glass came out solid, missing
+ * or with its edges in the wrong place.
+ *
+ * An alpha between open space and a level spot is an edge's coverage of the opacity there.
+ * Anywhere else (soft rims, narrow gaps, ink too faint to show an edge) it is the opacity
+ * itself, which draws those correctly, only less sharp when enlarged.
+ */
+export function splitOpacity(
+  white: Uint8ClampedArray,
+  black: Uint8ClampedArray,
+  width: number,
+  height: number,
+  padding: number,
+  slots: readonly ColorSlot[],
+): Uint8Array | undefined {
+  let opacities: Uint8Array | undefined
+  for (const slot of slots) {
+    if (!isSeeThrough(white, width, slot)) continue
+    opacities ??= new Uint8Array(width * height).fill(255)
+    const { x, y, width: w, height: h } = slot
+    const ink = new Uint8ClampedArray(w * h * 4)
+    // Three empty rows and columns around the glyph spare every read below a check.
+    const stride = w + 6
+    const alpha = new Uint8Array(stride * (h + 6))
+    for (let row = 0; row < h; row++) {
+      const from = ((y + row) * width + x) * 4 + 3
+      const to = (row + 3) * stride + 3
+      for (let col = 0; col < w; col++) alpha[to + col] = white[from + col * 4]!
+    }
+    for (let row = 0; row < h; row++) {
+      for (let col = 0; col < w; col++) {
+        const at = (row + 3) * stride + col + 3
+        const own = alpha[at]!
+        if (!own) continue
+        let behind = 0
+        for (let dy = own < 255 ? -1 : 2; dy < 2; dy++) {
+          for (let dx = -1; dx < 2; dx++) {
+            const step = dy * stride + dx
+            if (alpha[at + step]! >= FAINT) continue
+            const across = dx * stride - dy
+            const far = at + 2 * step
+            const near = alpha[at - step]!
+            const next = alpha[at - 2 * step]!
+            if (
+              near * 4 > next * 3 &&
+              alpha[far]! < FAINT &&
+              alpha[far - across]! < FAINT &&
+              alpha[far + across]! < FAINT
+            ) {
+              behind = Math.max(behind, near, next)
+            }
+          }
+        }
+        const edge = behind > 40 && behind > own
+        const outline = edge ? (own * 255) / behind : 255
+        const pixel = ((y + row) * width + x + col) * 4
+        white[pixel + 3] = black[pixel + 3] = outline
+        const to = (row * w + col) * 4
+        ink[to] = ink[to + 1] = ink[to + 2] = edge ? behind : own
+        ink[to + 3] = outline
+      }
+    }
+    // The opacity goes on past the outline, as the colour does: samples there blend it in.
+    const { data } = encodeColorBand(ink, ink, w, h, padding, [])
+    for (let row = 0; row < h; row++) {
+      const to = (y + row) * width + x
+      for (let col = 0; col < w; col++) opacities[to + col] = data[(row * w + col) * 4]!
+    }
+  }
+  return opacities
+}

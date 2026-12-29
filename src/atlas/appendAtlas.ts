@@ -600,7 +600,12 @@ export async function appendGlyphs(
         }
       }
       if (colorFresh.length) {
-        if (!cursor.band || !atlas.colorLayer) {
+        // A patch writes no opacity: see-through glyphs need the full build.
+        if (
+          !cursor.band ||
+          !atlas.colorLayer ||
+          colorFresh.some((glyph) => colorMod!.isSeeThrough(probeLight!, probeWidth, glyph))
+        ) {
           colorMod.rememberConfirmedColorKeys(
             atlas,
             colorFresh.map((g) => g.request.key),

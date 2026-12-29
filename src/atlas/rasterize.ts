@@ -44,12 +44,12 @@ export function sdfAtlasCovers(
 }
 
 /** Computes approximate byte storage of an SDF atlas texture and optional colour band. */
-export function sdfStorageBytes(atlas: SdfAtlas, mipmaps: boolean): number {
-  const count = (w: number, h: number, bpp: number): number =>
-    w * h * bpp + (mipmaps && (w > 1 || h > 1) ? count(w >> 1 || 1, h >> 1 || 1, bpp) : 0)
+export function sdfStorageBytes({ width, height, colorLayer }: SdfAtlas, mipmaps: boolean): number {
+  const count = (w: number, h: number): number =>
+    w * h + (mipmaps && (w > 1 || h > 1) ? count(w >> 1 || 1, h >> 1 || 1) : 0)
   return (
-    count(atlas.width, atlas.height, 1) +
-    (atlas.colorLayer ? count(atlas.width, atlas.colorLayer.height, 4) : 0)
+    count(width, height) +
+    (colorLayer ? count(width, colorLayer.height) * (colorLayer.opacity ? 5 : 4) : 0)
   )
 }
 
@@ -202,6 +202,11 @@ export interface RasterizeOptions {
   maxAtlasSize?: number
   /** @internal Give a live scene a paint between the two native colour probe reads. */
   yieldColorProbe?: () => Promise<void>
+  /**
+   * @internal `false` keeps the alpha of see-through colour glyphs whole in the mask, for the
+   * Three.js-free entry: the shaders that read its atlas know no `RasterColorBand.opacity`.
+   */
+  splitOpacity?: false | undefined
   /** Aborts the rasterization between font waits and glyph draws. */
   signal?: AbortSignal
   /**

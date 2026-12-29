@@ -4,6 +4,7 @@ import {
   Group,
   Mesh,
   type InstancedBufferGeometry,
+  type Material,
   type Object3D,
   type WebGPURenderer,
 } from 'three/webgpu'
@@ -1553,8 +1554,12 @@ export class DomSdf extends Group {
     const b = this.#renderBundle
     const c = this.#c
     if (!b || !c) return
-    let s = `${c.tg.id}:${c.tg.instanceCount}:${c.m.id}`
-    for (const x of c.g.children) s += `,${(x as Partial<Mesh>).geometry?.id ?? ''}`
+    // What the recorded draws depend on: buffers, instance counts and shaders.
+    let s = ''
+    b.traverse((x) => {
+      const { geometry: g, material: m } = x as Partial<Mesh<InstancedBufferGeometry, Material>>
+      if (g) s += `${g.id}:${g.instanceCount}:${m!.id}:${m!.version},`
+    })
     if (force || s !== this.#bg) {
       this.#bg = s
       if ('isBundleGroup' in b) b.needsUpdate = true

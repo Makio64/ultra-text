@@ -2,13 +2,16 @@ import {
   GLSLNodeBuilder,
   LinearFilter,
   Mesh,
+  MeshBasicNodeMaterial,
   OrthographicCamera,
   Scene,
   Texture,
   WebGPURenderer,
   WGSLNodeBuilder,
   type Material,
+  type NodeMaterial,
 } from 'three/webgpu'
+import { float, vec4 } from 'three/tsl'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type * as Rasterize from '../src/atlas/rasterize.js'
 import type {
@@ -18,8 +21,10 @@ import type {
   RasterAtlas,
   SdfAtlas,
 } from '../src/types.js'
+import { createColorLayer } from '../src/atlas/colorTexture.js'
 import { createGlyphGeometry } from '../src/text/geometry.js'
 import { readyForShaderGeneration } from './helpers/shader-renderer.js'
+import { count, disposeShaderRenderer, fragmentWgsl, shaderRenderer } from './helpers/wgsl-build.js'
 
 const mocks = vi.hoisted(() => ({ snapshot: vi.fn(), raster: vi.fn(), atlas: vi.fn() }))
 vi.mock('../src/dom/snapshot.js', () => ({ collectDomSnapshot: mocks.snapshot }))
@@ -182,6 +187,16 @@ describe('DomSdf colour atlas integration', () => {
     expect(mocks.raster.mock.calls[0]![2]).toHaveProperty('colorGlyphs', 'all')
     fresh.dispose()
   })
+  it('counts the opacity of see-through glyphs in the storage', async () => {
+    const seeThrough = atlas(true)
+    mocks.atlas.mockResolvedValue({
+      ...seeThrough,
+      colorLayer: { ...seeThrough.colorLayer!, opacity: () => float(0.5) },
+    })
+    const dom = await DomSdf.create(renderer, document.createElement('div'), { observe: false })
+    expect(dom.stats.textStorageBytes).toBe(64 + 8 * 4 * (4 + 1))
+    dom.dispose()
+  })
   it('counts colour mip storage and retains the graph across an in-place update', async () => {
     const retained = atlas(true)
     mocks.atlas.mockResolvedValue(retained)
@@ -298,6 +313,63 @@ describe('DomSdf colour atlas integration', () => {
       expect(shared.dispose).not.toHaveBeenCalled()
     },
   )
+
+  it('reads the opacity of see-through glyphs for the ink, its outline, drop and cast shadow', async () => {
+    const renderer = shaderRenderer()
+    const data = new Uint8Array(8 * 4 * 4)
+    const reads = (material: NodeMaterial): readonly [textures: number, samples: number] => {
+      const wgsl = fragmentWgsl(renderer, material)
+      return [count(wgsl, /: texture_2d<f32>;/g), count(wgsl, /textureSample\w*\(/g)]
+    }
+    const shaders = (opacity: boolean, options: Partial<SdfTextMaterialOptions>) => {
+      const { colorLayer: _, ...built } = atlas(true)
+      const material = new SdfTextMaterial({
+        atlas: built.texture,
+        atlasWidth: built.width,
+        atlasHeight: built.height,
+        pxRange: built.pxRange,
+        colorLayer: createColorLayer(
+          { top: 4, height: 4, data, ...(opacity ? { opacity: new Uint8Array(8 * 4) } : {}) },
+          8,
+          {},
+          1,
+        ),
+        ...options,
+      })
+      const { colorNode, positionNode } = (
+        renderer as unknown as {
+          _getShadowNodes(source: NodeMaterial): Pick<NodeMaterial, 'colorNode' | 'positionNode'>
+        }
+      )._getShadowNodes(material)
+      const shadow = Object.assign(new MeshBasicNodeMaterial(), {
+        colorNode,
+        positionNode,
+        isShadowPassMaterial: true,
+      })
+      const result = { beauty: reads(material), shadow: reads(shadow) }
+      material.dispose()
+      shadow.dispose()
+      return result
+    }
+    const toned = { model: 'macos', backdrop: '#ffffff' } as const
+    for (const [options, extra] of [
+      [{}, 1],
+      [{ tone: false }, 1],
+      [{ tone: toned }, 1],
+      [{ fill: ({ color }) => vec4(color, 0.5) }, 1],
+      [{ outline: { width: 1 } }, 2],
+      [{ dropShadow: {} }, 2],
+      [{ outline: { width: 1 }, dropShadow: {} }, 3],
+    ] satisfies [Partial<SdfTextMaterialOptions>, number][]) {
+      const solid = shaders(false, options)
+      const glass = shaders(true, options)
+      expect(glass.beauty).toEqual([solid.beauty[0] + 1, solid.beauty[1] + extra])
+      // A light's shadow map takes the exact opacity, which needs neither colour nor tone.
+      expect(glass.shadow[0]).toBe(solid.shadow[0] + 1)
+      expect(glass.shadow[1]).toBeGreaterThan(solid.shadow[1])
+    }
+    await disposeShaderRenderer(renderer)
+  })
 
   it('guards colour-band texture fetches with flat vUltraColorGlyph and hoisted gradients in WGSL and GLSL', () => {
     vi.stubGlobal('GPUShaderStage', { VERTEX: 1, FRAGMENT: 2, COMPUTE: 4 })
