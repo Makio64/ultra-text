@@ -54,7 +54,15 @@ function browserContext(engine: 'chrome' | 'safari') {
   let settings = ''
   let language = ''
   let own = 'inherit'
+  let style = ''
+  let styles = 0
+  const calculate = () => {
+    const now = canvas.lang + canvas.style.cssText
+    if (now !== style) styles++
+    style = now
+  }
   const find = (value: string) => {
+    calculate()
     const now = SETTINGS.map((name) => canvas.style.getPropertyValue(name))
       .filter((setting) => setting && setting !== 'normal')
       .join(' ')
@@ -89,6 +97,17 @@ function browserContext(engine: 'chrome' | 'safari') {
         find(font.replace(COMMENT, ''))
       },
     })
+    // Setting a spacing reads the style too.
+    for (const name of ['letterSpacing', 'wordSpacing']) {
+      let spacing = '0px'
+      Object.defineProperty(context, name, {
+        get: () => spacing,
+        set: (value: string) => {
+          calculate()
+          spacing = value
+        },
+      })
+    }
   }
   return {
     context: context as unknown as CanvasRenderingContext2D,
@@ -98,6 +117,8 @@ function browserContext(engine: 'chrome' | 'safari') {
       settings,
       language: engine === 'chrome' ? own.replace('und', '') : language,
     }),
+    /** How often the element's style was calculated: when it is read after a change. */
+    styles: () => styles,
   }
 }
 
@@ -182,6 +203,12 @@ describe.each(['chrome', 'safari'] as const)('the bake canvas in %s', (engine) =
       fontVariantCaps: 'normal',
       fontKerning: 'auto',
     })
+  })
+
+  it('has the style of a new canvas calculated once', () => {
+    const { context, styles } = browserContext(engine)
+    setFontContext(context, request({ language: 'ja', opticalSize: 20 }), undefined, null)
+    expect(styles()).toBe(1)
   })
 
   it('writes a setting only when it changes', () => {

@@ -105,10 +105,10 @@ export function setCanvasLanguage(context: CanvasRenderingContext2D, language = 
   // Neither 'inherit' nor, in Firefox, '': an offscreen canvas would take the page's language.
   if (own) language ||= 'und'
   if ((own ? context.lang : (canvas?.lang ?? language)) === language) return false
+  if (canvas && 'lang' in canvas) canvas.lang = language
   // Safari ignores a string equal to the last one. Chrome looks its font up again by the string
   // alone, without the element's settings, and remembers that: let it be this one.
   context.font = '1px a'
-  if (canvas && 'lang' in canvas) canvas.lang = language
   if (own) context.lang = language
   return true
 }
@@ -144,15 +144,11 @@ export function setFontContext(
     if (!lastFont) {
       context.textAlign = 'left'
       // A plain append can reuse the canvas of a right-to-left run.
-      if (!shaping) {
-        context.direction = 'inherit'
+      if (!shaping && context.direction === 'rtl') context.direction = 'inherit'
+      if (!shaping && /[1-9]/.test(context.letterSpacing + context.wordSpacing))
         context.letterSpacing = context.wordSpacing = '0px'
-      }
     }
-    let changed =
-      (!shaping && !request.shaping && setCanvasLanguage(context, font.language)) ||
-      lastFont?.canvasFont !== font.canvasFont ||
-      lastFont.kerning !== font.kerning
+    let changed = lastFont?.canvasFont !== font.canvasFont || lastFont.kerning !== font.kerning
     const style = elementStyle(context)
     if (style) {
       const last = lastFont && elementSettings(lastFont)
@@ -163,6 +159,8 @@ export function setFontContext(
         changed = true
       })
     }
+    // After the settings: each font that is set reads the element's style again.
+    if (!shaping && !request.shaping && setCanvasLanguage(context, font.language)) changed = true
     if (changed) setCanvasFont(context, font)
   }
   shaping?.(context, request)
