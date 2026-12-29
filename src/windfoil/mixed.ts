@@ -730,7 +730,7 @@ function maxSequenceOf(glyphs: DomLayoutSnapshot['glyphs']): number {
 
 type TextMesh = Mesh<InstancedBufferGeometry, GlyphTextMaterial>
 interface Part {
-  readonly mesh: TextMesh
+  mesh: TextMesh
   readonly covers: (key: string) => boolean
   readonly build: (snapshot: DomLayoutSnapshot, strength: number) => InstancedBufferGeometry
   readonly fits: (snapshot: DomLayoutSnapshot) => boolean
@@ -799,16 +799,17 @@ export function createExtraTextParts(
     mesh.frustumCulled = false
     mesh.matrixAutoUpdate = false
     mesh.updateMatrix()
-    parts.push({
+    const part: Part = {
       mesh,
       covers,
       build,
-      fits: (layout) => fits(mesh.geometry, layout),
+      fits: (layout) => fits(part.mesh.geometry, layout),
       fitsMotion,
       update: (layout, padding) => {
-        update(mesh.geometry, layout, padding)
+        update(part.mesh.geometry, layout, padding)
       },
-    })
+    }
+    parts.push(part)
   }
   try {
     const color = backend.color
@@ -1033,8 +1034,23 @@ export function createExtraTextParts(
   let mergedBuf: Float32Array | null = null
   let mergedCursors: Uint32Array | null = null
   let mergedSources: ArrayLike<number>[] | null = null
+  const meshes = parts.map((part) => part.mesh)
   return {
-    meshes: parts.map((part) => part.mesh),
+    meshes,
+    /**
+     * Moves these parts into the meshes of the ones they replace, and releases what those held.
+     * Three draws meshes of one render order and depth by age: a new underlay would cover its text.
+     */
+    moveInto(old: readonly TextMesh[]): void {
+      old.forEach((mesh, index) => {
+        const { geometry, material } = mesh
+        mesh.geometry = meshes[index]!.geometry
+        mesh.material = meshes[index]!.material
+        meshes[index] = parts[index]!.mesh = mesh
+        geometry.dispose()
+        material.dispose()
+      })
+    },
     /** For animated parts; static ones are swapped whole (see DomSdf's bundle). */
     setMotion(value: SdfMotionOptions) {
       for (const part of parts) part.mesh.material.setMotion(value)
@@ -1389,17 +1405,9 @@ export function createAnalytic(
           swapGeometry(text, rebuiltGeo)
         }
         if (rebuiltExtras) {
-          if (extras) {
-            for (const oldMesh of extras.meshes) {
-              group.remove(oldMesh)
-              const idx = ownedMeshes.indexOf(oldMesh)
-              if (idx >= 0) ownedMeshes.splice(idx, 1)
-              oldMesh.geometry.dispose()
-              oldMesh.material.dispose()
-            }
-          }
+          // One backend always yields the same parts, in the same order.
+          rebuiltExtras.moveInto(extras!.meshes)
           extras = rebuiltExtras
-          addParts(extras.meshes)
           syncMergedRects(extras, latestSnapshot, text.geometry)
         } else if (rebuiltGeo && extras) {
           syncMergedRects(extras, latestSnapshot, text.geometry)

@@ -986,6 +986,50 @@ describe('DomSdf', () => {
     expect(companionDispose).toHaveBeenCalledOnce()
   })
 
+  it('keeps the effects underlay below its text when still text starts to move', async () => {
+    // C has no outline: its part gains a motion slot, which makes every extra part again.
+    const { domSdf } = await curveText(
+      textSnapshot('ABC'),
+      { outline: { width: 1 }, motion: { mode: 'none' } },
+      { fallback: 'C' },
+    )
+    const content = domSdf.children[0] as Group
+    const named = (name: string) =>
+      content.getObjectByName(name) as Mesh<InstancedBufferGeometry, SdfTextMaterial>
+    const text = named('ultra-text text')
+    const extras = () => ['ultra-text text effects', 'ultra-text fallback glyphs'].map(named)
+    const release = (meshes: Mesh[]) =>
+      meshes.flatMap(({ geometry, material }) => [
+        vi.spyOn(geometry, 'dispose'),
+        vi.spyOn(material as SdfTextMaterial, 'dispose'),
+      ])
+    const still = release(extras())
+    expect(extras()[1]!.geometry.hasAttribute('sdfRunMotion')).toBe(false)
+
+    domSdf.setMotion({ mode: 'offset', strength: 6 })
+    const moving = release(extras())
+    for (const { geometry, material } of extras()) {
+      expect(geometry.hasAttribute('sdfRunMotion')).toBe(true)
+      expect(material.motionStrength.value).toBe(6)
+    }
+    // Three draws meshes of one render order and depth by their age.
+    expect(text.renderOrder).toBe(extras()[0]!.renderOrder)
+    expect(named('ultra-text text')).toBe(text)
+    expect(extras()[0]!.id).toBeLessThan(text.id)
+    expect(content.children).toHaveLength(3)
+    for (const dispose of still) expect(dispose).toHaveBeenCalledOnce()
+
+    // The parts still follow the text: a new motion, new content, the end.
+    domSdf.setMotion({ strength: 9 })
+    for (const { material } of extras()) expect(material.motionStrength.value).toBe(9)
+    domMocks.snapshot.mockResolvedValue(textSnapshot('AC'))
+    await domSdf.rebuild()
+    expect(extras().map(({ geometry }) => geometry.instanceCount)).toEqual([1, 1])
+    expect(extras()[0]!.id).toBeLessThan(text.id)
+    domSdf.dispose()
+    for (const dispose of [...still, ...moving]) expect(dispose).toHaveBeenCalledOnce()
+  })
+
   it('awaits the lazy Pretext capture selected by the caller', async () => {
     domMocks.snapshot.mockResolvedValue(snapshot())
     domMocks.rasterize.mockResolvedValue(raster())
@@ -2421,18 +2465,19 @@ describe('DomSdf atlas appends', () => {
       { device: gpu, fallback: 'C' },
     )
     const content = domSdf.getObjectByName('ultra-text text')!.parent!
-    const order = () => content.children.map((child) => child.renderOrder)
-    expect(content.children.map((child) => child.name)).toEqual([
-      'ultra-text text effects',
-      'ultra-text text',
-      'ultra-text fallback glyphs',
-      'ultra-text text decorations',
-    ])
-    expect(order()).toEqual([2, 2, 2.5, 3])
-    const effects = content.getObjectByName('ultra-text text effects')
+    const order = () => content.children.map(({ name, renderOrder }) => [name, renderOrder])
+    const effects = content.getObjectByName('ultra-text text effects') as Mesh
+    const still = effects.geometry
+    const expected = [
+      ['ultra-text text effects', 2],
+      ['ultra-text text', 2],
+      ['ultra-text fallback glyphs', 2.5],
+      ['ultra-text text decorations', 3],
+    ]
+    expect(order()).toEqual(expected)
     domSdf.setMotion({ mode: 'offset' })
-    expect(content.getObjectByName('ultra-text text effects')).not.toBe(effects)
-    expect(order()).toEqual([2, 2, 2.5, 3])
+    expect(effects.geometry).not.toBe(still)
+    expect(order()).toEqual(expected)
     domSdf.dispose()
   })
 

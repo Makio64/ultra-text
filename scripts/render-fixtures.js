@@ -275,6 +275,8 @@ export async function checkRender(fallback, current) {
     // The published baseline still has these faults.
     if (current) await siblings(renderer, frame)
     if (current) await seeThrough(renderer, draw)
+    if (current && !fallback) await startsLater(renderer, frame, outlineProvider)
+    if (current) await shapes(renderer, frame)
     await device?.queue.onSubmittedWorkDone()
     if (errors.length) throw Error(errors.join('\n'))
     if (document.querySelector('[data-ultra-text-host]')) throw Error('Leaked text host')
@@ -380,5 +382,93 @@ async function seeThrough(renderer, draw) {
   } finally {
     root.remove()
     renderer.setClearColor(0xffffff)
+  }
+}
+
+// Curve text with an outline looks the same when it is set in motion later as when it is created
+// moving.
+async function startsLater(renderer, frame, outlineProvider) {
+  const root = document.createElement('div')
+  root.style.cssText = 'position:fixed;inset:0;font:40px/2 TestFont;color:#13285a'
+  // The test font lacks the last character, so it is a part of its own beside the curves.
+  root.innerHTML = '<div data-text-block>Outline 日</div>'
+  document.body.append(root)
+  const create = (mode) =>
+    DomText.create(renderer, root, {
+      observe: false,
+      textBackend: 'windfoil',
+      windfoil: { outlineProvider, fallback: 'sdf-glyphs' },
+      outline: { width: 3, color: '#ff8800' },
+      motion: { mode, strength: 0 },
+    })
+  const texts = []
+  try {
+    texts.push(await create('offset'), await create('none'))
+    const [moving, later] = texts
+    await frame(later, 'outline/still', false)
+    later.setMotion({ mode: 'offset' })
+    if ((await frame(later, 'outline/later', false)) !== (await frame(moving, 'outline', false)))
+      throw Error('The outline covers text that is set in motion later')
+  } finally {
+    for (const text of texts) text.dispose()
+    root.remove()
+  }
+}
+
+// Shapes that say the same in another way are the same picture. What a browser reports for them
+// differs.
+async function shapes(renderer, frame) {
+  const root = document.createElement('div')
+  root.style.cssText = 'position:fixed;inset:0;font:20px/1 TestFont'
+  document.body.append(root)
+  const picture = async (shape) => {
+    root.innerHTML = `<div data-text-block>A<svg width="96" height="64" viewBox="0 0 48 32" style="position:absolute;left:40px;top:40px">${shape}</svg></div>`
+    const text = await DomText.create(renderer, root, { observe: false, svg: true })
+    try {
+      return await frame(text, shape, false)
+    } finally {
+      text.dispose()
+    }
+  }
+  // An icon that its viewport cuts on all sides, once from a sheet that the page does not show.
+  const icon = '<path d="M-2 -2H26L12 18Z"/>'
+  const inner = (at) => `<svg ${at} viewBox="0 0 24 16">${icon}</svg>`
+  const sprite = (use, own = '') =>
+    `<svg style="display:none"><symbol id="icon" viewBox="0 0 24 16" ${own}>${icon}</symbol></svg><use href="#icon" ${use}/>`
+  try {
+    for (const [shape, same] of [
+      [
+        '<rect x="25%" y="25%" width="50%" height="50%"/>',
+        '<rect x="12" y="8" width="24" height="16"/>',
+      ],
+      [
+        '<ellipse cx="50%" cy="50%" rx="25%" ry="25%"/>',
+        '<ellipse cx="24" cy="16" rx="12" ry="8"/>',
+      ],
+      // A radius that is not given is the other one. Each is then cut to half its side.
+      ['<rect width="36" height="24" rx="6"/>', '<rect width="36" height="24" rx="6" ry="6"/>'],
+      ['<rect width="24" height="32" ry="99"/>', '<rect width="24" height="32" rx="12" ry="16"/>'],
+      ['<ellipse cx="24" cy="16" rx="10"/>', '<ellipse cx="24" cy="16" rx="10" ry="10"/>'],
+      [
+        '<rect width="100%" height="100%" rx="20%"/>',
+        '<rect width="48" height="32" rx="9.6" ry="9.6"/>',
+      ],
+      // As large as the viewport, as the `<use>` says or as the symbol says.
+      [sprite(''), inner('')],
+      [sprite('x="4" width="50%" height="50%"'), inner('x="4" width="24" height="16"')],
+      [
+        sprite('y="4"', 'x="2" width="24" height="16"'),
+        inner('x="2" y="4" width="24" height="16"'),
+      ],
+      [
+        '<svg x="8" y="4" width="32" height="24" viewBox="0 0 64 48"><path d="M16 8h32v24z"/></svg>',
+        '<path d="M16 8h16v12z"/>',
+      ],
+    ]) {
+      if ((await picture(shape)) !== (await picture(same)))
+        throw Error(`${shape} is not drawn like ${same}`)
+    }
+  } finally {
+    root.remove()
   }
 }

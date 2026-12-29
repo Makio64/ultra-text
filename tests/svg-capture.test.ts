@@ -220,13 +220,192 @@ describe('SVG capture', () => {
     const { svg } = setup(
       '<rect width="20" height="10" rx="2"/><ellipse rx="2" ry="3"/><line x2="4"/><polygon points="0,0 2,0 2,2"/>',
     )
-    const paths = [...svg.children].map((el) => shapePathData(el, getComputedStyle(el)))
+    // An end that the page only animates has no attribute.
+    Object.defineProperty(svg.children[2]!, 'y2', { value: { animVal: { value: 7 } } })
+    const paths = [...svg.children].map((el) => shapePathData(el, getComputedStyle(el), [100, 100]))
     expect(paths[0]).toContain('A2 2')
     expect(paths[1]).toContain('a2 3')
-    expect(paths[2]).toBe('M0 0L4 0')
+    expect(paths[2]).toBe('M0 0L4 7')
     expect(paths[3]).toBe('M0,0 2,0 2,2Z')
   })
+
+  /**
+   * A shape's path from what browsers report: for a radius that is not given `auto`, and an
+   * `animVal` of 0.
+   */
+  function drawn(element: Element): string | null {
+    const names = ['x', 'y', 'width', 'height', 'cx', 'cy', 'r', 'rx', 'ry']
+    for (const name of names) {
+      const value = Number.parseFloat(element.getAttribute(name) ?? '0') || 0
+      Object.defineProperty(element, name, { value: { animVal: { value: value / 7 } } })
+    }
+    const getPropertyValue = (name: string): string => {
+      const value = element.getAttribute(name)
+      if (value === null) return /^r[xy]$/.test(name) ? 'auto' : '0px'
+      return `${value}px`
+    }
+    return shapePathData(element, { getPropertyValue } as CSSStyleDeclaration, [100, 100])
+  }
+
+  it('gives a corner or an ellipse with one radius the other one too', () => {
+    const { svg } = setup('')
+    const shape = (markup: string) => {
+      svg.innerHTML = markup
+      return drawn(svg.firstElementChild!)
+    }
+    const round = shape('<rect width="20" height="10" rx="2" ry="2"/>')
+    expect(round).toContain('A2 2 ')
+    const square = shape('<rect width="20" height="10"/>')
+    expect(square).toBe('M0 0h20v10h-20Z')
+    for (const radii of ['rx="2"', 'ry="2"', 'rx="-3" ry="2"', 'rx="2" ry="-3"'])
+      expect(shape(`<rect width="20" height="10" ${radii}/>`), radii).toBe(round)
+    // Each is cut to half its own side, after it took the other's length.
+    expect(shape('<rect width="20" height="10" rx="8"/>')).toContain('A8 5 ')
+    expect(shape('<rect width="10" height="20" rx="99"/>')).toContain('A5 10 ')
+    for (const radii of ['rx="2" ry="0"', 'rx="0"', 'rx="-3"', 'rx="-3" ry="-2"'])
+      expect(shape(`<rect width="20" height="10" ${radii}/>`), radii).toBe(square)
+    const circle = shape('<circle cx="9" cy="8" r="4"/>')
+    for (const radii of ['rx="4"', 'ry="4"', 'rx="-1" ry="4"'])
+      expect(shape(`<ellipse cx="9" cy="8" ${radii}/>`), radii).toBe(circle)
+    expect(shape('<ellipse cx="9" cy="8"/>')).toBe('')
+    expect(shape('<ellipse cx="9" cy="8" rx="4" ry="0"/>')).toBe('')
+  })
+
+  it('takes percentages of the viewport they stand in', () => {
+    const { svg, context, requests } = setup('')
+    vi.spyOn(svg, 'getBoundingClientRect').mockReturnValue(rect(0, 0, 200, 50))
+    const drawn = (markup: string, viewBox = '', style = context.style) => {
+      svg.setAttribute('viewBox', viewBox)
+      svg.innerHTML = markup
+      requests.clear()
+      captureSvg(svg, { ...context, style })
+      return [...requests.values()][0]!.shape!.paths[0]!.d
+    }
+    // Without a viewBox: the size that the page gives the SVG.
+    const share = '<rect x="25%" y="10%" width="50%" height="80%"/>'
+    expect(drawn(share)).toBe('M50 5h100v40h-100Z')
+    expect(drawn(share, '0 0 40 30')).toBe('M10 3h20v24h-20Z')
+    const round = '<rect width="100%" height="100%" rx="10%" ry="10%"/>'
+    expect(drawn(round, '0 0 40 30')).toContain('A4 3 ')
+    expect(drawn(round.replace('ry="10%"', ''), '0 0 40 30')).toContain('A4 4 ')
+    // A radius refers to the diagonal: 50 / sqrt(2) here, so that 100 % of a square is its side.
+    expect(drawn('<circle cx="50%" cy="50%" r="20%"/>', '0 0 40 30')).toMatch(
+      /^M12\.92\d* 15a7\.07\d* 7\.07/,
+    )
+    // In a symbol: that of the symbol. Chrome computes pixels of the one around the sheet.
+    const chrome = (element: Element) => {
+      const style = getComputedStyle(element)
+      if (element.localName === 'rect') style.setProperty('width', '20px')
+      return style
+    }
+    const symbol = (attributes: string, use = '') =>
+      `<symbol id="s" ${attributes}>${share}</symbol><use href="#s" ${use}/>`
+    for (const style of [context.style, chrome]) {
+      const boxed = symbol('viewBox="0 0 100 100"')
+      expect(drawn(boxed, '0 0 40 30', style)).toBe('M25 10h50v80h-50Z')
+      const plain = symbol('', 'width="20" height="10"')
+      expect(drawn(plain, '0 0 40 30', style)).toBe('M5 1h10v8h-10Z')
+    }
+  })
+
+  /** Scale and place of the first shape, in units of the root of 100 x 100. */
+  const placed = (requests: Map<string, GlyphRequest>) => {
+    const [a, b, c, d, e, f] = [...requests.values()][0]!.shape!.paths[0]!.transform
+    expect([b, c]).toEqual([0, 0])
+    return [a, d, e, f].map((value) => Number((value / 10).toFixed(6)))
+  }
+
+  it.each([
+    // Without a size: as large as the viewport around the `<use>`.
+    ['', '', [4, 4, 0, 0]],
+    ['', 'x="10" y="20"', [4, 4, 10, 20]],
+    ['', 'width="auto" height="-5"', [4, 4, 0, 0]],
+    ['', 'width="50%" height="50"', [2, 2, 0, 0]],
+    ['', 'width="50"', [2, 2, 0, 25]],
+    // Its own size counts unless the `<use>` gives one, its own place always.
+    ['width="25" height="25" x="3" y="4"', '', [1, 1, 3, 4]],
+    ['width="25" height="25" x="3" y="4"', 'width="50" height="50" x="10"', [2, 2, 13, 4]],
+  ])('draws a sprite icon like the page: <symbol %s>, <use %s>', (own, use, expected) => {
+    for (const tag of ['symbol', 'svg']) {
+      const { svg, context, requests } = setup(
+        `<defs><${tag} id="i" viewBox="0 0 25 25" ${own}><title>Icon</title><path d="M0 0h25v25z"/></${tag}></defs><use href="#i" ${use}/>`,
+        { unsupported: 'error' },
+      )
+      // Browsers have no box for what they do not draw where it stands.
+      Object.defineProperty(svg.querySelector('path')!, 'getBBox', {
+        value: () => ({ x: 0, y: 0, width: 0, height: 0 }),
+      })
+      expect(captureSvg(svg, context), tag).not.toBeNull()
+      expect(placed(requests), tag).toEqual(expected)
+    }
+  })
+
+  it.each([
+    ['Chrome', { a: 0.5, b: 0, c: 0, d: 0.5, e: 20, f: 30 }],
+    // It leaves the place and the scale of a nested `<svg>` out of the matrix of that `<svg>`.
+    ['Firefox', { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 }],
+  ])('places an SVG inside an SVG like the page in %s', (browser, reported) => {
+    const { svg, context, requests } = setup(
+      '<svg x="20" y="30" width="40" height="40" viewBox="0 0 80 80"><path d="M0 0h80v80z"/></svg>',
+    )
+    const inner = svg.firstElementChild!
+    for (const element of [inner, inner.firstElementChild!])
+      Reflect.deleteProperty(element, 'getScreenCTM')
+    let moved = 0
+    const getScreenCTM = () => ({ ...reported, e: reported.e + moved })
+    Object.setPrototypeOf(
+      inner,
+      Object.create(SVGSVGElement.prototype, { getScreenCTM: { value: getScreenCTM } }) as object,
+    )
+    const style = (element: Element) =>
+      Object.assign(getComputedStyle(element), browser === 'Firefox' && { MozTransform: 'none' })
+    const clip = () => {
+      requests.clear()
+      return captureSvg(svg, { ...context, style })!.layers[0]!.clip
+    }
+    expect(clip()).toEqual([20, 30, 60, 70])
+    expect(placed(requests)).toEqual([0.5, 0.5, 20, 30])
+    // A transform of its own is only in the matrix that the browser reports.
+    inner.setAttribute('transform', 'translate(10)')
+    moved = 10
+    expect(clip()).toEqual([30, 30, 70, 70])
+    expect(placed(requests)).toEqual([0.5, 0.5, 30, 30])
+  })
+
+  it('reads the transforms of a used group and of a clip without writing to the page', () => {
+    const { svg, context, requests } = setup(
+      '<defs><g id="g"><path d="M0 0h10v10z"/></g><clipPath id="c"><rect width="20" height="20"/></clipPath></defs><use href="#g" clip-path="url(#c)"/>',
+    )
+    // It rewrites the attribute in Firefox. Live text would see that and read the page again.
+    const consolidate = vi.fn()
+    const transform = (x: number, y: number, scale: number) => {
+      const items = [
+        { matrix: { a: 1, b: 0, c: 0, d: 1, e: x, f: y } },
+        { matrix: { a: scale, b: 0, c: 0, d: scale, e: 0, f: 0 } },
+      ]
+      return { value: { baseVal: Object.assign(items, { numberOfItems: 2, consolidate }) } }
+    }
+    Object.defineProperty(svg.querySelector('g')!, 'transform', transform(30, 40, 2))
+    Object.defineProperty(svg.querySelector('rect')!, 'transform', transform(5, 5, 3))
+    expect(captureSvg(svg, context)!.layers[0]!.clip).toEqual([5, 35, 65, 95])
+    expect(placed(requests)).toEqual([2, 2, 30, 40])
+    expect(consolidate).not.toHaveBeenCalled()
+  })
+
+  it('draws no sprite icon without an area', () => {
+    for (const [own, use] of [
+      ['viewBox="0 0 25 25"', 'width="0"'],
+      ['viewBox="0 0 25 25" height="0"', ''],
+      ['viewBox="0 0 0 0"', 'width="20" height="20"'],
+    ]) {
+      const { svg, context } = setup(
+        `<symbol id="i" ${own}><path d="M0 0h25v25z"/></symbol><use href="#i" ${use}/>`,
+      )
+      expect(captureSvg(svg, context), `${own} ${use}`).toBeNull()
+    }
+  })
 })
+
 describe('SVG raster slots', () => {
   it('uses texel planes and inherited black/white drawing state', () => {
     const { svg, context, requests } = setup('<path fill="red" stroke="blue" d="M0 0H10V10Z"/>')
@@ -341,7 +520,6 @@ describe('SVG capture boundaries', () => {
     const { svg, context, requests } = setup(
       '<path d="M0 0L20 20" fill="none" stroke="red" stroke-width="2%" stroke-dasharray="1px 2px" stroke-dashoffset="3px" pathLength="10" vector-effect="non-scaling-stroke"/>',
     )
-    Object.defineProperty(svg, 'viewBox', { value: { baseVal: { width: 100, height: 100 } } })
     Object.defineProperty(svg.firstElementChild!, 'getTotalLength', { value: () => 20 })
     captureSvg(svg, context)
     expect([...requests.values()][0]!.shape!.paths[0]!.stroke).toEqual({

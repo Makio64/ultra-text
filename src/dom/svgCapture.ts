@@ -63,6 +63,12 @@ function multiply(a: WindfoilAffine, b: WindfoilAffine): WindfoilAffine {
 function matrix(value: DOMMatrix): WindfoilAffine {
   return [value.a, value.b, value.c, value.d, value.e, value.f]
 }
+/** `transform`, then the element's own. `consolidate()` would rewrite the page in Firefox. */
+function withOwn(transform: WindfoilAffine, element: Element): WindfoilAffine {
+  for (const own of (element as Partial<SVGGraphicsElement>).transform?.baseVal ?? [])
+    transform = multiply(transform, matrix(own.matrix))
+  return transform
+}
 function policy(element: Element, context: SvgCaptureContext, reason: string): void {
   if (context.options.unsupported === 'error')
     throw new Error(`SVG capture <${element.localName}>: ${reason}`)
@@ -82,28 +88,53 @@ export function resolveSvgOptions(value: boolean | DomSvgOptions): DomSvgOptions
     throw new RangeError('Invalid svg.render mode')
   return options
 }
+/** Width and height of a viewport in its own units: what percentages in it refer to. */
+type Port = readonly [number, number]
+
+/** 100 % of a geometry property: a side of the viewport or, for `r`, its diagonal. */
+function fullLength(port: Port, name: string): number {
+  return name === 'r' ? Math.hypot(...port) / Math.SQRT2 : port[/[xw]/.test(name) ? 0 : 1]
+}
+/**
+ * A geometry property in user units, or `missing` where the page does not give it. Without a
+ * `style` only the attribute counts, as for the place and size of a viewport.
+ */
 function numberOf(
   element: Element,
-  style: CSSStyleDeclaration,
+  style: CSSStyleDeclaration | null,
   name: string,
-  fallback = 0,
+  port: Port,
+  missing = 0,
 ): number {
-  const css = style.getPropertyValue(name)
+  const css = style?.getPropertyValue(name)
+  if (missing && css === 'auto') return missing
   const animated = (element as unknown as Record<string, { animVal?: { value?: number } }>)[name]
     ?.animVal?.value
-  return (
-    Number.parseFloat(
-      css && css !== 'auto' ? css : String(animated ?? element.getAttribute(name) ?? fallback),
-    ) || 0
-  )
+  const value = css && css !== 'auto' ? css : (element.getAttribute(name) ?? '')
+  const number = Number.parseFloat(value)
+  if (Number.isNaN(number)) return missing || (animated ?? 0)
+  if (value.endsWith('%')) return (number * fullLength(port, name)) / 100
+  // An attribute can have a unit. `animVal` is in user units.
+  return value === css ? number : (animated ?? number)
 }
 function parseShape(
   element: Element,
   style: CSSStyleDeclaration,
+  port: Port,
   boxOut: number[] | null,
+  used = false,
 ): string | null {
   if (boxOut) boxOut[4] = 0
-  const n = (name: string, fallback = 0) => numberOf(element, style, name, fallback)
+  // Some browsers compute `width="50%"` to pixels, of the viewport where the element stands. What
+  // a `use` draws is in another one, so there the percentage counts as it is written.
+  const written = (name: string) => used && element.getAttribute(name)?.endsWith('%')
+  const n = (name: string, missing?: number) =>
+    numberOf(element, written(name) ? null : style, name, port, missing)
+  // A radius that is not given, or negative, is the other one.
+  const radius = (name: string, other: string) => {
+    const own = n(name, -1)
+    return own < 0 ? n(other, -1) : own
+  }
   const name = element.localName
   if (name === 'path') {
     const css = style.getPropertyValue('d')
@@ -130,8 +161,8 @@ function parseShape(
   if (name === 'circle' || name === 'ellipse') {
     const x = n('cx')
     const y = n('cy')
-    const rx = name === 'circle' ? n('r') : n('rx')
-    const ry = name === 'circle' ? rx : n('ry')
+    const rx = name === 'circle' ? n('r') : radius('rx', 'ry')
+    const ry = name === 'circle' ? rx : radius('ry', 'rx')
     if (rx <= 0 || ry <= 0) return ''
     if (boxOut) {
       boxOut[0] = x - rx
@@ -155,9 +186,9 @@ function parseShape(
       boxOut[3] = h
       boxOut[4] = 1
     }
-    const rx = Math.max(0, Math.min(w / 2, n('rx', n('ry'))))
-    const ry = Math.max(0, Math.min(h / 2, n('ry', rx)))
-    return rx && ry
+    const rx = Math.min(w / 2, radius('rx', 'ry'))
+    const ry = Math.min(h / 2, radius('ry', 'rx'))
+    return rx > 0 && ry > 0
       ? `M${x + rx} ${y}H${x + w - rx}A${rx} ${ry} 0 0 1 ${x + w} ${y + ry}V${y + h - ry}A${rx} ${ry} 0 0 1 ${x + w - rx} ${y + h}H${x + rx}A${rx} ${ry} 0 0 1 ${x} ${y + h - ry}V${y + ry}A${rx} ${ry} 0 0 1 ${x + rx} ${y}Z`
       : `M${x} ${y}h${w}v${h}h${-w}Z`
   }
@@ -165,8 +196,12 @@ function parseShape(
 }
 
 /** Synthesize native Path2D data without importing the optional vector converter. */
-export function shapePathData(element: Element, style: CSSStyleDeclaration): string | null {
-  return parseShape(element, style, null)
+export function shapePathData(
+  element: Element,
+  style: CSSStyleDeclaration,
+  port: Port,
+): string | null {
+  return parseShape(element, style, port, null)
 }
 
 const INHERITED_STYLE_PROPS = [
@@ -292,9 +327,16 @@ function transformBox(transform: WindfoilAffine, box: Box): Box {
     Math.max(y0, y1, y2, y3),
   ]
 }
-function viewBoxMatrix(element: Element, w: number, h: number): WindfoilAffine {
-  const vb = (element.getAttribute('viewBox') ?? '').trim().split(/[ ,]+/).map(Number)
-  if (vb.length !== 4 || !(vb[2]! > 0 && vb[3]! > 0)) return IDENTITY
+/** The four numbers of a `viewBox`, if it has them. */
+function viewBoxOf(element: Element): number[] | undefined {
+  const box = (element.getAttribute('viewBox') ?? '')
+    .trim()
+    .split(/[\s,]+/)
+    .map(Number)
+  return box.length === 4 && box.every(Number.isFinite) ? box : undefined
+}
+/** From the units of the view box `vb` to a viewport of `w` by `h`. */
+function viewBoxMatrix(element: Element, vb: number[], w: number, h: number): WindfoilAffine {
   const preserve = element.getAttribute('preserveAspectRatio') ?? 'xMidYMid meet'
   let sx = w / vb[2]!,
     sy = h / vb[3]!
@@ -459,14 +501,11 @@ function strokeOf(
   element: SVGGeometryElement,
   style: CSSStyleDeclaration,
   scale: number,
+  port: Port,
 ): GlyphShapeStroke {
   const rawWidth = style.strokeWidth || (element.getAttribute('stroke-width') ?? '1')
-  const viewport = element.ownerSVGElement?.viewBox.baseVal
-  const percentage =
-    viewport && viewport.width > 0
-      ? Math.hypot(viewport.width, viewport.height) / Math.SQRT2 / 100
-      : 1
-  const width = Number.parseFloat(rawWidth) * (rawWidth.endsWith('%') ? percentage : 1)
+  const width =
+    Number.parseFloat(rawWidth) * (rawWidth.endsWith('%') ? fullLength(port, 'r') / 100 : 1)
   const nonScaling = style.getPropertyValue('vector-effect') === 'non-scaling-stroke'
   const pathLength = Number(element.getAttribute('pathLength'))
   const ratio = pathLength > 0 ? element.getTotalLength() / pathLength : 1
@@ -549,21 +588,23 @@ export function captureSvg(
   }
   const visiting = new Set<Element>()
   let opacityGroup = 0
+  // `inherited` and `alpha` are set in what a `use` draws, `use` only for the element it names.
   const walk = (
     element: Element,
-    override?: WindfoilAffine,
+    parentTransform: WindfoilAffine,
+    parentPort: Port,
     inherited?: CSSStyleDeclaration,
     alpha?: number,
     depth = 0,
     inheritedClip: Box | undefined = style.overflow === 'visible' ? undefined : fullBounds,
     parentGroups: readonly (readonly [number, number])[] = [],
-    parentTransform?: WindfoilAffine,
+    use?: Element,
   ): void => {
     if (depth > 8 || visiting.has(element)) {
       policy(element, context, 'cyclic or deeply nested use')
       return
     }
-    if (context.ignored(element) || (!override && context.displayNone(element))) return
+    if (context.ignored(element) || (!inherited && context.displayNone(element))) return
     const computed = context.style(element)
     const s = inherited ? instanceStyle(element, inherited, computed) : computed
     if (s.display === 'none') return
@@ -577,7 +618,7 @@ export function captureSvg(
       alpha === undefined
         ? context.opacity(element)
         : alpha * Number.parseFloat(computed.opacity || '1')
-    if (IGNORED_SVG_TAGS.has(name) && !override) return
+    if (IGNORED_SVG_TAGS.has(name) && !(use && name === 'symbol')) return
     if (UNSUPPORTED_SVG_TAGS.has(name)) {
       policy(element, context, 'unsupported content')
       return
@@ -589,49 +630,57 @@ export function captureSvg(
         return
       }
     }
-    let transform = override
-    if (transform) {
-      const list = (element as Partial<SVGGraphicsElement>).transform?.baseVal.consolidate()
-      if (list) transform = multiply(transform, matrix(list.matrix))
-    } else if (element === svg) {
-      transform = rootTransform
+    let transform = parentTransform
+    let port = parentPort
+    let measured = false
+    if (inherited) {
+      transform = withOwn(transform, element)
     } else if (
-      name !== 'svg' &&
-      !element.hasAttribute('transform') &&
-      !(element as Partial<SVGGraphicsElement>).transform?.baseVal.numberOfItems &&
-      (!computed.transform || computed.transform === 'none') &&
-      (!computed.translate || computed.translate === 'none') &&
-      (!computed.rotate || computed.rotate === 'none') &&
-      (!computed.scale || computed.scale === 'none') &&
-      !Object.hasOwn(element, 'getScreenCTM')
+      element !== svg &&
+      (element.hasAttribute('transform') ||
+        (element as Partial<SVGGraphicsElement>).transform?.baseVal.numberOfItems ||
+        (computed.transform && computed.transform !== 'none') ||
+        (computed.translate && computed.translate !== 'none') ||
+        (computed.rotate && computed.rotate !== 'none') ||
+        (computed.scale && computed.scale !== 'none') ||
+        Object.hasOwn(element, 'getScreenCTM'))
     ) {
-      transform = parentTransform ?? IDENTITY
-    } else {
       const elCtm = (element as Partial<SVGGraphicsElement>).getScreenCTM?.()
       transform = elCtm ? multiply(boxTransform, matrix(elCtm)) : IDENTITY
+      // That of a nested `<svg>` includes its own place and scale, except in Firefox.
+      measured = !('MozTransform' in computed)
     }
     if (!transform.every(Number.isFinite)) {
       policy(element, context, 'invalid transform')
       return
     }
     let clip = inheritedClip
-    if (name === 'svg' && element !== svg && s.overflow !== 'visible') {
-      const w = numberOf(element, computed, 'width'),
-        h = numberOf(element, computed, 'height')
-      const vb = viewBoxMatrix(element, w, h)
-      if (Math.abs(transform[1]) > 1e-7 || Math.abs(transform[2]) > 1e-7 || !vb[0] || !vb[3]) {
-        policy(element, context, 'non-rectangular nested viewport')
-        return
+    if (element !== svg && (name === 'svg' || name === 'symbol')) {
+      // A viewport of its own. The size of the `use` comes first, then its own, else it is as
+      // large as the viewport around it.
+      const side = (axis: 'width' | 'height'): number => {
+        const given = use ? numberOf(use, null, axis, port, -1) : -1
+        const own = given < 0 ? numberOf(element, null, axis, port, -1) : given
+        return own < 0 ? fullLength(port, axis) : own
       }
-      const viewport = multiply(transform, [
-        1 / vb[0],
-        0,
-        0,
-        1 / vb[3],
-        -vb[4] / vb[0],
-        -vb[5] / vb[3],
-      ])
-      clip = intersect(clip, transformBox(viewport, [0, 0, w, h]))
+      const w = side('width'),
+        h = side('height'),
+        vb = viewBoxOf(element)
+      if (!w || !h || (vb && !(vb[2]! > 0 && vb[3]! > 0))) return
+      const fit = vb ? viewBoxMatrix(element, vb, w, h) : IDENTITY
+      const place: WindfoilAffine = measured
+        ? [1 / fit[0], 0, 0, 1 / fit[3], -fit[4] / fit[0], -fit[5] / fit[3]]
+        : [1, 0, 0, 1, numberOf(element, null, 'x', port), numberOf(element, null, 'y', port)]
+      transform = multiply(transform, place)
+      if (s.overflow !== 'visible') {
+        if (!use && (Math.abs(transform[1]) > 1e-7 || Math.abs(transform[2]) > 1e-7)) {
+          policy(element, context, 'non-rectangular nested viewport')
+          return
+        }
+        clip = intersect(clip, transformBox(transform, [0, 0, w, h]))
+      }
+      transform = multiply(transform, fit)
+      port = vb ? [vb[2]!, vb[3]!] : [w, h]
     }
     const clipping = s.getPropertyValue('clip-path')
     if (clipping && clipping !== 'none') {
@@ -641,8 +690,8 @@ export function captureSvg(
       if (
         target?.localName !== 'clipPath' ||
         rect?.localName !== 'rect' ||
-        numberOf(rect, context.style(rect), 'rx') ||
-        numberOf(rect, context.style(rect), 'ry')
+        numberOf(rect, context.style(rect), 'rx', port) ||
+        numberOf(rect, context.style(rect), 'ry', port)
       ) {
         policy(element, context, 'unsupported clip-path')
         return
@@ -659,24 +708,21 @@ export function captureSvg(
           bounds.y,
         ])
       }
-      for (const part of [target, rect]) {
-        const authored = (part as Partial<SVGGraphicsElement>).transform?.baseVal.consolidate()
-        if (authored) clipTransform = multiply(clipTransform, matrix(authored.matrix))
-      }
+      clipTransform = withOwn(withOwn(clipTransform, target), rect)
       if (Math.abs(clipTransform[1]) > 1e-7 || Math.abs(clipTransform[2]) > 1e-7) {
         policy(element, context, 'non-rectangular clip-path')
         return
       }
       const rectStyle = context.style(rect),
-        x = numberOf(rect, rectStyle, 'x'),
-        y = numberOf(rect, rectStyle, 'y')
+        x = numberOf(rect, rectStyle, 'x', port),
+        y = numberOf(rect, rectStyle, 'y', port)
       clip = intersect(
         clip,
         transformBox(clipTransform, [
           x,
           y,
-          x + numberOf(rect, rectStyle, 'width'),
-          y + numberOf(rect, rectStyle, 'height'),
+          x + numberOf(rect, rectStyle, 'width', port),
+          y + numberOf(rect, rectStyle, 'height', port),
         ]),
       )
     }
@@ -689,24 +735,25 @@ export function captureSvg(
         return
       }
       visiting.add(element)
-      let targetTransform = multiply(transform, [
+      const at: WindfoilAffine = [
         1,
         0,
         0,
         1,
-        numberOf(element, s, 'x'),
-        numberOf(element, s, 'y'),
-      ])
-      if (['symbol', 'svg'].includes(target.localName)) {
-        const w = numberOf(element, s, 'width'),
-          h = numberOf(element, s, 'height')
-        if (w > 0 && h > 0) {
-          if (context.style(target).overflow !== 'visible')
-            clip = intersect(clip, transformBox(targetTransform, [0, 0, w, h]))
-          targetTransform = multiply(targetTransform, viewBoxMatrix(target, w, h))
-        }
-      }
-      walk(target, targetTransform, s, currentAlpha, depth + 1, clip, opacityGroups)
+        numberOf(element, s, 'x', port),
+        numberOf(element, s, 'y', port),
+      ]
+      walk(
+        target,
+        multiply(transform, at),
+        port,
+        s,
+        currentAlpha,
+        depth + 1,
+        clip,
+        opacityGroups,
+        element,
+      )
       visiting.delete(element)
       return
     }
@@ -720,13 +767,13 @@ export function captureSvg(
           continue
         walk(
           child,
-          override ? transform : undefined,
+          transform,
+          port,
           inherited ? s : undefined,
           alpha === undefined ? undefined : currentAlpha,
           depth,
           clip,
           opacityGroups,
-          override ? undefined : transform,
         )
         if (name === 'switch') break
       }
@@ -734,7 +781,7 @@ export function captureSvg(
       return
     }
     if (s.visibility === 'hidden' || s.visibility === 'collapse') return
-    const d = parseShape(element, computed, shapeBox)
+    const d = parseShape(element, computed, port, shapeBox, !!inherited)
     if (d === null) {
       policy(element, context, 'unsupported element')
       return
@@ -761,7 +808,8 @@ export function captureSvg(
         by = b.y
         bw = b.width
         bh = b.height
-        hasBox = true
+        // All zero for a shape that the browser does not draw itself, as in a hidden sprite sheet.
+        hasBox = !!(bx || by || bw || bh)
       } catch {
         /* A conservative viewport mask is safe on DOMs without getBBox. */
       }
@@ -807,7 +855,7 @@ export function captureSvg(
           ),
       )
       const stroke =
-        paint === 'stroke' ? strokeOf(element as SVGGeometryElement, s, norm) : undefined
+        paint === 'stroke' ? strokeOf(element as SVGGeometryElement, s, norm, port) : undefined
       if (stroke && !(stroke.width > 0)) continue
       const amount = stroke
         ? (stroke.width *
@@ -877,7 +925,14 @@ export function captureSvg(
       return null
     }
     layers.push({ paths: [], color: [1, 1, 1, context.opacity(svg)], bounds: fullBounds })
-  } else walk(svg)
+  } else {
+    const vb = viewBoxOf(svg)
+    walk(
+      svg,
+      rootTransform,
+      vb?.[2] ? [vb[2], vb[3]!] : [width / (ctm?.a ?? 1), height / (ctm?.d ?? 1)],
+    )
+  }
   if (!layers.length) return null
   lastRectTop = rect.top
   const output = bitmap
