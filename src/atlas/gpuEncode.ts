@@ -22,7 +22,6 @@ import {
   hasPendingPrewarmedTiledProven,
   hasPrewarmedTiled,
   isJfaModeProven,
-  loadJfaWgsl,
   markJfaModeProven,
   mipCount,
   openErrorScopes,
@@ -170,7 +169,6 @@ export async function runEncodeGpuSdf(
       !preCache?.pending.tiled12 &&
       (Boolean(preCache?.built.tiledStrip ?? preCache?.pending.tiledStrip) ||
         hasPrewarmedTiled(device, workgroupDim, directStore, mode, true)))
-  const loading = loadJfaWgsl(device, directStore, mode)
   const pool = getDeviceGpuPool(device)
   const retainPool = pool.beginBuild()
   const transient: { destroy(): void }[] = []
@@ -195,7 +193,7 @@ export async function runEncodeGpuSdf(
         strip,
       )
     let preparedUpload = prePrep ? upload() : undefined
-    if (loading || prePrep) await Promise.all([loading, prePrep])
+    if (prePrep) await prePrep
     const useSpd = typeof getSpd === 'function' ? getSpd() : Boolean(getSpd)
     const cache =
       getJfaDeviceCache(device, workgroupDim, directStore) ??
@@ -499,13 +497,9 @@ export async function buildGpuSdfAtlas(
   if (prePrep && device?.createShaderModule && supportsAsyncAtlasPipelines(device, directStore)) {
     const mode = selectAtlasMode(directStore, raster.pxRange, device.limits, width, height)
     const strip = shouldUseTiledStrips(device, mode, width, height)
-    const l = loadJfaWgsl(device, directStore, mode)
-    const run = () =>
-      void startAsyncAtlasWithBlit(device, workgroupDim, directStore, mode, strip).catch(
-        () => undefined,
-      )
-    if (l) l.then(run, () => undefined)
-    else run()
+    void startAsyncAtlasWithBlit(device, workgroupDim, directStore, mode, strip).catch(
+      () => undefined,
+    )
   }
   const extraTransient: { destroy(): void }[] = []
   let colorGpuTex: CommonTextureLike | undefined

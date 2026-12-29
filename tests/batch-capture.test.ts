@@ -50,6 +50,7 @@ vi.mock('../src/atlas/appendAtlas.js', () => ({
 }))
 
 import { TextBatch } from '../src/index.js'
+import { restBatch } from '../src/dom/batchRest.js'
 import { BatchFlatCapture } from '../src/dom/tabular.js'
 import {
   hasDecorations,
@@ -59,7 +60,13 @@ import {
   snapshotFlags,
   withImmutableCapture,
 } from '../src/dom/markup.js'
-import { collectDomSnapshot } from '../src/dom/snapshot.js'
+import {
+  cachedBlockTemplates,
+  cachedFastGlyphs,
+  cachedFastWords,
+  cachedTextRuns,
+  collectDomSnapshot,
+} from '../src/dom/snapshot.js'
 import { capturedRootStyles } from '../src/dom/tone.js'
 import {
   createBatchedGlyphGeometry,
@@ -283,6 +290,134 @@ describe('BatchFlatCapture', () => {
       }
       flat.endBatch()
       flat.endBatch()
+    } finally {
+      env.restore()
+    }
+  })
+
+  it('reads the style of a label in a group with that of the labels in the host', () => {
+    const env = installNativeBatchEnv()
+    const opts: DomSdfOptions = { includeRootBackground: false, bakeSize: 96 }
+    const { host, items } = createBatchHost(['AB', 'CD', 'EF', 'GH'])
+    const box = host.appendChild(document.createElement('div'))
+    box.appendChild(document.createElement('div')).append(items[2]!)
+    // Another parent can change what a label inherits.
+    host.appendChild(document.createElement('b')).append(items[3]!)
+    const fallback = vi.fn(
+      (el: HTMLElement) =>
+        withImmutableCapture(() => collectDomSnapshot(el, opts)) as DomLayoutSnapshot,
+    )
+    try {
+      const flat = new BatchFlatCapture()
+      flat.beginBatch(host, opts)
+      for (const el of items) flat.capture(el, el.textContent, 'center', fallback, applyTestAnchor)
+      flat.endBatch()
+      expect(fallback.mock.calls.map(([el]) => el.textContent)).toEqual(['AB', 'GH'])
+    } finally {
+      env.restore()
+    }
+  })
+
+  it('stops packing a large batch as soon as it is used again', async () => {
+    const glyphs = Array.from({ length: 5000 }, () => ({}))
+    const make = () => ({ snapshot: { glyphs } as never, el: null, dirty: true })
+    const slots = Array.from({ length: 5 }, make)
+    const empty = {} as DomLayoutSnapshot
+    let parts = 0
+    await restBatch(slots, empty, () => ++parts < 3)
+    expect(slots.map((slot) => slot.snapshot === empty)).toEqual([true, true, true, true, false])
+  })
+
+  it('packs captures into numbers that rebuild the same geometry and requests', async () => {
+    const env = installNativeBatchEnv({ dpr: 2 })
+    const opts: DomSdfOptions = { includeRootBackground: false, bakeSize: 96 }
+    const { host, items } = createBatchHost(['AB BA', 'WRAP', 'Z', 'CC', 'EDIT'])
+    const anchors: readonly TextAnchor[] = [
+      'bottom-left',
+      'bottom-left',
+      'center',
+      [0.3, 0.6],
+      'center',
+    ]
+    try {
+      const flat = new BatchFlatCapture()
+      flat.beginBatch(host, opts)
+      const captures = items.map((el, i) => {
+        env.setForceLineBreakAt(i === 1 ? 2 : -1)
+        return flat.capture(
+          el,
+          el.textContent,
+          anchors[i]!,
+          () => withImmutableCapture(() => collectDomSnapshot(el, opts)) as DomLayoutSnapshot,
+          applyTestAnchor,
+        )
+      })
+      flat.endBatch()
+      // The third one is clipped, so it has to keep its objects.
+      snapshotFlags.set(captures[2]!, 0)
+      const slots = items.map((el, i) => ({ dirty: i === 4, el, snapshot: captures[i]! }))
+      const empty = { ...captures[0]!, glyphs: [], requests: [] }
+      // What a capture can keep for the nodes of a label.
+      const caches = [cachedBlockTemplates, cachedFastGlyphs, cachedFastWords, cachedTextRuns]
+      const node = (el: HTMLElement, i: number) => (i ? el.firstChild! : el) as never
+      const kept = () => items.flatMap((el) => caches.filter((map, i) => map.has(node(el, i))))
+      for (const el of items) caches.forEach((map, i) => map.set(node(el, i), {} as never))
+      await restBatch(slots, empty, () => false)
+      expect(slots.map((slot) => slot.snapshot)).toEqual(captures)
+      expect(kept()).toHaveLength(20)
+      await restBatch(slots, empty, () => true)
+      expect(kept()).toHaveLength(0)
+      expect(slots[2]!.snapshot).toBe(captures[2])
+      // The patch of an edited label is all it needs.
+      expect(slots[4]!.snapshot).toBe(empty)
+      slots.pop()
+      captures.pop()
+
+      const packed = slots.map((slot) => slot.snapshot)
+      const glyphs = new Map<string, GlyphSlot>()
+      for (const { requests } of captures) {
+        for (const { key, character } of requests) {
+          const n = character.charCodeAt(0) / 128
+          glyphs.set(key, {
+            ...{ key, character, fontKey: 'f', u0: n, v0: 0, u1: 1, v1: n },
+            ...{ planeX0: -n, planeY0: n, planeX1: 9, planeY1: 16 + n, descent: 1, advance: 10 },
+          })
+        }
+      }
+      const atlas = {
+        width: 64,
+        height: 64,
+        pxRange: 8,
+        bakeSize: 32,
+        glyphs,
+      } as unknown as SdfAtlas
+      for (const i of [0, 1, 3]) {
+        expect(packed[i], String(i)).not.toBe(captures[i])
+        expect(packed[i]!.requests).toEqual(captures[i]!.requests)
+      }
+      for (const omit of [true, false]) {
+        const build = (snapshots: readonly DomLayoutSnapshot[]) => {
+          const { geometry, maxSequence } = createBatchedGlyphGeometry(
+            snapshots,
+            atlas,
+            snapshots.map((_, i) => ({ position: [i, 0, 0] as const })),
+            0,
+            { omitUnclipped: omit, omitZeroMeta: omit },
+          )
+          const { attributes, instanceCount } = geometry
+          const arrays = Object.entries(attributes).map(([k, a]) => [k, Array.from(a.array)])
+          return { instanceCount, maxSequence, arrays, box: geometry.boundingBox }
+        }
+        expect(build(packed)).toEqual(build(captures))
+      }
+
+      // Read glyph objects are kept for the next rebuild, until the batch is quiet again.
+      const read = packed[0]!.glyphs
+      expect(packed[0]!.glyphs).toBe(read)
+      await restBatch(slots, empty, () => true)
+      expect(slots[0]!.snapshot).toBe(packed[0])
+      expect(packed[0]!.glyphs).not.toBe(read)
+      expect(packed[0]!.glyphs).toEqual(read)
     } finally {
       env.restore()
     }

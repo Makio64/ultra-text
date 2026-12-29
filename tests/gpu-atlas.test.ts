@@ -20,6 +20,8 @@ import { encodeGpuAtlasPatch, encodeGpuSdfPatch } from '../src/atlas/gpuPatch.js
 import { prepareAtlasDevicePasses, prepareAtlasPasses } from '../src/atlas/gpuAtlas.js'
 import {
   canUseGpuColorBleed,
+  SEED_RING_BYTES,
+  seedRing,
   getJfaDeviceCache,
   openErrorScopes,
   registerDeferredColorBleed,
@@ -35,8 +37,7 @@ import {
   poolSizeClass,
   trimDeviceGpuPool,
 } from '../src/atlas/gpuUpload.js'
-import { buildTier1JfaWgsl, buildTiled12StripWgsl } from '../src/atlas/jfaWgslCore.js'
-import { buildFallbackJfaWgsl as buildJfaWgsl } from '../src/atlas/jfaWgslFallback.js'
+import { buildSepWgsl, buildTiledWgsl } from '../src/atlas/jfaWgslCore.js'
 import type { ShapeRows } from '../src/atlas/rasterize.js'
 import type { RasterAtlas, SdfAtlas } from '../src/types.js'
 
@@ -141,6 +142,8 @@ function fakeDevice() {
   const textures: FakeTexture[] = []
   const bindGroups: FakeBindGroup[] = []
   const dispatches: [number, number][] = []
+  const scissors: number[][] = []
+  const loadOps: string[] = []
   const scopes: ErrorFilter[] = []
   const report = vi.fn<(filter: ErrorFilter) => Promise<{ message: string } | null>>(() =>
     Promise.resolve(null),
@@ -203,9 +206,13 @@ function fakeDevice() {
         events.push('compute pass')
         return pass()
       }),
-      beginRenderPass: vi.fn(() => {
+      beginRenderPass: vi.fn((desc?: { colorAttachments: { loadOp: string }[] }) => {
         events.push('render pass')
-        return pass()
+        loadOps.push(...(desc?.colorAttachments ?? []).map(({ loadOp }) => loadOp))
+        return {
+          ...pass(),
+          setScissorRect: (...rect: number[]) => void scissors.push(rect),
+        }
       }),
       finish: () => 'commands',
     })),
@@ -228,7 +235,18 @@ function fakeDevice() {
       return report(filter)
     }),
   }
-  return { device, events, buffers, textures, bindGroups, dispatches, scopes, report }
+  return {
+    device,
+    events,
+    buffers,
+    textures,
+    bindGroups,
+    dispatches,
+    scissors,
+    loadOps,
+    scopes,
+    report,
+  }
 }
 
 /** A WebGPU backend around a fake device, with three's mip pass mocked. */
@@ -355,6 +373,7 @@ describe('buildGpuSdfAtlas', () => {
     )
     expect(h.events.slice(h.events.indexOf('upload'))).toEqual([
       'upload',
+      'write params',
       'compute pass',
       'sepHorizMain',
       'dispatch',
@@ -417,10 +436,10 @@ describe('buildGpuSdfAtlas', () => {
     expect(new Float32Array(params.buffer, 12, 1)[0]).toBe(1 / 32)
     const [seed, uniforms] = h.buffers
     const [horiz, resolve] = h.bindGroups
-    expect(horiz!.entries[0]!.resource).toEqual({ buffer: uniforms, offset: 0, size: 16 })
+    expect(horiz!.entries[0]!.resource).toEqual({ buffer: uniforms, offset: 0, size: 32 })
     expect(horiz!.entries[1]!.resource).toEqual({ texture: 'r8unorm' })
     expect(horiz!.entries[2]!.resource).toEqual({ buffer: seed, offset: 0, size: 40 * 20 * 4 })
-    expect(resolve!.entries[0]!.resource).toEqual({ buffer: uniforms, offset: 0, size: 16 })
+    expect(resolve!.entries[0]!.resource).toEqual({ buffer: uniforms, offset: 0, size: 32 })
     expect(resolve!.entries[1]!.resource).toEqual({ buffer: seed, offset: 0, size: 40 * 20 * 4 })
     destroyDeviceGpuPool(h.device)
     atlas.dispose()
@@ -434,7 +453,7 @@ describe('buildGpuSdfAtlas', () => {
     ])
     atlases.push(await buildGpuSdfAtlas(h.renderer, raster(5, 7, 12)))
     expect(h.device.createShaderModule).toHaveBeenCalledOnce()
-    expect(h.device.createShaderModule.mock.calls[0]![0].code).toBe(buildJfaWgsl(8, false))
+    expect(h.device.createShaderModule.mock.calls[0]![0].code).toBe(buildSepWgsl(8, false, false))
     expect(h.device.createComputePipeline).toHaveBeenCalledTimes(1)
     expect(h.device.createRenderPipeline).toHaveBeenCalledOnce()
     for (const atlas of atlases) atlas.dispose()
@@ -564,13 +583,20 @@ describe('buildGpuSdfAtlas', () => {
     const atlas = await buildGpuSdfAtlas(h.renderer, raster(129, 65, 12))
     expect(h.buffers.map((buffer) => buffer.size)).toEqual([32])
     atlas.dispose()
-    const wide = await buildGpuSdfAtlas(h.renderer, raster(129, 65, 24))
-    expect(h.buffers.map((buffer) => buffer.size)).toEqual([32, 32])
-    wide.dispose()
     destroyDeviceGpuPool(h.device)
-    await expect(buildGpuSdfAtlas(h.renderer, raster(129, 65, 40))).rejects.toThrow(
+    await expect(buildGpuSdfAtlas(h.renderer, raster(129, 65, 24))).rejects.toThrow(
       'maxStorageBuffersPerShaderStage',
     )
+  })
+
+  it('starts no compute pass for a last band whose seeds are all in the ring already', async () => {
+    const h = rendererHarness()
+    const atlas = await buildGpuSdfAtlas(h.renderer, raster(1448, 1448, 24))
+    const count = (name: string) => h.events.filter((event) => event === name).length
+    expect(h.dispatches.length).toBeGreaterThan(1)
+    expect(count('render pass')).toBe(h.dispatches.length + 1)
+    expect(count('compute pass')).toBe(h.dispatches.length)
+    atlas.dispose()
   })
 
   it('upgrades to 16x16 workgroups and single-dispatch tiledStoreMain when direct store and pxRange <= 32 apply', async () => {
@@ -616,9 +642,13 @@ describe('buildGpuSdfAtlas', () => {
 
     // Large tier-1 pxRange <= 12 (> 1_048_576 texels) upgrades to 2-pass sepHorizPx12 + sepVertPx12.
     const aLarge = await buildGpuSdfAtlas(h.renderer, raster(1024, 1088, 12))
-    expect(h.dispatches.slice(-2)).toEqual([
-      [16, 272],
-      [64, 68],
+    // 1024 rows of seeds in 4 MiB, 992 rows to a band: whole workgroups that leave room for the
+    // rows read past each edge.
+    expect(h.dispatches.slice(-4)).toEqual([
+      [16, 250],
+      [64, 62],
+      [16, 22],
+      [64, 6],
     ])
     aLarge.dispose()
 
@@ -627,30 +657,15 @@ describe('buildGpuSdfAtlas', () => {
       const a = await buildGpuSdfAtlas(h.renderer, raster(17, 33, range))
       a.dispose()
     }
-    expect(h.device.createShaderModule).toHaveBeenCalledOnce()
-    expect(h.device.createShaderModule.mock.calls[0]![0].code).toBe(buildTier1JfaWgsl(16))
+    expect(h.device.createShaderModule.mock.calls.map(([desc]) => desc.code)).toEqual([
+      buildTiledWgsl(16),
+      buildSepWgsl(16, true, true),
+      buildSepWgsl(16, false, true),
+    ])
     expect(
       h.device.createComputePipeline.mock.calls.map(([desc]) => desc.compute.entryPoint),
     ).toEqual(['tiledStoreMain', 'sepHorizPx12', 'sepVertPx12', 'sepHorizMain', 'sepVertStoreMain'])
     expect(h.events).toContain('sepVertStoreMain')
-
-    // When storage buffer limits are tighter than the atlas buffer, <= 12 uses single-pass tiledStoreMain and <= 32 uses tiledStoreWideMain.
-    const hTightStorage = rendererHarness()
-    hTightStorage.device.limits = { ...h.device.limits, maxStorageBufferBindingSize: 1024 }
-    Object.assign(hTightStorage.device, { features: tier1Features })
-    ;(await buildGpuSdfAtlas(hTightStorage.renderer, raster(17, 33, 12))).dispose()
-    expect(hTightStorage.buffers[0]!.destroy).toHaveBeenCalledOnce()
-    const atlasWideTiled = await buildGpuSdfAtlas(hTightStorage.renderer, raster(17, 33, 32))
-    expect(hTightStorage.buffers.map((buffer) => [buffer.size, buffer.usage])).toEqual([
-      [POOL_RING_BYTES, BUFFER_USAGE.UNIFORM | BUFFER_USAGE.COPY_DST],
-      [POOL_RING_BYTES, BUFFER_USAGE.UNIFORM | BUFFER_USAGE.COPY_DST],
-    ])
-    expect(
-      hTightStorage.device.createComputePipeline.mock.calls.map(
-        ([desc]) => desc.compute.entryPoint,
-      ),
-    ).toEqual(['tiledStoreMain', 'tiledStoreWideMain'])
-    atlasWideTiled.dispose()
 
     const hWide = rendererHarness()
     hWide.device.limits = h.device.limits
@@ -671,7 +686,7 @@ describe('buildGpuSdfAtlas', () => {
   it('unpacks seeds without a shift-pair sign extension, which Mali-G715 compiles to 0', () => {
     for (const dim of [8, 16] as const) {
       for (const directStore of [true, false]) {
-        const wgsl = buildJfaWgsl(dim, directStore)
+        const wgsl = buildSepWgsl(dim, false, directStore) + buildTiledWgsl(dim)
         expect(wgsl).not.toMatch(/<<\s*\d+u?\s*\)\s*>>/)
         expect(wgsl).toContain('^0x4000)-0x4000')
       }
@@ -684,7 +699,8 @@ describe('buildGpuSdfAtlas', () => {
 
   it('runs exact separable Gustavson EDT identically across 8x8/16x16 tiled and 2-pass modes under 16 KiB shared memory', () => {
     for (const dim of [8, 16] as const) {
-      const wgsl = buildJfaWgsl(dim, true)
+      const wgsl =
+        buildTiledWgsl(dim) + buildSepWgsl(dim, false, true) + buildSepWgsl(dim, true, true)
       expect(wgsl).toContain('fn sepHorizMain(')
       expect(wgsl).toContain('fn sepVertStoreMain(')
       expect(wgsl).toContain('fn tiledStoreMain(')
@@ -696,9 +712,7 @@ describe('buildGpuSdfAtlas', () => {
       const arrSize = (name: string): number =>
         Number(new RegExp(`var<workgroup>\\s+${name}:array<u32,(\\d+)>`).exec(wgsl)![1])
       const tiled12Bytes = (arrSize('wb12') + arrSize('ws12')) * 4 + 192
-      const tiled32Bytes = (arrSize('wb32') + arrSize('ws32')) * 4 + 16
       expect(tiled12Bytes).toBeLessThanOrEqual(8000)
-      expect(tiled32Bytes).toBeLessThanOrEqual(16384)
       if (dim === 16) {
         const sepVertBytes = arrSize('vs') * 4 + 128
         const sepHoriz12Bytes = (arrSize('ha12') + arrSize('hs12')) * 4 + 16
@@ -1207,44 +1221,53 @@ describe('prepareAtlasPasses', () => {
     prepareAtlasPasses(h.renderer)
     prepareAtlasPasses(h.renderer, 12)
     expect(h.device.createShaderModule).toHaveBeenCalledOnce()
-    expect(h.device.createShaderModule.mock.calls[0]![0].code).toBe(buildTier1JfaWgsl(16))
+    expect(h.device.createShaderModule.mock.calls[0]![0].code).toBe(buildTiledWgsl(16))
     expect(
       h.device.createComputePipeline.mock.calls.map(([desc]) => desc.compute.entryPoint),
     ).toEqual(['tiledStoreMain'])
 
     prepareAtlasPasses(h.renderer, 30)
     prepareAtlasPasses(h.renderer, 30)
-    expect(h.device.createShaderModule).toHaveBeenCalledOnce()
+    expect(h.device.createShaderModule).toHaveBeenCalledTimes(2)
     expect(
       h.device.createComputePipeline.mock.calls.map(([desc]) => desc.compute.entryPoint),
     ).toEqual(['tiledStoreMain', 'sepHorizMain', 'sepVertStoreMain'])
     expect(h.device.queue.submit).toHaveBeenCalledTimes(2)
   })
 
-  it('reuses one tier-1 shader module across tiled12 and multi modes and builds tiny strip shader', () => {
+  it('keeps each kind of kernel in a module of its own', () => {
     vi.stubGlobal('GPUTextureUsage', { ...TEXTURE_USAGE, STORAGE_BINDING: 8 })
     for (const dim of [8, 16] as const) {
-      const wgsl = buildTier1JfaWgsl(dim)
+      const wgsl = buildTiledWgsl(dim)
       expect(wgsl).toContain('fn tiledStoreMain(')
-      expect(wgsl).toContain('struct P{')
       expect(wgsl).not.toContain('tiledStoreStripMain')
-      const stripWgsl = buildTiled12StripWgsl(dim)
+      const stripWgsl = buildTiledWgsl(dim, true)
       expect(stripWgsl).toContain('fn tiledStoreStripMain(')
-      expect(stripWgsl).toContain('struct PT{')
-      expect(stripWgsl).not.toContain('sepHorizMain')
+      for (const code of [wgsl, stripWgsl]) expect(code).not.toMatch(/sepHoriz|sepVert|<storage/)
     }
 
+    // A tiled module compiled by a page script written for an older version serves the tiled pass
+    // alone: the two-pass kernels always match the parameters that this version writes.
     const h = rendererHarness()
     h.device.limits = { ...compatLimits, maxComputeInvocationsPerWorkgroup: 256 }
+    const older = { id: 'older module' }
     Object.assign(h.device, {
       features: { has: (name: string) => name === 'texture-formats-tier1' },
+      [Symbol.for('ultraTextPrewarmedAtlas')]: {
+        tiled12: {
+          workgroupDim: 16,
+          module: older,
+          promise: Promise.resolve({ getBindGroupLayout: () => ({}) }),
+        },
+      },
     })
     prepareAtlasPasses(h.renderer, 12)
-    const cache = getJfaDeviceCache(h.device, 16, true)!
-    expect(cache.module).toBeDefined()
-    const firstMod = cache.module
+    expect(getJfaDeviceCache(h.device, 16, true)!.modules.tiled12).toBe(older)
+    expect(h.device.createShaderModule).not.toHaveBeenCalled()
     prepareAtlasPasses(h.renderer, 30)
-    expect(cache.module).toBe(firstMod)
+    expect(h.device.createShaderModule.mock.calls.map(([desc]) => desc.code)).toEqual([
+      buildSepWgsl(16, false, true),
+    ])
   })
 
   it('prewarms raw GPUDevice via prepareAtlasDevicePasses and respects BLIT_WARMED_KEY deduplication', async () => {
@@ -1479,6 +1502,102 @@ describe('buildSdfAtlas on a device that cannot run the GPU passes', () => {
   )
 })
 
+describe('two-pass atlases in bands', () => {
+  /** The first rows of the two passes and the ring's mask, copied as each band writes them. */
+  const bandsOf = (h: ReturnType<typeof rendererHarness>) => {
+    const bands: number[][] = []
+    h.device.queue.writeBuffer.mockImplementation((_buffer, _offset, data) => {
+      bands.push([...data.subarray(4, 7)])
+    })
+    return bands
+  }
+
+  it('never overwrites a row of seeds before the second pass has read it', () => {
+    for (const width of [1, 600, 1024, 1812, 2048, 4096, 8192]) {
+      for (const height of [1, 255, 256, 1025, 1880, 2048, 5000]) {
+        for (const radius of [3, 7, 17, 65]) {
+          const { bytes, mask, band } = seedRing(width, height, radius)
+          expect(bytes).toBeLessThanOrEqual(Math.max(SEED_RING_BYTES, width * 256 * 4))
+          const rows = bytes / 4 / width
+          let seeded = 0
+          for (let top = 0; top < height; top += band) {
+            const bottom = Math.min(height, top + band)
+            seeded = Math.min(height, Math.ceil((bottom + radius) / 4) * 4)
+            // Everything from the first row read to the last one written has a place of its own.
+            const span = seeded - Math.max(0, top - radius)
+            expect(span).toBeLessThanOrEqual(Math.min(rows, mask + 1))
+            if (rows < height) expect(band % 16).toBe(0)
+          }
+          expect(seeded).toBe(height)
+        }
+      }
+    }
+  })
+
+  it('keeps the scratch of a large atlas at 4 MiB of seeds, in one compute pass', async () => {
+    vi.stubGlobal('GPUTextureUsage', { ...TEXTURE_USAGE, STORAGE_BINDING: 8 })
+    const h = rendererHarness()
+    h.device.limits = { ...compatLimits, maxComputeInvocationsPerWorkgroup: 256 }
+    Object.assign(h.device, {
+      features: { has: (name: string) => name === 'texture-formats-tier1' },
+    })
+    const bands = bandsOf(h)
+    const atlas = await buildGpuSdfAtlas(h.renderer, raster(2048, 1200, 12))
+    expect(h.buffers[0]!.size).toBe(SEED_RING_BYTES)
+    expect(h.events.filter((event) => event === 'compute pass')).toHaveLength(1)
+    expect(bands).toEqual([
+      [0, 0, 511],
+      [488, 480, 511],
+      [968, 960, 511],
+    ])
+    expect(h.dispatches).toEqual([
+      [32, 122],
+      [128, 30],
+      [32, 120],
+      [128, 30],
+      [32, 58],
+      [128, 15],
+    ])
+    atlas.dispose()
+    destroyDeviceGpuPool(h.device)
+  })
+
+  it('resolves each band under its own scissor and keeps the bands before it', async () => {
+    const h = rendererHarness()
+    h.device.limits = { ...compatLimits, maxComputeInvocationsPerWorkgroup: 256 }
+    const atlas = await buildGpuSdfAtlas(h.renderer, raster(2048, 1000, 12))
+    // Without tier-1 formats the 4-row kernel seeds text atlases of every size.
+    expect(h.dispatches).toEqual([
+      [32, 122],
+      [32, 120],
+      [32, 8],
+    ])
+    expect(h.scissors).toEqual([
+      [0, 0, 2048, 480],
+      [0, 480, 2048, 480],
+      [0, 960, 2048, 40],
+    ])
+    expect(h.loadOps).toEqual(['clear', 'load', 'load'])
+    atlas.dispose()
+    destroyDeviceGpuPool(h.device)
+  })
+
+  it('gives scratch above 1 MiB back with its build, made to size', async () => {
+    const h = rendererHarness()
+    // Two builds: from the second on, the pool keeps what it lends.
+    for (let i = 0; i < 2; i++) (await buildGpuSdfAtlas(h.renderer, raster(17, 33))).dispose()
+    const kept = getGpuPoolStats(h.device)!.idleBytes
+    expect(kept).toBeGreaterThan(0)
+    const atlas = await buildGpuSdfAtlas(h.renderer, raster(1000, 1500))
+    const uploads = uploadsOf(h)
+    expect(uploads.at(-1)!.size).toEqual([1000, 1500])
+    expect(h.buffers.map((buffer) => buffer.size)).toContain(1000 * 1024 * 4)
+    expect(getGpuPoolStats(h.device)).toMatchObject({ live: 0, idleBytes: kept })
+    atlas.dispose()
+    destroyDeviceGpuPool(h.device)
+  })
+})
+
 describe('atlas GPU resource pool and explicit layouts', () => {
   it('computes power-of-two and sub-pow2 buffer size classes above 512 KiB', () => {
     expect(poolSizeClass(16)).toBe(256)
@@ -1676,9 +1795,11 @@ describe('atlas GPU resource pool and explicit layouts', () => {
     }
     const atlas = await buildGpuSdfAtlas(h.renderer, gpuRaster)
     expect(applyCpu).not.toHaveBeenCalled()
-    expect(h.events).toContain('classifyMain')
     expect(h.events).toContain('horizMain')
     expect(h.events).toContain('bleedResolveFrag')
+    // The pass keeps one buffer beside its uniforms: 2 bytes of seed to a texel of the band.
+    expect(h.buffers.map((buffer) => buffer.size)).toContain(256)
+    expect(h.buffers.map((buffer) => buffer.size)).not.toContain(16 * 8 * 4)
     const colorTex = h.textures.find((t) => t.format === 'rgba8unorm-srgb')!
     expect(colorTex).toBeDefined()
 
@@ -1800,7 +1921,6 @@ describe('atlas GPU resource pool and explicit layouts', () => {
       'tiledStoreMain',
       'sepHorizPx12',
       'sepVertPx12',
-      'classifyMain',
       'horizMain',
     ])
     expect(asyncRenderCalls).toEqual(['bleedResolveFrag'])
@@ -2357,7 +2477,6 @@ describe('atlas GPU resource pool and explicit layouts', () => {
       expect(patched!.texture).toBe(liveAtlas.texture)
       expect(patched!.colorLayer).toBe(liveAtlas.colorLayer)
       expect(patched!.glyphs.get(emoji2.key)?.color).toBe(true)
-      expect(h.events).toContain('classifyMain')
       expect(h.events).toContain('horizMain')
       expect(h.events).toContain('bleedResolveFrag')
       expect(h.events).toContain('copy to texture')
@@ -2371,13 +2490,12 @@ describe('atlas GPU resource pool and explicit layouts', () => {
 
   it('uploads tiled12 atlases up to 1 Mi texels in one copy and chunks larger ones into overlapping strips with zero seam error', async () => {
     vi.stubGlobal('GPUTextureUsage', { ...TEXTURE_USAGE, STORAGE_BINDING: 8 })
-    const { buildTier1JfaWgsl, buildTiled12StripWgsl } = await import('../src/atlas/jfaWgslCore.js')
     for (const dim of [8, 16] as const) {
-      const wgsl = buildTier1JfaWgsl(dim)
-      const stripWgsl = buildTiled12StripWgsl(dim)
+      const wgsl = buildTiledWgsl(dim)
+      const stripWgsl = buildTiledWgsl(dim, true)
       expect(wgsl).toContain('struct P{w:i32,h:i32,s:i32,r:f32}')
       expect(wgsl).toContain('fn tiledStoreMain(')
-      expect(stripWgsl).toContain('struct PT{w:i32,h:i32,s:i32,r:f32,dx:i32,dy:i32,ex:i32,ey:i32}')
+      expect(stripWgsl).toContain('struct P{w:i32,h:i32,s:i32,r:f32,dx:i32,dy:i32,ex:i32,ey:i32}')
       expect(stripWgsl).toContain('fn tiledStoreStripMain(')
       expect(stripWgsl).toContain('^0x4000)-0x4000')
       const arrSize = (name: string): number =>
@@ -2777,13 +2895,6 @@ describe('atlas GPU resource pool and explicit layouts', () => {
     ).toEqual(['tiledStoreStripMain'])
     atlas.dispose()
     destroyDeviceGpuPool(h.device)
-  })
-
-  it('uses unsigned u32 shifts in fallback rw32', () => {
-    const wgsl = buildJfaWgsl(8, true, true)
-    expect(wgsl).toContain(
-      'let ux=u32(lx);return(wb32[u32(ly)*u32(aw)+(ux>>2u)]>>((ux&3u)*8u))&0xffu;',
-    )
   })
 
   it('uploads a tall medium atlas in one copy and strips only above 1 Mi texels, along the long axis', async () => {
@@ -3399,7 +3510,8 @@ describe('atlas GPU resource pool and explicit layouts', () => {
 describe('gpuColorBleed full-band shader and headroom dispatch', () => {
   it('includes full-band cooperative horizontal scan, hLim uniform cutoff, and barrier preservation', () => {
     expect(COLOR_BLEED_WGSL).toContain('struct BleedParams{w:u32,h:u32,r:u32,hLim:u32}')
-    expect(COLOR_BLEED_WGSL).toContain('fn classifyMain(')
+    // Classes are read from the uploads where they are needed, so no pass stores them.
+    expect(COLOR_BLEED_WGSL).not.toMatch(/classifyMain|rawOut|rawIn/)
     expect(COLOR_BLEED_WGSL).toContain('fn horizMain(')
     expect(COLOR_BLEED_WGSL).toContain('fn bleedVert(')
     expect(COLOR_BLEED_WGSL).toContain('fn bleedResolveFrag(')
@@ -3668,38 +3780,26 @@ describe('gpuColorBleed full-band shader and headroom dispatch', () => {
     expect(runWith(128, 128, 4, 10)).toEqual({
       uniforms: [128, 128, 128, 128],
       uploads: [128, 128],
-      dispatches: [
-        [2, 128],
-        [2, 128],
-      ],
+      dispatches: [[2, 128]],
     })
 
     // Tall headroom band (>512 height, >256 empty trailing rows) trims hLim to lastRow + 1 + max(pxRange*4, 128)
     expect(runWith(600, 1800, 12, 100)).toEqual({
       uniforms: [600, 1800, 600, 229],
       uploads: [229, 229],
-      dispatches: [
-        [10, 229],
-        [10, 229],
-      ],
+      dispatches: [[10, 229]],
     })
     expect(runWith(600, 1200, 48, 50)).toEqual({
       uniforms: [600, 1200, 600, 243],
       uploads: [243, 243],
-      dispatches: [
-        [10, 243],
-        [10, 243],
-      ],
+      dispatches: [[10, 243]],
     })
 
     // Empty band sets hLim = 0 and skips writeTexture uploads
     expect(runWith(600, 800, 12, null)).toEqual({
       uniforms: [600, 800, 600, 0],
       uploads: [],
-      dispatches: [
-        [10, 1],
-        [10, 1],
-      ],
+      dispatches: [[10, 1]],
     })
   })
 })

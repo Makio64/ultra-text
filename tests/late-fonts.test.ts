@@ -443,6 +443,23 @@ describe('text whose web font fails or is late', () => {
     batch.dispose()
   })
 
+  it('draws every label of a batch at rest again in a late font', async () => {
+    const fonts = FakeFontSet.install()
+    const face = fonts.request(family)
+    const created = TextBatch.create(renderer, [{ text: 'A' }, { text: 'B' }, { text: 'AB' }])
+    await pass(3100)
+    const batch = await created
+    await pass(3100)
+    await vi.dynamicImportSettled()
+    await pass(100)
+    mocks.snapshot.mockClear()
+    fonts.settle(face, 'loaded')
+    await pass(100)
+    expect(mocks.snapshot.mock.calls.map(([el]) => el.textContent)).toEqual(['A', 'B', 'AB'])
+    expect(batch.stats.glyphs).toBe(4)
+    batch.dispose()
+  })
+
   it('redraws a TextBatch whose font arrives before its first build has ended', async () => {
     const fonts = FakeFontSet.install()
     const face = fonts.request(family)

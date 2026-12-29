@@ -328,6 +328,35 @@ function makeBlockEl(doc: Document, cls: string, css: string, text?: string): HT
   return el
 }
 
+const important = (css: string): string => css.replaceAll(';', '!important;')
+
+const GROUP_SIZE = 250
+
+function addDiv(parent: Element, css: string): HTMLElement {
+  const div = parent.appendChild(parent.ownerDocument.createElement('div'))
+  // Rules of the page for a `div` have reached the host. They must not count again here.
+  div.style.cssText = 'all:unset!important;' + css
+  return div
+}
+
+/**
+ * Where the next label goes: the first 250 into the host, each further 250 into a group with a
+ * layout of its own, so that an edit never lays out the whole batch again. A label then stays
+ * where it is. Screen readers read all of them, in order.
+ */
+function labelParent(host: HTMLElement, index: number): Element {
+  const last = host.lastElementChild
+  const parent = !last || last.hasAttribute('data-text-block') ? host : last.firstElementChild!
+  if (index % GROUP_SIZE || !parent.firstElementChild) return parent
+  // Style containment would restart the CSS counters that number the labels.
+  const box = addDiv(
+    host,
+    important('position:absolute;left:0;top:0;width:100%;height:100vh;contain:size layout paint;'),
+  )
+  // It lays labels out like the host. A flex box of a fixed height would shrink some.
+  return addDiv(box, host.style.cssText.replace('fixed', 'static').replace(' style', ''))
+}
+
 type FrozenOptionKey = 'css' | 'cssClass' | 'motion' | 'tone' | 'outline' | 'dropShadow'
 
 function freezeOptions(options: TextBatchOptions): Readonly<TextBatchOptions> {
@@ -381,7 +410,7 @@ export class TextBatch extends Group {
   // #at atlas, #ge geometry, #ma material, #rb renderBundle, #sl slots, #mo motion, #an animated,
   // #ld lockedDepth, #cq customScaleOrQuat, #hr hiddenOrRemoved, #am/#ac appendAtlas, #fo fonts,
   // #af atlasFonts, #ta tabular, #fl flat, #dc dirtyCount, #ec extraChars, #ab/#ea abort,
-  // #qu queue, #di disposed, #st stats.
+  // #qu queue, #di disposed, #st stats, #tm quietTimer.
   #ho: HTMLDivElement
   #do: Document
   #bc: string
@@ -412,6 +441,7 @@ export class TextBatch extends Group {
   #qu: Promise<unknown> = Promise.resolve()
   #di = false
   #st: Readonly<TextBatchStats> = EMPTY_STATS
+  #tm: ReturnType<typeof setTimeout> | undefined
 
   private constructor(
     renderer: WebGPURenderer,
@@ -547,9 +577,8 @@ export class TextBatch extends Group {
     const host = doc.createElement('div')
     host.setAttribute('data-ultra-text-host', '')
     host.style.cssText =
-      'position:fixed;left:0;top:0;display:flex;flex-direction:column;align-items:flex-start;width:100%;min-width:1px;min-height:1px;margin:0;padding:0;border:0;clip-path:inset(100%);pointer-events:none;z-index:-2147483648;contain:layout style;-webkit-text-size-adjust:none;-moz-text-size-adjust:none;text-size-adjust:none;'.replaceAll(
-        ';',
-        '!important;',
+      important(
+        'position:fixed;left:0;top:0;display:flex;flex-direction:column;align-items:flex-start;width:100%;min-width:1px;min-height:1px;margin:0;padding:0;border:0;clip-path:inset(100%);pointer-events:none;z-index:-2147483648;contain:layout style;-webkit-text-size-adjust:none;-moz-text-size-adjust:none;text-size-adjust:none;',
       ) + 'white-space:pre-wrap;'
 
     const extraChars = frozen.extraGlyphs ? splitGraphemes(frozen.extraGlyphs) : []
@@ -580,6 +609,7 @@ export class TextBatch extends Group {
           : undefined
       const protoEl = items.length > 1 ? makeBlockEl(doc, baseClassName, baseCssText) : undefined
       const els = new Array<HTMLDivElement>(items.length)
+      let group: Element = host
       for (let i = 0; i < items.length; i++) {
         const item = items[i]!
         let el: HTMLDivElement
@@ -594,7 +624,8 @@ export class TextBatch extends Group {
             item.text,
           )
         }
-        host.appendChild(el)
+        if (!(i % GROUP_SIZE)) group = labelParent(host, i)
+        group.append(el)
         els[i] = el
       }
 
@@ -792,6 +823,7 @@ export class TextBatch extends Group {
         }
       }
       frozen.onChange?.(batch, 'init')
+      batch.#tq()
       return batch
     } catch (error) {
       if (batch && batch.#ea) {
@@ -932,6 +964,8 @@ export class TextBatch extends Group {
       this.#nu()
       prevGeom.dispose()
       prevMat.dispose()
+      // The rebuild has made the glyphs of a quiet batch again.
+      if (this.#tm) this.#tq()
     } catch (error) {
       twin.dispose()
       throw error
@@ -1126,9 +1160,9 @@ export class TextBatch extends Group {
       const opSignal = this.#ab.signal
       const el = makeBlockEl(this.#do, mergeClassNames(this.#bn, item.cssClass), style, item.text)
       this.#ta?.sync()
-      this.#ho.append(el)
-
       const index = this.#sl.length
+      labelParent(this.#ho, index).append(el)
+
       const transaction = { published: false }
       try {
         await waitFontsAndHelpers(this.#do, opSignal)
@@ -1221,6 +1255,7 @@ export class TextBatch extends Group {
   override dispose(): void {
     if (this.#di) return
     this.#di = true
+    this.#sq()
     if (this.#ea) {
       this.options.signal?.removeEventListener('abort', this.#ea)
       this.#ea = undefined
@@ -1262,11 +1297,33 @@ export class TextBatch extends Group {
     return slot?.active ? slot : undefined
   }
 
+  /** Three seconds after the last change, lets go of what only a next change needs. */
+  #tq(): void {
+    this.#sq()
+    if (this.#ta || this.#di) return
+    const timer = setTimeout(() => {
+      import('./batchRest.js')
+        .then((m) => m.restBatch(this.#sl, EMPTY_SNAPSHOT, () => this.#tm === timer))
+        .catch(() => 0)
+    }, 3000)
+    this.#tm = timer
+  }
+
+  #sq(): void {
+    clearTimeout(this.#tm)
+    this.#tm = undefined
+  }
+
   #en<T>(fn: () => Promise<T>): Promise<T> {
-    const next = this.#qu.then(fn, fn)
+    const run = (): Promise<T> => {
+      this.#sq()
+      return fn()
+    }
+    const next = this.#qu.then(run, run)
     // The operation may have waited for a web font that is still on its way.
     const done = (): void => {
       if (this.#lc !== lateFonts) this.#lf()
+      this.#tq()
     }
     this.#qu = next.then(done, done)
     return next

@@ -29,7 +29,6 @@ import {
   flushDeferredColorBleed,
   getJfaDeviceCache,
   getSyncJfaPipelines,
-  loadJfaWgsl,
   openErrorScopes,
   peekDeferredColorBleed,
   prepareJfaDevicePasses,
@@ -110,18 +109,13 @@ function prepareAtlasPasses(
   const side = expectedTexels > 0 ? Math.ceil(Math.sqrt(expectedTexels)) : 0
   const mode = selectAtlasMode(directStore, pxRange, device.limits, side, side)
   const strip = expectedTexels > 0 && shouldUseTiledStrips(device, mode, side, side)
-  const compile = (): void => {
-    try {
-      if (prepareJfaDevicePasses(device, workgroupDim, directStore, mode, strip)) {
-        device.queue.submit([])
-      }
-    } catch {
-      // Deferred to buildVanillaSdfAtlas error handling.
+  try {
+    if (prepareJfaDevicePasses(device, workgroupDim, directStore, mode, strip)) {
+      device.queue.submit([])
     }
+  } catch {
+    // Deferred to buildVanillaSdfAtlas error handling.
   }
-  const loading = loadJfaWgsl(device, directStore, mode)
-  if (loading) void loading.then(compile, () => undefined)
-  else compile()
 }
 
 export async function buildVanillaGpuSdfAtlas(
@@ -153,8 +147,7 @@ export async function buildVanillaGpuSdfAtlas(
     rawBleed && canUseGpuColorBleed(device.limits, rawBleed.width, rawBleed.height)
       ? rawBleed
       : undefined
-  const [, mipMod, bleedMod] = await Promise.all([
-    loadJfaWgsl(device, directStore, mode),
+  const [mipMod, bleedMod] = await Promise.all([
     mipmaps ? import('./gpuMipmaps.js') : undefined,
     deferredBleed ? import('./gpuColorBleed.js') : undefined,
   ])

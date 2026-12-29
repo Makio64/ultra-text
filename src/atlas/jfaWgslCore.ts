@@ -12,7 +12,7 @@ const horizArm = (arr: string, idx: string, op: '-' | '+', ins: string): string 
   return `let ${v}=${arr}[u32(${idx}${op}k)];if((${v}|1u)!=U1){let s=up(${v});let vx=s.x${op}k*128;let d2=vx*vx+s.y*s.y;if(d2<bd){bd=d2;best=pk(vx,s.y,${ins});}}`
 }
 
-export const wgslHorizScan = (arr: string, idx: string, ins: string, init: string): string =>
+const wgslHorizScan = (arr: string, idx: string, ins: string, init: string): string =>
   `let c=${arr}[u32(${idx})];var bd=0x7fffffff;var best=${init};` +
   `if((c|1u)!=U1){let s=up(c);bd=s.x*s.x+s.y*s.y;best=pk(s.x,s.y,${ins});}` +
   `for(var k=1;k<=r;k++){let lb=k*128-80;if(lb*lb>=bd){break;}` +
@@ -26,8 +26,8 @@ const wgslVertBitmask = (
   shift: string,
   um: string,
   dm: string,
-  umPrefix = '',
-  coord = 'vec2i(id.xy)',
+  umPrefix: string,
+  coord: string,
 ): string =>
   `var bd=0xffffffffu;if((c|1u)!=U1){let v=up(c);bd=u32(v.x*v.x+v.y*v.y);}` +
   `${umPrefix}var um=${um};` +
@@ -63,41 +63,55 @@ const SEED_FN_WGSL =
   `if(l>=102.0){let s=(gs(f32(u)*(1.0/255.0),gx,gy)*128.0)/l;return pk(i32(round(gx*s)),i32(round(gy*s)),ins);}` +
   `if(ins&&!aa){return pk(0,0,true);}return select(U0,U1,ins);}\n`
 
-export function jfaHeaderWgsl(directStore: boolean): string {
-  return (
-    `struct P{w:i32,h:i32,s:i32,r:f32}\n` +
-    `@group(0) @binding(0) var<uniform> pm:P;\n` +
-    `@group(0) @binding(1) var rt:texture_2d<f32>;\n` +
-    `@group(0) @binding(1) var<storage,read> si:array<u32>;\n` +
-    `@group(0) @binding(2) var<storage,read_write> so:array<u32>;\n` +
-    (directStore ? '@group(0) @binding(2) var oa:texture_storage_2d<r8unorm, write>;\n' : '') +
-    SEED_MATH_WGSL +
-    `fn ed(d:u32,ins:bool)->f32{return select(clamp(fma(sqrt(f32(d)),pm.r*select(-0.0078125,0.0078125,ins),0.5),0.0,1.0),select(0.0,1.0,ins),d==0xffffffffu);}\n` +
-    SEED_FN_WGSL +
-    `var<workgroup> rs:array<u32,196>;var<workgroup> rtf:atomic<u32>;var<workgroup> rtu:u32;\n` +
-    `@compute @workgroup_size(64,1) fn sepHorizMain(@builtin(workgroup_id) wid:vec3u,@builtin(local_invocation_index) lid:u32){\n` +
-    `let wi=pm.w;let hi=pm.h;let w=u32(wi);let h=u32(hi);let y=i32(wid.y);if(u32(y)>=h){return;}` +
-    `let r=clamp(pm.s,1,65);let bx=i32(wid.x)*64;let sw=u32(64+2*r);let ym=max(0,y-1);let yp=min(hi-1,y+1);var lf=0u;` +
-    `for(var i=lid;i<sw;i+=64u){let gx=bx+i32(i)-r;if(u32(gx)>=w){rs[i]=U0;continue;}` +
-    `let u=ra(gx,y);if(u==0u){rs[i]=U0;continue;}let xm=max(0,gx-1);let xp=min(wi-1,gx+1);` +
-    `let sd=mkSeed(u,ra(xm,ym),ra(gx,ym),ra(xp,ym),ra(xm,y),ra(xp,y),ra(xm,yp),ra(gx,yp),ra(xp,yp));` +
-    `rs[i]=sd;if((sd|1u)!=U1){lf=1u;}}` +
-    `if(lf!=0u){atomicOr(&rtf,lf);}workgroupBarrier();if(lid==0u){rtu=atomicLoad(&rtf);}let fl=workgroupUniformLoad(&rtu);` +
-    `let gx=bx+i32(lid);if(u32(gx)>=w){return;}let ix=u32(y)*w+u32(gx);let cx=i32(lid)+r;let ins=(rs[u32(cx)]&1u)!=0u;` +
-    `if(fl==0u){so[ix]=select(U0,U1,ins);return;}` +
-    wgslHorizScan('rs', 'cx', 'ins', 'select(U0,U1,ins)') +
-    `so[ix]=best;}\n` +
-    `fn sv(x:i32,y:i32,wi:i32,hi:i32,r:i32)->f32{let ix=u32(y*wi+x);let ins=(si[ix]&1u)!=0u;var bd=0xffffffffu;` +
-    `let c=si[ix];if((c|1u)!=U1){let v=up(c);bd=u32(v.x*v.x+v.y*v.y);}` +
-    `for(var k=1;k<=r;k++){let lb=k*128-80;if(u32(lb*lb)>=bd){break;}` +
-    `if(y>=k){let rU=si[u32((y-k)*wi+x)];if((rU|1u)!=U1){let v=up(rU);let vy=v.y-k*128;let d2=u32(v.x*v.x+vy*vy);if(d2<bd){bd=d2;}}}` +
-    `if(y+k<hi){let rD=si[u32((y+k)*wi+x)];if((rD|1u)!=U1){let v=up(rD);let vy=v.y+k*128;let d2=u32(v.x*v.x+vy*vy);if(d2<bd){bd=d2;}}}` +
-    `}return ed(bd,ins);}\n`
-  )
-}
+/** The bindings and the seed maths of one module. `extra` are the uniform's fields past `r`. */
+const headWgsl = (u: string, extra: string, buffers: boolean, directStore: boolean): string =>
+  `struct P{w:i32,h:i32,s:i32,r:f32${extra}}\n` +
+  `@group(0) @binding(0) var<uniform> ${u}:P;\n` +
+  `@group(0) @binding(1) var rt:texture_2d<f32>;\n` +
+  (buffers
+    ? `@group(0) @binding(1) var<storage,read> si:array<u32>;\n` +
+      `@group(0) @binding(2) var<storage,read_write> so:array<u32>;\n`
+    : '') +
+  (directStore ? '@group(0) @binding(2) var oa:texture_storage_2d<r8unorm, write>;\n' : '') +
+  SEED_MATH_WGSL +
+  `fn ed(d:u32,ins:bool)->f32{return select(clamp(fma(sqrt(f32(d)),${u}.r*select(-0.0078125,0.0078125,ins),0.5),0.0,1.0),select(0.0,1.0,ins),d==0xffffffffu);}\n` +
+  SEED_FN_WGSL
+
+const SEP_HORIZ_WGSL =
+  `var<workgroup> rs:array<u32,196>;var<workgroup> rtf:atomic<u32>;var<workgroup> rtu:u32;\n` +
+  `@compute @workgroup_size(64,1) fn sepHorizMain(@builtin(workgroup_id) wid:vec3u,@builtin(local_invocation_index) lid:u32){\n` +
+  `let wi=pm.w;let hi=pm.h;let w=u32(wi);let h=u32(hi);let y=i32(wid.y)+pm.y;if(u32(y)>=h){return;}` +
+  `let r=clamp(pm.s,1,65);let bx=i32(wid.x)*64;let sw=u32(64+2*r);let ym=max(0,y-1);let yp=min(hi-1,y+1);var lf=0u;` +
+  `for(var i=lid;i<sw;i+=64u){let gx=bx+i32(i)-r;if(u32(gx)>=w){rs[i]=U0;continue;}` +
+  `let u=ra(gx,y);if(u==0u){rs[i]=U0;continue;}let xm=max(0,gx-1);let xp=min(wi-1,gx+1);` +
+  `let sd=mkSeed(u,ra(xm,ym),ra(gx,ym),ra(xp,ym),ra(xm,y),ra(xp,y),ra(xm,yp),ra(gx,yp),ra(xp,yp));` +
+  `rs[i]=sd;if((sd|1u)!=U1){lf=1u;}}` +
+  `if(lf!=0u){atomicOr(&rtf,lf);}workgroupBarrier();if(lid==0u){rtu=atomicLoad(&rtf);}let fl=workgroupUniformLoad(&rtu);` +
+  `let gx=bx+i32(lid);if(u32(gx)>=w){return;}let ix=(u32(y)&pm.m)*w+u32(gx);let cx=i32(lid)+r;let ins=(rs[u32(cx)]&1u)!=0u;` +
+  `if(fl==0u){so[ix]=select(U0,U1,ins);return;}` +
+  wgslHorizScan('rs', 'cx', 'ins', 'select(U0,U1,ins)') +
+  `so[ix]=best;}\n`
+
+const SEP_VALUE_WGSL =
+  `fn sa(x:i32,y:i32)->u32{return si[(u32(y)&pm.m)*u32(pm.w)+u32(x)];}\n` +
+  `fn sv(x:i32,y:i32,wi:i32,hi:i32,r:i32)->f32{let c=sa(x,y);let ins=(c&1u)!=0u;var bd=0xffffffffu;` +
+  `if((c|1u)!=U1){let v=up(c);bd=u32(v.x*v.x+v.y*v.y);}` +
+  `for(var k=1;k<=r;k++){let lb=k*128-80;if(u32(lb*lb)>=bd){break;}` +
+  `if(y>=k){let rU=sa(x,y-k);if((rU|1u)!=U1){let v=up(rU);let vy=v.y-k*128;let d2=u32(v.x*v.x+vy*vy);if(d2<bd){bd=d2;}}}` +
+  `if(y+k<hi){let rD=sa(x,y+k);if((rD|1u)!=U1){let v=up(rD);let vy=v.y+k*128;let d2=u32(v.x*v.x+vy*vy);if(d2<bd){bd=d2;}}}` +
+  `}return ed(bd,ins);}\n`
+
+/** The second pass where compute cannot write `r8unorm`: one triangle, a scissor per band. */
+const RESOLVE_WGSL =
+  `@vertex fn fullscreenVert(@builtin(vertex_index) vid:u32)->@builtin(position) vec4f{` +
+  `let x=f32((vid<<1u)&2u);let y=f32(vid&2u);return vec4f(x*2.0-1.0,1.0-y*2.0,0.0,1.0);}\n` +
+  `@fragment fn resolveFrag(@builtin(position) pos:vec4f)->@location(0) vec4f{` +
+  `let px=vec2i(pos.xy);return vec4f(sv(px.x,px.y,pm.w,pm.h,pm.s),0.0,0.0,1.0);}`
 
 const WG_HEAD = 'let wi=pm.w;let hi=pm.h;let w=u32(wi);let h=u32(hi);'
-const STORE_INS = 'textureStore(oa,vec2i(id.xy),vec4f(select(0.0,1.0,ins),0.0,0.0,1.0));return;'
+const VERT_HEAD = `${WG_HEAD}let p=vec2i(id.xy)+vec2i(0,pm.v);`
+const storeIns = (coord: string) =>
+  `textureStore(oa,${coord},vec4f(select(0.0,1.0,ins),0.0,0.0,1.0));return;`
 
 function wgslSepVertBody(
   arr: string,
@@ -112,14 +126,14 @@ function wgslSepVertBody(
 ): string {
   return (
     `for(var i=lid;i<${totExpr};i+=256u){let tx=i32(i&15u);let sy=i32(i>>4u);let gx=bx+tx;let gy=by+sy-${padExpr};` +
-    `if(u32(gx)<w&&u32(gy)<h){let v=si[u32(gy)*w+u32(gx)];${arr}[i]=v;if((v|1u)!=U1){${onFlag}}}else{${arr}[i]=U0;}}` +
-    `workgroupBarrier();if(id.x>=w||id.y>=h){return;}` +
+    `if(u32(gx)<w&&u32(gy)<h){let v=si[(u32(gy)&pm.m)*w+u32(gx)];${arr}[i]=v;if((v|1u)!=U1){${onFlag}}}else{${arr}[i]=U0;}}` +
+    `workgroupBarrier();if(id.x>=w||u32(p.y)>=h){return;}` +
     `let tx=lid3.x;let cy=i32(lid3.y)+${padExpr};let c=${arr}[(u32(cy)<<4u)+tx];let ins=(c&1u)!=0u;` +
-    `${maskInit}if(${emptyCond}){${STORE_INS}}` +
-    wgslVertBitmask(arr, '4u', um, dm, bitmaskPrefix)
+    `${maskInit}if(${emptyCond}){${storeIns('p')}}` +
+    wgslVertBitmask(arr, '4u', um, dm, bitmaskPrefix, 'p')
   )
 }
-function buildTiled12Wgsl(wgSize: 8 | 16, strip = false): string {
+function tiled12Wgsl(wgSize: 8 | 16, strip: boolean): string {
   const wg = `${wgSize},${wgSize}`
   const th = wgSize * wgSize
   const R = 7
@@ -186,7 +200,7 @@ function buildTiled12Wgsl(wgSize: 8 | 16, strip = false): string {
     `wb12[i]=best;if((best|1u)!=U1){atomicOr(&cm12[u32(tx)],1u<<u32(sy));}}` +
     `workgroupBarrier();` +
     `if(${inBounds}){let tx=lid3.x;let cy=i32(lid3.y)+${R};let ins=(ws12[u32(cy*${sw}+i32(tx)+${R})]&1u)!=0u;` +
-    `let cm=atomicLoad(&cm12[tx]);if(cm==0u){${strip ? 'textureStore(oa,p,vec4f(select(0.0,1.0,ins),0.0,0.0,1.0));return;' : STORE_INS}}` +
+    `let cm=atomicLoad(&cm12[tx]);if(cm==0u){${storeIns(outCoord)}}` +
     `let c=wb12[(u32(cy)<<${ts})+tx];` +
     wgslVertBitmask(
       'wb12',
@@ -200,60 +214,56 @@ function buildTiled12Wgsl(wgSize: 8 | 16, strip = false): string {
   )
 }
 
-export function buildTiled12StripWgsl(wgSize: 8 | 16): string {
-  return (
-    `struct PT{w:i32,h:i32,s:i32,r:f32,dx:i32,dy:i32,ex:i32,ey:i32}\n` +
-    `@group(0) @binding(0) var<uniform> pt:PT;\n` +
-    `@group(0) @binding(1) var rt:texture_2d<f32>;\n` +
-    `@group(0) @binding(2) var oa:texture_storage_2d<r8unorm, write>;\n` +
-    SEED_MATH_WGSL +
-    `fn ed(d:u32,ins:bool)->f32{return select(clamp(fma(sqrt(f32(d)),pt.r*select(-0.0078125,0.0078125,ins),0.5),0.0,1.0),select(0.0,1.0,ins),d==0xffffffffu);}\n` +
-    SEED_FN_WGSL +
-    buildTiled12Wgsl(wgSize, true)
-  )
-}
+/** The one-pass module for up to 12 px of range, over a whole atlas or one uploaded strip. */
+export const buildTiledWgsl = (wgSize: 8 | 16, strip = false): string =>
+  (strip
+    ? headWgsl('pt', ',dx:i32,dy:i32,ex:i32,ey:i32', false, true)
+    : headWgsl('pm', '', false, true)) + tiled12Wgsl(wgSize, strip)
 
-function buildSep12Wgsl(): string {
-  return (
-    `var<workgroup> ha12:array<u32,480>;var<workgroup> hs12:array<u32,312>;var<workgroup> hf12:array<atomic<u32>,4>;\n` +
-    `@compute @workgroup_size(64,4) fn sepHorizPx12(@builtin(workgroup_id) wid:vec3u,@builtin(local_invocation_id) lid3:vec3u,@builtin(local_invocation_index) lid:u32){\n` +
-    `${WG_HEAD}let r=clamp(pm.s,1,7);let bx=i32(wid.x)*64;let by=i32(wid.y)*4;` +
-    `for(var i=lid;i<480u;i+=256u){let ly=i32(i)/80;ha12[i]=ra(clamp(bx+i32(i)-ly*80-8,0,wi-1),clamp(by+ly-1,0,hi-1));}` +
-    `workgroupBarrier();` +
-    `for(var i=lid;i<312u;i+=256u){let sy=i32(i)/78;let sx=i32(i)-sy*78;let gx=bx+sx-7;let gy=by+sy;` +
-    `if(u32(gx)>=w||u32(gy)>=h){hs12[i]=U0;continue;}` +
-    wgslSeedCell('ha12', 'hs12', 80, 'atomicOr(&hf12[u32(sy)],1u);') +
-    `}` +
-    `workgroupBarrier();` +
-    `let lx=i32(lid3.x);let ly=i32(lid3.y);let gx=bx+lx;let gy=by+ly;if(u32(gx)>=w||u32(gy)>=h){return;}` +
-    `let ix=u32(gy)*w+u32(gx);let cx=lx+7;let rb=ly*78;let ins=(hs12[u32(rb+cx)]&1u)!=0u;` +
-    `if(atomicLoad(&hf12[u32(ly)])==0u){so[ix]=select(U0,U1,ins);return;}` +
-    wgslHorizScan('hs12', 'rb+cx', 'ins', 'select(U0,U1,ins)') +
-    `so[ix]=best;}\n` +
-    `var<workgroup> vs12:array<u32,480>;var<workgroup> vf12:array<atomic<u32>,16>;\n` +
-    `@compute @workgroup_size(16,16) fn sepVertPx12(@builtin(global_invocation_id) id:vec3u,@builtin(workgroup_id) wid:vec3u,@builtin(local_invocation_id) lid3:vec3u,@builtin(local_invocation_index) lid:u32){\n` +
-    `${WG_HEAD}let r=clamp(pm.s,1,7);let bx=i32(wid.x)*16;let by=i32(wid.y)*16;` +
-    wgslSepVertBody(
-      'vs12',
-      '480u',
-      '7',
-      'atomicOr(&vf12[u32(tx)],1u<<u32(sy));',
-      'let cm=atomicLoad(&vf12[tx]);',
-      'cm==0u',
-      'extractBits(cm,u32(cy-r),ur)',
-      'extractBits(cm,u32(cy+1),ur)',
-      'let ur=u32(r);',
-    ) +
-    `}\n`
-  )
-}
+const SEP_HORIZ12_WGSL =
+  `var<workgroup> ha12:array<u32,480>;var<workgroup> hs12:array<u32,312>;var<workgroup> hf12:array<atomic<u32>,4>;\n` +
+  `@compute @workgroup_size(64,4) fn sepHorizPx12(@builtin(workgroup_id) wid:vec3u,@builtin(local_invocation_id) lid3:vec3u,@builtin(local_invocation_index) lid:u32){\n` +
+  `${WG_HEAD}let r=clamp(pm.s,1,7);let bx=i32(wid.x)*64;let by=i32(wid.y)*4+pm.y;` +
+  `for(var i=lid;i<480u;i+=256u){let ly=i32(i)/80;ha12[i]=ra(clamp(bx+i32(i)-ly*80-8,0,wi-1),clamp(by+ly-1,0,hi-1));}` +
+  `workgroupBarrier();` +
+  `for(var i=lid;i<312u;i+=256u){let sy=i32(i)/78;let sx=i32(i)-sy*78;let gx=bx+sx-7;let gy=by+sy;` +
+  `if(u32(gx)>=w||u32(gy)>=h){hs12[i]=U0;continue;}` +
+  wgslSeedCell('ha12', 'hs12', 80, 'atomicOr(&hf12[u32(sy)],1u);') +
+  `}` +
+  `workgroupBarrier();` +
+  `let lx=i32(lid3.x);let ly=i32(lid3.y);let gx=bx+lx;let gy=by+ly;if(u32(gx)>=w||u32(gy)>=h){return;}` +
+  `let ix=(u32(gy)&pm.m)*w+u32(gx);let cx=lx+7;let rb=ly*78;let ins=(hs12[u32(rb+cx)]&1u)!=0u;` +
+  `if(atomicLoad(&hf12[u32(ly)])==0u){so[ix]=select(U0,U1,ins);return;}` +
+  wgslHorizScan('hs12', 'rb+cx', 'ins', 'select(U0,U1,ins)') +
+  `so[ix]=best;}\n`
 
-function buildSepVertStoreWgsl(workgroupSize: 8 | 16): string {
+const SEP_VERT12_WGSL =
+  `var<workgroup> vs12:array<u32,480>;var<workgroup> vf12:array<atomic<u32>,16>;\n` +
+  `@compute @workgroup_size(16,16) fn sepVertPx12(@builtin(global_invocation_id) id:vec3u,@builtin(workgroup_id) wid:vec3u,@builtin(local_invocation_id) lid3:vec3u,@builtin(local_invocation_index) lid:u32){\n` +
+  `${VERT_HEAD}let r=clamp(pm.s,1,7);let bx=i32(wid.x)*16;let by=i32(wid.y)*16+pm.v;` +
+  wgslSepVertBody(
+    'vs12',
+    '480u',
+    '7',
+    'atomicOr(&vf12[u32(tx)],1u<<u32(sy));',
+    'let cm=atomicLoad(&vf12[tx]);',
+    'cm==0u',
+    'extractBits(cm,u32(cy-r),ur)',
+    'extractBits(cm,u32(cy+1),ur)',
+    'let ur=u32(r);',
+  ) +
+  `}\n`
+
+const SV_TAIL =
+  `if(id.x>=w||u32(p.y)>=h){return;}` +
+  `textureStore(oa,p,vec4f(sv(p.x,p.y,wi,hi,pm.s),0.0,0.0,1.0));}\n`
+
+function sepVertStoreWgsl(workgroupSize: 8 | 16): string {
   if (workgroupSize !== 16) {
     return (
       `@compute @workgroup_size(${workgroupSize},${workgroupSize}) fn sepVertStoreMain(@builtin(global_invocation_id) id:vec3u){\n` +
-      `let wi=pm.w;let hi=pm.h;if(id.x>=u32(wi)||id.y>=u32(hi)){return;}` +
-      `textureStore(oa,vec2i(id.xy),vec4f(sv(i32(id.x),i32(id.y),wi,hi,pm.s),0.0,0.0,1.0));}\n`
+      VERT_HEAD +
+      SV_TAIL
     )
   }
   return (
@@ -263,7 +273,7 @@ function buildSepVertStoreWgsl(workgroupSize: 8 | 16): string {
     `if(lo+r<=32){return extractBits(m0,u32(lo),ur);}` +
     `return(m0>>u32(lo))|(extractBits(m1,0u,u32(lo+r-32))<<u32(32-lo));}\n` +
     `@compute @workgroup_size(16,16) fn sepVertStoreMain(@builtin(global_invocation_id) id:vec3u,@builtin(workgroup_id) wid:vec3u,@builtin(local_invocation_id) lid3:vec3u,@builtin(local_invocation_index) lid:u32){\n` +
-    `${WG_HEAD}if(pm.s<=17){let r=max(pm.s,1);let rows=16+2*r;let tot=u32(rows<<4);let bx=i32(wid.x)*16;let by=i32(wid.y)*16;` +
+    `${VERT_HEAD}if(pm.s<=17){let r=max(pm.s,1);let rows=16+2*r;let tot=u32(rows<<4);let bx=i32(wid.x)*16;let by=i32(wid.y)*16+pm.v;` +
     wgslSepVertBody(
       'vs',
       'tot',
@@ -275,17 +285,17 @@ function buildSepVertStoreWgsl(workgroupSize: 8 | 16): string {
       'bm(m0,m1,cy+1,r)',
     ) +
     `return;}` +
-    `if(id.x>=w||id.y>=h){return;}` +
-    `textureStore(oa,vec2i(id.xy),vec4f(sv(i32(id.x),i32(id.y),wi,hi,pm.s),0.0,0.0,1.0));}\n`
+    SV_TAIL
   )
 }
 
-export function buildTier1JfaWgsl(workgroupSize: 8 | 16, extraTiled = ''): string {
-  return (
-    jfaHeaderWgsl(true) +
-    buildSepVertStoreWgsl(workgroupSize) +
-    buildTiled12Wgsl(workgroupSize) +
-    extraTiled +
-    (workgroupSize === 16 ? buildSep12Wgsl() : '')
-  )
-}
+/**
+ * The two-pass module: seeds along the rows into a ring of rows (`m` masks a row's place in it),
+ * then distances along the columns. `y` and `v` are the first rows of a band's two passes.
+ */
+export const buildSepWgsl = (wgSize: 8 | 16, px12: boolean, directStore: boolean): string =>
+  headWgsl('pm', ',y:i32,v:i32,m:u32', true, directStore) +
+  (px12 ? SEP_HORIZ12_WGSL : SEP_HORIZ_WGSL) +
+  (px12 && directStore
+    ? SEP_VERT12_WGSL
+    : SEP_VALUE_WGSL + (directStore ? sepVertStoreWgsl(wgSize) : RESOLVE_WGSL))

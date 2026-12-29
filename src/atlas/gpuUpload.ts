@@ -1,7 +1,7 @@
 // Shared upload pool and dispatch loop for Three.js and vanilla WebGPU atlases.
 import {
-  SEED_BYTES_PER_TEXEL,
   TILED_SINGLE_UPLOAD_MAX_TEXELS,
+  seedRing,
   shouldUseTiledStrips,
   type AtlasModeKind,
   type CommonBufferLike,
@@ -15,7 +15,12 @@ import {
 } from './gpuCommon.js'
 
 const POOL_MAX_PER_CLASS = 2
-const POOL_MAX_IDLE_BYTES = 96 * 1024 * 1024
+const POOL_MAX_IDLE_BYTES = 16 * 1024 * 1024
+/**
+ * Larger scratch is made to size and destroyed with its build. Making it again costs little next
+ * to an atlas of that size, and a phone closes pages that hold on to such amounts.
+ */
+export const POOL_MAX_KEPT_BYTES = 1024 * 1024
 export const POOL_IDLE_TRIM_MS = 5000
 export const POOL_RING_BYTES = 4 * 1024
 export const POOL_STAGING_ROUND = 64
@@ -171,6 +176,7 @@ export function createGpuPool(
       !m ||
       !list ||
       destroyed ||
+      m.bytes > POOL_MAX_KEPT_BYTES ||
       list.length >= POOL_MAX_PER_CLASS ||
       counters.idleBytes + m.bytes > POOL_MAX_IDLE_BYTES
     ) {
@@ -245,20 +251,22 @@ export function createGpuPool(
       const isStorage = bufUsage ? (usage & bufUsage.STORAGE) !== 0 : (usage & 128) !== 0
       const limit = isStorage ? Math.min(maxBuf, maxStorageBuf) : maxBuf
       const bytes =
-        warm || builds === 0 ? poolSizeClass(size, limit) : Math.max(256, align4Bytes(size))
+        (warm || builds === 0) && size <= POOL_MAX_KEPT_BYTES
+          ? poolSizeClass(size, limit)
+          : Math.max(256, align4Bytes(size))
       return lendOut(`b|${usage}|${bytes}`, bytes, 'Buffers', () =>
         device.createBuffer({ size: bytes, usage }),
       )
     },
     uploadTexture(width, height, format, usage) {
-      const round = warm || builds === 0
+      const bpp = format === 'r8unorm' ? 1 : 4
+      const round = (warm || builds === 0) && width * height * bpp <= POOL_MAX_KEPT_BYTES
       const w = round
         ? Math.min(maxDim, Math.ceil(width / POOL_STAGING_ROUND) * POOL_STAGING_ROUND)
         : Math.min(maxDim, width)
       const h = round
         ? Math.min(maxDim, Math.ceil(height / POOL_STAGING_ROUND) * POOL_STAGING_ROUND)
         : Math.min(maxDim, height)
-      const bpp = format === 'r8unorm' ? 1 : 4
       return lendOut(`t|${format}|${usage}|${w}|${h}`, w * h * bpp, 'Textures', () =>
         device.createTexture({ size: [w, h], format, usage }),
       )
@@ -425,8 +433,8 @@ export function prepareJfaFirstUpload(
   pool: AtlasGpuPool,
   forceStrip = false,
 ): PreparedJfaUpload {
-  const isTiled = mode === 'tiled12' || mode === 'tiled32'
-  const strip = isTiled && (forceStrip || shouldUseTiledStrips(device, mode, width, height))
+  const strip =
+    mode === 'tiled12' && (forceStrip || shouldUseTiledStrips(device, mode, width, height))
   const alongX = width > height
   const axisLen = alongX ? width : height
   const stripCount = width * height <= TILED_SINGLE_UPLOAD_MAX_TEXELS ? 1 : 4
@@ -467,15 +475,11 @@ export function encodeJfaWork(
   const { mode, workgroupDim, directStore, layouts } = pipelines
   const [first, second] = pipelines.passes as readonly [CommonPipelineLike, CommonPipelineLike?]
   let seed: CommonBufferLike | undefined
-  let seedBytes = 0
+  const ring = second && seedRing(width, height, radius)
   let paramsBinding: { buffer: unknown; offset: number; size: number } | undefined
   let initial: PreparedJfaUpload
   try {
-    if (second) {
-      seedBytes = width * height * SEED_BYTES_PER_TEXEL
-      seed = pool.buffer(seedBytes, buffers.STORAGE)
-      paramsBinding = writeJfaUniforms(device, width, height, pxRange, radius, 16, buffers, pool)
-    }
+    if (ring) seed = pool.buffer(ring.bytes, buffers.STORAGE)
     initial =
       prepared ??
       prepareJfaFirstUpload(
@@ -513,7 +517,7 @@ export function encodeJfaWork(
   }
 
   const finalView = viewOf(output, { mipLevelCount: 1 })
-  if (!second) {
+  if (!second || !ring) {
     const bindKind: JfaPassKind = strip ? 'tiledStrip' : 'tiled'
     const paramBytes: 16 | 32 = strip ? 32 : 16
     for (let start = 0; start < axisLen; start += tileSpan) {
@@ -554,27 +558,53 @@ export function encodeJfaWork(
     return upload
   }
 
-  const seedBinding = { buffer: seed, offset: 0, size: seedBytes }
-  const groupsX = Math.ceil(width / workgroupDim)
-  const groupsY = Math.ceil(height / workgroupDim)
-  const flood = encoder.beginComputePass()
-  flood.setPipeline(first)
-  flood.setBindGroup(0, bind('sepHoriz', first, uploadView, seedBinding))
-  flood.dispatchWorkgroups(Math.ceil(width / 64), mode === 'sep12' ? Math.ceil(height / 4) : height)
-  if (directStore) {
-    flood.setPipeline(second)
-    flood.setBindGroup(0, bind('sepVertStore', second, seedBinding, finalView))
-    flood.dispatchWorkgroups(groupsX, groupsY)
-    flood.end()
-  } else {
-    flood.end()
+  const seedBinding = { buffer: seed, offset: 0, size: ring.bytes }
+  const rowsPerGroup = mode === 'sep12' ? 4 : 1
+  const flood = directStore ? encoder.beginComputePass() : undefined
+  for (let top = 0, seeded = 0; top < height; top += ring.band) {
+    const bottom = Math.min(height, top + ring.band)
+    // The second pass reads `radius` rows past the band; the rows before it are still in the ring.
+    const seedEnd = Math.min(height, Math.ceil((bottom + radius) / rowsPerGroup) * rowsPerGroup)
+    paramsBinding = writeJfaUniforms(
+      device,
+      width,
+      height,
+      pxRange,
+      radius,
+      32,
+      buffers,
+      pool,
+      seeded,
+      top,
+      ring.mask,
+    )
+    // The rows of a short last band can all be in the ring already.
+    if (seedEnd > seeded) {
+      const horiz = flood ?? encoder.beginComputePass()
+      horiz.setPipeline(first)
+      horiz.setBindGroup(0, bind('sepHoriz', first, uploadView, seedBinding))
+      horiz.dispatchWorkgroups(Math.ceil(width / 64), Math.ceil((seedEnd - seeded) / rowsPerGroup))
+      if (!flood) horiz.end()
+      seeded = seedEnd
+    }
+    if (flood) {
+      flood.setPipeline(second)
+      flood.setBindGroup(0, bind('sepVertStore', second, seedBinding, finalView))
+      flood.dispatchWorkgroups(
+        Math.ceil(width / workgroupDim),
+        Math.ceil((bottom - top) / workgroupDim),
+      )
+      continue
+    }
     const resolve = encoder.beginRenderPass({
-      colorAttachments: [{ view: finalView, loadOp: 'clear', storeOp: 'store' }],
+      colorAttachments: [{ view: finalView, loadOp: top ? 'load' : 'clear', storeOp: 'store' }],
     })
     resolve.setPipeline(second)
     resolve.setBindGroup(0, bind('resolve', second, seedBinding))
+    if (ring.band < height) resolve.setScissorRect?.(0, top, width, bottom - top)
     resolve.draw(3)
     resolve.end()
   }
+  flood?.end()
   return upload
 }

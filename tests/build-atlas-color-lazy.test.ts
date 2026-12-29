@@ -106,9 +106,8 @@ it('stops before GPU dispatch when cancellation arrives during colour module loa
   expect(provisional.rollback).toHaveBeenCalledOnce()
 })
 
-it('skips GPU setup if preparation is cancelled while fallback shaders load', async () => {
+it('prepares a device without direct atlas storage in the same turn, unless cancelled', async () => {
   const gpu = await import('../src/atlas/gpuAtlas.js')
-  const controller = new AbortController()
   const createShaderModule = vi.fn(() => ({}))
   const device = {
     createShaderModule,
@@ -116,12 +115,10 @@ it('skips GPU setup if preparation is cancelled while fallback shaders load', as
     createRenderPipeline: vi.fn(() => ({})),
     queue: { submit: vi.fn() },
   } as unknown as AtlasDevice
-  gpu.prepareAtlasDevicePasses(device, 12, false, controller.signal)
-  controller.abort()
-  await vi.dynamicImportSettled()
+  gpu.prepareAtlasDevicePasses(device, 12, false, AbortSignal.abort())
   expect(createShaderModule).not.toHaveBeenCalled()
+  // Every kernel ships with the encoder: no second file to wait for.
   gpu.prepareAtlasDevicePasses(device, 12)
-  await vi.dynamicImportSettled()
   expect(createShaderModule).toHaveBeenCalledOnce()
 })
 

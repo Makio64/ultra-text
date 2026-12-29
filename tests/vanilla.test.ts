@@ -44,13 +44,16 @@ vi.mock('../src/atlas/rasterize.js', async (importOriginal) => {
 })
 
 import { gpuAtlasDevices } from '../src/atlas/coldAtlas.js'
-import { registerDeferredColorBleed, TILED_MAX_TEXELS } from '../src/atlas/gpuCommon.js'
+import {
+  registerDeferredColorBleed,
+  SEED_RING_BYTES,
+  TILED_MAX_TEXELS,
+} from '../src/atlas/gpuCommon.js'
 import {
   destroyDeviceGpuPool,
   getDeviceGpuPool,
   getGpuPoolStats,
   POOL_RING_BYTES,
-  poolSizeClass,
   trimDeviceGpuPool,
 } from '../src/atlas/gpuUpload.js'
 import { canUseSpdMips, encodeSpdMips, getSpdMips } from '../src/atlas/gpuMipmaps.js'
@@ -461,7 +464,7 @@ describe('buildVanillaCpuSdfAtlas, buildVanillaGpuSdfAtlas, and buildVanillaSdfA
       const largeBufSizes = (
         tier1.device.createBuffer as unknown as { mock: { calls: [{ size: number }][] } }
       ).mock.calls.map(([desc]) => desc.size)
-      expect(largeBufSizes).toContain(poolSizeClass(1024 * 1088 * 4))
+      expect(largeBufSizes).toContain(SEED_RING_BYTES)
       destroyDeviceGpuPool(tier1.device)
       expect(tier1.buffers.every((b) => b.destroyed)).toBe(true)
       tier1Atlas.dispose()
@@ -1200,7 +1203,6 @@ describe('VanillaDomText and VanillaText lifecycle', () => {
       expect(syncRender).toEqual([])
       expect(asyncCompute).toContain('tiledStoreMain')
       expect(asyncCompute).toContain('mipSpdMain')
-      expect(asyncCompute).toContain('classifyMain')
       expect(asyncCompute).toContain('horizMain')
       expect(asyncRender).toContain('bleedResolveFrag')
       expect(asyncRender).toContain('mipFrag')

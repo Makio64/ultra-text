@@ -35,6 +35,7 @@ const PAGE_BYTES = 65_536
 const MAX_WASM_PAGES = 1024 // 64 MiB
 const MAX_WASM_BYTES = MAX_WASM_PAGES * PAGE_BYTES
 const RETAIN_WASM_BYTES = 24 * 1024 * 1024
+const RELEASE_MS = 10_000 // like the idle workers
 const PREWARM_PAGES = 96 // 6 MiB: covers 404x1596 atlases without memory.grow
 
 /** Sub-pixel seed cost lookup shared by JS and WASM encoders. */
@@ -60,6 +61,17 @@ let cachedModule: WebAssembly.Module | null = null
 let compileFailed = false
 let wasmMemory: WebAssembly.Memory | null = null
 let wasmEncodeFn: WasmEncodeFn | null = null
+let releaseTimer: ReturnType<typeof setTimeout> | undefined
+
+/** Memory cannot shrink. Only the compiled module, which takes the time, outlives an idle spell. */
+function releaseLater(): void {
+  clearTimeout(releaseTimer)
+  releaseTimer = setTimeout(() => {
+    wasmMemory = wasmEncodeFn = null
+  }, RELEASE_MS)
+  // Node would otherwise wait for the timer before it exits.
+  ;(releaseTimer as { unref?: () => void }).unref?.()
+}
 
 function hasWebAssemblySupport(): boolean {
   return (
@@ -96,6 +108,7 @@ function ensureInstance(mod: WebAssembly.Module, initialPages: number): WasmEnco
         wasmMemory.grow(initialPages - currentPages)
       }
     }
+    releaseLater()
     return wasmEncodeFn
   } catch {
     wasmMemory = null

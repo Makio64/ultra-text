@@ -301,7 +301,8 @@ const SHARED_MAPS: readonly Map<unknown, unknown>[] = [
   sharedReqCaches,
   sharedMonoAdvances,
 ]
-let cachedTextRuns = new WeakMap<Text, CachedWidthRun>()
+/** @internal */
+export let cachedTextRuns = new WeakMap<Text, CachedWidthRun>()
 /** @internal */
 export let cachedFastWords = new WeakMap<Text, CachedFastWordLayout>()
 /** @internal */

@@ -1014,7 +1014,7 @@ describe('batched glyph geometry', () => {
     )
     expect(createTexSpy).not.toHaveBeenCalled()
     expect(uploadTexSpy).toHaveBeenCalledTimes(3) // patchTex, wTex, bTex
-    expect(transient).toHaveLength(5)
+    expect(transient).toHaveLength(4) // and the seeds
 
     // applyDataTextureRuns skips new DataTexture + copyTextureToTexture when backend has no targetGpu yet
     const target = new DataTexture(

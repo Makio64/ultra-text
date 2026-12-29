@@ -1442,6 +1442,26 @@ describe('SDF beauty discard-free, saturate, and varying reduction', () => {
     }
   })
 
+  it('streamlines high quality over the mipmapped atlas it is baked with, in a program of its own', () => {
+    const base = { motion: false, castShadow: false } as const
+    for (const tone of [false, { model: 'outline' }, { model: 'macos' }] as const) {
+      const shader = generate({ ...base, tone, quality: 'high' }, { mipmaps: true })
+      expect(redeclared(shader.vertex)).toEqual([])
+      expect(redeclared(shader.fragment)).toEqual([])
+      expect(shader.fragment).toContain('let pr=max(dot(')
+      expect(shader.fragment.match(/textureSampleLevel\(/g)).toHaveLength(4)
+      expect(shader.fragment).not.toContain('textureSample(')
+      // Mip levels blur the field past the support box: whole quads.
+      expect(shader.vertex).not.toContain('sdfTrim')
+      expect(shader.fragment.includes('dy*rs).x')).toBe(false)
+      expect(shader.fragment.includes('const rs=0.0;')).toBe(!tone || tone.model !== 'macos')
+    }
+    // Without mip levels the quads are trimmed, and with a WebGL backend there is no WGSL.
+    for (const variant of [{}, { mipmaps: true, webgl: true }]) {
+      expect(generate({ ...base, quality: 'high' }, variant).fragment).not.toContain('let pr=max(')
+    }
+  })
+
   it('feeds the shared streamlined program the drawing material and tracks its knobs, tone and depth', () => {
     vi.stubGlobal('GPUShaderStage', { VERTEX: 1, FRAGMENT: 2, COMPUTE: 4 })
     const renderer = readyForShaderGeneration(

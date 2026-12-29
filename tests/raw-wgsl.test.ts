@@ -2,8 +2,7 @@ import { describe, expect, it } from 'vitest'
 
 import { COLOR_BLEED_WGSL } from '../src/atlas/gpuColorBleed.js'
 import { MIP_SPD_WGSL, MIP_WGSL } from '../src/atlas/gpuMipmaps.js'
-import { buildTier1JfaWgsl } from '../src/atlas/jfaWgslCore.js'
-import { buildFallbackJfaWgsl } from '../src/atlas/jfaWgslFallback.js'
+import { buildSepWgsl, buildTiledWgsl } from '../src/atlas/jfaWgslCore.js'
 import { minifySlugWgsl, SLUG_WGSL } from '../src/slug/vanillaCore.js'
 
 const CLOSES: Record<string, string> = { ')': '(', ']': '[', '}': '{' }
@@ -25,9 +24,17 @@ const texts: readonly (readonly [name: string, code: string])[] = [
   ['SLUG_WGSL', SLUG_WGSL],
   ['the minified SLUG_WGSL', minifySlugWgsl(SLUG_WGSL)],
   ...([8, 16] as const).flatMap((dim) => [
-    [`the tier-1 atlas passes at ${dim}`, buildTier1JfaWgsl(dim)] as const,
-    [`the wide tier-1 atlas passes at ${dim}`, buildFallbackJfaWgsl(dim, true)] as const,
-    [`the core atlas passes at ${dim}`, buildFallbackJfaWgsl(dim, false)] as const,
+    [`the tiled atlas pass at ${dim}`, buildTiledWgsl(dim)] as const,
+    [`the strip atlas pass at ${dim}`, buildTiledWgsl(dim, true)] as const,
+    ...[true, false].flatMap((px12) =>
+      [true, false].map(
+        (store) =>
+          [
+            `the ${px12 ? '12 px' : 'wide'} two-pass atlas at ${dim}, ${store ? 'stored' : 'resolved'}`,
+            buildSepWgsl(dim, px12, store),
+          ] as const,
+      ),
+    ),
   ]),
 ]
 

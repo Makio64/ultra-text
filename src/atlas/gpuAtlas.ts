@@ -3,7 +3,6 @@ import { gpuAtlasDevices } from './coldAtlas.js'
 import {
   CORE_WORKGROUP_DIMENSION,
   getJfaDeviceCache,
-  loadJfaWgsl,
   prepareJfaDevicePasses,
   selectAtlasMode,
   selectWorkgroupDimension,
@@ -250,15 +249,9 @@ export function prepareAtlasDevicePasses(
     mode === 'tiled12' && Boolean(existing?.built.sep12 ?? existing?.pending.sep12)
   const strip =
     !skipTiledAfterSep && expectedTexels > 0 && shouldUseTiledStrips(device, mode, side, side)
-  const loading = skipTiledAfterSep ? null : loadJfaWgsl(device, directStore, mode)
-  const run = () => {
-    if (signal?.aborted) return
-    const passes =
-      !skipTiledAfterSep && prepareJfaDevicePasses(device, workgroupDim, directStore, mode, strip)
-    if (warmBlitPipeline(device) || passes) device.queue.submit([])
-  }
-  if (loading) void loading.then(run, () => undefined)
-  else run()
+  const passes =
+    !skipTiledAfterSep && prepareJfaDevicePasses(device, workgroupDim, directStore, mode, strip)
+  if (warmBlitPipeline(device) || passes) device.queue.submit([])
 }
 
 /**

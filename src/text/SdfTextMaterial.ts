@@ -410,6 +410,7 @@ class SdfStreamFragmentNode extends Node {
   readonly #cv: UniformNode<'vec4', Vector4>
   readonly #dl: UniformNode<'vec4', Vector4> | null
   readonly #t: boolean
+  readonly #h: UniformNode<'vec4', Vector4> | null
 
   constructor(
     texNode: Node,
@@ -417,8 +418,10 @@ class SdfStreamFragmentNode extends Node {
     curve: UniformNode<'vec4', Vector4>,
     dilation: UniformNode<'vec4', Vector4> | null,
     hasTone: boolean,
+    high: UniformNode<'vec4', Vector4> | null,
   ) {
     super('vec4')
+    this.#h = high
     this.#tx = texNode
     this.#pm = params
     this.#cv = curve
@@ -437,6 +440,7 @@ class SdfStreamFragmentNode extends Node {
     p.c = this.#pm
     p.d = this.#cv
     if (this.#dl) p.e = this.#dl
+    if (this.#h) p.f = this.#h
     setupStreamVaryings(b, this.#t)
     return null
   }
@@ -457,23 +461,37 @@ class SdfStreamFragmentNode extends Node {
       `let pr=max(dot(${pm}.xy,st),1.0);let sb=${pm}.z*saturate(2.0-pr);`
     const covExpr = `saturate(fma(pr,d,min((sb+0.5)-pr*${pm}.w,0.0)))`
     const sampleBase = `let dx=dpdx(${uv});let dy=dpdy(${uv});`
+    const di = sn(p.e, 'vec4')
+    const dilate = `let act=pr<${di}.z;let rs=select(0.0,min(pr*${di}.x,${di}.y),act);`
+    const steepen = `let ic=1.0/select(1.0,clamp(pr-rs*2.0,0.25,1.0),act);`
+    let pre: string
+    let inner = p.e ? steepen : derivCore
+    let cov = p.e ? `saturate(fma(pr*ic,d,min(ic*((sb+rs)-pr*${pm}.w)+0.5,0.0)))` : covExpr
+    if (p.f) {
+      // 'high': four taps on a rotated grid, 1/8 and 3/8 of a pixel along each UV axis, each with
+      // half a pixel of ramp, from the mip level of that footprint.
+      const tap = (at: string) => `textureSampleLevel(${tex},${samp},at+sv*vec2f(${at}),lv).x`
+      pre =
+        `${sampleBase}${derivCore}${p.e ? dilate + steepen : 'const rs=0.0;const ic=1.0;'}` +
+        `let ax=${pm}.xy*st;let sv=(1.0/st)*0.125;let at=${uv}+dy*rs;` +
+        `let lv=log2(${sn(p.f, 'vec4')}.z/min(min(ax.x,ax.y),max(ax.x,ax.y)*0.5));` +
+        `let d=dot(saturate(2.0*pr*ic*vec4f(${tap('-1,-3')},${tap('3,-1')},${tap('-3,1')},${tap('1,3')})` +
+        `+min(2.0*ic*((sb+rs)-pr*${pm}.w)+0.5,0.0)),vec4f(0.25));`
+      inner = ''
+      cov = 'd'
+    } else {
+      pre = p.e
+        ? `${sampleBase}${derivCore}${dilate}let d=textureSample(${tex},${samp},${uv}+dy*rs).x;`
+        : `let d=textureSample(${tex},${samp},${uv}).x;${sampleBase}`
+    }
     let code: string
     if (!hasTone) {
-      code =
-        `let d=textureSample(${tex},${samp},${uv}).x;${sampleBase}` +
-        `var cov=0.0;if(d>0.0){${derivCore}cov=${covExpr};}`
+      code = `${pre}var cov=0.0;if(d>0.0){${inner}cov=${cov};}`
     } else {
       const terms = vary(b, 2, 'fragment')
-      const di = sn(p.e, 'vec4')
-      const pre = p.e
-        ? `${sampleBase}${derivCore}let act=pr<${di}.z;let rs=select(0.0,min(pr*${di}.x,${di}.y),act);let d=textureSample(${tex},${samp},${uv}+dy*rs).x;`
-        : `let d=textureSample(${tex},${samp},${uv}).x;${sampleBase}`
-      const inner = p.e
-        ? `let ic=1.0/select(1.0,clamp(pr-rs*2.0,0.25,1.0),act);let tz=select(0.0,${terms}.z,act);` +
-          `let cov=saturate(fma(pr*ic,d,min(ic*((sb+rs)-pr*${pm}.w)+0.5,0.0)));`
-        : `${derivCore}let tz=${terms}.z;let cov=${covExpr};`
       code =
         `${pre}var oa=0.0;if(d>0.0){${inner}` +
+        `let tz=${p.e ? `select(0.0,${terms}.z,act)` : `${terms}.z`};let cov=${cov};` +
         `if(cov>=1.0&&${ink}.a>=1.0){oa=1.0;}else if(cov>0.0){` +
         `let mk=fma(tz*cov,1.0-cov,cov);let mka=mk*${ink}.a;let y=${terms}.x*mka;` +
         `oa=min(1.0,mka*(${crv}.z+${terms}.y*fma(y,fma(y,0.305306011,${crv}.y),${crv}.x)));}}`
@@ -685,7 +703,11 @@ export class SdfTextMaterial extends GlyphTextMaterial {
     this.#vr?.value.set(
       m.#aw,
       m.#ah,
-      threshold >= 0.5 && m.#px > 0 ? m.#px * 0.5 + 0.75 + 0.006 * m.#bs : 0,
+      m.quality === 'high'
+        ? m.#px / 8
+        : threshold >= 0.5 && m.#px > 0
+          ? m.#px * 0.5 + 0.75 + 0.006 * m.#bs
+          : 0,
       0.54 + stem,
     )
     const z =
@@ -767,7 +789,7 @@ export class SdfTextMaterial extends GlyphTextMaterial {
     const tone = this.tone
     const motionKey = this.animated ? (this.#rm ? 'r' : 'm') : 's'
     this.#sharedKey = true
-    return `${this.type}:${this.#cs ? 1 : 0}:${motionKey}:${tone ? (tone.dilates ? 'd' : 't') : '0'}`
+    return `${this.type}:${this.#cs ? 1 : 0}:${motionKey}:${tone ? (tone.dilates ? 'd' : 't') : '0'}${this.quality === 'high' ? 'h' : ''}`
   }
 
   #cu(builder: NodeBuilder): boolean {
@@ -886,7 +908,9 @@ export class SdfTextMaterial extends GlyphTextMaterial {
     const isBatched = isBatchedGlyphGeometry(geom)
     const hasMotion = this.animated
     const hasRunMotion = hasMotion && this.#rm && (!geom || geom.hasAttribute('sdfRunMotion'))
-    const hasTrim = !hasRunMotion && (!geom || geom.hasAttribute('sdfTrim'))
+    // The mip levels of 'high' blur the field past the support box: its quads stay whole.
+    const high = this.quality === 'high'
+    const hasTrim = !high && !hasRunMotion && (!geom || geom.hasAttribute('sdfTrim'))
     const tone = this.tone
 
     // Every value below is written by `#fs` for the material an object draws with.
@@ -946,6 +970,7 @@ export class SdfTextMaterial extends GlyphTextMaterial {
       fragCurve,
       fragDilation,
       hasTone,
+      high ? (this.#vr ??= uv4()) : null,
     )
     const getOutput = b.context.getOutput
     b.stack.outputNode = getOutput ? getOutput(fragNode, builder) : fragNode
@@ -1023,17 +1048,17 @@ export class SdfTextMaterial extends GlyphTextMaterial {
     const shaped = typeof shapeTop === 'number'
     const isBlurred = blurred(options.atlas)
     const hasRunMotion = options.runMotion ?? options.textShaping === 'browser'
+    const high = options.quality === 'high'
     const staticCleanBase =
       !effects &&
       !layer &&
       !options.fill &&
       !options.vertex &&
-      !isBlurred &&
+      isBlurred === high &&
       !(options.tone !== false && shaped) &&
       !options.keepGlyph &&
       !options.billboard &&
-      options.sizeAttenuation !== false &&
-      (options.quality ?? 'standard') !== 'high'
+      options.sizeAttenuation !== false
     // Whether quads may shrink to their glyphs' support boxes (`sdfTrim`): effect quads reach
     // past the cell, standalone run motion omits `sdfTrim`, and mipmaps blur the field past the
     // box. Size-switched companions allocate `sdfTrim` alongside `sdfRunMotion` (7–8 VBs).
@@ -1287,7 +1312,6 @@ export class SdfTextMaterial extends GlyphTextMaterial {
           .and(sampleUv.y.greaterThanEqual(bounds.y))
           .and(sampleUv.x.lessThanEqual(bounds.z))
           .and(sampleUv.y.lessThanEqual(bounds.w))
-      const high = this.quality === 'high'
       // Plain beauty taps share a mip level. Clamped effect taps need the
       // original UV gradients to keep their footprint stable across cell edges.
       let sampleLevel: Node<'float'> | undefined

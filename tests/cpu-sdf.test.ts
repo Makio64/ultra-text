@@ -767,6 +767,36 @@ describe('encodeSdfFromAlpha', () => {
     }
   })
 
+  it('frees the WASM memory ten seconds after the last bake and compiles nothing for the next', async () => {
+    vi.resetModules()
+    const { encodeSdfWasm: encode, prewarmCpuSdfWasm: prewarm } =
+      await import('../src/atlas/cpuSdfWasm.js')
+    const Memory = vi.spyOn(WebAssembly, 'Memory')
+    const Module = vi.spyOn(WebAssembly, 'Module')
+    vi.useFakeTimers()
+    try {
+      const pixels = Uint8Array.from({ length: 32 * 32 }, (_, i) => (i % 7 === 0 ? 255 : i % 256))
+      const bake = () => encode(pixels, 32, 32, 8, 1, 0, 32)
+      expect(prewarm()).toBe(true)
+      vi.advanceTimersByTime(9_000)
+      const first = bake()
+      expect(first).not.toBeNull()
+      // Each bake starts the wait again.
+      vi.advanceTimersByTime(9_000)
+      expect(bake()).toEqual(first)
+      expect(Memory).toHaveBeenCalledTimes(1)
+      vi.advanceTimersByTime(10_000)
+      expect(vi.getTimerCount()).toBe(0)
+      expect(bake()).toEqual(first)
+      expect(Memory).toHaveBeenCalledTimes(2)
+      expect(Module).toHaveBeenCalledTimes(1)
+    } finally {
+      vi.useRealTimers()
+      vi.restoreAllMocks()
+      vi.resetModules()
+    }
+  })
+
   it('validates slice types, dimensions, combined byte length, and pxRange in encodeSdfFromRgbaSlices', () => {
     const empty = new Uint8ClampedArray(0)
     const onePx = new Uint8ClampedArray(4)

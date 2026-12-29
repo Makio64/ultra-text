@@ -196,7 +196,10 @@ function batchBlockKey(
   el: HTMLElement,
   cache: BatchKeyCache,
 ): string | undefined {
-  if (el.parentElement !== host || el.localName !== 'div') return
+  const parent = el.parentElement
+  // A group lays its labels out like the host.
+  if (parent !== host && parent?.parentElement?.parentElement !== host) return
+  if (el.localName !== 'div') return
   const rawStyle = el.getAttribute('style')
   const cls = el.getAttribute('class')
   const expectedAttrs = 1 + (rawStyle !== null ? 1 : 0) + (cls !== null ? 1 : 0)

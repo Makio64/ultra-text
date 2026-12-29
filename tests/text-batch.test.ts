@@ -304,6 +304,173 @@ describe('TextBatch', () => {
     }
   })
 
+  // The text of a page as a screen reader meets it.
+  const readLabels = (host: Element) =>
+    [...host.querySelectorAll('[data-text-block]')].map((el) => el.textContent)
+  const quiet = async () => {
+    await vi.advanceTimersByTimeAsync(3000)
+    await vi.dynamicImportSettled()
+    await vi.advanceTimersByTimeAsync(1000)
+  }
+
+  it.each([3, 200, 600])(
+    'keeps all %i labels readable and in order, and leaves the page alone at rest',
+    async (length) => {
+      vi.useFakeTimers()
+      const texts = Array.from({ length }, (_, i) => 'ABCD'[i % 4]! + 'ABCD'[(i >> 2) % 4]!)
+      const batch = await TextBatch.create(
+        makeRenderer(),
+        texts.map((text) => ({ text })),
+      )
+      const host = document.querySelector('[data-ultra-text-host]')!
+      const changes = new MutationObserver(() => undefined)
+      changes.observe(document, { attributes: true, childList: true, subtree: true })
+      try {
+        await quiet()
+        expect(readLabels(host)).toEqual(texts)
+        await batch.setText(1, (texts[1] = 'DC'))
+        expect(readLabels(host)).toEqual(texts)
+        await batch.setTexts([
+          [2, (texts[2] = 'BB')],
+          [length - 1, (texts[length - 1] = 'CD')],
+        ])
+        await quiet()
+        expect(readLabels(host)).toEqual(texts)
+        expect(changes.takeRecords()).toEqual([])
+      } finally {
+        changes.disconnect()
+        vi.useRealTimers()
+        batch.dispose()
+      }
+    },
+  )
+
+  it('lays out the labels after the first 250 in groups of their own', async () => {
+    const parent = document.body.appendChild(document.createElement('section'))
+    const texts = Array.from({ length: 600 }, (_, i) => 'ABCD'[i % 4]! + 'ABCD'[(i >> 2) % 4]!)
+    const batch = await TextBatch.create(
+      makeRenderer(),
+      texts.map((text, i) => (i === 300 ? { text, cssClass: 'own', css: 'color: red' } : { text })),
+      { parent, cssClass: 'base', css: 'font-size: 16px' },
+    )
+    const host = parent.querySelector<HTMLElement>('[data-ultra-text-host]')!
+    const boxes = [...host.children].slice(250) as HTMLElement[]
+    const sizes = () => boxes.map((box) => box.querySelectorAll('[data-text-block]').length)
+    expect(sizes()).toEqual([250, 100])
+    const box = boxes[0]!
+    expect(box.style.position).toBe('absolute')
+    // Without a width of its own, every label in it would wrap at its spaces.
+    expect([box.style.width, box.style.height]).toEqual(['100%', '100vh'])
+    // Only the box has a fixed height. Its content is laid out like that of the host.
+    const group = box.firstElementChild as HTMLElement
+    expect([group.style.position, group.style.height]).toEqual(['static', ''])
+    // With style containment, labels numbered by the page would start again at 1.
+    expect([box.style.contain, group.style.contain]).toEqual(['size layout paint', 'layout'])
+    // A page rule like `div { font-size: 90% }` counts once, for the host, and not again for these.
+    for (const el of [box, group]) {
+      expect([el.style[0], el.style.getPropertyValue('all')]).toEqual(['all', 'unset'])
+      expect(el.style.getPropertyPriority('all')).toBe('important')
+    }
+    for (const key of ['display', 'flexDirection', 'alignItems', 'width', 'whiteSpace'] as const)
+      expect(group.style[key], key).toBe(host.style[key])
+    expect(host.innerHTML).not.toMatch(/content-visibility|aria-hidden|hidden|inert/)
+
+    // An edit is measured in its place.
+    const own = host.querySelector('.own')!
+    const markup = own.outerHTML
+    let measured = ''
+    mocks.snapshot.mockImplementationOnce((el) => {
+      measured = `${el.parentElement === group}${el.outerHTML}`
+      return makeSnapshot(el.textContent)
+    })
+    const before = texts[300]!
+    await batch.setText(300, (texts[300] = 'DC'))
+    expect(measured).toBe(`true${markup.replace(before, 'DC')}`)
+
+    expect(await batch.add({ text: 'DDD', cssClass: 'own' })).toBe(600)
+    expect(sizes()).toEqual([250, 101])
+    expect(batch.stats).toMatchObject({ items: 601, visibleItems: 601, glyphs: 1203 })
+    expect(await batch.remove(0)).toBe(true)
+    expect(await batch.remove(0)).toBe(false)
+    await expect(batch.setText(0, 'A')).rejects.toThrow('removed')
+    expect(readLabels(host)).toEqual([...texts.slice(1), 'DDD'])
+    batch.dispose()
+    expect(parent.childElementCount).toBe(0)
+  })
+
+  it('starts a group with the 251st label, once, also when adding it fails', async () => {
+    const batch = await TextBatch.create(
+      makeRenderer(),
+      Array.from({ length: 249 }, () => ({ text: 'AB' })),
+    )
+    const host = document.querySelector('[data-ultra-text-host]')!
+    await batch.add({ text: 'B' })
+    expect(host.childElementCount).toBe(250)
+    for (let i = 0; i < 2; i++) {
+      mocks.snapshot.mockImplementationOnce(() => {
+        throw new Error('no layout')
+      })
+      await expect(batch.add({ text: 'C' })).rejects.toThrow('no layout')
+    }
+    expect(await batch.add({ text: 'D' })).toBe(250)
+    expect(host.childElementCount).toBe(251)
+    expect(host.lastElementChild!.firstElementChild!.childElementCount).toBe(1)
+    expect(readLabels(host).slice(248)).toEqual(['AB', 'B', 'D'])
+    batch.dispose()
+  })
+
+  it('puts the old text back when the first edit after a rest fails', async () => {
+    vi.useFakeTimers()
+    const batch = await TextBatch.create(makeRenderer(), [{ text: 'AB' }, { text: 'CD' }])
+    try {
+      await quiet()
+      const host = document.querySelector('[data-ultra-text-host]')!
+      mocks.snapshot.mockImplementationOnce(() => {
+        throw new Error('no layout')
+      })
+      await expect(batch.setText(1, 'DD')).rejects.toThrow('no layout')
+      expect(readLabels(host)).toEqual(['AB', 'CD'])
+      expect(batch.stats.glyphs).toBe(4)
+    } finally {
+      vi.useRealTimers()
+      batch.dispose()
+    }
+  })
+
+  it('leaves no timer behind when the first onChange fails', async () => {
+    vi.useFakeTimers()
+    try {
+      const onChange = () => {
+        throw new Error('no')
+      }
+      const created = TextBatch.create(makeRenderer(), [{ text: 'AB' }], { onChange })
+      await expect(created).rejects.toThrow('no')
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it.each([
+    ['an edit', (batch: TextBatch) => batch.setText(0, 'BA')],
+    ['turning on motion', (batch: TextBatch) => batch.setMotion({ mode: 'slide-up' })],
+  ])('rests again three seconds after %s', async (_, change) => {
+    vi.useFakeTimers()
+    try {
+      const batch = await TextBatch.create(makeRenderer(), [{ text: 'AB' }])
+      await quiet()
+      expect(vi.getTimerCount()).toBe(0)
+      await change(batch)
+      await vi.advanceTimersByTimeAsync(2900)
+      expect(vi.getTimerCount()).toBe(1)
+      await quiet()
+      expect(vi.getTimerCount()).toBe(0)
+      batch.dispose()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('keeps ordinary DOM measurement by default and validates the layout mode', async () => {
     const batch = await TextBatch.create(makeRenderer(), [{ text: '12' }], {
       extraGlyphs: tabular.extraGlyphs,

@@ -1,16 +1,13 @@
-import { buildTier1JfaWgsl, buildTiled12StripWgsl } from './jfaWgslCore.js'
-import type { buildFallbackJfaWgsl } from './jfaWgslFallback.js'
+import { buildSepWgsl, buildTiledWgsl } from './jfaWgslCore.js'
 
 export const mipCount = (w: number, h: number, mipmaps: boolean): number =>
   mipmaps ? Math.floor(Math.log2(Math.max(w, h))) + 1 : 1
 
 export const MIN_WORKGROUP_DIMENSION = 8
 export const CORE_WORKGROUP_DIMENSION = 16
-export const SEED_BYTES_PER_TEXEL = 4
 export const COMPUTE_STORAGE_BUFFERS = 1
 export const FRAGMENT_STORAGE_BUFFERS = 1
 export const TILED_DEFAULT_PX_RANGE = 12
-export const TILED_MAX_PX_RANGE = 32
 export const TILED_MAX_TEXELS = 1_048_576
 export const TILED_STRIP_MIN_TEXELS = 65_536
 /**
@@ -23,7 +20,7 @@ export const TILED_STRIP_MIN_TEXELS = 65_536
 export const TILED_SINGLE_UPLOAD_MAX_TEXELS = TILED_MAX_TEXELS
 export const GLOBAL_MAX_EDT_RADIUS = 65
 
-export type AtlasModeKind = 'sep12' | 'tiled12' | 'tiled32' | 'multi'
+export type AtlasModeKind = 'sep12' | 'tiled12' | 'multi'
 
 export type AtlasErrorFilter = 'validation' | 'out-of-memory' | 'internal'
 
@@ -75,10 +72,11 @@ export interface CommonCommandEncoderLike {
     end(): void
   }
   beginRenderPass(descriptor: {
-    colorAttachments: { view: unknown; loadOp: 'clear'; storeOp: 'store' }[]
+    colorAttachments: { view: unknown; loadOp: 'clear' | 'load'; storeOp: 'store' }[]
   }): {
     setPipeline(pipeline: CommonPipelineLike): void
     setBindGroup(index: number, bindGroup: unknown): void
+    setScissorRect?(x: number, y: number, width: number, height: number): void
     draw(vertexCount: number): void
     end(): void
   }
@@ -135,24 +133,39 @@ export interface CommonJfaPipelines {
   readonly passes: readonly CommonPipelineLike[]
 }
 
+/**
+ * Seeds of a two-pass atlas live in a ring of rows: a band of rows is written, read by the second
+ * pass, and its place is used again. The buffer then stops growing with the atlas.
+ */
+export const SEED_RING_BYTES = 4 * 1024 * 1024
+const SEED_RING_MIN_ROWS = 256
+
+export interface SeedRing {
+  /** Size of the buffer. */
+  readonly bytes: number
+  /** What a row's number is masked with to find its place. */
+  readonly mask: number
+  /** Rows the second pass writes at a time: whole workgroups, also of the 4-row first pass. */
+  readonly band: number
+}
+
+export function seedRing(width: number, height: number, radius: number): SeedRing {
+  const fits = Math.floor(Math.log2(SEED_RING_BYTES / (width * 4)))
+  const rows = Math.max(SEED_RING_MIN_ROWS, 2 ** fits)
+  return rows >= height
+    ? { bytes: width * height * 4, mask: 2 ** Math.ceil(Math.log2(height)) - 1, band: height }
+    : {
+        bytes: width * rows * 4,
+        mask: rows - 1,
+        band: Math.floor((rows - 2 * radius - 3) / 16) * 16,
+      }
+}
+
 function bufferFits(limits: AtlasDeviceLimitsLike, bytes: number): boolean {
   return (
     (limits.maxStorageBufferBindingSize === undefined ||
       bytes <= limits.maxStorageBufferBindingSize) &&
     (limits.maxBufferSize === undefined || bytes <= limits.maxBufferSize)
-  )
-}
-
-export function storageBufferFits(
-  limits: AtlasDeviceLimitsLike | undefined,
-  width: number,
-  height: number,
-): boolean {
-  if (!limits || width <= 0 || height <= 0) return true
-  const storageStage = limits.maxStorageBuffersPerShaderStage
-  return (
-    (storageStage === undefined || storageStage >= COMPUTE_STORAGE_BUFFERS) &&
-    bufferFits(limits, width * height * SEED_BYTES_PER_TEXEL)
   )
 }
 
@@ -168,7 +181,7 @@ export function canUseGpuColorBleed(
     (limits.maxComputeWorkgroupSizeX ?? 256) >= 64 &&
     (limits.maxStorageBuffersPerShaderStage ?? 8) >= 2 &&
     (limits.maxStorageBuffersInFragmentStage ?? 8) >= 2 &&
-    bufferFits(limits, width * height * SEED_BYTES_PER_TEXEL)
+    bufferFits(limits, width * height * 4)
   )
 }
 
@@ -179,27 +192,17 @@ export function selectAtlasMode(
   width = 0,
   height = 0,
 ): AtlasModeKind {
-  if (!directStore) return 'multi'
-  const workgroupDim = selectWorkgroupDimension(limits)
-  if (pxRange === undefined || pxRange <= TILED_DEFAULT_PX_RANGE) {
-    if (
-      workgroupDim === CORE_WORKGROUP_DIMENSION &&
-      (limits?.maxComputeWorkgroupSizeX ?? 256) >= 64 &&
-      width * height > TILED_MAX_TEXELS &&
-      storageBufferFits(limits, width, height)
-    ) {
-      return 'sep12'
-    }
-    return 'tiled12'
-  }
-  const tiled32WgBytes = workgroupDim === CORE_WORKGROUP_DIMENSION ? 13_264 : 9_056
+  if (pxRange !== undefined && pxRange > TILED_DEFAULT_PX_RANGE) return 'multi'
   if (
-    pxRange <= TILED_MAX_PX_RANGE &&
-    !storageBufferFits(limits, width, height) &&
-    (limits?.maxComputeWorkgroupStorageSize ?? 16_384) >= tiled32WgBytes
+    (!directStore ||
+      (width * height > TILED_MAX_TEXELS &&
+        (limits?.maxStorageBuffersPerShaderStage ?? 8) >= COMPUTE_STORAGE_BUFFERS)) &&
+    selectWorkgroupDimension(limits) === CORE_WORKGROUP_DIMENSION &&
+    (limits?.maxComputeWorkgroupSizeX ?? 256) >= 64
   ) {
-    return 'tiled32'
+    return 'sep12'
   }
+  if (directStore) return 'tiled12'
   return 'multi'
 }
 
@@ -241,8 +244,7 @@ export function checkCommonAtlasLimits(
     throw new RangeError(`${caller}: pxRange exceeds fixed-point jump range${cpuHint}`)
   }
   if (!limits) return
-  const tiledOnly =
-    mode !== undefined ? mode === 'tiled12' || mode === 'tiled32' : directStore && radius <= 7
+  const tiledOnly = mode !== undefined ? mode === 'tiled12' : directStore && radius <= 7
   const requireLimit = (name: keyof AtlasDeviceLimitsLike, need: number) => {
     const value = limits[name]
     if (value !== undefined && value < need) {
@@ -269,7 +271,7 @@ export function checkCommonAtlasLimits(
     if (limits.maxBufferSize !== undefined && 16 > limits.maxBufferSize) throw storageErr()
     return
   }
-  if (!bufferFits(limits, width * height * SEED_BYTES_PER_TEXEL)) throw storageErr()
+  if (!bufferFits(limits, seedRing(width, height, radius).bytes)) throw storageErr()
 }
 
 export function openErrorScopes(device: {
@@ -332,7 +334,7 @@ export function getJfaLayouts(device: CommonJfaDeviceLike): JfaPipelineLayouts |
       {
         binding: 0,
         visibility,
-        buffer: { type: 'uniform', minBindingSize: kind === 'tiledStrip' ? 32 : 16 },
+        buffer: { type: 'uniform', minBindingSize: kind === 'tiled' ? 16 : 32 },
       },
       kind === 'resolve' || kind === 'sepVertStore'
         ? { binding: 1, visibility, buffer: { type: 'read-only-storage' } }
@@ -483,13 +485,11 @@ export interface ColorBleedDeviceLike extends JfaDeviceFull {
   }
 }
 
-/** A device's atlas passes: one shader module, and the passes of each mode made from it so far. */
+/** A device's atlas passes: the shader module and the passes of each mode used so far. */
 export interface JfaDeviceCache {
   readonly workgroupDim: 8 | 16
   readonly directStore: boolean
-  wideTiled: boolean
-  module?: unknown
-  stripModule?: unknown
+  readonly modules: Partial<Record<AtlasModeKind | 'tiledStrip', unknown>>
   readonly layouts: JfaPipelineLayouts | null
   readonly built: Partial<Record<AtlasModeKind | 'tiledStrip', CommonJfaPipelines>>
   readonly pending: Partial<
@@ -500,7 +500,7 @@ export interface JfaDeviceCache {
 }
 
 const jfaDeviceCaches = new WeakMap<object, JfaDeviceCache>()
-const JFA_MODE_BIT: Record<AtlasModeKind, number> = { sep12: 1, tiled12: 2, tiled32: 4, multi: 8 }
+const JFA_MODE_BIT: Record<AtlasModeKind, number> = { sep12: 1, tiled12: 2, multi: 8 }
 const jfaProvenBit = (mode: AtlasModeKind, strip: boolean): number =>
   strip ? JFA_MODE_BIT[mode] << 4 : JFA_MODE_BIT[mode]
 const PREWARMED_ATLAS_KEY = Symbol.for('ultraTextPrewarmedAtlas')
@@ -518,28 +518,6 @@ interface PrewarmedTiledEntry {
 interface PrewarmedAtlasMap {
   readonly tiledStrip?: PrewarmedTiledEntry
   readonly tiled12?: PrewarmedTiledEntry
-}
-
-/** The WGSL that only some devices and modes need, once {@link loadJfaWgsl} has fetched it. */
-let fallbackWgsl: typeof buildFallbackJfaWgsl | undefined
-
-function needsWideTiled(device: CommonJfaDeviceLike, mode: AtlasModeKind): boolean {
-  return mode === 'tiled32' || (mode !== 'tiled12' && !storageBufferFits(device.limits, 4096, 4096))
-}
-
-/**
- * Fetches the WGSL of the passes a device makes for `mode` when the core module does not hold it:
- * the resolve render pass, or the wide tiled kernel. `undefined` when there is nothing to wait for.
- */
-export function loadJfaWgsl(
-  device: CommonJfaDeviceLike,
-  directStore: boolean,
-  mode: AtlasModeKind,
-): Promise<void> | undefined {
-  if (fallbackWgsl || (directStore && !needsWideTiled(device, mode))) return undefined
-  return import('./jfaWgslFallback.js').then((mod) => {
-    fallbackWgsl = mod.buildFallbackJfaWgsl
-  })
 }
 
 /** The device's passes, if it has any and they were made for the same limits and features. */
@@ -564,21 +542,14 @@ function ensureJfaModule(
   mode: AtlasModeKind,
   strip = false,
 ): unknown {
-  if (strip) {
-    return (cache.stripModule ??= device.createShaderModule({
-      label: 'ultra-text atlas strip',
-      code: buildTiled12StripWgsl(cache.workgroupDim),
-    }))
-  }
-  const wideTiled = needsWideTiled(device, mode)
-  if (cache.module && (!wideTiled || cache.wideTiled)) return cache.module
-  const combinedWide = cache.wideTiled || wideTiled
-  const code =
-    cache.directStore && !combinedWide
-      ? buildTier1JfaWgsl(cache.workgroupDim)
-      : fallbackWgsl!(cache.workgroupDim, cache.directStore, combinedWide)
-  cache.wideTiled = combinedWide
-  return (cache.module = device.createShaderModule({ label: 'ultra-text atlas', code }))
+  const key = strip ? 'tiledStrip' : mode
+  return (cache.modules[key] ??= device.createShaderModule({
+    label: strip ? 'ultra-text atlas strip' : 'ultra-text atlas',
+    code:
+      mode === 'tiled12'
+        ? buildTiledWgsl(cache.workgroupDim, strip)
+        : buildSepWgsl(cache.workgroupDim, mode === 'sep12', cache.directStore),
+  }))
 }
 
 function getPrewarmedTiled(
@@ -659,8 +630,7 @@ function adoptPrewarmedTiled(cache: JfaDeviceCache, device: JfaDeviceFull, strip
   const entry = getPrewarmedTiled(device, cache.workgroupDim, cache.directStore, strip)
   if (!entry) return
   consumedPrewarmedTiled.add(entry)
-  if (strip) cache.stripModule = entry.module
-  else cache.module ??= entry.module
+  cache.modules[key] ??= entry.module
   const hasLayouts = entry.groupLayout != null && entry.pipelineLayout != null
   if (hasLayouts) cache.layouts?.seedTiled(entry.groupLayout, entry.pipelineLayout, strip)
   let prewarmFailed = false
@@ -691,11 +661,7 @@ function adoptPrewarmedTiled(cache: JfaDeviceCache, device: JfaDeviceFull, strip
       prewarmFailed = true
       setFlags((f) => f & ~bit)
       clearPendingJfa(cache, key, adopted)
-      if (strip) {
-        if (cache.stripModule === entry.module) cache.stripModule = undefined
-      } else if (cache.module === entry.module) {
-        cache.module = undefined
-      }
+      if (cache.modules[key] === entry.module) cache.modules[key] = undefined
       if (hasLayouts) cache.layouts?.clearTiled(entry.groupLayout, entry.pipelineLayout, strip)
       return supportsAsyncAtlasPipelines(device, cache.directStore)
         ? startAsyncJfaPipelines(device, cache.workgroupDim, cache.directStore, 'tiled12', strip)
@@ -720,7 +686,7 @@ export function getOrCreateJfaDeviceCache(
     cache = {
       workgroupDim,
       directStore,
-      wideTiled: false,
+      modules: {},
       layouts: getJfaLayouts(device),
       built: {},
       pending: {},
@@ -742,7 +708,6 @@ const MODE_PASSES: Record<
   ],
   tiled12: [['tiled', 'tiledStoreMain']],
   tiledStrip: [['tiledStrip', 'tiledStoreStripMain']],
-  tiled32: [['tiled', 'tiledStoreWideMain']],
   multi: [
     ['sepHoriz', 'sepHorizMain'],
     ['sepVertStore', 'sepVertStoreMain'],
