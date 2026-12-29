@@ -105,20 +105,40 @@ describe('fonts that captures share', () => {
     expect(letter('16px Arial').key).toBe(letter('40px Arial').key)
   })
 
-  it('shares fallback glyphs across optical sizes while keeping Latin cuts distinct', () => {
-    const root = document.body.appendChild(document.createElement('section'))
-    root.lang = 'zh-Hans'
-    root.innerHTML = [13, 20, 40]
-      .map(
-        (size) =>
-          `<p data-sdf-block style="font: 200 ${size}px Optical">A\u5ead\u{1f33f}\u0915</p>`,
-      )
-      .join('')
-    const { requests } = collectDomSnapshot(root, { extraGlyphs: '\u77f3\u{1f344}' })
-    const count = (letter: string) => requests.filter((r) => r.character === letter).length
-    const letters = ['A', '\u5ead', '\u{1f33f}', '\u0915', '\u77f3', '\u{1f344}']
-    expect(letters.map(count)).toEqual([3, 1, 1, 1, 1, 1])
-  })
+  it.each(['range', 'pretext'] as const)(
+    'shares fallback glyphs across optical sizes while keeping Latin cuts distinct (%s)',
+    async (layoutEngine) => {
+      const root = document.body.appendChild(document.createElement('section'))
+      root.lang = 'zh-Hans'
+      root.innerHTML = [13, 20, 40]
+        .map(
+          (size) =>
+            `<p data-sdf-block style="font: 200 ${size}px Optical">A\u5ead\u{1f33f}\u09151\ufe0f\u20e3</p>`,
+        )
+        .join('')
+      const { requests } = await collectDomSnapshot(root, {
+        // The first of them again as an extra letter.
+        extraGlyphs: '\u77f3\u{1f344}\u5ead',
+        layoutEngine,
+      })
+      const count = (letter: string) => requests.filter((r) => r.character === letter).length
+      const letters = ['A', '\u5ead', '\u{1f33f}', '\u0915', '\u77f3', '\u{1f344}']
+      expect(letters.map(count)).toEqual([3, 1, 1, 1, 1, 1])
+      // A keycap starts with a digit, which alone has a drawing for each size.
+      expect(count('1\ufe0f\u20e3')).toBe(1)
+    },
+  )
+
+  it.each(['range', 'pretext'] as const)(
+    'makes one font for all the letters that share it (%s)',
+    async (layoutEngine) => {
+      const root = document.body.appendChild(document.createElement('section'))
+      root.innerHTML = '<p data-sdf-block style="font: 200 16px Optical">\u5ead\u82d4\u77f3</p>'
+      const { requests } = await collectDomSnapshot(root, { layoutEngine })
+      expect(requests).toHaveLength(3)
+      expect(new Set(requests.map(({ font }) => font)).size).toBe(1)
+    },
+  )
 
   it('keeps distinct weights and languages when sharing a fallback glyph', () => {
     const root = document.body.appendChild(document.createElement('section'))

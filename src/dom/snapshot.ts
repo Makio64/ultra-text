@@ -4141,19 +4141,34 @@ export const localizedFont = (
  * East, South and Southeast Asian scripts and emoji do not.
  */
 const hasOneCut = (character: string): boolean =>
-  /[\u0900-\u109f\u1100-\u11ff\u1780-\u17ff]/.test(character) || isEmojiGrapheme(character)
+  // A single ASCII character is the most common one, and never shared. Keycap emoji start with one.
+  (character > '\x7f' || character.length > 1) &&
+  (CJK_GLYPH.test(character) ||
+    /[\u0900-\u109f\u1100-\u11ff\u1780-\u17ff]/.test(character) ||
+    isEmojiGrapheme(character))
 
 /** @internal A batch reserving Latin letters still needs the original optical sizes. */
 export const sourceFonts = new WeakMap<FontStyleSnapshot, FontStyleSnapshot>()
 
+/** The shared font of each font with optical sizes. Letters ask for it one by one. */
+const fallbackFonts = new WeakMap<FontStyleSnapshot, FontStyleSnapshot>()
+
 function fallbackFont(font: FontStyleSnapshot): FontStyleSnapshot {
   if (!font.opticalSize) return font
-  // Remove only the final size, before any language tag. A weight can start with the same digits.
-  const key = font.key.replace(/\|\d+(\|lang=[^|]*)?$/, '$1')
-  const shared = { ...font, key, opticalSize: 0 }
-  sourceFonts.set(shared, font)
+  let shared = fallbackFonts.get(font)
+  if (!shared) {
+    // Remove only the final size, before any language tag. A weight can start with the same digits.
+    const key = font.key.replace(/\|\d+(\|lang=[^|]*)?$/, '$1')
+    shared = { ...font, key, opticalSize: 0 }
+    fallbackFonts.set(font, shared)
+    sourceFonts.set(shared, font)
+  }
   return shared
 }
+
+/** The font a letter shares with the other sizes of a text, where its face has one cut for all. */
+const sharedFont = (font: FontStyleSnapshot, character: string): FontStyleSnapshot =>
+  font.opticalSize && hasOneCut(character) ? fallbackFont(font) : font
 
 /**
  * @internal Keep CJK language variants distinct. Cache one fallback per script group so a run of
@@ -5234,7 +5249,7 @@ export function collectDomSnapshotSync(
       return { owner: r[2], inline: r[15]! }
     },
     transformSeed,
-    requestKey,
+    (font, keys, character) => requestKey(sharedFont(font, character), keys, character),
     parsePx,
     (style, size) => formatCanvasFont(fontParts(style), size),
     (context, font, fontSize) => fontMetrics(context, font, fontSize, metricsByFont),
@@ -6191,7 +6206,7 @@ export function collectDomSnapshotSync(
       const fonts = single ? [single] : cjk && extraCjk ? extraCjk.values() : fontEntries.values()
       for (const [font] of fonts) {
         if (!emoji && /\bemoji\b/i.test(font.family)) continue
-        const own = !pretext && (cjk || hasOneCut(character)) ? fallbackFont(font) : font
+        const own = sharedFont(font, character)
         requestKey(
           owner && cjk ? localizedFont(own, languageOf(owner)) : own,
           undefined!,
