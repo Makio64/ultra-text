@@ -18,7 +18,6 @@ import {
   EXTRA_GLYPHS_SELECTOR,
   LEGACY_DEPTH_ATTRIBUTE,
   LEGACY_EXTRA_GLYPHS_ATTRIBUTE,
-  MAX_SHARED_FONT_CACHES,
   SINGLE_CHAR,
   allocateSnapEpoch,
   cachedBlockTemplates,
@@ -41,15 +40,14 @@ import {
   fontParts,
   fontRequestKey,
   fontsReadyState,
-  familyLanguage,
   getSharedReqEntry,
+  inlineStyleOf,
   inset,
   isHidden,
   isNativeFn,
   kernFastWords,
   languageOf,
   offLayoutGrid,
-  parsePx,
   pendingMultiRoots,
   physicalAlign,
   readFont,
@@ -60,7 +58,7 @@ import {
   shapedRequestKey,
   shapesClusters,
   sharedReqCaches,
-  sharedWidthTables,
+  tmplPrefixOf,
   type BlockBox,
   type BlockStyle,
   type CachedFastTextGlyphs,
@@ -410,8 +408,6 @@ const hasAttr = (el: Element, a: string, b: string): boolean =>
   el.hasAttribute(a) || el.hasAttribute(b)
 const depthAttrOf = (el: Element): string | null =>
   el.getAttribute(DEPTH_ATTRIBUTE) ?? el.getAttribute(LEGACY_DEPTH_ATTRIBUTE)
-const tmplPrefixOf = (h: number, left: number, ds: number, inv: number, o: DomSdfOptions): string =>
-  `${h}|${left}|${ds}|${inv}|${o.bakeSize ?? 96}|${o.cjkLineBreaking !== false}|${o.rtlReflow !== false}|${o.textBackend ?? 'sdf'}|${shapesClusters(o)}`
 
 function resolveRootInvariant(
   root: HTMLElement,
@@ -709,6 +705,8 @@ function commitIncSnapshot(
     requests,
     atlasSignature,
     lineCount,
+    // The scale and the layout grid are those of the capture before, or it is made anew.
+    layoutScale: (prevSnapshot as { readonly layoutScale?: number }).layoutScale,
   } as DomLayoutSnapshot
   snapshotFlags.set(
     snapshot,
@@ -1229,7 +1227,7 @@ function runZeroLayoutNowrapBlock(
 }
 
 const layoutStyleSig = (s: CSSStyleDeclaration): string =>
-  `${s.fontFamily}|${s.fontWeight}|${s.fontStyle}|${s.fontStretch}|${s.fontVariant}|${s.fontKerning}|${s.fontFeatureSettings}|${s.fontVariationSettings}|${s.fontOpticalSizing}|${s.letterSpacing}|${s.wordSpacing}|${s.whiteSpace}|${s.textAlign}|${s.textAlignLast}|${s.direction}`
+  `${Object.values(fontParts(s)).join('|')}|${s.letterSpacing}|${s.wordSpacing}|${s.whiteSpace}|${s.textAlign}|${s.textAlignLast}|${s.direction}`
 
 function buildInlineFromStyle(
   document: Document,
@@ -1242,42 +1240,15 @@ function buildInlineFromStyle(
   me: ReturnType<typeof createMeasureEnv>,
   element: Element,
 ): InlineStyle {
-  const parts = fontParts(style)
-  const [font, layoutFont] = readFont(style, parts, bakeSize, familyLanguage(parts[0], element))
-  const size = font.size
-  let wt = sharedWidthTables.get(layoutFont)
-  if (!wt) {
-    if (sharedWidthTables.size >= MAX_SHARED_FONT_CACHES) sharedWidthTables.clear()
-    wt = [new Map<string, number>(), new Float64Array(128).fill(-1), new Map<number, number>()]
-    sharedWidthTables.set(layoutFont, wt)
-  }
-  const [widths, asciiWidths, pairWidths] = wt
-  const space = me[2](layoutFont, widths, asciiWidths, ' ')
-  const shared = getSharedReqEntry(sharedReqCaches, font, textBackend)
-  const spacing = parsePx(style.letterSpacing, 0, size)
-  const wordSpacing = parsePx(style.wordSpacing, 0, size)
-  const whiteSpace = style.whiteSpace
-  return [
+  return inlineStyleOf(
+    readFont(style, element, bakeSize, textBackend, me),
+    style,
+    invScale,
     [],
-    font,
-    undefined!,
-    shared[3],
-    shared[4],
-    size * invScale,
-    layoutFont,
-    widths,
-    asciiWidths,
-    pairWidths,
-    spacing,
-    wordSpacing,
-    space && (space + spacing + wordSpacing) * invScale,
-    whiteSpace !== 'normal' && /pre(?!-l)|bre/.test(whiteSpace),
-    whiteSpace === 'pre-line',
     cssColorToSrgba(document, style.color, opacity),
     textDepth,
     null,
-    `${layoutFont}|${spacing}|${wordSpacing}|${style.direction}`,
-  ]
+  )
 }
 
 const sameBox4 = (
@@ -1481,7 +1452,7 @@ function makeIncRangeCtx(
     true,
     0,
     false,
-    true,
+    undefined,
     false,
     0,
     '',
@@ -2174,6 +2145,10 @@ function runSingleBlockIncremental(
       if (mr[20]) grid[3] = true
     }
   }
+  // A forced break before a piece, such as the edge of a list item, is part of the page's structure.
+  const enterRun = (run: SingleBlockRun): void => {
+    if (run[15] & 2 && !run[3][14]) rs[39] = true
+  }
   const runRebuilt = (k: number): boolean => {
     const run = runs[k]!
     const tn = liveNodes[k]!
@@ -2181,6 +2156,7 @@ function runSingleBlockIncremental(
     const runStart = builtRuns.length
     const ncIdx = rs[22].length
     const replays = rs[23].length
+    enterRun(run)
     if (!runFastTextNode(rs, run[3], tn, txt, runStart)) return false
     if (builtRuns.length > runStart && run[9] > 0 && rs[53] !== run[9]) return false
     applyRunBo(builtRuns, runStart, run[8])
@@ -2234,9 +2210,10 @@ function runSingleBlockIncremental(
               if (pr[19]) grid[2] = true
               if (pr[20]) grid[3] = true
             }
-            builtRuns.push({ ...pGlyph, lineBottom: pGlyph.lineBottom + shiftY, clip })
-            hasSentinelPrefix = true
             const lCn = lastPrefix[4]
+            // Read from its line, as the text after it is: moved by shiftY it could be a rounding step off.
+            builtRuns.push({ ...pGlyph, lineBottom: (liveRootBottom - lCn[25]) * invScale, clip })
+            hasSentinelPrefix = true
             rs[44] = true
             rs[45] = lCn[24]
             rs[46] = lCn[25]
@@ -2342,6 +2319,7 @@ function runSingleBlockIncremental(
             rs[44] &&
             Math.min(lr0.bottom, rs[46]) - Math.max(lr0.top, rs[45]) >
               Math.min(lr0.height, rs[47]) * 0.5
+          enterRun(run)
           const leadSpace = word[5] === 1 || (word[5] === 2 && !inline[14])
           const hasLeadGap = leadSpace && !rs[37] && (!rs[44] || sharesLinePrev)
           const fastFlags =
@@ -2445,9 +2423,13 @@ function runSingleBlockIncremental(
               if (sameBlk && !lineChanged) {
                 fixPrevAdv(prevG, firstOx, curGap !== 0 || curAfterSpace)
               }
-              const soft = !sameBlk || (curAfterSpace && !(curForced && lineChanged))
+              const hard = curForced && lineChanged
+              const wrapped = lineChanged && !hard && !curAfterSpace && firstOx <= prevG.originX
+              const soft = !sameBlk || wrapped || (curAfterSpace && !hard)
               const addGap =
-                curGap && soft && lineChanged && prevG.shapeGroup === undefined ? curGap : 0
+                (wrapped || curGap) && soft && lineChanged && prevG.shapeGroup === undefined
+                  ? curGap
+                  : undefined
               curGap = 0
               curForced = false
               curAfterSpace = false
@@ -2472,14 +2454,14 @@ function runSingleBlockIncremental(
                   lineBottom,
                   (charW[ci]! + letterSpacing) * invScale,
                   0,
-                  isFirst ? (soft ? 'soft' : lineChanged ? 'hard' : 'none') : 'none',
+                  isFirst ? (soft ? 'soft' : hard ? 'hard' : 'none') : 'none',
                   clip,
                   color,
                   seq++,
                   z,
                   run[8],
                 )
-                if (isFirst && addGap) lastG.gapBefore = addGap
+                if (isFirst && addGap !== undefined) lastG.gapBefore = addGap
                 builtRuns.push(lastG)
               }
             }
@@ -2561,7 +2543,7 @@ function runSingleBlockIncremental(
             rs[38] = trailSpace ? space : 0
             rs[37] = trailSpace
             rs[41] = !trailSpace
-            if (!trailSpace) rs[39] = false
+            rs[39] = false
           }
           if (synced) break
         }
@@ -3455,7 +3437,7 @@ export function collectDomSnapshotIncremental(
         requestKey,
       )
       if (!runFastTextNode(rs, inline, textNode, textData, 0)) {
-        runSlowRangeTextNode(rs, inline, textNode, block, 1, textData, undefined, 0)
+        runSlowRangeTextNode(rs, inline, textNode, block, textData, undefined, 0)
       }
       if (dirtyGlyphs.length > 0 && rs[53] !== entry[16]) {
         return fullCapture()
@@ -3507,7 +3489,7 @@ export function collectDomSnapshotIncremental(
         grid[2],
         grid[3],
         reqList.length > 0 ? reqList : [],
-        rs[57],
+        rs[31],
       ])
     }
     if (nextOffCssCount > 0 !== offCssCount > 0 || nextOffDevCount > 0 !== offDevCount > 0) {

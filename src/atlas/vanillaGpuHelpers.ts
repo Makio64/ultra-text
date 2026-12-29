@@ -168,12 +168,12 @@ export interface VanillaSdfAtlas {
 }
 
 export function resolveGpuDevice(source: VanillaGpuDeviceSource): VanillaGpuDevice | null {
-  if (!source || typeof source !== 'object') return null
-  if ('createTexture' in source && typeof source.createTexture === 'function') return source
-  if ('device' in source && source.device && typeof source.device.createTexture === 'function') {
-    return source.device
-  }
-  return null
+  const candidates = [source, (source as { device?: VanillaGpuDevice } | null)?.device]
+  return (
+    (candidates as (VanillaGpuDevice | null | undefined)[]).find(
+      (candidate) => typeof candidate?.createTexture === 'function',
+    ) ?? null
+  )
 }
 
 export const DEFAULT_BUF_USAGE = { COPY_SRC: 4, COPY_DST: 8, UNIFORM: 64, STORAGE: 128 }

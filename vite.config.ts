@@ -44,6 +44,7 @@ export const FIRST_FRAME_MODULES: readonly string[] = [
   'text/SdfTextMaterial.js',
   'text/geometryUtils.js',
   'text/glyphGeometry.js',
+  'text/lineBreaks.js',
   'text/tone.js',
   'windfoil/abortable.js',
   'windfoil/geometry.js',

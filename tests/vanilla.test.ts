@@ -1032,14 +1032,14 @@ describe('VanillaDomText and VanillaText lifecycle', () => {
 
   it('packs SPD compute mipmap dispatches for power-of-two and odd NPOT atlases', () => {
     const { device } = makeMockGpuDevice({ limits: { maxStorageTexturesPerShaderStage: 4 } })
-    expect(canUseSpdMips(device, false, 16)).toBe(false)
-    expect(canUseSpdMips(device, true, 8)).toBe(false)
-    expect(canUseSpdMips(device, true, 16)).toBe(true)
+    expect(canUseSpdMips(device, { directStore: false, workgroupDim: 16 })).toBe(false)
+    expect(canUseSpdMips(device, { directStore: true, workgroupDim: 8 })).toBe(false)
+    expect(canUseSpdMips(device, { directStore: true, workgroupDim: 16 })).toBe(true)
 
     const lowTexDevice = makeMockGpuDevice({
       limits: { maxStorageTexturesPerShaderStage: 2 },
     }).device
-    expect(canUseSpdMips(lowTexDevice, true, 16)).toBe(false)
+    expect(canUseSpdMips(lowTexDevice, { directStore: true, workgroupDim: 16 })).toBe(false)
 
     const spd = getSpdMips(device)
     const pool = getDeviceGpuPool(device)

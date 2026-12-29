@@ -4,43 +4,29 @@ import {
   LinearMipmapLinearFilter,
   NoColorSpace,
   RedFormat,
-  WebGPUBackend,
   type Texture,
   type WebGPURenderer,
 } from 'three/webgpu'
 import type { BuildSdfAtlasOptions, RasterAtlas, SdfAtlas } from '../types.js'
 import { gpuAtlasDevices } from './coldAtlas.js'
 import {
-  canUseGpuColorBleed,
   checkCommonAtlasLimits,
+  compileJfaPasses,
   CORE_WORKGROUP_DIMENSION,
   deleteJfaDeviceCache,
-  edtRadius,
   getJfaDeviceCache,
-  getOrCreateJfaDeviceCache,
-  getSyncJfaPipelines,
-  hasPendingPrewarmedTiledProven,
-  hasPrewarmedTiled,
-  isJfaModeProven,
-  markJfaModeProven,
+  knownJfaPasses,
   mipCount,
   openErrorScopes,
-  peekDeferredColorBleed,
   putReadyGpuColorTexture,
-  selectAtlasMode,
-  selectWorkgroupDimension,
-  shouldUseTiledStrips,
-  supportsAsyncAtlasPipelines,
-  supportsDirectStore as hasDirectStoreFeature,
+  selectJfaPasses,
   takeDeferredColorBleed,
-  type AtlasModeKind,
+  usableColorBleed,
   type CommonTextureLike,
-  type DeferredColorBleed,
   type UsageGlobals,
 } from './gpuCommon.js'
 import { encodeJfaWork, getDeviceGpuPool, prepareJfaFirstUpload } from './gpuUpload.js'
 import type * as GpuColorBleedModule from './gpuColorBleed.js'
-import type * as GpuMipmapsModule from './gpuMipmaps.js'
 import type { ShapeRows } from './rasterize.js'
 import type { VanillaGpuDevice } from './vanillaGpuHelpers.js'
 
@@ -48,7 +34,7 @@ import {
   atlasDevice,
   cachedMipMod,
   loadMipMod,
-  startAsyncAtlasWithBlit,
+  startAtlasPasses,
   warmThreeMipmapPipeline,
   type AtlasDevice,
   type AtlasEncoder,
@@ -63,19 +49,15 @@ export const loadBleedMod = (): Promise<typeof GpuColorBleedModule> =>
 
 const provenMipDevices = new WeakSet<object>()
 
+interface MipmapMaker {
+  generateMipmaps?(texture: Texture): void
+}
+
 function generateBackendMipmaps(renderer: WebGPURenderer, texture: Texture): void {
   const backend = renderer.backend as unknown as
-    | {
-        generateMipmaps?: (texture: Texture) => void
-        textureUtils?: { generateMipmaps?: (texture: Texture) => void }
-      }
-    | null
-    | undefined
-  if (typeof backend?.generateMipmaps === 'function') {
-    backend.generateMipmaps(texture)
-  } else if (typeof backend?.textureUtils?.generateMipmaps === 'function') {
-    backend.textureUtils.generateMipmaps(texture)
-  }
+    (MipmapMaker & { textureUtils?: MipmapMaker }) | null | undefined
+  const maker = backend?.generateMipmaps ? backend : backend?.textureUtils
+  maker?.generateMipmaps?.(texture)
 }
 
 /**
@@ -92,22 +74,23 @@ export function generateAtlasMips(
     renderer.initTexture(texture)
     generateBackendMipmaps(renderer, texture)
   }
-  if (!warm && device && provenMipDevices.has(device)) {
+  const isProven = () => device && provenMipDevices.has(device)
+  if (!warm && isProven()) {
     run()
     return
   }
   return (async () => {
-    if (warm) await warm
-    if (!device || provenMipDevices.has(device)) {
+    await warm
+    if (!device || isProven()) {
       run()
       return
     }
-    const scopes = openErrorScopes(device)
+    const closeScopes = openErrorScopes(device)
     let reported: Promise<string | null>
     try {
       run()
     } finally {
-      reported = scopes.close()
+      reported = closeScopes()
     }
     const rejection = await reported
     if (rejection !== null) throw new Error(`buildGpuSdfAtlas: mip generation failed: ${rejection}`)
@@ -115,210 +98,157 @@ export function generateAtlasMips(
   })()
 }
 
-function checkAtlasLimits(
-  device: AtlasDevice,
-  width: number,
-  height: number,
-  pxRange: number,
-  directStore: boolean,
-  mode: AtlasModeKind,
-): void {
+export async function runEncodeGpuSdf(
+  device: AtlasDevice | undefined,
+  raster: Pick<RasterAtlas, 'canvas' | 'width' | 'height' | 'pxRange'>,
+  mipLevelCount: number,
+  /** Write a pooled texture that `finish` copies from, not a new one that is returned. */
+  isPatch: boolean,
+  /** Adds commands before the submission, and scratch that is released after it. */
+  finish?: (
+    encoder: AtlasEncoder,
+    texture: AtlasGpuTexture,
+    transient: { destroy(): void }[],
+  ) => void,
+  onSubmitted?: (texture: AtlasGpuTexture) => void,
+  onDispatched?: (texture: AtlasGpuTexture) => void,
+  /** Whether `finish` encodes the compute mip pass. Asked after `prePrep`. */
+  getSpd?: () => boolean,
+  /** Whether `finish` encodes passes that may still fail on this device. */
+  isUnproven = false,
+  prePrep?: Promise<unknown>,
+): Promise<AtlasGpuTexture | undefined> {
+  const { width, height, pxRange } = raster
+  const { GPUBufferUsage: buffers, GPUTextureUsage: textures } = globalThis as UsageGlobals
+  if (!device?.createCommandEncoder || !buffers || !textures)
+    throw new Error('buildGpuSdfAtlas: device cannot run the atlas passes')
+  const cache = getJfaDeviceCache(device)
+  const { directStore } = cache
+  let key = selectJfaPasses(device, cache, pxRange, width, height)
   checkCommonAtlasLimits(
     'buildGpuSdfAtlas',
     device.limits,
     width,
     height,
-    edtRadius(pxRange),
+    pxRange,
     directStore,
+    key,
     '; use atlasMode "cpu"',
-    mode,
   )
-}
-
-export async function runEncodeGpuSdf(
-  device: AtlasDevice | undefined,
-  raster: Pick<RasterAtlas, 'canvas' | 'width' | 'height' | 'pxRange'>,
-  mipLevelCount: number,
-  transientPatch: boolean,
-  finish?: (encoder: AtlasEncoder, texture: AtlasGpuTexture) => void,
-  onSubmitted?: (texture: AtlasGpuTexture) => void,
-  extraTransient?: { destroy(): void }[],
-  onDispatched?: (texture: AtlasGpuTexture) => void,
-  getSpd?: boolean | (() => boolean),
-  allowSkipValidation: boolean | (() => boolean) = true,
-  prePrep?: Promise<unknown>,
-  preferExistingStrip = false,
-): Promise<AtlasGpuTexture | undefined> {
-  const { width, height, pxRange, canvas } = raster
-  const { GPUBufferUsage: buffers, GPUTextureUsage: textures } = globalThis as UsageGlobals
-  if (!device?.createCommandEncoder || !buffers || !textures)
-    throw new Error('buildGpuSdfAtlas: device cannot run the atlas passes')
-  const radius = edtRadius(pxRange)
-  const directStore = hasDirectStoreFeature(device.features)
-  const mode = selectAtlasMode(directStore, pxRange, device.limits, width, height)
-  checkAtlasLimits(device, width, height, pxRange, directStore, mode)
-  const workgroupDim = selectWorkgroupDimension(device.limits)
-  const preCache = preferExistingStrip
-    ? getJfaDeviceCache(device, workgroupDim, directStore)
-    : undefined
-  const strip =
-    shouldUseTiledStrips(device, mode, width, height) ||
-    (preferExistingStrip &&
-      mode === 'tiled12' &&
-      !preCache?.built.tiled12 &&
-      !preCache?.pending.tiled12 &&
-      (Boolean(preCache?.built.tiledStrip ?? preCache?.pending.tiledStrip) ||
-        hasPrewarmedTiled(device, workgroupDim, directStore, mode, true)))
+  // A small patch compiles nothing if the device has the strip pass alone.
+  if (
+    isPatch &&
+    key === 'tiled12' &&
+    !cache.passes.tiled12 &&
+    knownJfaPasses(device, cache, 'tiledStrip')
+  ) {
+    key = 'tiledStrip'
+  }
   const pool = getDeviceGpuPool(device)
   const retainPool = pool.beginBuild()
   const transient: { destroy(): void }[] = []
   let output: AtlasGpuTexture | undefined
-  let targetTex: AtlasGpuTexture | undefined
-  let buildEnded = false
-  let reported: Promise<string | null> | undefined
   const rejectPasses = (detail: string, cause?: unknown) =>
     new Error(`buildGpuSdfAtlas: the device rejected the atlas passes: ${detail}`, { cause })
   try {
     const upload = () =>
-      prepareJfaFirstUpload(
-        device,
-        canvas,
-        width,
-        height,
-        mode,
-        workgroupDim,
-        transient,
-        textures,
-        pool,
-        strip,
-      )
-    let preparedUpload = prePrep ? upload() : undefined
+      prepareJfaFirstUpload(device, raster, cache, key, transient, textures, pool)
+    let preparedUpload = prePrep && upload()
     if (prePrep) await prePrep
-    const useSpd = typeof getSpd === 'function' ? getSpd() : Boolean(getSpd)
-    const cache =
-      getJfaDeviceCache(device, workgroupDim, directStore) ??
-      (hasPrewarmedTiled(device, workgroupDim, directStore, mode, strip)
-        ? getOrCreateJfaDeviceCache(device, workgroupDim, directStore, mode, strip)
-        : undefined)
-    if (
-      hasPendingPrewarmedTiledProven(cache, mode) ||
-      (useSpd && cachedMipMod?.spdWaiting(device as unknown as VanillaGpuDevice))
-    ) {
-      await Promise.resolve()
-    }
-    const skipValidationAwait =
-      (typeof allowSkipValidation === 'function' ? allowSkipValidation() : allowSkipValidation) &&
+    const useSpd = getSpd?.()
+    const spdDevice = device as unknown as VanillaGpuDevice
+    const passes = startAtlasPasses(device, cache, key)
+    if (passes?.proving || (useSpd && cachedMipMod?.spdWaiting(spdDevice))) await Promise.resolve()
+    // Error scopes cost a round trip, which work that ran before on this device can do without.
+    const isProven =
+      !isUnproven &&
       width * height <= 2_097_152 &&
-      isJfaModeProven(cache, mode, strip) &&
-      (!useSpd || Boolean(cachedMipMod?.isSpdProven(device as unknown as VanillaGpuDevice)))
-    const key = strip ? 'tiledStrip' : mode
-    let prebuilt = cache?.built[key]
-    const inFlight =
-      cache?.pending[key] ??
-      (!prebuilt && supportsAsyncAtlasPipelines(device, directStore)
-        ? startAsyncAtlasWithBlit(device, workgroupDim, directStore, mode, strip)
-        : undefined)
+      passes?.proven &&
+      (useSpd
+        ? cachedMipMod?.isSpdProven(spdDevice)
+        : mipLevelCount < 2 || provenMipDevices.has(device))
+    const openScopes = () => (isProven ? undefined : openErrorScopes(device))
+    let built = passes?.built
     let uploadReport: Promise<string | null> | undefined
-    if (!prebuilt && inFlight) {
+    if (passes && !built) {
       if (!preparedUpload) {
         // Device error scopes are a stack. Keep the upload concurrent with compilation,
         // but pop its scopes before yielding to another build on the same device.
-        const scopes = skipValidationAwait ? null : openErrorScopes(device)
+        const closeScopes = openScopes()
         try {
           preparedUpload = upload()
         } finally {
-          uploadReport = scopes?.close()
+          uploadReport = closeScopes?.()
         }
       }
       try {
-        prebuilt = await inFlight
+        built = await passes.pending
       } catch (error: unknown) {
         throw rejectPasses(error instanceof Error ? error.message : String(error), error)
       }
     }
-    const scopes = skipValidationAwait ? null : openErrorScopes(device)
+    let reported: Promise<string | null> | undefined
+    let target: AtlasGpuTexture
+    const closeScopes = openScopes()
     try {
-      if (transientPatch) {
-        const patchUsage =
-          textures.COPY_SRC |
-          (directStore ? (textures.STORAGE_BINDING ?? 0) : textures.RENDER_ATTACHMENT)
-        targetTex = pool.uploadTexture(width, height, 'r8unorm', patchUsage) as AtlasGpuTexture
-        transient.push(targetTex)
+      const storage = directStore ? textures.STORAGE_BINDING! : 0
+      if (isPatch) {
+        const usage = textures.COPY_SRC | (storage || textures.RENDER_ATTACHMENT)
+        target = pool.uploadTexture(width, height, 'r8unorm', usage) as AtlasGpuTexture
+        transient.push(target)
       } else {
-        const outputUsage =
-          textures.RENDER_ATTACHMENT |
-          textures.TEXTURE_BINDING |
-          textures.COPY_SRC |
-          textures.COPY_DST |
-          (directStore ? (textures.STORAGE_BINDING ?? 0) : 0)
-        output = device.createTexture({
+        target = output = device.createTexture({
           size: [width, height],
           mipLevelCount,
           format: 'r8unorm',
-          usage: outputUsage,
+          usage:
+            textures.RENDER_ATTACHMENT |
+            textures.TEXTURE_BINDING |
+            textures.COPY_SRC |
+            textures.COPY_DST |
+            storage,
         })
-        targetTex = output
       }
-      const pipelines =
-        prebuilt ?? getSyncJfaPipelines(device, workgroupDim, directStore, mode, strip)
       const encoder = device.createCommandEncoder()
       encodeJfaWork(
         device,
         encoder,
-        pipelines,
-        canvas,
-        width,
-        height,
-        pxRange,
-        radius,
-        targetTex,
+        raster,
+        cache,
+        key,
+        built ?? compileJfaPasses(device, cache, key).built!,
+        target,
         transient,
         buffers,
         textures,
         pool,
         preparedUpload,
-        strip,
       )
-      try {
-        finish?.(encoder, targetTex)
-      } finally {
-        if (extraTransient?.length) {
-          transient.push(...extraTransient)
-          extraTransient.length = 0
-        }
-      }
+      finish?.(encoder, target, transient)
       device.queue.submit([encoder.finish()])
       pool.resetRing()
-      onSubmitted?.(targetTex)
+      onSubmitted?.(target)
     } finally {
-      reported = scopes?.close()
+      reported = closeScopes?.()
     }
-    onDispatched?.(targetTex)
+    onDispatched?.(target)
     if (reported) {
-      const rejection = (await reported) ?? (uploadReport && (await uploadReport))
+      const rejection = (await reported) ?? (await uploadReport)
       if (rejection != null) {
         deleteJfaDeviceCache(device)
         throw rejectPasses(rejection)
       }
-      if (
-        typeof device.pushErrorScope === 'function' &&
-        typeof device.popErrorScope === 'function'
-      ) {
-        markJfaModeProven(getJfaDeviceCache(device, workgroupDim, directStore), mode, strip)
-        if (useSpd) cachedMipMod?.markSpdProven(device as unknown as VanillaGpuDevice)
+      if (device.pushErrorScope) {
+        cache.passes[key]!.proven = true
+        if (useSpd) cachedMipMod?.markSpdProven(spdDevice)
       }
     }
-    buildEnded = true
-    pool.endBuild(transient, retainPool, false)
-    const retained = output
-    output = undefined
-    return retained
-  } finally {
-    if (!buildEnded) {
-      reported?.catch(() => undefined)
-      pool.endBuild(transient, false, true)
-    }
+    pool.endBuild(transient, retainPool)
+    return output
+  } catch (error) {
+    pool.endBuild(transient, false, true)
     output?.destroy()
+    throw error
   }
 }
 
@@ -330,44 +260,28 @@ export async function encodeGpuSdf(
   device: AtlasDevice | undefined,
   raster: Pick<RasterAtlas, 'canvas' | 'width' | 'height' | 'pxRange'>,
   mipLevelCount: number,
-  finish?: (encoder: AtlasEncoder, texture: AtlasGpuTexture) => void,
-  onSubmitted?: (texture: AtlasGpuTexture) => void,
-  extraTransient?: { destroy(): void }[],
-  onDispatched?: (texture: AtlasGpuTexture) => void,
+  finish?: Parameters<typeof runEncodeGpuSdf>[4],
 ): Promise<AtlasGpuTexture> {
-  return (await runEncodeGpuSdf(
-    device,
-    raster,
-    mipLevelCount,
-    false,
-    finish,
-    onSubmitted,
-    extraTransient,
-    onDispatched,
-  ))!
+  return (await runEncodeGpuSdf(device, raster, mipLevelCount, false, finish))!
 }
 
 // The atlas can outlive its source. Keeping dispose in the encoder closure
 // would retain its provisional geometry callback, including the captured DOM.
-function textureRelease(texture: Texture, gpuTexture: AtlasGpuTexture) {
+function textureRelease(texture: Texture, gpuTexture: AtlasGpuTexture | undefined) {
   let disposed = false
-  let gpuDestroyed = false
-  const dispose = (): void => {
-    if (disposed) return
-    disposed = true
-    try {
-      texture.dispose()
-    } finally {
-      if (!gpuDestroyed) {
-        gpuDestroyed = true
-        gpuTexture.destroy()
-      }
-    }
-  }
   return {
-    dispose,
-    markGpuDestroyed: () => {
-      gpuDestroyed = true
+    dispose: (): void => {
+      if (disposed) return
+      disposed = true
+      try {
+        texture.dispose()
+      } finally {
+        gpuTexture?.destroy()
+      }
+    },
+    /** A build that fails destroys the GPU texture itself. */
+    markGpuDestroyed: (): void => {
+      gpuTexture = undefined
     },
   }
 }
@@ -386,196 +300,125 @@ export async function buildGpuSdfAtlas(
   onProvisional?: (atlas: SdfAtlas) => void,
 ): Promise<SdfAtlas> {
   if (!(renderer as { initialized?: boolean }).initialized) await renderer.init()
-  const backend = renderer.backend as unknown
-  if (
-    typeof (WebGPUBackend as unknown) === 'function'
-      ? !(backend instanceof WebGPUBackend)
-      : (backend as { isWebGPUBackend?: boolean } | null | undefined)?.isWebGPUBackend !== true
-  ) {
+  const device = atlasDevice(renderer)
+  if (!device || !(renderer.backend as { isWebGPUBackend?: boolean }).isWebGPUBackend)
     throw new Error('buildGpuSdfAtlas: requires the WebGPU backend; use mode "cpu"')
-  }
-  const { width, height } = raster
+  const { width, height, pxRange, bakeSize, glyphs, colorBand, shapeTop } = raster as RasterAtlas &
+    ShapeRows
   const mipmaps = options.mipmaps === true
   const levels = mipCount(width, height, mipmaps)
-  const { shapeTop } = raster as RasterAtlas & ShapeRows
   const maxAnisotropy = mipmaps ? renderer.getMaxAnisotropy() : 1
-  const wrapAtlas = (gpuTexture: AtlasGpuTexture, disableAutoMipmaps = false) => {
+  const wrapAtlas = (gpuTexture: AtlasGpuTexture) => {
     const texture = new ExternalTexture(gpuTexture)
     const { dispose, markGpuDestroyed } = textureRelease(texture, gpuTexture)
-    try {
-      ;(texture as { image: unknown }).image = { width, height }
-      texture.name = 'ultra-text SDF atlas'
-      texture.format = RedFormat
-      texture.colorSpace = NoColorSpace
-      texture.generateMipmaps = mipmaps
-      if (disableAutoMipmaps) {
-        ;(texture as Texture & { mipmapsAutoUpdate?: boolean }).mipmapsAutoUpdate = false
-      }
-      texture.minFilter = mipmaps ? LinearMipmapLinearFilter : LinearFilter
-      texture.magFilter = LinearFilter
-      texture.anisotropy = mipmaps
-        ? Math.min(Math.max(1, options.anisotropy ?? 1), maxAnisotropy)
-        : 1
-      if (shapeTop !== undefined) texture.userData['ultraShapeTop'] = shapeTop
-    } catch (error) {
-      dispose()
-      throw error
+    ;(texture as { image: unknown }).image = { width, height }
+    texture.name = 'ultra-text SDF atlas'
+    texture.format = RedFormat
+    texture.colorSpace = NoColorSpace
+    texture.generateMipmaps = mipmaps
+    if (useSpd) {
+      ;(texture as Texture & { mipmapsAutoUpdate?: boolean }).mipmapsAutoUpdate = false
     }
+    texture.minFilter = mipmaps ? LinearMipmapLinearFilter : LinearFilter
+    texture.magFilter = LinearFilter
+    texture.anisotropy = Math.min(Math.max(1, options.anisotropy ?? 1), maxAnisotropy)
+    if (shapeTop !== undefined) texture.userData['ultraShapeTop'] = shapeTop
     const atlas: SdfAtlas = {
       ...(shapeTop === undefined ? {} : { shapeTop }),
       texture,
       width,
       height,
-      pxRange: raster.pxRange,
-      bakeSize: raster.bakeSize,
-      glyphs: raster.glyphs,
+      pxRange,
+      bakeSize,
+      glyphs,
       mode: 'gpu',
       dispose,
     }
     return { atlas, markGpuDestroyed }
   }
 
-  const device = atlasDevice(renderer)
-  if (device) gpuAtlasDevices.add(device)
-  const rawBleed =
-    raster.colorBand && device ? peekDeferredColorBleed(raster.colorBand.data) : undefined
-  const bleed: DeferredColorBleed | undefined =
-    rawBleed && device && canUseGpuColorBleed(device.limits, rawBleed.width, rawBleed.height)
-      ? rawBleed
-      : undefined
-
-  // Only optional passes need device selection before runEncodeGpuSdf.
-  const preparePasses = mipmaps || !!bleed
-  const directStore = preparePasses && !!device && hasDirectStoreFeature(device.features)
-  const workgroupDim = preparePasses
-    ? selectWorkgroupDimension(device?.limits)
-    : CORE_WORKGROUP_DIMENSION
-  const mayUseSpd = mipmaps && !!device && directStore && workgroupDim === CORE_WORKGROUP_DIMENSION
+  gpuAtlasDevices.add(device)
+  const spdDevice = device as unknown as VanillaGpuDevice
+  const bleed = usableColorBleed(device, colorBand)
+  const cache = getJfaDeviceCache(device)
+  const mayUseSpd = mipmaps && cache.directStore && cache.workgroupDim === CORE_WORKGROUP_DIMENSION
   const mipWarm = mipmaps && !mayUseSpd ? warmThreeMipmapPipeline(renderer) : undefined
-  const prep: {
-    bleedMod?: typeof GpuColorBleedModule
-    mipMod?: typeof GpuMipmapsModule
-    useSpd: boolean
-  } =
-    !bleed &&
-    mayUseSpd &&
-    cachedMipMod?.canUseSpdMips(device as unknown as VanillaGpuDevice, directStore, workgroupDim) &&
-    cachedMipMod.hasSpdMips(device as unknown as VanillaGpuDevice)
-      ? { mipMod: cachedMipMod, useSpd: true }
-      : { useSpd: false }
-  const prePrep = prep.useSpd
-    ? undefined
-    : bleed || mayUseSpd
+  let useSpd = !bleed && mayUseSpd && Boolean(cachedMipMod?.hasSpdMips(spdDevice))
+  const prePrep =
+    !useSpd && (bleed || mayUseSpd)
       ? Promise.all([
-          bleed
-            ? loadBleedMod().then(async (mod) => {
-                await mod.prepareBleed(device!)
-                prep.bleedMod = mod
-              })
-            : undefined,
-          mipmaps
-            ? loadMipMod().then(async (mod) => {
-                prep.mipMod = mod
-                prep.useSpd =
-                  mayUseSpd &&
-                  mod.canUseSpdMips(
-                    device as unknown as VanillaGpuDevice,
-                    directStore,
-                    workgroupDim,
-                  )
-                await Promise.all([
-                  !prep.useSpd ? (mipWarm ?? warmThreeMipmapPipeline(renderer)) : undefined,
-                  prep.useSpd
-                    ? mod.prepareSpdMips(device as unknown as VanillaGpuDevice)
-                    : undefined,
-                  bleed ? mod.prepareMipPipelineAsync(device!, 'rgba8unorm-srgb') : undefined,
-                ])
-              })
-            : undefined,
+          bleed && loadBleedMod().then((mod) => mod.prepareBleed(device)),
+          mipmaps &&
+            loadMipMod().then((mod) => {
+              useSpd = mod.canUseSpdMips(spdDevice, cache)
+              return Promise.all([
+                useSpd
+                  ? mod.prepareSpdMips(spdDevice)
+                  : (mipWarm ?? warmThreeMipmapPipeline(renderer)),
+                bleed && mod.prepareMipPipelineAsync(device, 'rgba8unorm-srgb'),
+              ])
+            }),
         ])
       : mipWarm
-  if (prePrep && device?.createShaderModule && supportsAsyncAtlasPipelines(device, directStore)) {
-    const mode = selectAtlasMode(directStore, raster.pxRange, device.limits, width, height)
-    const strip = shouldUseTiledStrips(device, mode, width, height)
-    void startAsyncAtlasWithBlit(device, workgroupDim, directStore, mode, strip).catch(
-      () => undefined,
-    )
+  if (prePrep) {
+    startAtlasPasses(device, cache, selectJfaPasses(device, cache, pxRange, width, height))
   }
-  const extraTransient: { destroy(): void }[] = []
-  let colorGpuTex: CommonTextureLike | undefined
-  const finishAtlas = (encoder: AtlasEncoder, targetTex: AtlasGpuTexture) => {
-    const pool = getDeviceGpuPool(device!)
-    if (bleed && prep.bleedMod) {
-      colorGpuTex = prep.bleedMod.encodeGpuColorBleed(
-        device!,
-        encoder,
-        bleed,
-        pool,
-        extraTransient,
-        prep.mipMod,
-      )
-    }
-    if (prep.useSpd && levels > 1 && prep.mipMod) {
-      prep.mipMod.encodeSpdMips(
-        device as unknown as VanillaGpuDevice,
-        encoder,
-        targetTex,
-        width,
-        height,
-        levels,
-        prep.mipMod.getSpdMips(device as unknown as VanillaGpuDevice),
-        pool,
-      )
-    }
-  }
+  let colorTexture: CommonTextureLike | undefined
   let wrapped: ReturnType<typeof wrapAtlas> | undefined
-  const runMipsOnSubmit =
-    !mipmaps || prep.useSpd
-      ? undefined
-      : (candidate: AtlasGpuTexture) => {
-          if (prep.useSpd) return
-          wrapped = wrapAtlas(candidate)
-          renderer.initTexture(wrapped.atlas.texture)
-          generateBackendMipmaps(renderer, wrapped.atlas.texture)
-        }
-  const stageProvisional = onProvisional
-    ? (candidate: AtlasGpuTexture) => {
-        if (bleed || (mipmaps && !prep.useSpd)) return
-        wrapped = wrapAtlas(candidate, prep.useSpd)
-        onProvisional(wrapped.atlas)
-      }
-    : undefined
-  let gpuTexture: AtlasGpuTexture
   try {
-    gpuTexture = (await runEncodeGpuSdf(
+    const gpuTexture = await runEncodeGpuSdf(
       device,
       raster,
       levels,
       false,
-      finishAtlas,
-      runMipsOnSubmit,
-      extraTransient,
-      stageProvisional,
-      () => prep.useSpd,
-      () => !bleed && !(mipmaps && !prep.useSpd && !(device && provenMipDevices.has(device))),
+      (encoder, target, transient) => {
+        const pool = getDeviceGpuPool(device)
+        colorTexture =
+          bleed &&
+          cachedBleedMod!.encodeGpuColorBleed(
+            device,
+            encoder,
+            bleed,
+            pool,
+            transient,
+            mipmaps ? cachedMipMod : undefined,
+          )
+        if (useSpd) {
+          const mipMod = cachedMipMod!
+          const spd = mipMod.getSpdMips(spdDevice)
+          mipMod.encodeSpdMips(spdDevice, encoder, target, width, height, levels, spd, pool)
+        }
+      },
+      (submitted) => {
+        if (!mipmaps || useSpd) return
+        wrapped = wrapAtlas(submitted)
+        renderer.initTexture(wrapped.atlas.texture)
+        generateBackendMipmaps(renderer, wrapped.atlas.texture)
+      },
+      (dispatched) => {
+        if (!onProvisional || bleed || (mipmaps && !useSpd)) return
+        wrapped = wrapAtlas(dispatched)
+        onProvisional(wrapped.atlas)
+      },
+      () => useSpd,
+      Boolean(bleed),
       prePrep,
-    ))!
+    )
+    wrapped ??= wrapAtlas(gpuTexture!)
   } catch (error) {
     prePrep?.catch(() => undefined)
     if (wrapped) {
       wrapped.markGpuDestroyed()
       wrapped.atlas.dispose()
     }
-    if (prep.useSpd && device && prep.mipMod) {
-      prep.mipMod.clearDeviceMipPipelines(device as unknown as VanillaGpuDevice)
-    }
-    colorGpuTex?.destroy()
+    if (useSpd) cachedMipMod!.clearDeviceMipPipelines(spdDevice)
+    colorTexture?.destroy()
     throw error
   }
-  if (mipmaps && !prep.useSpd && device) provenMipDevices.add(device)
-  if (colorGpuTex && raster.colorBand) {
-    takeDeferredColorBleed(raster.colorBand.data)
-    putReadyGpuColorTexture(raster.colorBand.data, colorGpuTex)
+  if (mipmaps && !useSpd) provenMipDevices.add(device)
+  if (colorTexture && colorBand) {
+    takeDeferredColorBleed(colorBand.data)
+    putReadyGpuColorTexture(colorBand.data, colorTexture)
   }
-  return wrapped ? wrapped.atlas : wrapAtlas(gpuTexture, prep.useSpd).atlas
+  return wrapped.atlas
 }

@@ -2,9 +2,11 @@ import type * as SvgCapture from './svgCapture.js'
 import type * as PretextLayout from './pretextLayout.js'
 import type * as CssEffects from './cssEffects.js'
 
+import { CJK_BREAKABLE, canBreakCjk } from '../text/lineBreaks.js'
 import { snapGlyph } from '../text/snap.js'
 import type * as BrowserShaping from './browserShaping.js'
-import { glyphClusters, isEmojiCandidate, isShapedCluster } from './clusters.js'
+import { glyphClusters, isEmojiCandidate, isEmojiGrapheme, isShapedCluster } from './clusters.js'
+import { hasSettings, measureOpticalSize, measureWidth } from './fontCanvas.js'
 import { MIRRORED, verticalForm, verticalMode, verticalTurn } from './vertical.js'
 import {
   DEFAULT_IGNORE_SELECTOR,
@@ -71,26 +73,10 @@ type GlyphBox = Pick<DOMRect, 'left' | 'top' | 'bottom' | 'width' | 'height'>
 /** @internal */
 export type BlockBox = readonly [left: number, top: number, width: number, height: number]
 
-const CJK_BREAKABLE = /[\u2e80-\ud7ff\uf900-\uff9f\u{20000}-\u{323af}]/u
 // Exclude variation selectors such as U+FE0F to keep emoji keys language-independent.
 /** @internal */
 export const CJK_GLYPH =
   /[\u2e80-\u9fff\uac00-\ud7af\uf900-\ufaff\ufe10-\ufe4f\uff01-\uffef\u{20000}-\u{323af}]/u
-const canBreakCjk = (p: string, c: string): boolean => {
-  if (!p) return false
-  const a = p.charCodeAt(0)
-  const b = c.charCodeAt(0)
-  if ((a | b) < 0x2e80) return false
-  // Common kana, Han and Hangul are breakable and need no punctuation lookup.
-  // The only exceptions in this range are ・ and ー at the start of a line.
-  const left = a >= 0x3040 && a < 0xd800
-  const right = b >= 0x3040 && b < 0xd800 && b !== 0x30fb && b !== 0x30fc
-  return (
-    (left || right || CJK_BREAKABLE.test(p) || CJK_BREAKABLE.test(c)) &&
-    (right || !'、。，．・！？：；ー〜…々）」』】〕〉》］｝”’\'"!?,.:;%｡､･ｰ'.includes(c)) &&
-    (left || !'（「『【〔〈《［｛“‘\'"('.includes(p))
-  )
-}
 
 const ATTR_FLAGS: Record<string, number> = {
   'data-text-block': 1,
@@ -165,12 +151,9 @@ type CachedWidthRun = [
   styleKey: string,
   text: string,
   rects: Float64Array,
-  blockRect: BlockBox | undefined,
-  emojiText: boolean,
-  rawString: boolean,
-  clusters: Iterable<string>,
   bmp: boolean,
-  lines?: string,
+  clusters: Iterable<string>,
+  emojiText: boolean,
 ]
 /** @internal */
 export type CachedFastWordLayout = [
@@ -215,6 +198,7 @@ export type CachedFastTextGlyphs = [
   maxRight: number,
   minTop: number,
   maxBottom: number,
+  endAdvance: number,
 ]
 type CachedBlockTemplate = [
   ...CachedSliceBase,
@@ -771,29 +755,31 @@ export function cssColorToSrgba(
 const EMPTY_DECORATION_OWNERS: readonly never[] = EMPTY_REQS as readonly never[]
 
 /**
- * @internal A CSS font. One to measure with has a `familyLanguage` too, after a NUL; without one,
- * a canvas measures in the page's language.
+ * @internal The canvas font of a captured one, at any size. One to measure with has a
+ * `familyLanguage` too, after a NUL; without one, a canvas measures in the page's language.
  */
 export function formatCanvasFont(
-  family: string,
-  weight: string,
-  rawStyle: string,
-  rawVariant: string,
+  {
+    family,
+    weight,
+    style,
+    variant,
+  }: Pick<FontStyleSnapshot, 'family' | 'weight' | 'style' | 'variant'>,
   fontSizePx: number,
   language?: string,
 ): string {
-  const fontStyle =
-    rawStyle === 'italic' ? 'italic ' : rawStyle.startsWith('oblique') ? 'oblique ' : ''
-  const variant =
-    rawVariant && rawVariant !== 'normal' && SMALL_CAPS_RE.test(rawVariant) ? 'small-caps ' : ''
-  const font = `${fontStyle}${variant}${weight || '400'} ${fontSizePx}px ${family}`.trim()
+  // By its angle, a font without italics slants or not. Safari's canvas wants the default one too.
+  const slant = style === 'normal' ? '' : `${style === 'oblique' ? 'oblique 14deg' : style} `
+  const caps = SMALL_CAPS_RE.test(variant) ? 'small-caps ' : ''
+  const font = `${slant}${caps}${weight} ${fontSizePx}px ${family}`
   return language === undefined ? font : `${font}\u0000${language}`
 }
 
 /** Gives a canvas such a font. */
 const setMeasuredFont = (context: MetricsContext, font: string): void => {
   const [cssFont, language = 'inherit'] = font.split('\u0000')
-  if ('lang' in context) context.lang = language
+  // Without a language, Firefox would measure in the page's.
+  if ('lang' in context) context.lang = language || 'und'
   context.font = cssFont!
   kerningOwner = context
   kerningFont = font
@@ -805,16 +791,6 @@ const GENERIC_FAMILY = /serif|mono|cursive|-standard/
 /** The font of a glyph, in the language it is drawn in. */
 const glyphFont = (font: FontStyleSnapshot): string =>
   `${font.canvasFont}\u0000${font.language ?? (GENERIC_FAMILY.test(font.family) ? '' : 'inherit')}`
-
-function canvasFont(style: CSSStyleDeclaration, bakeSize: number): string {
-  return formatCanvasFont(
-    style.fontFamily,
-    style.fontWeight,
-    style.fontStyle,
-    style.fontVariant,
-    bakeSize,
-  )
-}
 
 /** @internal */
 export function fontsReadyState(fonts: FontFaceSet | undefined): number {
@@ -958,18 +934,21 @@ export type InlineStyle = [
   z: number,
   transform: TextTransform | null,
   runKey: string,
-  tk?: string,
-  bw?: {
-    readonly decorations: readonly TextDecorationLayout[]
-    readonly font: FontStyleSnapshot
-    readonly layoutFont: string
-    readonly fontSize: number
-    readonly letterSpacing: number
-    readonly wordSpacing: number
-    readonly color: readonly [number, number, number, number]
-    readonly z: number
-    readonly transform: TextTransform | null
-  },
+  tk?: string | undefined,
+  bw?:
+    | {
+        readonly decorations: readonly TextDecorationLayout[]
+        readonly font: FontStyleSnapshot
+        readonly layoutFont: string
+        readonly fontSize: number
+        readonly letterSpacing: number
+        readonly wordSpacing: number
+        readonly color: readonly [number, number, number, number]
+        readonly z: number
+        readonly transform: TextTransform | null
+      }
+    | undefined,
+  keepAll?: boolean,
 ]
 
 /** @internal */
@@ -1032,7 +1011,7 @@ export type RangeSnapCtx = [
   block: Element,
   blockIndex: number,
   blockStyle: BlockStyle,
-  blockRunKey: string | undefined,
+  templateLanguage: string | undefined,
   relBlockRect: BlockBox,
   clip: [number, number, number, number],
   align: TextAlign,
@@ -1041,7 +1020,13 @@ export type RangeSnapCtx = [
   afterSpace: boolean,
   gap: number,
   forced: boolean,
-  loneText: boolean,
+  /**
+   * A font's ascent and descent and the advance of `text`, in CSS pixels. Incremental
+   * captures, which never take vertical text, lack it.
+   */
+  fm:
+    | ((cssFont: string, size: number, text: string) => readonly [number, number, number])
+    | undefined,
   hasMarkAnchor: boolean,
   markAnchorLineKey: number,
   previousCharacter: string,
@@ -1064,20 +1049,53 @@ export type RangeSnapCtx = [
     shaping?: TextShaping,
     rotation?: 90 | -90,
   ) => string,
-  /**
-   * A font's ascent and descent and the advance of `text`, in CSS pixels. Incremental
-   * captures, which never take vertical text, lack it.
-   */
-  fm?: (cssFont: string, size: number, text: string) => readonly [number, number, number],
-  templateLanguage?: string | undefined,
   hasRtlText?: boolean,
 ]
+
+/** @internal */
+export const inlineStyleOf = (
+  [font, layoutFont, [widths, asciiWidths, pairWidths], space, shared]: FontEntry,
+  style: CSSStyleDeclaration,
+  invScale: number,
+  decorations: readonly TextDecorationLayout[],
+  color: readonly [number, number, number, number],
+  z: number,
+  transform: TextTransform | null,
+): InlineStyle => {
+  const spacing = parsePx(style.letterSpacing, 0, font.size)
+  const wordSpacing = parsePx(style.wordSpacing, 0, font.size)
+  const { whiteSpace } = style
+  return [
+    decorations,
+    font,
+    undefined as unknown as Map<string, string>,
+    shared[3],
+    shared[4],
+    font.size * invScale,
+    layoutFont,
+    widths,
+    asciiWidths,
+    pairWidths,
+    spacing,
+    wordSpacing,
+    space && (space + spacing + wordSpacing) * invScale,
+    whiteSpace !== 'normal' && /pre(?!-l)|bre/.test(whiteSpace),
+    whiteSpace === 'pre-line',
+    color,
+    z,
+    transform,
+    `${font.key}|${font.size}|${spacing}|${wordSpacing}|${style.direction}`,
+    undefined,
+    undefined,
+    style.wordBreak === 'keep-all',
+  ]
+}
 
 /** @internal */
 export const inlineStyleKey = (inline: InlineStyle): string => {
   if (inline[19] !== undefined) return inline[19]
   const c = inline[15]
-  return (inline[19] = `${inline[6]}|${inline[1].key}|${inline[10]}|${inline[11]}|${inline[16]}|${inline[13]}|${inline[14]}|${c[0]},${c[1]},${c[2]},${c[3]}`)
+  return (inline[19] = `${inline[6]}|${inline[1].key}|${inline[10]}|${inline[11]}|${inline[16]}|${inline[13]}|${inline[14]}|${inline[21]}|${c[0]},${c[1]},${c[2]},${c[3]}`)
 }
 
 /** @internal */
@@ -1162,7 +1180,13 @@ function pushRangeGlyph(
   if (sameBlock && !lineChanged && previous.shapeGroup === undefined) {
     patchPreviousAdvance(s, previous, originX, !!(curGap || curAfterSpace || isCjkSoft))
   }
-  const soft = !sameBlock || isCjkSoft || (curAfterSpace && !(curForced && lineChanged))
+  const hard = curForced && lineChanged
+  // Text wraps back to the other side; a smaller font next to it only changes the height.
+  const wrapped =
+    !curAfterSpace &&
+    (isCjkSoft ||
+      (lineChanged && !hard && (s[35] ? originX >= previous.originX : originX <= previous.originX)))
+  const soft = !sameBlock || wrapped || (curAfterSpace && !hard)
   const glyph = makeRangeGlyph(
     key,
     fontSize,
@@ -1170,14 +1194,14 @@ function pushRangeGlyph(
     lineBottom,
     advance,
     blockIndex,
-    soft ? 'soft' : lineChanged ? 'hard' : 'none',
+    soft ? 'soft' : hard ? 'hard' : 'none',
     clip,
     color,
     sequence,
     z,
     undefined as unknown as number,
   )
-  if (isCjkSoft) glyph.gapBefore = 0
+  if (wrapped) glyph.gapBefore = 0
   else if (
     curGap &&
     (justified ? soft || !lineChanged : soft && lineChanged && previous.shapeGroup === undefined)
@@ -1420,6 +1444,8 @@ const spaceAdvance = (
 
 type MutableSnapshot = DomLayoutSnapshot & {
   unclipped?: true
+  /** Layout pixels per captured unit, for `lineLimit`; `snapGrid` says it where there is one. */
+  layoutScale?: number
   textShaping?: 'browser'
   snapGrid?: readonly [number, number]
   dropShadow?: SdfDropShadowOptions
@@ -1435,6 +1461,7 @@ function buildSnapshot(
   reqList: GlyphRequest[],
   lineCount: number,
   flags: number,
+  layoutScale: number | undefined,
   root: HTMLElement,
   rootStyle?: CSSStyleDeclaration,
 ): MutableSnapshot {
@@ -1450,6 +1477,7 @@ function buildSnapshot(
     lineCount,
   } as MutableSnapshot
   if (flags & SNAPSHOT_FLAG_UNCLIPPED) snap.unclipped = true
+  if (layoutScale) snap.layoutScale = layoutScale
   snapshotFlags.set(snap, flags)
   if (rootStyle) capturedRootStyles.set(glyphs, [root, rootStyle])
   return snap
@@ -1535,7 +1563,7 @@ export function runFastTextNode(
     !s[9] ||
     typeof range.getClientRects !== 'function' ||
     options.reshape ||
-    (s[43] !== '' && cjk && s[43].charCodeAt(0) >= 0x2e80 && CJK_BREAKABLE.test(s[43])) ||
+    (cjk && (s[43] === '\u200b' || CJK_BREAKABLE.test(s[43]))) ||
     options.pixelSnap ||
     inline[0].length > 0 ||
     s[36] ||
@@ -1544,7 +1572,7 @@ export function runFastTextNode(
     s[35] ||
     inline[18].endsWith('rtl') ||
     // Behind Hebrew or Arabic, signs and digits before the first letter can still be of that text.
-    (s[58] && /^\s*[^\p{L}\s]/u.test(textData)) ||
+    (s[56] && /^\s*[^\p{L}\s]/u.test(textData)) ||
     s[30][14] ||
     font.featureSettings !== 'normal' ||
     (font.variant !== 'normal' && /caps|unicase/i.test(font.variant)) ||
@@ -1612,6 +1640,7 @@ export function runFastTextNode(
     charWArr = fastCharW
   }
   if (wordCount === 0) {
+    if (preLine && hasNewline) s[39] = true
     if (!s[38]) s[38] += space
     s[37] = true
     s[41] = false
@@ -1689,6 +1718,13 @@ export function runFastTextNode(
           patchPreviousAdvance(s, prevGlyph, tGlyphs[0]!.originX, !!(s[38] || s[37] || leadSpace))
         }
         pushCachedSlice(cachedNode, glyphs, requests, immutableHit, s[33])
+        // A spacer that followed at the time may have stretched the last one.
+        const last = glyphs.pop()!
+        glyphs.push(
+          last.decorationWidth || last.advance === cachedNode[31]
+            ? last
+            : { ...last, advance: cachedNode[31] },
+        )
         s[27] = immutableHit
           ? (s[23].push([cachedNode, runStart, glyphs.length]), glyphs.length)
           : -1
@@ -1913,6 +1949,8 @@ export function runFastTextNode(
     let seq = useSynth ? 0 : st[2](lineKey)
     let lastGlyph: MutableGlyph | undefined
     let prevOx = 0
+    curForced ||=
+      preLineNl && textData.slice(wEndArr[wiStart - 1] ?? 0, wStartArr[wiStart]).includes('\n')
     for (let w = wiStart; w < wiEnd; w++) {
       if (w > wiStart) {
         wordOffset += wWidthArr[w - 1]! + spaceAdvanceCss
@@ -1986,7 +2024,7 @@ export function runFastTextNode(
   s[38] = trailSpace ? space : 0
   s[37] = trailSpace
   s[41] = !trailSpace
-  if (!trailSpace) s[39] = false
+  s[39] = preLineNl && textData.includes('\n', wEndArr[wordCount - 1])
   s[27] = -1
   if (measuresBaselines && boxHeight > 0) pushTextRun(s, font, runStart, boxHeight)
   if (canSaveNodeCache && glyphs.length > runStart) {
@@ -2024,6 +2062,7 @@ export function runFastTextNode(
         nodeMaxRight,
         nodeMinTop,
         nodeMaxBottom,
+        glyphs[glyphs.length - 1]!.advance,
       ],
     ])
   }
@@ -2177,7 +2216,7 @@ function tryPreMonoChunk(
   styleOf: (el: Element) => CSSStyleDeclaration,
   resolveSpanInline: (el: HTMLElement) => InlineStyle | null,
   view: Window,
-): readonly [nextNode: Node | null, consumedNodes: number, nextX64: number] | null {
+): readonly [nextNode: Node | null, nextX64: number] | null {
   if (pm.disabled) return null
   const range = s[13]
   const me = s[24]
@@ -2539,7 +2578,7 @@ function tryPreMonoChunk(
       firstVisFrag,
       lastVisFrag,
     )
-    return [cur, consumed, endsAtLineStart ? 0 : -1] as const
+    return [cur, endsAtLineStart ? 0 : -1] as const
   } finally {
     pmFragNodes.length = 0
     pmFragTexts.length = 0
@@ -2694,7 +2733,10 @@ function emitPreMonoFrags(
   for (let f = 0; f < fragCount; f++) {
     const fRowCur = pmFragRows[f]!
     let spaceCount = fRowCur - prevFragRow
-    if (spaceCount > 0) prevFragRow = fRowCur
+    if (spaceCount > 0) {
+      prevFragRow = fRowCur
+      forced = true
+    }
     const visStart = pmFragVisStarts[f]!
     const segStart = pmFragStarts[f]!
     const segEnd = pmFragEnds[f]!
@@ -2813,7 +2855,10 @@ function emitPreMonoFrags(
   if (rowGlyphCount > 0) postStats()
 
   const trailNl = endRow - prevFragRow
-  if (trailNl > 0) resetGap(trailNl)
+  if (trailNl > 0) {
+    resetGap(trailNl)
+    forced = true
+  }
 
   s[37] = afterSpace
   s[38] = gap
@@ -2998,7 +3043,6 @@ export function runSlowRangeTextNode(
   inline: InlineStyle,
   textNode: Text,
   parent: HTMLElement | null,
-  nodeIndex: number,
   textData: string,
   shown: readonly string[] | undefined,
   runStart: number,
@@ -3058,7 +3102,7 @@ export function runSlowRangeTextNode(
     color,
     z,
   ] = inline
-  const cjk = options.cjkLineBreaking !== false
+  const cjk = options.cjkLineBreaking !== false && !inline[21]
   const pixelSnap = options.pixelSnap
   let utf16Offset = 0
   let clusterIndex = 0
@@ -3081,39 +3125,61 @@ export function runSlowRangeTextNode(
   // The closest language can change without any style, text or box change.
   const element = parent ?? s[28]
   const language = languageOf(element)
-  if (s[26]) s[57] = language
-  if (inline[18].endsWith('rtl') || HAS_RTL.test(textData)) s[58] = true
-  // The same Han code point can select different glyphs in Japanese and Chinese.
-  // Localize only CJK requests so Latin and emoji still share atlas slots.
-  let localized: FontStyleSnapshot | undefined
-  const requestFont = (character: string): FontStyleSnapshot =>
-    language && CJK_GLYPH.test(character) ? (localized ??= localizedFont(font, language)) : font
+  if (s[26]) s[31] = language
+  if (inline[18].endsWith('rtl') || HAS_RTL.test(textData)) s[56] = true
+  const requestFont = glyphFontResolver(font, language)
+
+  // The width of `text` as the page has it. Settings that a canvas takes from its element need a
+  // canvas with one: they can join other letters, or move them.
+  const pageWidth = (text: string): number => {
+    const canvasFont = formatCanvasFont(font, font.size)
+    const own = { ...requestFont(text), canvasFont, opticalSize: 0 }
+    if (!hasSettings(own)) return me[1](layoutFont, text)
+    const id = `${own.key}\u0000${text}`
+    let width = widths.get(id)
+    if (width === undefined) {
+      width = measureWidth(element.ownerDocument, own, text)
+      cappedSet(widths, MAX_WIDTHS_PER_FONT, id, width)
+    }
+    return width
+  }
 
   // Direction and spacing of the node's shaped clusters, read once it has one.
   let shaping: TextShaping | undefined
   // Repeated non-ASCII glyphs share a key within this node. Bound work on
   // nonrepeating text. ASCII has a shared, epoch-indexed table already.
   let nodeKeys: Map<string, string> | undefined
-  if (cacheRangeRuns && !shown) {
-    const canScroll = blockStyle[0] !== 'visible' || blockStyle[1] !== 'visible'
-    s[31] ??= `${relBlockRect[2]}|${canScroll ? s[28].scrollLeft : 0}|${canScroll ? s[28].scrollTop : 0}|${blockStyleKey(blockStyle)}`
-    styleKey = `${nodeIndex}|${s[31]}|${inline[18]}|${language}${shape ? '' : '|1'}`
+  // The boxes of a few letters are read as fast as they are checked.
+  if (cacheRangeRuns && !shown && textData.trim().length > 3) {
+    styleKey = `${relBlockRect[2]}|${blockStyleKey(blockStyle)}|${inline[18]}|${language}${shape ? '' : '|1'}`
     prevHit = cachedTextRuns.get(textNode)
-    if (prevHit?.[0] === styleKey && prevHit[1] === textData && sameBox(relBlockRect, prevHit[3])) {
-      hit = prevHit
-    }
+    if (prevHit?.[0] === styleKey && prevHit[1] === textData) hit = prevHit
   }
-  const emojiText = hit?.[4] ?? isEmojiCandidate(textData)
-  const clusters = hit?.[6] ?? glyphClusters(textData, shape)
+  const emojiText = hit?.[5] ?? isEmojiCandidate(textData)
+  const clusters = hit?.[4] ?? glyphClusters(textData, shape)
   const rawString = typeof clusters === 'string'
   if (styleKey !== undefined) {
+    // An edit elsewhere on a line can move the rest of it, so the cached glyph boxes count only
+    // while every line box of this text, kept after them, is where it was.
+    let lines: ArrayLike<DOMRect> = []
+    let firstWidth = -1
+    if (typeof range.getClientRects === 'function') {
+      range.selectNodeContents(textNode)
+      lines = range.getClientRects()
+      // A ligature with the text before can hide the first letter and leave the line as it is.
+      if (s[41] && /^[bfh-l]/.test(textData)) {
+        range.setEnd(textNode, 1)
+        firstWidth = range.getBoundingClientRect().width
+      }
+    }
+    const size = (textData.length + lines.length) * 5
+    synced = hit?.[2].length === size && lines.length > 0
     if (!hit) {
       if (
         prevHit?.[0] === styleKey &&
-        prevHit[5] &&
+        typeof prevHit[4] === 'string' &&
         rawString &&
-        prevHit[7] &&
-        sameBox(relBlockRect, prevHit[3]) &&
+        prevHit[3] &&
         !s[36] &&
         !textNode.nextSibling &&
         (parent === s[28] || (parent !== null && !parent.nextSibling))
@@ -3130,7 +3196,13 @@ export function runSlowRangeTextNode(
           tail++
         }
         // In right-to-left text a letter can stay where it was while those behind it move.
-        if (tail > 2 && !s[35] && !(s[58] ||= HAS_RTL.test(prevText))) {
+        if (
+          tail > 2 &&
+          lines.length &&
+          prevHit[2].length === (nA + lines.length) * 5 &&
+          !s[35] &&
+          !(s[56] ||= HAS_RTL.test(prevText))
+        ) {
           suffixStart = nB - tail
           prevRects = prevHit[2]
           prevDelta = nA - nB
@@ -3138,41 +3210,31 @@ export function runSlowRangeTextNode(
       }
       cachedTextRuns.set(
         textNode,
-        (hit = [
-          styleKey,
-          textData,
-          new Float64Array(textData.length * 5),
-          undefined,
-          emojiText,
-          rawString,
-          clusters,
-          false,
-        ]),
+        (hit = [styleKey, textData, EMPTY_F64, false, clusters, emojiText]),
       )
     }
-    // An edit elsewhere on a line can move the rest of it, so the cached glyph boxes count only
-    // while every line box of this text is where it was. A text alone in its block has none.
-    let lines = ''
-    if (!s[40] && typeof range.getClientRects === 'function') {
-      range.selectNodeContents(textNode)
-      const boxes = Array.from(range.getClientRects(), (box) => [
-        box.left - rootLeft,
-        box.top - rootTop,
-        box.width,
-        box.height,
-      ])
-      // A ligature with the text before can hide the first letter and leave the line as it is.
-      if (/^[bfh-l]/.test(textData)) {
-        range.setEnd(textNode, 1)
-        boxes.push([range.getBoundingClientRect().width])
-      }
-      lines = boxes.join()
-    }
-    synced = hit[8] === lines && (s[40] || lines !== '')
-    hit[8] = lines
-    // No match until every box that moved is read again.
-    hit[3] = undefined
+    if (hit[2].length !== size) hit[2] = new Float64Array(size)
     syncSource = hit[2]
+    for (let i = 0; i < lines.length; i++) {
+      const box = lines[i]!
+      const at = (textData.length + i) * 5
+      const left = box.left - rootLeft
+      const top = box.top - rootTop
+      // A float can move later lines while the first edited line still matches the cached suffix.
+      if (
+        prevRects &&
+        i &&
+        !sameRect(prevRects, at + prevDelta * 5, left, top, box.width, box.height)
+      ) {
+        prevRects = undefined
+      }
+      synced &&=
+        syncSource[at + 2] === firstWidth &&
+        sameRect(syncSource, at, left, top, box.width, box.height)
+      writeBox5(syncSource, at, left, top, firstWidth, box.width, box.height)
+    }
+    // No match until every box that moved is read again.
+    hit[0] = ''
   }
   const rects = hit?.[2]
   let bmp = rawString
@@ -3181,8 +3243,9 @@ export function runSlowRangeTextNode(
   let pos = 0
   let ci = -1
   // Text that can run in both directions. Without a layout, as in jsdom, letters have no boxes.
-  const bidi = (s[35] || s[58]) && typeof range.getClientRects === 'function'
-  const skipSpace = (nextOff: number, after: boolean): void => {
+  const bidi = (s[35] || s[56]) && typeof range.getClientRects === 'function'
+  const skipSpace = (nextOff: number, after: boolean, code: number): void => {
+    if (code === 10 && (inline[13] || inline[14])) s[39] = true
     if (!s[38] || inline[13]) s[38] += space
     if (after) s[37] = true
     s[41] = hasKernPrevious = false
@@ -3198,7 +3261,7 @@ export function runSlowRangeTextNode(
       const c0 = textData.charCodeAt(pos)
       if (!shown && (c0 === 32 || (c0 >= 9 && c0 <= 13))) {
         pos++
-        skipSpace(utf16Offset + 1, true)
+        skipSpace(utf16Offset + 1, true, c0)
         continue
       }
       if (c0 >= 33 && c0 <= 126) {
@@ -3231,7 +3294,7 @@ export function runSlowRangeTextNode(
       const sc = share.length === 1 ? share.charCodeAt(0) : -1
       if (sc === 32 || sc === 160 || (sc >= 9 && (sc <= 13 || (sc > 126 && /^\s$/u.test(share))))) {
         if (sc === 32 || sc <= 13 || (sc !== 0x2007 && sc !== 0x202f && sc !== 0xfeff)) {
-          skipSpace(nextOffset, sc !== 160)
+          skipSpace(nextOffset, sc !== 160, sc)
         } else {
           s[41] = hasKernPrevious = false
           s[43] = ''
@@ -3323,7 +3386,7 @@ export function runSlowRangeTextNode(
         }
         const width = bLeft - rootLeft - first.originX / invScale
         const text = 'f'.repeat(before) + share + next
-        const whole = measuresKerning ? me[1](layoutFont, text) : first.advance / invScale
+        const whole = measuresKerning ? pageWidth(text) : first.advance / invScale
         if (Math.abs(whole - width) < 0.1) {
           // The previous node's advances depend on this sibling. Keep
           // its word measurements, but don't cache the patched glyph slice.
@@ -3344,13 +3407,19 @@ export function runSlowRangeTextNode(
         }
       }
     }
-    // After other punctuation, as in 。「, a browser trims the empty half of an opening bracket.
+    // After other punctuation, as in 。「, a browser trims the empty half of an opening bracket, and
+    // may spread the line then. In vertical text, `palt` trims the one that a canvas draws instead.
     let trimmed = 0
     if (asciiCode < 0 && measuresKerning && /^[\p{Ps}\p{Pi}]$/u.test(share)) {
-      const size = blockStyle[14] ? bHeight : bWidth
-      trimmed = me[1](layoutFont, share) + letterSpacing - size
-      if (trimmed < size / 2) trimmed = 0
-      else if (blockStyle[14]) {
+      const vertical = blockStyle[14]
+      const plain = me[1](layoutFont, share)
+      const whole = pageWidth(share)
+      const least = plain * 0.87
+      // One that a canvas draws narrow too was cut by a font setting, or is a kerned quote.
+      if ((vertical ? bHeight : bWidth) - letterSpacing < least) {
+        if (whole > font.size * 0.8) trimmed = whole / 2
+      } else if (vertical && whole < least) trimmed = whole - plain
+      if (vertical) {
         bTop -= trimmed
         bHeight += trimmed
       } else {
@@ -3372,6 +3441,7 @@ export function runSlowRangeTextNode(
       if (pWidth <= 0 || pHeight <= 0) {
         const previous = glyphs[glyphs.length - 1]
         hasKernPrevious = false
+        if (character === '\u200b') s[43] = character
         if (!s[41] || !previous || blockStyle[14] || !/^\p{M}/u.test(character)) continue
         const key = s[55](font, keys, character, asciiKeys)
         const sequence = st[3](s[42])
@@ -3413,19 +3483,18 @@ export function runSlowRangeTextNode(
           shaped ? (shaping ??= clusterShaping(element, inline, language)) : undefined,
           turn || undefined,
         )
-        const [ascent, descent, advance] = s[56]?.(layoutFont, font.size, vShown) ?? [
+        const [ascent, descent, advance] = s[40]?.(layoutFont, font.size, vShown) ?? [
           font.size * 0.8,
           font.size * 0.2,
           font.size,
         ]
         const center = pLeft + pWidth / 2
         const penX = turn ? center + ((descent - ascent) * turn) / 180 : center - advance / 2
+        // An upright letter stands in the middle of its box, before the letter spacing. One with a
+        // vertical form keeps to the top of its em, also where its box is cut to half of that.
+        const room = Math.max(pHeight - letterSpacing, vShown === character ? 0 : font.size)
         const penY =
-          turn === 90
-            ? pTop
-            : turn === -90
-              ? pTop + pHeight
-              : pTop + (pHeight + ascent - descent) / 2
+          turn === 90 ? pTop : turn ? pTop + pHeight : pTop + (room + ascent - descent) / 2
         const lineKey = Math.round(center * 4)
         const column = glyphs[glyphs.length - 1]?.block === blockIndex && s[42] === lineKey
         if (pixelSnap) s[16][glyphs.length] = s[17].push(pTop) - 1
@@ -3579,8 +3648,8 @@ export function runSlowRangeTextNode(
     }
   }
   if (hit) {
-    hit[3] = relBlockRect
-    hit[7] = bmp
+    hit[0] = styleKey!
+    hit[3] = bmp
   }
   if (measuresBaselines && boxHeight > 0) pushTextRun(s, font, runStart, boxHeight)
 }
@@ -3664,21 +3733,26 @@ export function computeBlockLayout(
 ): TextBlockLayout {
   if (glyphs.length <= blockStart) return EMPTY_BLOCK
   let first = glyphs[blockStart]!.lineBottom
-  let second = -Infinity
-  for (let index = blockStart + 1; index < glyphs.length; index++) {
-    const value = glyphs[index]!.lineBottom
-    if (value > first) {
-      if (first - value < -1e-4) second = first
-      first = value
-    } else if (value < first - 1e-4 && value > second) {
-      second = value
-    }
-  }
   const firstSize = glyphs[blockStart]!.fontSize * pixelsPerUnit
   const cssPitch =
     blockStyle?.[12] === firstSize
       ? blockStyle[13]!
       : parsePx(lineHeightRaw, firstSize * 1.2, firstSize) * invScale
+  // The smallest step from one line to the next. Less than half a line is a superscript or the
+  // like, and a forced break may part paragraphs.
+  let line = first
+  let pitch = Infinity
+  for (let index = blockStart + 1; index < glyphs.length; index++) {
+    const { lineBottom, breakBefore } = glyphs[index]!
+    const step = line - lineBottom
+    if (Math.abs(step) * 2 > cssPitch) {
+      if (lineBottom > first) first = lineBottom
+      if (step > 0 && (breakBefore !== 'hard' || step < cssPitch * 1.5)) {
+        pitch = Math.min(pitch, step)
+      }
+      line = lineBottom
+    }
+  }
   if (blockStyle && blockStyle[12] !== firstSize) {
     blockStyle[12] = firstSize
     blockStyle[13] = cssPitch
@@ -3699,7 +3773,7 @@ export function computeBlockLayout(
   const out = {
     left: blockLeft,
     firstBaseline: first,
-    linePitch: second > -Infinity ? first - second : cssPitch,
+    linePitch: pitch < Infinity ? pitch : cssPitch,
     width: blockWidth,
     clip: layoutClip,
   } as TextBlockLayout & {
@@ -3976,6 +4050,40 @@ export const localizedFont = (
 ): FontStyleSnapshot =>
   language && !font.language ? { ...font, key: `${font.key}|lang=${language}`, language } : font
 
+/**
+ * The Latin face of a system stack can have optical sizes even when its fallback faces for
+ * East, South and Southeast Asian scripts and emoji do not.
+ */
+const hasOneCut = (character: string): boolean =>
+  /[\u0900-\u109f\u1100-\u11ff\u1780-\u17ff]/.test(character) || isEmojiGrapheme(character)
+
+/** @internal A batch reserving Latin letters still needs the original optical sizes. */
+export const sourceFonts = new WeakMap<FontStyleSnapshot, FontStyleSnapshot>()
+
+function fallbackFont(font: FontStyleSnapshot): FontStyleSnapshot {
+  if (!font.opticalSize) return font
+  // Remove only the final size, before any language tag. A weight can start with the same digits.
+  const key = font.key.replace(/\|\d+(\|lang=[^|]*)?$/, '$1')
+  const shared = { ...font, key, opticalSize: 0 }
+  sourceFonts.set(shared, font)
+  return shared
+}
+
+/**
+ * @internal Keep CJK language variants distinct. Cache one fallback per script group so a run of
+ * glyphs needs no per-letter font objects. A batch can supply a separate Latin language.
+ */
+export function glyphFontResolver(font: FontStyleSnapshot, language: string, latin = font) {
+  let localized: FontStyleSnapshot | undefined
+  let plain: FontStyleSnapshot | undefined
+  return (character: string): FontStyleSnapshot =>
+    (language || font.opticalSize) && CJK_GLYPH.test(character)
+      ? (localized ??= fallbackFont(localizedFont(font, language)))
+      : latin.opticalSize && hasOneCut(character)
+        ? (plain ??= fallbackFont(latin))
+        : latin
+}
+
 /** @internal */
 export const languageOf = (element: Element): string =>
   element.closest('[lang]')?.getAttribute('lang') ?? ''
@@ -3983,60 +4091,128 @@ export const languageOf = (element: Element): string =>
 /**
  * @internal The language of `element` where `family` has a generic font, for Latin letters too.
  * The bake canvas knows no page, so the page's own language counts as well. Common Western
- * languages share the default fonts: none.
+ * languages share the default fonts: none, but for the monospace font that Safari has for them.
  */
 export const familyLanguage = (family: string, element: Element): string | undefined =>
   GENERIC_FAMILY.test(family)
-    ? languageOf(element).replace(/^(e[ns]|fr|de|it|pt|nl)\b.*/i, '')
+    ? languageOf(element).replace(
+        /^(e[ns]|fr|de|it|pt|nl)\b.*/i,
+        family.includes('mono') ? 'en' : '',
+      )
     : undefined
 
-/** @internal What the key of a font is made of, in its order. */
-export const fontParts = (style: CSSStyleDeclaration) =>
-  [
-    style.fontFamily,
-    style.fontWeight || '400',
-    style.fontStyle || 'normal',
-    style.fontStretch || 'normal',
-    style.fontVariant || style.fontVariantCaps || 'normal',
-    style.fontKerning || 'auto',
-    style.fontFeatureSettings || 'normal',
-    style.fontVariationSettings || 'normal',
-    style.fontOpticalSizing || 'auto',
-  ] as const
+const readFontVariant = (style: CSSStyleDeclaration): string =>
+  style.fontVariant ||
+  // The shorthand is empty where `font-variant-ligatures: none` meets another value.
+  [style.fontVariantLigatures, style.fontVariantCaps, style.fontVariantNumeric]
+    .filter((value) => value && value !== 'normal')
+    .join(' ') ||
+  'normal'
 
-/** @internal The font of a style to bake with, and to measure with (Pretext knows no language). */
+/**
+ * The font features of a style. In vertical text, those that place or turn its letters, as "vpal"
+ * and "vert", are left out: the boxes of the page do that, and a canvas would do it once more.
+ */
+const readFeatures = (style: CSSStyleDeclaration): string => {
+  const features = style.fontFeatureSettings || 'normal'
+  return features.includes('"v') && verticalMode(style.writingMode)
+    ? features
+        .split(',')
+        .filter((feature) => !/"v(?!kna)/.test(feature))
+        .join()
+        .trim() || 'normal'
+    : features
+}
+
+/** @internal What tells the letters of two fonts apart, in the order of a font key. */
+export const fontParts = (style: CSSStyleDeclaration) => ({
+  family: style.fontFamily,
+  weight: style.fontWeight || '400',
+  style: style.fontStyle || 'normal',
+  stretch: style.fontStretch || 'normal',
+  variant: readFontVariant(style),
+  kerning: style.fontKerning || 'auto',
+  featureSettings: readFeatures(style),
+  variationSettings: style.fontVariationSettings || 'normal',
+  opticalSizing: style.fontOpticalSizing || 'auto',
+})
+
+/**
+ * @internal The font of a computed style in the language of its element, with its widths and
+ * requests. A whole capture keeps the `entries` it used, and its own requests where the browser's
+ * canvas is not to be trusted.
+ */
 export function readFont(
   style: CSSStyleDeclaration,
-  parts: ReturnType<typeof fontParts>,
+  element: Element,
   bakeSize: number,
-  language: string | undefined,
+  textBackend: DomSdfOptions['textBackend'],
+  me: MeasureEnv,
+  entries = sharedFontEntries,
+  reqCache = sharedReqCaches,
+  measures = true,
   pretext = false,
-): [font: FontStyleSnapshot, layoutFont: string] {
-  const [family, weight, fontStyle] = parts
-  const size = parsePx(style.fontSize, 16)
-  const format = (px: number, tag?: string): string =>
-    formatCanvasFont(family, weight, fontStyle, style.fontVariant, px, tag)
-  return [
-    localizedFont(
-      {
-        key: parts.join('|'),
-        canvasFont: format(bakeSize),
-        family,
-        weight,
-        style: fontStyle,
-        stretch: parts[3],
-        variant: parts[4],
-        kerning: parts[5],
-        featureSettings: parts[6],
-        variationSettings: parts[7],
-        opticalSizing: parts[8],
-        size,
-      },
-      language,
-    ),
-    format(size, pretext ? undefined : language),
-  ]
+): FontEntry {
+  const document = element.ownerDocument
+  const parts = fontParts(style)
+  // Pretext measures every text in the page's language.
+  const language = familyLanguage(parts.family, pretext ? document.documentElement : element)
+  const key = Object.values(parts).join('|')
+  const cacheKey = `${key}\u0000${style.fontSize}\u0000${bakeSize}\u0000${language}\u0000${textBackend ?? 'sdf'}\u0000${pretext}`
+  let entry = entries.get(cacheKey)
+  if (entry) return entry
+  const shared = reqCache === sharedReqCaches
+  entry = shared ? sharedFontEntries.get(cacheKey) : undefined
+  if (!entry) {
+    const size = parsePx(style.fontSize, 16)
+    let font: FontStyleSnapshot = {
+      key,
+      canvasFont: formatCanvasFont(parts, bakeSize),
+      ...parts,
+      size,
+    }
+    const tag = pretext ? undefined : language
+    const layoutFont = formatCanvasFont(parts, size, tag)
+    // A font without optical sizes keeps its proportions at every size.
+    const opticalSize =
+      parts.opticalSizing === 'auto' &&
+      !parts.variationSettings.includes('opsz') &&
+      me[6]() &&
+      Math.abs(
+        me[1](formatCanvasFont(parts, bakeSize, tag), 'n') * size -
+          me[1](layoutFont, 'n') * bakeSize,
+      ) >
+        (size * bakeSize) / 1000 &&
+      measureOpticalSize(document, font)
+    if (opticalSize) font = { ...font, key: `${key}|${opticalSize}`, opticalSize }
+    font = localizedFont(font, language)
+    let wt = shared ? sharedWidthTables.get(layoutFont) : undefined
+    if (!wt) {
+      wt = [new Map<string, number>(), new Float64Array(128).fill(-1), new Map<number, number>()]
+      if (shared) cappedSet(sharedWidthTables, MAX_SHARED_FONT_CACHES, layoutFont, wt)
+    }
+    entry = [
+      font,
+      layoutFont,
+      wt,
+      measures ? me[2](layoutFont, wt[0], wt[1], ' ') : 0,
+      getSharedReqEntry(reqCache, font, textBackend),
+    ]
+    if (shared) cappedSet(sharedFontEntries, MAX_SHARED_FONT_CACHES, cacheKey, entry)
+  }
+  entries.set(cacheKey, entry)
+  return entry
 }
+
+/** @internal What kept blocks and texts depend on, for whole and for live captures. */
+export const tmplPrefixOf = (
+  height: number,
+  left: number,
+  deviceScale: number,
+  invScale: number,
+  o: DomSdfOptions,
+): string =>
+  `${height}|${left}|${deviceScale}|${invScale}|${o.bakeSize ?? 96}|${o.cjkLineBreaking !== false}|${o.rtlReflow !== false}|${o.textBackend ?? 'sdf'}|${shapesClusters(o)}`
 
 /**
  * @internal How the browser draws a shaped cluster of `element`'s text: its direction, its
@@ -4108,7 +4284,6 @@ export function collectDomSnapshotSync(
   if (!root.isConnected) throw new Error('collectDomSnapshot: the source element must be connected')
   const pixelSnap = !!options.pixelSnap
   const reshape = options.reshape
-  const cjkBreak = options.cjkLineBreaking !== false
   const rtlReflow = options.rtlReflow !== false
   const textBackend = options.textBackend
   const textDepth = options.textDepth ?? 1
@@ -4156,6 +4331,10 @@ export function collectDomSnapshotSync(
     cachedBlockTemplates = new WeakMap()
   }
   const deviceScale = view.devicePixelRatio > 0 ? view.devicePixelRatio : 1
+  // Chrome lays out in device pixels, or in CSS pixels where the scale is emulated: a box off the
+  // CSS pixel grid and on the device's tells. Safari's boxes miss both: it lays out in CSS pixels.
+  const layoutScaleOf = (offCss: boolean, offDevice: boolean): number =>
+    (offCss && !offDevice ? deviceScale : 1) * pixelsPerUnit
   const flatOk =
     options.includeRootBackground === false &&
     !pixelSnap &&
@@ -4376,6 +4555,7 @@ export function collectDomSnapshotSync(
             reqList,
             1,
             SNAPSHOT_FLAG_IMMUTABLE_DOM | SNAPSHOT_FLAG_NO_DECORATIONS | SNAPSHOT_FLAG_UNCLIPPED,
+            layoutScaleOf(offCss, offDev),
             root,
             fc[4],
           )
@@ -4402,7 +4582,7 @@ export function collectDomSnapshotSync(
     styleId: number | undefined, // 6
     proto: NodeRecord | undefined, // 7
     style?: CSSStyleDeclaration, // 8
-    display?: string, // 9
+    box?: string, // 9
     inlineBox?: boolean, // 10
     opacity?: number, // 11
     hidden?: boolean, // 12
@@ -4635,15 +4815,28 @@ export function collectDomSnapshotSync(
     while (first && first.localName !== 'summary') first = first.nextElementSibling
     return child !== first
   }
+  // Its `display` and `overflow`.
+  const boxOf = (el: Element, rec: NodeRecord): string =>
+    (rec[9] ??= rec[7]
+      ? boxOf(rec[7][0], rec[7])
+      : `${styleOf(el, rec).display} ${styleOf(el, rec).overflow}`)
   // Its own ancestors, not its style twin's: whether a `<summary>` shows depends on its place.
+  const hasNoBox = (el: Element, rec = nodeOf(el)): boolean =>
+    (rec[1] !== null && (hidesChild(rec[1], el) || displayNone(rec[1][0], rec[1]))) ||
+    boxOf(el, rec).startsWith('none')
+  // In a block, a box that clips its text and has no room for it shows none: a folded panel, or
+  // words for screen readers. A block of that size draws, as the hidden source of a scene, and so do
+  // the background of such a box and an SVG. Text after the box starts a line.
   const displayNone = (el: Element, rec = nodeOf(el)): boolean =>
     (rec[12] ??=
-      (rec[1] !== null && (hidesChild(rec[1], el) || displayNone(rec[1][0], rec[1]))) ||
-      (rec[7] ? displayNone(rec[7][0], rec[7]) : (rec[9] ??= styleOf(el, rec).display) === 'none'))
+      hasNoBox(el, rec) ||
+      (rec[2] !== null &&
+        rec[2] !== el &&
+        el.tagName !== 'svg' &&
+        !/^(inline|contents|ruby\S*) | $|visible/.test(boxOf(el, rec)) &&
+        Math.min(el.clientWidth, el.clientHeight) < 2))
   const isInlineBox = (el: Element, rec = nodeOf(el)): boolean =>
-    (rec[10] ??= rec[7]
-      ? isInlineBox(rec[7][0], rec[7])
-      : /^(|inline.*|contents)$/.test((rec[9] ??= styleOf(el, rec).display)))
+    (rec[10] ??= /^( |inline|contents)/.test(boxOf(el, rec)))
   const decorationsOf = (el: Element, rec = nodeOf(el)): readonly Element[] => {
     if (!rec[14]) {
       const inherited = rec[1] ? decorationsOf(rec[1][0], rec[1]) : EMPTY_DECORATION_OWNERS
@@ -4763,6 +4956,7 @@ export function collectDomSnapshotSync(
     ? (node: Node) => {
         if (node.nodeType === 1 && node !== activeBlock && blockSet.has(node as Element)) {
           skippedNested = true
+          rs![39] ||= endsLine(node as Element)
           return 2 // NodeFilter.FILTER_REJECT
         }
         return 1 // NodeFilter.FILTER_ACCEPT
@@ -4798,7 +4992,7 @@ export function collectDomSnapshotSync(
   const fontEntries = new Map<string, FontEntry>()
   const snapTmplPrefix =
     cacheRangeRuns && !pixelSnap
-      ? `${rootRect.height}|${rootLeft}|${deviceScale}|${invScale}|${bakeSize}|${cjkBreak}|${rtlReflow}|${textBackend ?? 'sdf'}|${shapesClusters(options)}`
+      ? tmplPrefixOf(rootRect.height, rootLeft, deviceScale, invScale, options)
       : ''
   let boF: FontStyleSnapshot | undefined
   let boH = -1
@@ -4844,74 +5038,53 @@ export function collectDomSnapshotSync(
     return result
   }
 
-  const resolveFont = (style: CSSStyleDeclaration, element: Element): FontEntry => {
-    const parts = fontParts(style)
-    // Pretext measures every text in the page's language.
-    const language = familyLanguage(parts[0], pretext ? document.documentElement : element)
-    const cacheKey = `${parts.join('|')}\u0000${style.fontSize}\u0000${style.fontVariant}\u0000${bakeSize}\u0000${language}`
-    let entry = fontEntries.get(cacheKey)
-    if (!entry) {
-      const sharedKey = nativeBrowser ? `${cacheKey}\u0000${textBackend ?? 'sdf'}` : ''
-      entry = sharedKey ? sharedFontEntries.get(sharedKey) : undefined
-      if (!entry) {
-        const [font, layoutFont] = readFont(style, parts, bakeSize, language, !!pretext)
-        let wt = nativeBrowser ? sharedWidthTables.get(layoutFont) : undefined
-        if (!wt) {
-          wt = [
-            new Map<string, number>(),
-            new Float64Array(128).fill(-1),
-            new Map<number, number>(),
-          ]
-          if (nativeBrowser) cappedSet(sharedWidthTables, MAX_SHARED_FONT_CACHES, layoutFont, wt)
-        }
-        const space = measuresKerning ? me[2](layoutFont, wt[0], wt[1], ' ') : 0
-        entry = [font, layoutFont, wt, space, getSharedReqEntry(reqCache, font, textBackend)]
-        if (sharedKey) cappedSet(sharedFontEntries, MAX_SHARED_FONT_CACHES, sharedKey, entry)
-      }
-      fontEntries.set(cacheKey, entry)
-    }
-    return entry
-  }
+  const resolveFont = (style: CSSStyleDeclaration, element: Element): FontEntry =>
+    readFont(
+      style,
+      element,
+      bakeSize,
+      textBackend,
+      me,
+      fontEntries,
+      reqCache,
+      measuresKerning,
+      !!pretext,
+    )
 
   const resolveInline = (parent: HTMLElement): InlineStyle | null => {
     const style = styleOf(parent)
     if (isHidden(style)) return null
     const opacity = opacityOf(parent)
     if (opacity <= 0) return null
-    const [font, layoutFont, [widths, asciiWidths, pairWidths], space, shared] = resolveFont(
-      style,
-      parent,
-    )
-    const [, , , asciiKeys, asciiEpoch] = shared
+    const entry = resolveFont(style, parent)
+    const [font, layoutFont] = entry
     if ((wantCssShadow && !cssDropShadow) || (wantCssOutline && !cssOutline)) {
       readCssEffects(style, font.size, opacity)
     }
-    const spacing = parsePx(style.letterSpacing, 0, font.size)
-    const wordSpacing = parsePx(style.wordSpacing, 0, font.size)
-    const whiteSpace = style.whiteSpace
     const decorations = readDecorations(parent, layoutFont, font.size, opacity)
     if (decorations.length > 0) hasAnyDecorations = true
-    return [
+    return inlineStyleOf(
+      entry,
+      style,
+      invScale,
       decorations,
-      font,
-      undefined as unknown as Map<string, string>,
-      asciiKeys,
-      asciiEpoch,
-      font.size * invScale,
-      layoutFont,
-      widths,
-      asciiWidths,
-      pairWidths,
-      spacing,
-      wordSpacing,
-      space && (space + spacing + wordSpacing) * invScale,
-      whiteSpace !== 'normal' && /pre(?!-l)|bre/.test(whiteSpace),
-      whiteSpace === 'pre-line',
       cssColorToSrgba(document, style.color, opacity),
       depthOf(parent, textDepth),
       resolveTextTransform(style.textTransform, parent),
-      `${layoutFont}|${spacing}|${wordSpacing}|${style.direction}`,
-    ]
+    )
+  }
+
+  // `<br>`, or a box of its own in the flow of the text, also one without height. A mark that
+  // floats or is positioned leaves the line around it whole.
+  const endsLine = (element: Element, rec = nodeOf(element)): boolean => {
+    if (hasNoBox(element, rec)) return false
+    if (element.tagName === 'BR') return true
+    const { position, float } = styleOf(element, rec)
+    return (
+      !isInlineBox(element, rec) &&
+      !/^(absolute|fixed)/.test(position) &&
+      (!float || float === 'none')
+    )
   }
 
   const transformSeed = (node: Text, transform: TextTransform): string | undefined =>
@@ -4924,15 +5097,14 @@ export function collectDomSnapshotSync(
       : undefined
   const resolveParent = (parent: HTMLElement, rec = nodeOf(parent)) => {
     if (rec[15] === undefined) {
-      if (rec[7]) {
-        if (rec[7][15] === undefined) resolveParent(rec[7][0] as HTMLElement)
-        rec[15] = rec[3] || displayNone(parent, rec) ? null : rec[7][15]!
-      } else {
-        rec[15] =
-          rec[3] || displayNone(parent, rec) || hidesChild(rec, null) ? null : resolveInline(parent)
-      }
+      rec[15] =
+        rec[3] || displayNone(parent, rec) || hidesChild(rec, null)
+          ? null
+          : // A style twin may be hidden by its size alone.
+            ((rec[7] && resolveParent(rec[7][0] as HTMLElement, rec[7])[15]) ??
+            resolveInline(parent))
       if (extraCjk && rec[15]) {
-        const font = localizedFont(rec[15][1], languageOf(parent))
+        const font = fallbackFont(localizedFont(rec[15][1], languageOf(parent)))
         extraCjk.set(fontRequestKey(font, textBackend), [font])
       }
     }
@@ -4960,7 +5132,7 @@ export function collectDomSnapshotSync(
     transformSeed,
     requestKey,
     parsePx,
-    canvasFont,
+    (style, size) => formatCanvasFont(fontParts(style), size),
     (context, font, fontSize) => fontMetrics(context, font, fontSize, metricsByFont),
     (box) => trackLayoutGrid(box.left, box.width),
     (context) => layoutDescents(context, boxHeights, layoutScales(), bakeSize, metricsByFont)[1],
@@ -5271,7 +5443,6 @@ export function collectDomSnapshotSync(
           hasElementChild && nestedBlockFilter
             ? document.createTreeWalker(block, SHOW_TEXT | SHOW_ELEMENT, nestedBlockFilter)
             : null
-        let nodeIndex = 0
         blockCachedNodes.length = 0
         rs ??= [
           options,
@@ -5300,9 +5471,7 @@ export function collectDomSnapshotSync(
           blockCachedNodes,
           me,
           st,
-          ...new Array<never>(28),
-          trackLayoutGrid,
-          requestKey,
+          ...new Array<never>(14),
           (cssFont: string, size: number, text: string) => {
             const probe = me[0]()
             if (!probe) return [size * 0.8, size * 0.2, size] as const
@@ -5310,23 +5479,24 @@ export function collectDomSnapshotSync(
             setMeasuredFont(probe, cssFont)
             return [ascent, descent, probe.measureText(text).width] as const
           },
+          ...new Array<never>(13),
+          trackLayoutGrid,
+          requestKey,
         ] as unknown as RangeSnapCtx
         rs[26] = tmplReady
-        rs[57] = extraCjk ? languageOf(block) : undefined
         rs[27] = -1
         rs[28] = block
         rs[29] = blockIndex
         rs[30] = blockStyle
-        rs[31] = undefined
+        rs[31] = extraCjk ? languageOf(block) : undefined
         rs[32] = relBlockRect
         rs[33] = clip
         rs[34] = align
         rs[35] = rtl
         rs[36] = justified
         rs[37] = true
-        rs[40] = isSingleTextChild(block)
         rs[38] = rs[42] = rs[45] = rs[46] = rs[47] = rs[53] = 0
-        rs[39] = rs[41] = rs[44] = rs[48] = rs[58] = false
+        rs[39] = rs[41] = rs[44] = rs[48] = rs[56] = false
         rs[43] = ''
         rs[49] = minLeft
         rs[50] = maxRight
@@ -5458,6 +5628,7 @@ export function collectDomSnapshotSync(
           }
           let lineOffsetX64 = 0
           let directBlockLineBreak = false
+          let textBox: Element = block
           let node: Node | null = walker ? walker.nextNode() : block.firstChild
           while (node) {
             if (
@@ -5485,8 +5656,7 @@ export function collectDomSnapshotSync(
               )
               if (res) {
                 node = res[0]
-                nodeIndex += res[1]
-                lineOffsetX64 = res[2]
+                lineOffsetX64 = res[1]
                 continue
               }
             }
@@ -5511,18 +5681,14 @@ export function collectDomSnapshotSync(
               }
               if (node.parentNode === block) {
                 directBlockLineBreak =
-                  (!blockSet?.has(element) &&
-                    !nodeOf(element)[3] &&
-                    !displayNone(element) &&
-                    !isInlineBox(element)) ||
-                  (element.tagName === 'BR' && !displayNone(element))
+                  !blockSet?.has(element) && !nodeOf(element)[3] && endsLine(element)
                 lineOffsetX64 = -1
               }
               if (!walker && blockSet?.has(element)) {
+                rs[39] ||= endsLine(element)
                 rs[41] = false
                 rs[43] = ''
               } else {
-                nodeIndex++
                 if (svgRunner && nodeOf(element)[2] === block) {
                   const sCtx: {
                     gap: number
@@ -5544,14 +5710,12 @@ export function collectDomSnapshotSync(
                   rs[42] = sCtx.markAnchorLineKey
                   rs[43] = sCtx.previousCharacter
                 }
-                rs[39] ||= element.tagName === 'BR' && !displayNone(element)
-                if (rs[39] || (rs[43] !== '' && cjkBreak && !isInlineBox(element))) {
-                  rs[43] = ''
-                }
+                rs[39] ||= endsLine(element)
+                if (rs[39]) rs[43] = ''
+                else if (element.tagName === 'WBR') rs[43] = '\u200b'
                 if (!walker) nextNode = element.firstChild
               }
             } else if (nType === 3) {
-              nodeIndex++
               const textNode = node as Text
               const parent = textNode.parentElement
               if (!(svg && parent?.closest('svg') && !parent.closest('foreignObject'))) {
@@ -5586,6 +5750,14 @@ export function collectDomSnapshotSync(
                   }
 
                   const runStart = glyphs.length
+                  // Text of another box than the text before it starts a line.
+                  let box: Element = parent!
+                  while (box !== block && isInlineBox(box)) box = box.parentElement!
+                  if (box !== textBox) {
+                    textBox = box
+                    rs[39] = true
+                    rs[43] = ''
+                  }
                   if (
                     shown ||
                     triedTmplFast ||
@@ -5611,16 +5783,7 @@ export function collectDomSnapshotSync(
                     ) {
                       // Its glyphs of an earlier capture must not serve the next live edit.
                       cachedFastGlyphs.delete(textNode)
-                      runSlowRangeTextNode(
-                        rs,
-                        inline,
-                        textNode,
-                        parent,
-                        nodeIndex,
-                        textData,
-                        shown,
-                        runStart,
-                      )
+                      runSlowRangeTextNode(rs, inline, textNode, parent, textData, shown, runStart)
                     }
                   }
                 }
@@ -5763,7 +5926,7 @@ export function collectDomSnapshotSync(
             blockStyle,
             styleOf(block, blockRec),
             blockRec[4] === block,
-            rs?.[57],
+            rs?.[31],
           ],
         ])
         if (multiOk) {
@@ -5853,7 +6016,7 @@ export function collectDomSnapshotSync(
   }
   const captureRect = (element: Element): void => {
     const rec = nodeOf(element)
-    if (rec[3] || displayNone(element, rec)) return
+    if (rec[3] || hasNoBox(element, rec)) return
     const style = styleOf(element, rec)
     if (isHidden(style)) return
     const color = cssColorToSrgba(document, style.backgroundColor, opacityOf(element, rec))
@@ -5910,8 +6073,9 @@ export function collectDomSnapshotSync(
       const fonts = single ? [single] : cjk && extraCjk ? extraCjk.values() : fontEntries.values()
       for (const [font] of fonts) {
         if (!emoji && /\bemoji\b/i.test(font.family)) continue
+        const own = !pretext && (cjk || hasOneCut(character)) ? fallbackFont(font) : font
         requestKey(
-          owner && cjk ? localizedFont(font, languageOf(owner)) : font,
+          owner && cjk ? localizedFont(own, languageOf(owner)) : own,
           undefined!,
           character,
         )
@@ -5921,7 +6085,7 @@ export function collectDomSnapshotSync(
   reserveExtra(options.extraGlyphs)
   const checkExtra = (el: Element): void => {
     const rec = nodeOf(el)
-    if (!rec[2] || rec[3] || displayNone(el, rec)) return
+    if (!rec[2] || rec[3] || hasNoBox(el, rec)) return
     const style = styleOf(el, rec)
     if (isHidden(style) || opacityOf(el, rec) <= 0) return
     reserveExtra(
@@ -5951,6 +6115,7 @@ export function collectDomSnapshotSync(
       SNAPSHOT_FLAG_IMMUTABLE_DOM |
       (hasAnyDecorations ? 0 : SNAPSHOT_FLAG_NO_DECORATIONS) |
       (anyOverflowClip ? 0 : SNAPSHOT_FLAG_UNCLIPPED),
+    snapGrid ? undefined : layoutScaleOf(offCssGrid, offDeviceGrid),
     root,
     rootStyle,
   )

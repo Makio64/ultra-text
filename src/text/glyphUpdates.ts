@@ -3,7 +3,6 @@ import type { DomLayoutSnapshot, GlyphLayout, GlyphSlot, SdfAtlas } from '../typ
 import { atlasRootOf } from '../dom/markup.js'
 import {
   attrOf,
-  byte,
   constantDepth,
   flushAttributeUpdate,
   instanceAttribute,
@@ -20,11 +19,14 @@ import {
   flushDirty,
   forgetGlyphLayout,
   headroomGeometries,
+  packColor,
   prevBatchCache,
   reflowGeomCache,
   trackGlyphEdits,
-  writeDirty4,
+  u32View,
+  writeDirty,
   writeGlyphBatch,
+  writeWord,
   type DepthGeometry,
   type GlyphGeometryOptions,
   type ReflowGeomCache,
@@ -321,37 +323,26 @@ export function updateGlyphGeometry(
       let mStart = 0
       let mEnd = -1
       let maxSequence = 0
-      let prevClip: GlyphLayout['clip'] | undefined
-      let fc0 = 0
-      let fc1 = 0
-      let fc2 = 0
-      let fc3 = 0
 
       for (let i = 0; i < instanceCount; i++) {
         const glyph = glyphs[i]!
         const off = i * 4
         const ox = glyph.originX
         const lb = glyph.lineBottom
-        writeDirty4(
+        writeDirty(
           rects,
           off,
-          Math.fround(ox + offsets[off]!),
-          Math.fround(lb + offsets[off + 1]!),
-          Math.fround(ox + offsets[off + 2]!),
-          Math.fround(lb + offsets[off + 3]!),
+          4,
+          ox + offsets[off]!,
+          lb + offsets[off + 1]!,
+          ox + offsets[off + 2]!,
+          lb + offsets[off + 3]!,
           dirtyBounds,
           0,
         )
         if (clips) {
           const clip = glyph.clip
-          if (clip !== prevClip) {
-            prevClip = clip
-            fc0 = Math.fround(clip[0])
-            fc1 = Math.fround(clip[1])
-            fc2 = Math.fround(clip[2])
-            fc3 = Math.fround(clip[3])
-          }
-          writeDirty4(clips, off, fc0, fc1, fc2, fc3, dirtyBounds, 2)
+          writeDirty(clips, off, 4, clip[0], clip[1], clip[2], clip[3], dirtyBounds, 2)
         }
         const seq = glyph.sequence
         if (metadata) {
@@ -441,9 +432,9 @@ function commitGlyphUpdate(
     metaAttribute ? metaAttribute.itemSize : 2,
     runAttribute ? runAttribute.array : null,
     motionOrdinals,
-    uvAttribute?.array,
-    trimAttribute ? trimAttribute.array : null,
-    colorAttribute?.array,
+    uvAttribute && u32View(uvAttribute.array),
+    trimAttribute ? u32View(trimAttribute.array) : null,
+    colorAttribute && u32View(colorAttribute.array),
     maxCount,
     dirtyBounds,
     geometry,
@@ -536,12 +527,11 @@ export function updateIncrementalGlyphContent(
   }
   const ranges = patch.dirtyRanges ?? [dirtyStart, dirtyNewEnd]
   if (patch.colorOnly && delta === 0) {
-    const colors = colorAttribute.array
+    const words = u32View(colorAttribute.array)
     trackGlyphEdits([colorAttribute])
     for (let j = 0; j < ranges.length; j += 2) {
       for (let i = ranges[j]!; i < ranges[j + 1]!; i++) {
-        const c = glyphs[i]!.color
-        writeDirty4(colors, i * 4, byte(c[0]), byte(c[1]), byte(c[2]), byte(c[3]), dirtyBounds, 0)
+        writeWord(words, i, packColor(glyphs[i]!.color), i * 4, dirtyBounds, 0)
       }
     }
     flushDirty()
@@ -621,16 +611,16 @@ export function updateIncrementalGlyphContent(
 
   reflowGeomCache.delete(geometry)
   const rects = rectAttribute.array
-  const uvRects = uvAttribute.array
-  const colors = colorAttribute.array
+  const uvRects = u32View(uvAttribute.array)
+  const colors = u32View(colorAttribute.array)
   const clips = clipAttribute ? clipAttribute.array : null
   const metadata = metaAttribute ? metaAttribute.array : null
-  const trims = trimAttribute ? trimAttribute.array : null
+  const trims = trimAttribute ? u32View(trimAttribute.array) : null
 
   if (delta !== 0) {
     if (dirtyOldEnd < prevCount) {
-      for (const a of [rects, uvRects, colors, clips, trims]) {
-        a?.copyWithin(dirtyNewEnd * 4, dirtyOldEnd * 4, prevCount * 4)
+      for (const a of [rectAttribute, uvAttribute, colorAttribute, clipAttribute, trimAttribute]) {
+        a?.array.copyWithin(dirtyNewEnd * 4, dirtyOldEnd * 4, prevCount * 4)
       }
       metadata?.copyWithin(
         dirtyNewEnd * expectedMeta,

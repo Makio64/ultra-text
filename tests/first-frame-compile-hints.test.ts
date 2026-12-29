@@ -35,6 +35,7 @@ describe('first-frame compile hints', () => {
     expect(firstFrameBanner('atlas/gpuPatch.js')).toBe('')
     expect(firstFrameBanner('text/glyphUpdates.js')).toBe('')
     expect(firstFrameBanner('dom/snapshot.js')).toBe(COMPILE_HINT)
+    expect(firstFrameBanner('text/lineBreaks.js')).toBe(COMPILE_HINT)
     expect(firstFrameBanner('text/SdfTextMaterial.js')).toBe(COMPILE_HINT)
     // Entries re-export, and optional chunks load on demand: neither runs before a first frame.
     expect(firstFrameBanner('index.js')).toBe('')

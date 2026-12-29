@@ -217,6 +217,8 @@ export interface FontStyleSnapshot {
   readonly featureSettings: string
   readonly variationSettings: string
   readonly opticalSizing: string
+  /** The optical size to draw at, where the bake size would pick other letters; in the font key. */
+  readonly opticalSize?: number
   readonly size: number
 }
 
@@ -461,7 +463,11 @@ export interface SdfAtlas {
   dispose(): void
 }
 
-/** Where a line may break before a glyph, as captured from the DOM. */
+/**
+ * Whether a line starts at a glyph, as captured from the DOM: `'soft'` where it may, `'hard'` where
+ * it must (after `<br>`, a newline that `white-space` keeps, or the edge of a block inside the
+ * captured one). Reflow finds breaks after hyphens and between Thai words by itself.
+ */
 export type GlyphBreak = 'none' | 'soft' | 'hard'
 
 /** One solid CSS text decoration, positioned relative to the captured text-box bottom. */
@@ -515,8 +521,9 @@ export interface GlyphLayout {
   /** Index into `DomLayoutSnapshot.blocks`. */
   readonly block: number
   /**
-   * Explicit gap at a soft break; `0` keeps opt-in CJK breaks space-free. Browser captures
-   * record the natural width of the whitespace before a word that starts a captured line, and
+   * Explicit gap at a soft break; `0` where a line may end without a space, as between CJK
+   * characters, at `<wbr>` or where the capture wrapped after a hyphen. Browser captures record
+   * the natural width of the whitespace before a word that starts a captured line, and
    * before every word after whitespace in a justified block, whose measured gaps hold the
    * justification. Reflow justifies a line over these breaks only. In a justified block the
    * glyph after a no-break space (U+00A0) records one too, with `breakBefore: 'none'`: reflow
@@ -537,7 +544,7 @@ export interface TextBlockLayout {
   readonly left: number
   /** Baseline of the block's first line, measured up from the capture bottom. */
   readonly firstBaseline: number
-  /** Vertical distance between consecutive baselines. */
+  /** Vertical distance between the baselines of lines that wrapped. */
   readonly linePitch: number
   /** Width of the block's content box, which lines wrap and align in. */
   readonly width: number
@@ -821,7 +828,8 @@ export interface DomSdfOptions {
   adaptiveBakeSize?: boolean
   /**
    * CJK soft breaks between ideographs, kana and Hangul, with basic punctuation rules.
-   * Defaults to `true`; `false` breaks CJK lines only where the capture saw them break.
+   * Defaults to `true`; `false` breaks CJK lines only where the capture saw them break, as does
+   * CSS `word-break: keep-all` for the text it applies to.
    */
   cjkLineBreaking?: boolean
   /**
@@ -919,8 +927,8 @@ export interface DomSdfOptions {
    */
   renderBundle?: boolean
   /**
-   * Observe root resize, subtree mutation, and completed font loads, and
-   * schedule coalesced rebuilds. Defaults to `true`; set to `false` for manual
+   * Coalesce rebuilds after root resizes, subtree mutations, font loads and completed
+   * size or grid track transitions. Defaults to `true`. Set to `false` for manual
    * `rebuild()` control. A build waits at most 3 s for a web font, then draws its CSS
    * fallback; without observers that stays until `rebuild({ atlas: true })`.
    */

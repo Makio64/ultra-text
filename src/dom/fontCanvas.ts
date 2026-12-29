@@ -4,14 +4,6 @@ import { isEmojiCandidate } from './clusters.js'
 
 export type ShapingContext = typeof setShapingContext
 
-interface CanvasFontContext extends CanvasRenderingContext2D {
-  fontKerning: CanvasFontKerning
-  fontStretch: CanvasFontStretch
-  fontVariantCaps: CanvasFontVariantCaps
-  letterSpacing: string
-  wordSpacing: string
-}
-
 const CANVAS_FONT_STRETCHES = [
   ['ultra-condensed', 50],
   ['extra-condensed', 62.5],
@@ -41,43 +33,103 @@ export function isColorCandidate(request: GlyphRequest, mode: ColorGlyphMode = '
 }
 
 /**
- * @internal The metrics of text turned a quarter turn about its pen origin: clockwise (`90`),
- * its top facing right and its advance running down, or counter-clockwise (`-90`). Turned text
- * advances nothing across; its font box is its ink.
+ * @internal Safari reports the original letter's bounds for a font substitution. A variation
+ * selector makes it measure the substitute without requesting another script's web font.
+ * Its metrics also omit the 14-degree slant applied to fonts without italics.
+ *
+ * Text turned a quarter turn about its pen origin, clockwise (`90`), its top facing right and its
+ * advance running down, or counter-clockwise (`-90`), advances nothing across; its font box is
+ * its ink.
  */
-export function turnedMetrics(metrics: TextMetrics, rotation: 90 | -90 | undefined): TextMetrics {
-  if (rotation === undefined) return metrics
-  const l = metrics.actualBoundingBoxLeft || 0
-  const r = metrics.actualBoundingBoxRight || 0
+export function measureLetter(
+  context: CanvasRenderingContext2D,
+  { character, font, rotation, shaping }: GlyphRequest,
+): TextMetrics {
+  const safari = !('lang' in context)
+  const metrics = context.measureText(
+    // Without features, both are `normal`.
+    safari && !shaping && font.featureSettings !== font.variant ? `${character}\ufe0d` : character,
+  )
+  const slant = safari && font.style !== 'normal' ? 0.25 : 0
+  if (!rotation && !slant) return metrics
   const a = metrics.actualBoundingBoxAscent || 0
   const d = metrics.actualBoundingBoxDescent || 0
-  const [left, right, ascent, descent] = rotation === 90 ? [d, a, l, r] : [a, d, r, l]
+  const l = (metrics.actualBoundingBoxLeft || 0) + d * slant
+  const r = (metrics.actualBoundingBoxRight || 0) + a * slant
+  const [left, right, ascent, descent] = rotation
+    ? rotation === 90
+      ? [d, a, l, r]
+      : [a, d, r, l]
+    : [l, r, a, d]
   return {
-    width: 0,
+    width: rotation ? 0 : metrics.width,
     actualBoundingBoxLeft: left,
     actualBoundingBoxRight: right,
     actualBoundingBoxAscent: ascent,
     actualBoundingBoxDescent: descent,
-    fontBoundingBoxAscent: ascent,
-    fontBoundingBoxDescent: descent,
+    fontBoundingBoxAscent: rotation ? ascent : metrics.fontBoundingBoxAscent,
+    fontBoundingBoxDescent: rotation ? descent : metrics.fontBoundingBoxDescent,
   } as TextMetrics
 }
 
-/** Apply the same locale to Canvas 2D, its HTML fallback and offscreen measurement. */
-export function setCanvasLanguage(context: CanvasRenderingContext2D, language = ''): void {
-  if ('canvas' in context && 'lang' in context.canvas && context.canvas.lang !== language) {
-    context.canvas.lang = language
-    // WebKit draws in the locale of the canvas's style, which `all: initial` cleared, and looks
-    // a font up again only for another font string.
-    if (!('lang' in context)) {
-      const { font } = context
-      context.canvas.style.setProperty('-webkit-locale', `"${language}"`, 'important')
-      context.font = '1px a'
-      context.font = font
-    }
+const withOpticalSize = (settings: string, size: number | undefined): string =>
+  size ? `${settings === 'normal' ? '' : `${settings},`}"opsz" ${size}` : settings
+
+/** An offscreen canvas has no element. */
+const elementStyle = ({ canvas }: CanvasRenderingContext2D): CSSStyleDeclaration | undefined =>
+  (canvas as Partial<HTMLCanvasElement> | undefined)?.style
+
+/** What a canvas takes from its element, and reads as `font` is set. */
+const elementSettings = (font: GlyphRequest['font']) =>
+  [
+    ['font-feature-settings', font.featureSettings],
+    ['font-variation-settings', withOpticalSize(font.variationSettings, font.opticalSize)],
+    // `none` stands alone in the shorthand.
+    ['font-variant', font.variant.replace('none ', 'no-common-ligatures no-contextual ')],
+    // Chrome and Firefox have an attribute for it, Safari only the element.
+    ['font-stretch', font.stretch === '100%' ? 'normal' : font.stretch],
+  ] as const
+
+/** @internal Whether only a canvas with an element draws a font as the page does. */
+export const hasSettings = (font: GlyphRequest['font']): boolean =>
+  elementSettings(font).some(([, value]) => value !== 'normal')
+
+/**
+ * Apply the same locale to Canvas 2D, its HTML fallback and offscreen measurement. Safari has
+ * only the element's, and picks the fonts of a language as `font` is set. True where it changed:
+ * the font has to be set again then.
+ */
+export function setCanvasLanguage(context: CanvasRenderingContext2D, language = ''): boolean {
+  const canvas = context.canvas as HTMLCanvasElement | undefined
+  const own = 'lang' in context
+  // Neither 'inherit' nor, in Firefox, '': an offscreen canvas would take the page's language.
+  if (own) language ||= 'und'
+  if ((own ? context.lang : (canvas?.lang ?? language)) === language) return false
+  // Safari ignores a string equal to the last one. Chrome looks its font up again by the string
+  // alone, without the element's settings, and remembers that: let it be this one.
+  context.font = '1px a'
+  if (canvas && 'lang' in canvas) canvas.lang = language
+  if (own) context.lang = language
+  return true
+}
+
+/** Sets a font whose settings the canvas's element already has. */
+export function setCanvasFont(context: CanvasRenderingContext2D, font: GlyphRequest['font']): void {
+  let { canvasFont } = font
+  if (elementStyle(context)) {
+    // Chrome keeps the font it found for a string: a comment tells the element's settings apart.
+    for (const [, value] of elementSettings(font))
+      if (value !== 'normal') canvasFont += `/*${value}*/`
   }
-  // Not 'inherit': an offscreen canvas would measure in the page's language.
-  if ('lang' in context) context.lang = language
+  context.font = canvasFont
+  // A font takes the last two back to normal. Where a canvas has no such attribute, they do nothing.
+  const attributes = {
+    fontKerning: font.kerning,
+    fontStretch: canvasFontStretch(font.stretch),
+    fontVariantCaps: /\S+-caps|unicase/.exec(font.variant)?.[0] ?? 'normal',
+  }
+  for (const [name, value] of Object.entries(attributes))
+    if (Reflect.get(context, name) !== value) Reflect.set(context, name, value)
 }
 
 /** The bake canvas's font state for a request, shared with the outline tracer. */
@@ -89,18 +141,22 @@ export function setFontContext(
 ): GlyphRequest['font'] {
   const { font } = request
   if (lastFont !== font) {
-    if (!shaping && !request.shaping) setCanvasLanguage(context, font.language)
-    const extended: CanvasFontContext = context
     if (!lastFont) context.textAlign = 'left'
-    if (lastFont?.canvasFont !== font.canvasFont) context.font = font.canvasFont
-    if ('fontKerning' in extended && font.kerning !== (lastFont?.kerning ?? 'auto'))
-      extended.fontKerning = font.kerning as CanvasFontKerning
-    if ('fontStretch' in extended && font.stretch !== (lastFont?.stretch ?? 'normal'))
-      extended.fontStretch = canvasFontStretch(font.stretch)
-    if ('fontVariantCaps' in extended && font.variant !== (lastFont?.variant ?? 'normal'))
-      extended.fontVariantCaps =
-        (/\b(?:(?:all-)?(?:small|petite)-caps|unicase|titling-caps)\b/.exec(font.variant)?.[0] ??
-          'normal') as CanvasFontVariantCaps
+    let changed =
+      (!shaping && !request.shaping && setCanvasLanguage(context, font.language)) ||
+      lastFont?.canvasFont !== font.canvasFont ||
+      lastFont.kerning !== font.kerning
+    const style = elementStyle(context)
+    if (style) {
+      const last = lastFont && elementSettings(lastFont)
+      elementSettings(font).forEach(([name, value], i) => {
+        // The first font writes them all: a canvas in use may still hold another's.
+        if (value === last?.[i]![1]) return
+        style.setProperty(name, value, 'important')
+        changed = true
+      })
+    }
+    if (changed) setCanvasFont(context, font)
   }
   shaping?.(context, request)
   return font
@@ -111,6 +167,7 @@ export function setFontContext(
  * the element is in a document: there it is turned off, in every engine, so a mask is the
  * outline itself. Everything else a page would hand down (spacing, font features and
  * variations, direction, language) is cut off, so the mask stays what a detached canvas draws.
+ * WebKit keeps the element's own `lang` in `-webkit-locale`, which `all` would reset too.
  * The caller takes it out of the document again.
  * Shared with the atlas append path and the outline tracer.
  */
@@ -119,11 +176,39 @@ export function createCanvas(document: Document): HTMLCanvasElement {
   canvas.width = 1
   canvas.height = 1
   canvas.style.cssText =
-    'all:initial!important;display:none!important;direction:ltr!important;-webkit-font-smoothing:antialiased!important;-moz-osx-font-smoothing:grayscale!important;'
+    'all:initial!important;-webkit-locale:revert-layer!important;display:none!important;direction:ltr!important;-webkit-font-smoothing:antialiased!important;-moz-osx-font-smoothing:grayscale!important;'
   canvas.dir = 'ltr'
   canvas.lang = ''
   document.documentElement.append(canvas)
   return canvas
+}
+
+/** @internal The width of `character` on a canvas of its own, with every setting of its font. */
+export function measureWidth(
+  document: Document,
+  font: GlyphRequest['font'],
+  character: string,
+): number {
+  const canvas = createCanvas(document)
+  const context = canvas.getContext('2d')!
+  const request = { key: '', character, font }
+  setFontContext(context, request, undefined, null)
+  const { width } = measureLetter(context, request)
+  canvas.remove()
+  return width
+}
+
+/**
+ * @internal The optical size that draws a font, set at the bake size, with the letters the page
+ * has at its own size, or 0 where they are the same. In steps of a quarter octave, so that near
+ * sizes share letters, from the 17 px up to which Apple's system font has one cut.
+ */
+export function measureOpticalSize(document: Document, font: GlyphRequest['font']): number {
+  const steps = Math.max(0, Math.round(Math.log2(font.size / 17) * 4))
+  const opticalSize = Math.round(17 * 2 ** (steps / 4))
+  return measureWidth(document, font, 'n') === measureWidth(document, { ...font, opticalSize }, 'n')
+    ? 0
+    : opticalSize
 }
 
 const isRealFn = (fn: unknown): boolean => typeof fn === 'function' && !('mock' in fn)
@@ -292,9 +377,15 @@ export function createSharedMeasureContext(
       ).OffscreenCanvas(1, 1).getContext('2d')
     }
     if (sharedOffscreenMeasure) {
-      // Without a language setter, measure localized CJK on the same HTML canvas as the bake.
+      // Font settings and, in Safari, a language need an element: measure on the bake canvas then.
+      const plain = !('lang' in sharedOffscreenMeasure)
+      let last: GlyphRequest['font'] | undefined
+      for (const { font } of requests ?? []) {
+        if (font === last) continue
+        last = font
+        if ((plain && font.language) || hasSettings(font)) return null
+      }
       if ('lang' in sharedOffscreenMeasure) sharedOffscreenMeasure.lang = 'inherit'
-      else if (requests?.some((r) => r.font.language)) return null
       if ('letterSpacing' in sharedOffscreenMeasure) sharedOffscreenMeasure.letterSpacing = '0px'
       sharedOffscreenMeasure.textAlign = 'left'
       sharedOffscreenMeasure.textBaseline = 'alphabetic'

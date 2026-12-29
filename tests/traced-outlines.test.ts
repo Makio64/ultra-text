@@ -162,7 +162,7 @@ describe('traced outline provider', () => {
         ['骨', 'zh-Hant'],
         ['นี้', 'th'],
         ['骨', 'zh-Hans'],
-        ['H', ''],
+        ['H', 'und'],
       ].sort(),
     )
   })
@@ -250,7 +250,7 @@ describe('traced outline provider', () => {
       })
     }
     for (const draw of canvas.draws.filter(({ text }) => text === 'H')) {
-      expect(draw).toMatchObject({ direction: 'inherit', language: '', letterSpacing: '0px' })
+      expect(draw).toMatchObject({ direction: 'inherit', language: 'und', letterSpacing: '0px' })
     }
   })
 

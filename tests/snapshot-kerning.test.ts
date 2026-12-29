@@ -155,34 +155,80 @@ describe('Range capture of kerned pairs', () => {
 })
 
 describe('Range capture of trimmed punctuation', () => {
-  it.each([
-    ['a corner bracket after a full stop', '。「あ」', 0],
-    ['a parenthesis with letter spacing', '」（あ）', 2],
-    ['a full-width quote', '：“你”', 0],
-  ])('draws %s where its ink is', (_name, characters, spacing) => {
+  /** Captures one line of text of 20 px, whose letters have boxes of these widths. */
+  const captureLine = (text: string, css: string, widths: readonly number[]) => {
     const root = document.body.appendChild(document.createElement('section'))
-    root.innerHTML = `<h1 data-sdf-block style="font: 20px KernTest; letter-spacing: ${String(spacing)}px">${characters}</h1>`
+    root.innerHTML = `<h1 data-sdf-block style='font: 20px KernTest; ${css}'>${text}</h1>`
     for (const element of [root, root.firstElementChild!]) {
       vi.spyOn(element, 'getBoundingClientRect').mockReturnValue(domRect(0, 0, 400, 340))
     }
-    // Chrome trims the empty left half of the bracket: its box starts at its ink, 10 px wide.
-    const wide = 20 + spacing
-    installRangeBoxes(root.firstElementChild!.firstChild as Text, [
-      { left: 0, width: wide },
-      { left: wide, width: wide - 10 },
-      { left: 2 * wide - 10, width: wide },
-      { left: 3 * wide - 10, width: wide },
+    let left = 0
+    const boxes = widths.map((width) => {
+      left += width
+      return { left: left - width, width }
+    })
+    installRangeBoxes(root.firstElementChild!.firstChild as Text, boxes)
+    return collectDomSnapshot(root, { textSelector: 'h1', bakeSize: 64 }).glyphs
+  }
+
+  it.each([
+    ['a corner bracket after a full stop', '。「あ」', 20, 0, 0],
+    ['a parenthesis with letter spacing', '」（あ）', 20, 2, 0],
+    ['a full-width quote', '：“你”', 20, 0, 0],
+    // The trimmed box gets its share of the added room.
+    ['a bracket in a justified line', '。「あ」', 20, 0, 3],
+    ['a bracket in a font with `size-adjust: 85%`', '。「あ」', 17, 0, 0],
+  ])('draws %s where its ink is', (_name, characters, em, spacing, added) => {
+    installCanvas(Object.fromEntries(Array.from(characters, (c) => [c, em])), {})
+    // Chrome trims the empty left half of the bracket: its box starts at its ink.
+    const wide = em + spacing + added
+    const half = em / 2
+    const glyphs = captureLine(characters, `letter-spacing: ${String(spacing)}px`, [
+      wide,
+      wide - half,
+      wide,
+      wide,
     ])
-    installCanvas(Object.fromEntries(Array.from(characters, (c) => [c, 20])), {})
-    const { glyphs } = collectDomSnapshot(root, { textSelector: 'h1', bakeSize: 64 })
-    expect(glyphs.map((glyph) => glyph.originX)).toEqual([
-      0,
-      wide - 10,
-      2 * wide - 10,
-      3 * wide - 10,
-    ])
+    const origins = [0, wide - half, 2 * wide - half, 3 * wide - half]
+    expect(glyphs.map((glyph) => glyph.originX)).toEqual(origins)
     // `reflow` pulls the bracket back after its neighbour, and sets it whole at a line's start.
-    expect(glyphs[1]).toMatchObject({ breakBefore: 'soft', gapBefore: -10 })
-    expect(glyphs.map((glyph) => glyph.advance)).toEqual([wide - 10, wide, wide, wide])
+    expect(glyphs[1]).toMatchObject({ breakBefore: 'soft', gapBefore: -half })
+    expect(glyphs.map((glyph) => glyph.advance)).toEqual([wide - half, wide, wide, wide])
+  })
+
+  it.each([
+    [8, 2],
+    // In a very wide font.
+    [15, 3],
+  ])('leaves a quote of %i px, kerned by %i, in its box', (width, kern) => {
+    installCanvas({ '“': width, A: 13 }, { '“A': -kern })
+    const glyphs = captureLine('“A', '', [width - kern, 13])
+    expect(glyphs.map(({ originX }) => originX)).toEqual([0, width - kern])
+  })
+
+  it.each(['"halt"', '"palt"'])('leaves a bracket that %s makes narrow in its box', (feature) => {
+    // An offscreen canvas lacks the setting that a canvas takes from its element.
+    installCanvas({ あ: 20, '「': 20 }, {})
+    const measureText = vi.fn((_text: string) => ({ width: 10 }))
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation(function (
+      this: HTMLCanvasElement,
+    ) {
+      const set = () => this.style.getPropertyValue('font-feature-settings') === feature
+      return {
+        canvas: this,
+        lang: 'inherit',
+        measureText: (text: string) => (set() ? measureText(text) : { width: 20 }),
+      } as unknown as CanvasRenderingContext2D
+    } as never)
+    const glyphs = captureLine('あ「あ「', `font-feature-settings: ${feature}`, [20, 10, 20, 10])
+    expect(glyphs.map(({ originX, advance }) => [originX, advance])).toEqual([
+      [0, 20],
+      [20, 10],
+      [30, 20],
+      [50, 10],
+    ])
+    expect(glyphs[1]!.gapBefore).toBe(0)
+    // Measured once for all brackets of the font.
+    expect(measureText.mock.calls).toEqual([['「']])
   })
 })

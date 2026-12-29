@@ -31,7 +31,12 @@ import type { PrewarmedTraceWorkers, TracedOutlines } from '../windfoil/tracedOu
 import type * as DomExtrasModule from './domExtras.js'
 import type { ContentExtrasController, StagedExtras } from './domExtras.js'
 import { lateFonts, readFirstLayout } from './fontCanvas.js'
-import { DEFAULT_RECT_SELECTOR, resolveAnchorFactor, withImmutableCapture } from './markup.js'
+import {
+  DEFAULT_RECT_SELECTOR,
+  observeLayoutEvents,
+  resolveAnchorFactor,
+  withImmutableCapture,
+} from './markup.js'
 import { collectDomSnapshot } from './snapshot.js'
 import { snapshotsEqual } from './snapshotsEqual.js'
 import type * as SvgCaptureModule from './svgCapture.js'
@@ -995,19 +1000,10 @@ export class DomSlug extends Group {
     })
     this.#om()
 
-    const fonts = doc.fonts as FontFaceSet | undefined
-    if (fonts) {
-      const onFontsLoaded = (): void => {
-        this.#to?.clear()
-        this.#sr(true)
-      }
-      fonts.addEventListener('loadingdone', onFontsLoaded)
-      this.#uf = () => {
-        fonts.removeEventListener('loadingdone', onFontsLoaded)
-      }
-      // The first draw did not wait for a font that has arrived since.
-      if (this.#lc !== lateFonts && fonts.status !== 'loading') onFontsLoaded()
-    }
+    this.#uf = observeLayoutEvents(this.source, this.#lc !== lateFonts, (fontsLoaded) => {
+      if (fontsLoaded) this.#to?.clear()
+      this.#sr(fontsLoaded)
+    })
   }
 
   #om(): void {

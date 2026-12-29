@@ -1,18 +1,18 @@
 import type { WebGPURenderer } from 'three/webgpu'
 import { gpuAtlasDevices } from './coldAtlas.js'
 import {
+  compileJfaPasses,
   CORE_WORKGROUP_DIMENSION,
   getJfaDeviceCache,
+  knownJfaPasses,
   prepareJfaDevicePasses,
-  selectAtlasMode,
-  selectWorkgroupDimension,
-  shouldUseTiledStrips,
-  startAsyncJfaPipelines,
-  supportsDirectStore as hasDirectStoreFeature,
+  selectJfaPasses,
+  supportsAsyncAtlasPipelines,
   type AtlasDeviceLimitsLike,
   type AtlasErrorFilter,
-  type AtlasModeKind,
   type CommonTextureLike,
+  type JfaDeviceCache,
+  type JfaPassesKey,
   type UsageGlobals,
 } from './gpuCommon.js'
 import type * as GpuMipmapsModule from './gpuMipmaps.js'
@@ -176,17 +176,18 @@ function warmBlitPipeline(device: AtlasDevice): boolean {
   }
 }
 
-export function startAsyncAtlasWithBlit(
-  device: AtlasDevice,
-  workgroupDim: 8 | 16,
-  directStore: boolean,
-  mode: AtlasModeKind,
-  strip: boolean,
-) {
-  const building = startAsyncJfaPipelines(device, workgroupDim, directStore, mode, strip)
+/**
+ * The passes of `key` that the device has or compiles. It starts them if need be, along with
+ * what the upload draws with, and sends both off at once. Nothing if it cannot compile in the
+ * background.
+ */
+export function startAtlasPasses(device: AtlasDevice, cache: JfaDeviceCache, key: JfaPassesKey) {
+  const known = knownJfaPasses(device, cache, key)
+  if (known || !supportsAsyncAtlasPipelines(device, cache.directStore)) return known
+  const passes = compileJfaPasses(device, cache, key)
   warmBlitPipeline(device)
   device.queue.submit([])
-  return building
+  return passes
 }
 
 // Only the high-quality fallback needs Three.js's transfer pipeline.
@@ -222,16 +223,13 @@ export function prepareAtlasDevicePasses(
 ): void {
   if (signal?.aborted || !(device as Partial<AtlasDevice> | undefined)?.createShaderModule) return
   gpuAtlasDevices.add(device)
-  const directStore = hasDirectStoreFeature(device.features)
-  const workgroupDim = selectWorkgroupDimension(device.limits)
+  const cache = getJfaDeviceCache(device)
   if (mipmaps) {
-    if (directStore && workgroupDim === CORE_WORKGROUP_DIMENSION) {
+    if (cache.directStore && cache.workgroupDim === CORE_WORKGROUP_DIMENSION) {
       void loadMipMod()
         .then((mipMod) => {
           if (signal?.aborted) return
-          if (
-            mipMod.canUseSpdMips(device as unknown as VanillaGpuDevice, directStore, workgroupDim)
-          ) {
+          if (mipMod.canUseSpdMips(device as unknown as VanillaGpuDevice, cache)) {
             return mipMod.prepareSpdMips(device as unknown as VanillaGpuDevice)
           }
           fallbackMipWarm?.()
@@ -242,15 +240,11 @@ export function prepareAtlasDevicePasses(
       fallbackMipWarm?.()
     }
   }
-  const side = expectedTexels > 0 ? Math.ceil(Math.sqrt(expectedTexels)) : 0
-  const mode = selectAtlasMode(directStore, pxRange, device.limits, side, side)
-  const existing = getJfaDeviceCache(device, workgroupDim, directStore)
-  const skipTiledAfterSep =
-    mode === 'tiled12' && Boolean(existing?.built.sep12 ?? existing?.pending.sep12)
-  const strip =
-    !skipTiledAfterSep && expectedTexels > 0 && shouldUseTiledStrips(device, mode, side, side)
+  const side = Math.ceil(Math.sqrt(expectedTexels))
+  const key = selectJfaPasses(device, cache, pxRange, side, side)
+  // After a guess at a larger atlas, a smaller one compiles nothing more ahead of time.
   const passes =
-    !skipTiledAfterSep && prepareJfaDevicePasses(device, workgroupDim, directStore, mode, strip)
+    (key === 'multi' || !cache.passes.sep12) && prepareJfaDevicePasses(device, cache, key)
   if (warmBlitPipeline(device) || passes) device.queue.submit([])
 }
 

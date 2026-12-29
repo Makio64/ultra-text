@@ -181,7 +181,7 @@ export function createPretextCapture(
     CSSStyleDeclaration,
     readonly [number, number, number, number, number, 'pre-wrap' | 'normal', 'keep-all' | 'normal']
   >()
-  const cjkEnabled = options.cjkLineBreaking !== false
+  let cjkEnabled = true
   const scratchBox = { left: 0, top: 0, bottom: 0, width: 0, height: 0 }
 
   let curInline!: PretextInlineStyle
@@ -207,6 +207,8 @@ export function createPretextCapture(
   let curSequence = 0
   let curLinePrevious: MutableGlyph | undefined
   let curHardPending = false
+  /** The line before ends without a space, as after the hyphen of `well-|known`. */
+  let curSpaceless = false
   let curPrevBreakChar = ''
   let curAfterSpace = true
   let curJoined = false
@@ -268,7 +270,7 @@ export function createPretextCapture(
       sequence: curSequence,
       z: curInline[16],
     }
-    if (isCjkSoft) glyph.gapBefore = 0
+    if (isCjkSoft || (curSpaceless && !curLinePrevious)) glyph.gapBefore = 0
     else if (curLinePrevious ? (curAfterSpace || curJoined) && curJustified : curRangeIndex > 0)
       glyph.gapBefore = curLinePrevious
         ? curLinePrevious.advance - curLinePrevious.decorationWidth!
@@ -546,6 +548,7 @@ export function createPretextCapture(
       curAfterSpace = true
       curJoined = false
       curJustified = align === 'justify' || lastAlign === 'justify'
+      cjkEnabled = options.cjkLineBreaking !== false && wordBreak !== 'keep-all'
       for (let segmentIndex = 0; segmentIndex < segments.length; segmentIndex++) {
         const segment = segments[segmentIndex]!
         if (segment.length === 0) {
@@ -554,6 +557,9 @@ export function createPretextCapture(
         }
         curHardPending = segmentIndex > 0
         curPrevBreakChar = ''
+        let source = ''
+        const itemStarts = segment.map(({ text }) => (source += text).length - text.length)
+        let sourceEnd = 0
         let prepKey = `${contentWidth}|${whiteSpace}|${wordBreak}`
         for (const s of segment) prepKey += `\u0001${s.font}\u0002${s.letterSpacing}\u0002${s.text}`
         let materializedLines = getLru(lineCache, prepKey)
@@ -577,6 +583,17 @@ export function createPretextCapture(
           curSequence = 0
           curLinePrevious = undefined
           const lineStart = glyphs.length
+          curSpaceless = false
+          const first = rangeIndex > 0 ? line.fragments[0] : undefined
+          if (first) {
+            // From the last character of the line before to the first of this one.
+            const gap = source.slice(
+              Math.max(0, sourceEnd - 1),
+              itemStarts[first.itemIndex]! + first.sourceStart + 1,
+            )
+            curHardPending ||= whiteSpace === 'pre-wrap' && gap.includes('\n')
+            curSpaceless = !/\s/.test(gap)
+          }
 
           for (const fragment of line.fragments) {
             const item = segment[fragment.itemIndex]
@@ -687,6 +704,7 @@ export function createPretextCapture(
               }
             }
             curPenX += fragment.occupiedWidth
+            sourceEnd = itemStarts[fragment.itemIndex]! + fragment.sourceEnd
           }
           if (lineAlign === 'justify' && slack > 0) {
             let spaces = 0

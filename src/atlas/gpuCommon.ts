@@ -1,3 +1,4 @@
+import type { RasterColorBand } from '../types.js'
 import { buildSepWgsl, buildTiledWgsl } from './jfaWgslCore.js'
 
 export const mipCount = (w: number, h: number, mipmaps: boolean): number =>
@@ -85,6 +86,7 @@ export interface CommonCommandEncoderLike {
 
 export interface CommonJfaDeviceLike {
   readonly limits?: AtlasDeviceLimitsLike
+  readonly features?: { has(name: string): boolean }
   createBuffer(descriptor: { size: number; usage: number }): CommonBufferLike
   createTexture(descriptor: {
     size: [number, number]
@@ -114,23 +116,33 @@ export interface CommonJfaDeviceLike {
   }
 }
 
-export interface JfaPipelineLayouts {
-  group(kind: JfaPassKind): unknown
-  pipeline(kind: JfaPassKind): unknown
-  seedTiled(group: unknown, pipeline: unknown, strip: boolean): void
-  clearTiled(group: unknown, pipeline: unknown, strip: boolean): void
-}
-
 export type JfaPassKind = 'tiled' | 'tiledStrip' | 'sepHoriz' | 'sepVertStore' | 'resolve'
 
-/** The compiled passes of one atlas mode. */
-export interface CommonJfaPipelines {
-  readonly mode: AtlasModeKind
+/** What a device compiles for one atlas mode. A tiled atlas uploaded in strips has its own pass. */
+export type JfaPassesKey = AtlasModeKind | 'tiledStrip'
+
+/** The compiled tiled pass alone, or the horizontal pass and the vertical (or resolve) one. */
+export type BuiltJfaPasses = readonly CommonPipelineLike[]
+
+export interface JfaPasses {
+  built?: BuiltJfaPasses
+  pending?: Promise<BuiltJfaPasses>
+  /** They ran on this device without an error. */
+  proven?: boolean
+  /** The page script that started them has yet to hear whether they did. */
+  proving?: boolean
+}
+
+/** What a device can run, and the atlas passes that it compiled so far. */
+export interface JfaDeviceCache {
   readonly workgroupDim: 8 | 16
+  /** Whether a compute pass can write an r8unorm texture. */
   readonly directStore: boolean
-  readonly layouts: JfaPipelineLayouts | null
-  /** The tiled pass alone, or the horizontal pass and the vertical (or resolve) one. */
-  readonly passes: readonly CommonPipelineLike[]
+  readonly passes: Partial<Record<JfaPassesKey, JfaPasses | undefined>>
+  /** The layouts of a pass, undefined where the device makes no explicit ones. */
+  group(kind: JfaPassKind): unknown
+  pipelineLayout(kind: JfaPassKind): unknown
+  setLayouts(kind: JfaPassKind, group?: unknown, pipeline?: unknown): void
 }
 
 /**
@@ -161,12 +173,16 @@ export function seedRing(width: number, height: number, radius: number): SeedRin
       }
 }
 
-function bufferFits(limits: AtlasDeviceLimitsLike, bytes: number): boolean {
-  return (
-    (limits.maxStorageBufferBindingSize === undefined ||
-      bytes <= limits.maxStorageBufferBindingSize) &&
-    (limits.maxBufferSize === undefined || bytes <= limits.maxBufferSize)
-  )
+/** The first limit of the device that is lower than what `needs` asks for. */
+function missedLimit(
+  limits: AtlasDeviceLimitsLike | undefined,
+  needs: AtlasDeviceLimitsLike,
+): string | undefined {
+  for (const [name, need] of Object.entries(needs) as [keyof AtlasDeviceLimitsLike, number][]) {
+    const value = limits?.[name]
+    if (value !== undefined && value < need) return `${name}=${value}, needs ${need}`
+  }
+  return undefined
 }
 
 export function canUseGpuColorBleed(
@@ -174,14 +190,18 @@ export function canUseGpuColorBleed(
   width: number,
   height: number,
 ): boolean {
-  if (width <= 0 || height <= 0) return false
-  if (!limits) return true
+  const bytes = width * height * 4
   return (
-    (limits.maxComputeInvocationsPerWorkgroup ?? 256) >= 64 &&
-    (limits.maxComputeWorkgroupSizeX ?? 256) >= 64 &&
-    (limits.maxStorageBuffersPerShaderStage ?? 8) >= 2 &&
-    (limits.maxStorageBuffersInFragmentStage ?? 8) >= 2 &&
-    bufferFits(limits, width * height * 4)
+    width > 0 &&
+    height > 0 &&
+    !missedLimit(limits, {
+      maxComputeInvocationsPerWorkgroup: 64,
+      maxComputeWorkgroupSizeX: 64,
+      maxStorageBuffersPerShaderStage: 2,
+      maxStorageBuffersInFragmentStage: 2,
+      maxStorageBufferBindingSize: bytes,
+      maxBufferSize: bytes,
+    })
   )
 }
 
@@ -230,169 +250,85 @@ export function edtRadius(pxRange: number): number {
   return Math.ceil(pxRange * 0.5) + 1
 }
 
+/** The passes for an atlas of this size on the device. */
+export function selectJfaPasses(
+  device: CommonJfaDeviceLike,
+  { directStore }: JfaDeviceCache,
+  pxRange: number | undefined,
+  width: number,
+  height: number,
+): JfaPassesKey {
+  const mode = selectAtlasMode(directStore, pxRange, device.limits, width, height)
+  return mode === 'tiled12' && width * height > TILED_STRIP_MIN_TEXELS ? 'tiledStrip' : mode
+}
+
+const isTiled = (key: JfaPassesKey): boolean => key === 'tiled12' || key === 'tiledStrip'
+
 export function checkCommonAtlasLimits(
   caller: string,
   limits: AtlasDeviceLimitsLike | undefined,
   width: number,
   height: number,
-  radius: number,
+  pxRange: number,
   directStore: boolean,
+  key: JfaPassesKey,
   cpuHint = '',
-  mode?: AtlasModeKind,
 ): void {
-  if (radius > GLOBAL_MAX_EDT_RADIUS) {
-    throw new RangeError(`${caller}: pxRange exceeds fixed-point jump range${cpuHint}`)
+  const fail = (problem: string): never => {
+    throw new RangeError(`${caller}: ${problem}`)
   }
-  if (!limits) return
-  const tiledOnly = mode !== undefined ? mode === 'tiled12' : directStore && radius <= 7
-  const requireLimit = (name: keyof AtlasDeviceLimitsLike, need: number) => {
-    const value = limits[name]
-    if (value !== undefined && value < need) {
-      throw new RangeError(`${caller}: ${name}=${value}, needs ${need}${cpuHint}`)
-    }
-  }
-  requireLimit('maxComputeInvocationsPerWorkgroup', MIN_WORKGROUP_DIMENSION ** 2)
-  requireLimit('maxComputeWorkgroupSizeX', MIN_WORKGROUP_DIMENSION)
-  requireLimit('maxComputeWorkgroupSizeY', MIN_WORKGROUP_DIMENSION)
-  if (!tiledOnly) requireLimit('maxStorageBuffersPerShaderStage', COMPUTE_STORAGE_BUFFERS)
-  if (mode === 'multi' || mode === 'sep12') requireLimit('maxComputeWorkgroupSizeX', 64)
-  if (!directStore) requireLimit('maxStorageBuffersInFragmentStage', FRAGMENT_STORAGE_BUFFERS)
-  const largest = limits.maxTextureDimension2D
-  if (largest !== undefined && Math.max(width, height) > largest) {
-    throw new RangeError(
-      `${caller}: ${width}×${height} exceeds maxTextureDimension2D=${largest}${cpuHint ? '; lower maxAtlasSize' : ''}`,
+  const radius = edtRadius(pxRange)
+  if (radius > GLOBAL_MAX_EDT_RADIUS) fail(`pxRange exceeds fixed-point jump range${cpuHint}`)
+  const tiled = isTiled(key)
+  const missed = missedLimit(limits, {
+    maxComputeInvocationsPerWorkgroup: MIN_WORKGROUP_DIMENSION ** 2,
+    maxComputeWorkgroupSizeX: tiled ? MIN_WORKGROUP_DIMENSION : 64,
+    maxComputeWorkgroupSizeY: MIN_WORKGROUP_DIMENSION,
+    maxStorageBuffersPerShaderStage: tiled ? 0 : COMPUTE_STORAGE_BUFFERS,
+    maxStorageBuffersInFragmentStage: directStore ? 0 : FRAGMENT_STORAGE_BUFFERS,
+  })
+  if (missed) fail(missed + cpuHint)
+  if (missedLimit(limits, { maxTextureDimension2D: Math.max(width, height) })) {
+    fail(
+      `${width}×${height} exceeds maxTextureDimension2D=${limits!.maxTextureDimension2D}${cpuHint && '; lower maxAtlasSize'}`,
     )
   }
-  const storageErr = () =>
-    new RangeError(
-      `${caller}: ${width}×${height} exceeds storage-buffer limits${cpuHint ? `${cpuHint} or lower maxAtlasSize` : ''}`,
+  const { bytes } = seedRing(width, height, radius)
+  if (!tiled && missedLimit(limits, { maxStorageBufferBindingSize: bytes, maxBufferSize: bytes })) {
+    fail(
+      `${width}×${height} exceeds storage-buffer limits${cpuHint && `${cpuHint} or lower maxAtlasSize`}`,
     )
-  if (tiledOnly) {
-    if (limits.maxBufferSize !== undefined && 16 > limits.maxBufferSize) throw storageErr()
-    return
   }
-  if (!bufferFits(limits, seedRing(width, height, radius).bytes)) throw storageErr()
 }
 
+/** Opens the device's error scopes. What it returns closes them and tells what they caught. */
 export function openErrorScopes(device: {
   readonly pushErrorScope?: (filter: AtlasErrorFilter) => void
   readonly popErrorScope?: () => Promise<{ readonly message?: string } | null>
-}): { close(): Promise<string | null> } {
-  const push = device.pushErrorScope
-  const pop = device.popErrorScope
-  if (typeof push !== 'function' || typeof pop !== 'function') {
-    return { close: () => Promise.resolve(null) }
-  }
+}): () => Promise<string | null> {
+  const { pushErrorScope: push, popErrorScope: pop } = device
+  if (!push || !pop) return () => Promise.resolve(null)
   let pushed = 0
+  const close = async (): Promise<string | null> => {
+    try {
+      const errors = await Promise.all(Array.from({ length: pushed }, () => pop.call(device)))
+      const error = errors.find(Boolean)
+      return error ? (error.message ?? 'unknown GPU error') : null
+    } catch (error: unknown) {
+      return String(error)
+    }
+  }
   try {
     for (const filter of ERROR_FILTERS) {
       push.call(device, filter)
       pushed++
     }
   } catch (error: unknown) {
-    // Drain any already-pushed scopes in LIFO order before propagating so the device scope stack stays balanced.
-    for (let i = 0; i < pushed; i++) {
-      try {
-        void pop.call(device)
-      } catch {
-        // Ignore cleanup pop failures while already handling pushErrorScope error.
-      }
-    }
+    // The scopes that did open must not stay on the device's stack.
+    void close()
     throw error
   }
-  return {
-    close() {
-      return Promise.all(Array.from({ length: pushed }, () => pop.call(device))).then(
-        (errors) => {
-          const error = errors.find(Boolean)
-          return error ? (error.message ?? 'unknown GPU error') : null
-        },
-        (error: unknown) => String(error),
-      )
-    },
-  }
-}
-
-const jfaLayouts = new WeakMap<object, JfaPipelineLayouts>()
-
-export function getJfaLayouts(device: CommonJfaDeviceLike): JfaPipelineLayouts | null {
-  const cached = jfaLayouts.get(device)
-  if (cached) return cached
-  if (
-    typeof device.createBindGroupLayout !== 'function' ||
-    typeof device.createPipelineLayout !== 'function'
-  ) {
-    return null
-  }
-  // Cache per kind so preparing the common tiled path never allocates
-  // descriptors or layouts for strip, separable or render passes.
-  const groups: Partial<Record<JfaPassKind, unknown>> = {}
-  const pipelines: Partial<Record<JfaPassKind, unknown>> = {}
-  const makeGroup = (kind: JfaPassKind) => {
-    const visibility = kind === 'resolve' ? 2 : 4
-    const entries: object[] = [
-      {
-        binding: 0,
-        visibility,
-        buffer: { type: 'uniform', minBindingSize: kind === 'tiled' ? 16 : 32 },
-      },
-      kind === 'resolve' || kind === 'sepVertStore'
-        ? { binding: 1, visibility, buffer: { type: 'read-only-storage' } }
-        : {
-            binding: 1,
-            visibility,
-            texture: { sampleType: 'unfilterable-float', viewDimension: '2d' },
-          },
-    ]
-    if (kind !== 'resolve') {
-      entries.push(
-        kind === 'sepHoriz'
-          ? { binding: 2, visibility, buffer: { type: 'storage' } }
-          : {
-              binding: 2,
-              visibility,
-              storageTexture: { format: 'r8unorm', access: 'write-only', viewDimension: '2d' },
-            },
-      )
-    }
-    return device.createBindGroupLayout!({ entries })
-  }
-  const built: JfaPipelineLayouts = {
-    group(kind) {
-      return (groups[kind] ??= makeGroup(kind))
-    },
-    pipeline(kind) {
-      return (pipelines[kind] ??= device.createPipelineLayout!({
-        bindGroupLayouts: [this.group(kind)],
-      }))
-    },
-    seedTiled(group, pipeline, strip) {
-      const kind = strip ? 'tiledStrip' : 'tiled'
-      groups[kind] ??= group
-      pipelines[kind] ??= pipeline
-    },
-    clearTiled(group, pipeline, strip) {
-      const kind = strip ? 'tiledStrip' : 'tiled'
-      if (groups[kind] === group) groups[kind] = undefined
-      if (pipelines[kind] === pipeline) pipelines[kind] = undefined
-    },
-  }
-  jfaLayouts.set(device, built)
-  return built
-}
-
-export function shouldUseTiledStrips(
-  device: CommonJfaDeviceLike,
-  mode: AtlasModeKind,
-  width: number,
-  height: number,
-): boolean {
-  return (
-    mode === 'tiled12' &&
-    width * height > TILED_STRIP_MIN_TEXELS &&
-    typeof device.createCommandEncoder === 'function' &&
-    typeof device.queue.submit === 'function'
-  )
+  return close
 }
 
 /** Deferred CPU dilation payload when GPU color-band bleed will run on the GPU device. */
@@ -432,6 +368,15 @@ export function registerDeferredColorBleed(data: Uint8Array, entry: DeferredColo
 
 export function peekDeferredColorBleed(data: Uint8Array): DeferredColorBleed | undefined {
   return colorBleedState().bleeds.get(data)
+}
+
+/** The bleed of a colour band that was left to the GPU, if this device can run it. */
+export function usableColorBleed(
+  device: CommonJfaDeviceLike,
+  band: RasterColorBand | undefined,
+): DeferredColorBleed | undefined {
+  const bleed = band && peekDeferredColorBleed(band.data)
+  return bleed && canUseGpuColorBleed(device.limits, bleed.width, bleed.height) ? bleed : undefined
 }
 
 export function takeDeferredColorBleed(data: Uint8Array): DeferredColorBleed | undefined {
@@ -485,299 +430,131 @@ export interface ColorBleedDeviceLike extends JfaDeviceFull {
   }
 }
 
-/** A device's atlas passes: the shader module and the passes of each mode used so far. */
-export interface JfaDeviceCache {
-  readonly workgroupDim: 8 | 16
-  readonly directStore: boolean
-  readonly modules: Partial<Record<AtlasModeKind | 'tiledStrip', unknown>>
-  readonly layouts: JfaPipelineLayouts | null
-  readonly built: Partial<Record<AtlasModeKind | 'tiledStrip', CommonJfaPipelines>>
-  readonly pending: Partial<
-    Record<AtlasModeKind | 'tiledStrip', Promise<CommonJfaPipelines> | undefined>
-  >
-  /** @internal */
-  proven?: number
-}
-
 const jfaDeviceCaches = new WeakMap<object, JfaDeviceCache>()
-const JFA_MODE_BIT: Record<AtlasModeKind, number> = { sep12: 1, tiled12: 2, multi: 8 }
-const jfaProvenBit = (mode: AtlasModeKind, strip: boolean): number =>
-  strip ? JFA_MODE_BIT[mode] << 4 : JFA_MODE_BIT[mode]
 const PREWARMED_ATLAS_KEY = Symbol.for('ultraTextPrewarmedAtlas')
-const consumedPrewarmedTiled = new WeakSet<object>()
+const consumedPrewarmed = new WeakSet<object>()
 
 interface PrewarmedTiledEntry {
   readonly workgroupDim: 8 | 16
   readonly groupLayout?: unknown
   readonly pipelineLayout?: unknown
-  readonly module?: unknown
   readonly promise?: Promise<CommonPipelineLike>
   readonly proven?: boolean | Promise<boolean>
 }
 
-interface PrewarmedAtlasMap {
-  readonly tiledStrip?: PrewarmedTiledEntry
-  readonly tiled12?: PrewarmedTiledEntry
+type PrewarmedAtlasMap = Partial<Record<JfaPassesKey, PrewarmedTiledEntry>>
+
+/** What a pass binds after its parameters. */
+function passResources(kind: JfaPassKind): object[] {
+  const texture = { texture: { sampleType: 'unfilterable-float' } }
+  const field = { storageTexture: { format: 'r8unorm' } }
+  const seeds = { buffer: { type: 'read-only-storage' } }
+  if (kind === 'sepHoriz') return [texture, { buffer: { type: 'storage' } }]
+  if (kind === 'sepVertStore') return [seeds, field]
+  return kind === 'resolve' ? [seeds] : [texture, field]
 }
 
-/** The device's passes, if it has any and they were made for the same limits and features. */
-export function getJfaDeviceCache(
-  device: object,
-  workgroupDim: 8 | 16,
-  directStore: boolean,
-): JfaDeviceCache | undefined {
-  const cache = jfaDeviceCaches.get(device)
-  return cache?.workgroupDim === workgroupDim && cache.directStore === directStore
-    ? cache
-    : undefined
+/** The device's passes, made for its present limits and features. */
+export function getJfaDeviceCache(device: CommonJfaDeviceLike): JfaDeviceCache {
+  const workgroupDim = selectWorkgroupDimension(device.limits)
+  const directStore = supportsDirectStore(device.features)
+  const cached = jfaDeviceCaches.get(device)
+  if (cached?.workgroupDim === workgroupDim && cached.directStore === directStore) return cached
+  // Made one by one, so that the common tiled pass pays for no layout but its own.
+  const groups: Partial<Record<JfaPassKind, unknown>> = {}
+  const pipelines: Partial<Record<JfaPassKind, unknown>> = {}
+  const cache: JfaDeviceCache = {
+    workgroupDim,
+    directStore,
+    passes: {},
+    group(kind) {
+      const visibility = kind === 'resolve' ? 2 : 4
+      const params = { buffer: { type: 'uniform', minBindingSize: kind === 'tiled' ? 16 : 32 } }
+      return (groups[kind] ??= device.createBindGroupLayout?.({
+        entries: [params, ...passResources(kind)].map((resource, binding) => ({
+          binding,
+          visibility,
+          ...resource,
+        })),
+      }))
+    },
+    pipelineLayout(kind) {
+      return (pipelines[kind] ??= device.createPipelineLayout?.({
+        bindGroupLayouts: [cache.group(kind)],
+      }))
+    },
+    setLayouts(kind, group, pipeline) {
+      groups[kind] = group
+      pipelines[kind] = pipeline
+    },
+  }
+  jfaDeviceCaches.set(device, cache)
+  return cache
 }
 
 export function deleteJfaDeviceCache(device: object): void {
   jfaDeviceCaches.delete(device)
 }
 
-function ensureJfaModule(
-  cache: JfaDeviceCache,
+/**
+ * The tiled pass that a page's early script started for the device's workgroup size. Each of its
+ * entries is taken once.
+ */
+function adoptPrewarmed(
   device: JfaDeviceFull,
-  mode: AtlasModeKind,
-  strip = false,
-): unknown {
-  const key = strip ? 'tiledStrip' : mode
-  return (cache.modules[key] ??= device.createShaderModule({
-    label: strip ? 'ultra-text atlas strip' : 'ultra-text atlas',
-    code:
-      mode === 'tiled12'
-        ? buildTiledWgsl(cache.workgroupDim, strip)
-        : buildSepWgsl(cache.workgroupDim, mode === 'sep12', cache.directStore),
-  }))
-}
-
-function getPrewarmedTiled(
-  device: object,
-  workgroupDim: 8 | 16,
-  directStore: boolean,
-  strip: boolean,
-): PrewarmedTiledEntry | undefined {
-  if (!directStore) return undefined
-  const bucket = (device as Record<symbol, PrewarmedAtlasMap | undefined>)[PREWARMED_ATLAS_KEY]
-  const entry = strip ? bucket?.tiledStrip : bucket?.tiled12
+  cache: JfaDeviceCache,
+  key: JfaPassesKey,
+): JfaPasses | undefined {
+  const entry = isTiled(key)
+    ? (device as unknown as Record<symbol, PrewarmedAtlasMap | undefined>)[PREWARMED_ATLAS_KEY]?.[
+        key
+      ]
+    : undefined
   if (
-    entry?.workgroupDim !== workgroupDim ||
-    consumedPrewarmedTiled.has(entry) ||
-    !entry.module ||
+    entry?.workgroupDim !== cache.workgroupDim ||
+    consumedPrewarmed.has(entry) ||
     typeof entry.promise?.then !== 'function'
   ) {
     return undefined
   }
-  return entry
-}
-
-export function hasPrewarmedTiled(
-  device: object,
-  workgroupDim: 8 | 16,
-  directStore: boolean,
-  mode: AtlasModeKind,
-  strip: boolean,
-): boolean {
-  return (
-    mode === 'tiled12' && getPrewarmedTiled(device, workgroupDim, directStore, strip) !== undefined
-  )
-}
-
-export function isJfaModeProven(
-  cache: JfaDeviceCache | undefined,
-  mode: AtlasModeKind,
-  strip: boolean,
-): boolean {
-  return Boolean((cache?.proven ?? 0) & jfaProvenBit(mode, strip))
-}
-
-export function isPrewarmedTiledProven(
-  cache: JfaDeviceCache | undefined,
-  mode: AtlasModeKind,
-  strip: boolean,
-): boolean {
-  return mode === 'tiled12' && isJfaModeProven(cache, mode, strip)
-}
-
-export function markJfaModeProven(
-  cache: JfaDeviceCache | undefined,
-  mode: AtlasModeKind,
-  strip: boolean,
-): void {
-  if (!cache?.built[strip ? 'tiledStrip' : mode]) return
-  cache.proven = (cache.proven ?? 0) | jfaProvenBit(mode, strip)
-}
-
-export function hasPendingPrewarmedTiledProven(
-  cache: JfaDeviceCache | undefined,
-  mode: AtlasModeKind,
-): boolean {
-  return Boolean(mode === 'tiled12' && (cache?.proven ?? 0) & 256)
-}
-
-function clearPendingJfa(
-  cache: JfaDeviceCache,
-  key: AtlasModeKind | 'tiledStrip',
-  job: Promise<CommonJfaPipelines>,
-): void {
-  if (cache.pending[key] === job) cache.pending[key] = undefined
-}
-
-function adoptPrewarmedTiled(cache: JfaDeviceCache, device: JfaDeviceFull, strip: boolean): void {
-  const key = strip ? 'tiledStrip' : 'tiled12'
-  if (cache.built[key] || cache.pending[key]) return
-  const entry = getPrewarmedTiled(device, cache.workgroupDim, cache.directStore, strip)
-  if (!entry) return
-  consumedPrewarmedTiled.add(entry)
-  cache.modules[key] ??= entry.module
-  const hasLayouts = entry.groupLayout != null && entry.pipelineLayout != null
-  if (hasLayouts) cache.layouts?.seedTiled(entry.groupLayout, entry.pipelineLayout, strip)
-  let prewarmFailed = false
-  const bit = jfaProvenBit('tiled12', strip)
-  const setFlags = (fn: (cur: number) => number) => {
-    cache.proven = fn(cache.proven ?? 0)
-  }
-  if (entry.proven === true) {
-    setFlags((f) => f | bit)
-  } else if (typeof (entry.proven as PromiseLike<boolean> | undefined)?.then === 'function') {
-    setFlags((f) => f | 256)
-    void (entry.proven as Promise<unknown>).then(
-      (ok) =>
-        setFlags(
-          (f) =>
-            (f & ~256) |
-            (ok === true && !prewarmFailed && jfaDeviceCaches.get(device) === cache ? bit : 0),
-        ),
-      () => setFlags((f) => f & ~256),
-    )
-  }
-  const adopted = entry.promise!.then(
-    (pipeline) => {
-      clearPendingJfa(cache, key, adopted)
-      return keepJfaPasses(cache, 'tiled12', [pipeline], strip)
-    },
-    () => {
-      prewarmFailed = true
-      setFlags((f) => f & ~bit)
-      clearPendingJfa(cache, key, adopted)
-      if (cache.modules[key] === entry.module) cache.modules[key] = undefined
-      if (hasLayouts) cache.layouts?.clearTiled(entry.groupLayout, entry.pipelineLayout, strip)
-      return supportsAsyncAtlasPipelines(device, cache.directStore)
-        ? startAsyncJfaPipelines(device, cache.workgroupDim, cache.directStore, 'tiled12', strip)
-        : Promise.resolve(
-            getSyncJfaPipelines(device, cache.workgroupDim, cache.directStore, 'tiled12', strip),
-          )
-    },
-  )
-  cache.pending[key] = adopted
-  adopted.catch(() => undefined)
-}
-
-export function getOrCreateJfaDeviceCache(
-  device: JfaDeviceFull,
-  workgroupDim: 8 | 16,
-  directStore: boolean,
-  mode: AtlasModeKind,
-  strip = false,
-): JfaDeviceCache {
-  let cache = getJfaDeviceCache(device, workgroupDim, directStore)
-  if (!cache) {
-    cache = {
-      workgroupDim,
-      directStore,
-      modules: {},
-      layouts: getJfaLayouts(device),
-      built: {},
-      pending: {},
-    }
-    jfaDeviceCaches.set(device, cache)
-  }
-  if (mode === 'tiled12') adoptPrewarmedTiled(cache, device, strip)
-  return cache
-}
-
-/** The passes of each mode in order: what they bind, and their entry point. */
-const MODE_PASSES: Record<
-  AtlasModeKind | 'tiledStrip',
-  readonly (readonly [JfaPassKind, string])[]
-> = {
-  sep12: [
-    ['sepHoriz', 'sepHorizPx12'],
-    ['sepVertStore', 'sepVertPx12'],
-  ],
-  tiled12: [['tiled', 'tiledStoreMain']],
-  tiledStrip: [['tiledStrip', 'tiledStoreStripMain']],
-  multi: [
-    ['sepHoriz', 'sepHorizMain'],
-    ['sepVertStore', 'sepVertStoreMain'],
-  ],
-}
-
-/** Makes the passes of `mode` in order, through the sync or async pipeline calls of the device. */
-function runMakeJfaPasses(
-  cache: JfaDeviceCache,
-  device: JfaDeviceFull,
-  mode: AtlasModeKind,
-  isAsync: boolean,
-  strip: boolean,
-) {
-  const { directStore, layouts } = cache
-  const module = ensureJfaModule(cache, device, mode, strip)
-  if (!module) throw new Error('makeJfaPasses: missing JFA shader module')
-  return MODE_PASSES[strip ? 'tiledStrip' : mode].map(([kind, entryPoint]) => {
-    if (kind !== 'sepVertStore' || directStore) {
-      const pass = {
-        layout: layouts?.pipeline(kind) ?? 'auto',
-        compute: { module, entryPoint },
-      }
-      return isAsync ? device.createComputePipelineAsync!(pass) : device.createComputePipeline(pass)
-    }
-    const resolve = {
-      layout: layouts?.pipeline('resolve') ?? 'auto',
-      vertex: { module, entryPoint: 'fullscreenVert' },
-      fragment: {
-        module,
-        entryPoint: 'resolveFrag',
-        targets: [{ format: 'r8unorm' }],
+  consumedPrewarmed.add(entry)
+  const { groupLayout, pipelineLayout, proven } = entry
+  const kind = key === 'tiledStrip' ? key : 'tiled'
+  if (groupLayout && pipelineLayout) cache.setLayouts(kind, groupLayout, pipelineLayout)
+  const passes: JfaPasses = {
+    proven: proven === true,
+    pending: entry.promise.then(
+      (pipeline) => (passes.built = [pipeline]),
+      () => {
+        cache.setLayouts(kind)
+        const { built, pending } = compileJfaPasses(device, cache, key)
+        return built ?? pending!
       },
-    }
-    return isAsync
-      ? device.createRenderPipelineAsync!(resolve)
-      : device.createRenderPipeline(resolve)
-  })
-}
-
-export function keepJfaPasses(
-  cache: JfaDeviceCache,
-  mode: AtlasModeKind,
-  passes: readonly CommonPipelineLike[],
-  strip = false,
-): CommonJfaPipelines {
-  const { workgroupDim, directStore, layouts, built } = cache
-  const result: CommonJfaPipelines = { mode, workgroupDim, directStore, layouts, passes }
-  return (built[strip ? 'tiledStrip' : mode] = result)
-}
-
-export function getSyncJfaPipelines(
-  device: JfaDeviceFull,
-  workgroupDim: 8 | 16,
-  directStore: boolean,
-  mode: AtlasModeKind,
-  strip = false,
-): CommonJfaPipelines {
-  const cache = getOrCreateJfaDeviceCache(device, workgroupDim, directStore, mode, strip)
-  const key = strip ? 'tiledStrip' : mode
-  const existing = cache.built[key]
-  return (
-    existing ??
-    keepJfaPasses(
-      cache,
-      mode,
-      runMakeJfaPasses(cache, device, mode, false, strip) as CommonPipelineLike[],
-      strip,
+    ),
+  }
+  passes.pending!.catch(() => undefined)
+  if (proven && proven !== true) {
+    passes.proving = true
+    void proven.then(
+      (ok) => {
+        passes.proven = ok
+        passes.proving = false
+      },
+      () => {
+        passes.proving = false
+      },
     )
-  )
+  }
+  return passes
+}
+
+/** The passes of `key` that the device has or compiles, or that a page's early script started. */
+export function knownJfaPasses(
+  device: JfaDeviceFull,
+  cache: JfaDeviceCache,
+  key: JfaPassesKey,
+): JfaPasses | undefined {
+  return (cache.passes[key] ??= adoptPrewarmed(device, cache, key))
 }
 
 export function supportsAsyncAtlasPipelines(device: JfaDeviceFull, directStore: boolean): boolean {
@@ -787,52 +564,68 @@ export function supportsAsyncAtlasPipelines(device: JfaDeviceFull, directStore: 
   )
 }
 
-export function startAsyncJfaPipelines(
+/** Compiles the passes of `key`, in the background if the device can. */
+export function compileJfaPasses(
   device: JfaDeviceFull,
-  workgroupDim: 8 | 16,
-  directStore: boolean,
-  mode: AtlasModeKind,
-  strip = false,
-): Promise<CommonJfaPipelines> {
-  const cache = getOrCreateJfaDeviceCache(device, workgroupDim, directStore, mode, strip)
-  const key = strip ? 'tiledStrip' : mode
-  const existing = cache.built[key]
-  if (existing) return Promise.resolve(existing)
-  const pending = cache.pending[key]
-  if (pending) return pending
-  const building = Promise.all(
-    runMakeJfaPasses(cache, device, mode, true, strip) as Promise<CommonPipelineLike>[],
-  ).then(
-    (passes) => keepJfaPasses(cache, mode, passes, strip),
-    (error: unknown) => {
-      clearPendingJfa(cache, key, building)
-      throw error
-    },
-  )
-  cache.pending[key] = building
-  building.catch(() => undefined)
-  return building
+  cache: JfaDeviceCache,
+  key: JfaPassesKey,
+): JfaPasses {
+  const { workgroupDim, directStore } = cache
+  const isAsync = supportsAsyncAtlasPipelines(device, directStore)
+  const strip = key === 'tiledStrip'
+  const px12 = key === 'sep12'
+  const module = device.createShaderModule({
+    label: strip ? 'ultra-text atlas strip' : 'ultra-text atlas',
+    code: isTiled(key)
+      ? buildTiledWgsl(workgroupDim, strip)
+      : buildSepWgsl(workgroupDim, px12, directStore),
+  })
+  const compute = (kind: JfaPassKind, entryPoint: string) => {
+    const pass = {
+      layout: cache.pipelineLayout(kind) ?? 'auto',
+      compute: { module, entryPoint },
+    }
+    return isAsync ? device.createComputePipelineAsync!(pass) : device.createComputePipeline(pass)
+  }
+  const resolve = () => {
+    const pass = {
+      layout: cache.pipelineLayout('resolve') ?? 'auto',
+      vertex: { module, entryPoint: 'fullscreenVert' },
+      fragment: { module, entryPoint: 'resolveFrag', targets: [{ format: 'r8unorm' }] },
+    }
+    return isAsync ? device.createRenderPipelineAsync!(pass) : device.createRenderPipeline(pass)
+  }
+  const made = isTiled(key)
+    ? [strip ? compute(key, 'tiledStoreStripMain') : compute('tiled', 'tiledStoreMain')]
+    : [
+        compute('sepHoriz', px12 ? 'sepHorizPx12' : 'sepHorizMain'),
+        directStore
+          ? compute('sepVertStore', px12 ? 'sepVertPx12' : 'sepVertStoreMain')
+          : resolve(),
+      ]
+  const passes: JfaPasses = {}
+  if (isAsync) {
+    passes.pending = Promise.all(made as Promise<CommonPipelineLike>[]).then(
+      (built) => (passes.built = built),
+      (error: unknown) => {
+        cache.passes[key] = undefined
+        throw error
+      },
+    )
+    passes.pending.catch(() => undefined)
+  } else {
+    passes.built = made as BuiltJfaPasses
+  }
+  return (cache.passes[key] = passes)
 }
 
+/** Starts compiling the passes of `key`, unless the device has them or does so already. */
 export function prepareJfaDevicePasses(
   device: JfaDeviceFull,
-  workgroupDim: 8 | 16,
-  directStore: boolean,
-  mode: AtlasModeKind,
-  strip = false,
+  cache: JfaDeviceCache,
+  key: JfaPassesKey,
 ): boolean {
-  const existing = getJfaDeviceCache(device, workgroupDim, directStore)
-  const key = strip ? 'tiledStrip' : mode
-  const hasPass = (c: JfaDeviceCache | undefined) => c?.built[key] ?? c?.pending[key]
-  if (hasPass(existing)) return false
-  if (hasPrewarmedTiled(device, workgroupDim, directStore, mode, strip)) {
-    const cache = getOrCreateJfaDeviceCache(device, workgroupDim, directStore, mode, strip)
-    if (hasPass(cache)) return false
-  }
-  if (supportsAsyncAtlasPipelines(device, directStore)) {
-    void startAsyncJfaPipelines(device, workgroupDim, directStore, mode, strip)
-  } else {
-    getSyncJfaPipelines(device, workgroupDim, directStore, mode, strip)
-  }
+  if (knownJfaPasses(device, cache, key)) return false
+  compileJfaPasses(device, cache, key)
   return true
 }

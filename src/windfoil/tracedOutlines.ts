@@ -2,8 +2,8 @@ import {
   allFontsLoaded,
   createCanvas,
   isColorCandidate,
+  measureLetter,
   setFontContext,
-  turnedMetrics,
   waitForFonts,
 } from '../dom/fontCanvas.js'
 import type {
@@ -514,7 +514,7 @@ export function createTracedOutlineProvider(
               fontBoundingBoxAscent: fa,
               fontBoundingBoxDescent: fd,
               width: mw,
-            } = turnedMetrics(context.measureText(request.character), request.rotation)
+            } = measureLetter(context, request)
             const ascent = sharedSlot ? sharedSlot[0] : Math.max(1, fa || aa) * scale
             const descent = sharedSlot ? sharedSlot[1] : Math.max(1, fd || ad) * scale
             if (

@@ -95,7 +95,9 @@ export function installFakeGlyphCanvas(
         sync()
         return state.font
       },
-      set font(value: string) {
+      set font(css: string) {
+        // A browser keeps no comments.
+        const value = css.replace(/\/\*.*?\*\//g, '')
         sync()
         if (value === '1px serif' || (options.accepts?.(value) ?? true)) {
           state.font = value

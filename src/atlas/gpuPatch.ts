@@ -9,12 +9,7 @@ import {
   type AtlasEncoder,
   type AtlasGpuTexture,
 } from './gpuAtlas.js'
-import {
-  canUseGpuColorBleed,
-  CORE_WORKGROUP_DIMENSION,
-  selectWorkgroupDimension,
-  supportsDirectStore as hasDirectStoreFeature,
-} from './gpuCommon.js'
+import { canUseGpuColorBleed, CORE_WORKGROUP_DIMENSION, getJfaDeviceCache } from './gpuCommon.js'
 import { cachedBleedMod, generateAtlasMips, loadBleedMod, runEncodeGpuSdf } from './gpuEncode.js'
 import { getDeviceGpuPool } from './gpuUpload.js'
 import type { VanillaGpuDevice } from './vanillaGpuHelpers.js'
@@ -60,170 +55,119 @@ export async function encodeGpuAtlasPatch(
   colorPatch?: GpuColorPatchInput,
 ): Promise<boolean> {
   const live = target.sourceTexture as AtlasGpuTexture | null | undefined
-  if (!live) return false
   const device = atlasDevice(renderer)
-  const checkSpd = Boolean(live.mipLevelCount > 1 && device)
-  const directStore = checkSpd ? hasDirectStoreFeature(device!.features) : false
-  const workgroupDim = checkSpd
-    ? selectWorkgroupDimension(device!.limits)
-    : CORE_WORKGROUP_DIMENSION
-  const needsSpd = checkSpd && directStore && workgroupDim === CORE_WORKGROUP_DIMENSION
-  const useBleed = Boolean(
-    colorPatch &&
-    device &&
-    canUseGpuColorBleed(device.limits, colorPatch.width, colorPatch.height) &&
-    (typeof device.createRenderPipelineAsync === 'function' ||
-      typeof (device as { createRenderPipeline?: unknown }).createRenderPipeline === 'function'),
-  )
+  if (!live || !device) return false
+  const spdDevice = device as unknown as VanillaGpuDevice
+  const cache = getJfaDeviceCache(device)
+  const mayUseSpd =
+    live.mipLevelCount > 1 && cache.directStore && cache.workgroupDim === CORE_WORKGROUP_DIMENSION
+  const useBleed =
+    colorPatch !== undefined &&
+    canUseGpuColorBleed(device.limits, colorPatch.width, colorPatch.height)
   const colorMips = colorPatch?.target.mipLevelCount ?? 1
-  const needColorMips = Boolean(colorPatch && colorMips > 1)
-  const needMipMod = needsSpd || needColorMips
-  let mipMod = needMipMod ? cachedMipMod : undefined
-  let bleedMod = useBleed ? cachedBleedMod : undefined
-  if ((needMipMod && !mipMod) || (useBleed && !bleedMod)) {
-    ;[mipMod, bleedMod] = await Promise.all([
-      needMipMod ? loadMipMod() : undefined,
-      useBleed ? loadBleedMod() : undefined,
-    ])
+  const needMipMod = mayUseSpd || colorMips > 1
+  if ((needMipMod && !cachedMipMod) || (useBleed && !cachedBleedMod)) {
+    await Promise.all([needMipMod && loadMipMod(), useBleed && loadBleedMod()])
     signal.throwIfAborted()
   }
-  const useSpd = Boolean(
-    needsSpd &&
-    mipMod?.canUseSpdMips(device as unknown as VanillaGpuDevice, directStore, workgroupDim),
-  )
-  if (device && (useSpd || bleedMod || needColorMips)) {
-    const needSpdPrep = useSpd && !mipMod!.hasSpdMips(device as unknown as VanillaGpuDevice)
-    const needBleedPrep = Boolean(bleedMod && !bleedMod.hasDeviceBleedPipelines(device))
-    const needColorMipPrep =
-      needColorMips && Boolean(mipMod && !mipMod.hasDeviceMipPipeline(device, 'rgba8unorm-srgb'))
-    if (needSpdPrep || needBleedPrep || needColorMipPrep) {
-      await Promise.all([
-        needSpdPrep ? mipMod!.prepareSpdMips(device as unknown as VanillaGpuDevice) : undefined,
-        needBleedPrep ? bleedMod!.prepareBleed(device) : undefined,
-        needColorMipPrep ? mipMod!.prepareMipPipelineAsync(device, 'rgba8unorm-srgb') : undefined,
-      ])
-      signal.throwIfAborted()
-    }
+  const mipMod = needMipMod ? cachedMipMod : undefined
+  const bleedMod = useBleed ? cachedBleedMod : undefined
+  const useSpd = mayUseSpd && mipMod!.canUseSpdMips(spdDevice, cache)
+  const compiling = [
+    useSpd && !mipMod!.hasSpdMips(spdDevice) && mipMod!.prepareSpdMips(spdDevice),
+    bleedMod && !bleedMod.hasDeviceBleedPipelines(device) && bleedMod.prepareBleed(device),
+    colorMips > 1 &&
+      !mipMod!.hasDeviceMipPipeline(device, 'rgba8unorm-srgb') &&
+      mipMod!.prepareMipPipelineAsync(device, 'rgba8unorm-srgb'),
+  ].filter(Boolean) as Promise<void>[]
+  if (compiling.length) {
+    await Promise.all(compiling)
+    signal.throwIfAborted()
   }
-  const cpuColor = colorPatch && !bleedMod ? colorPatch.encodeCpu() : undefined
-  const extraTransient: { destroy(): void }[] = []
-  const pool = device ? getDeviceGpuPool(device) : undefined
+  const cpuColor = bleedMod ? undefined : colorPatch?.encodeCpu()
+  const pool = getDeviceGpuPool(device)
   try {
     await runEncodeGpuSdf(
       device,
       raster,
       1,
       true,
-      (encoder, patch) => {
-        for (const run of runs) {
+      (encoder, patch, transient) => {
+        let x0 = atlasWidth
+        let y0 = atlasHeight
+        let x1 = 0
+        let y1 = 0
+        for (const { x, y, top, width, height } of runs) {
           encoder.copyTextureToTexture(
-            { texture: patch, origin: [0, run.top] },
-            { texture: live, origin: [run.x, run.y] },
-            [run.width, run.height],
+            { texture: patch, origin: [0, top] },
+            { texture: live, origin: [x, y] },
+            [width, height],
           )
+          x0 = Math.min(x0, x)
+          y0 = Math.min(y0, y)
+          x1 = Math.max(x1, x + width)
+          y1 = Math.max(y1, y + height)
         }
-        if (useSpd && mipMod && device && pool) {
-          let x0 = atlasWidth
-          let y0 = atlasHeight
-          let x1 = 0
-          let y1 = 0
-          for (const run of runs) {
-            if (run.x < x0) x0 = run.x
-            if (run.y < y0) y0 = run.y
-            if (run.x + run.width > x1) x1 = run.x + run.width
-            if (run.y + run.height > y1) y1 = run.y + run.height
-          }
-          mipMod.encodeSpdMips(
-            device as unknown as VanillaGpuDevice,
+        if (useSpd) {
+          mipMod!.encodeSpdMips(
+            spdDevice,
             encoder,
             live,
             atlasWidth,
             atlasHeight,
             live.mipLevelCount,
-            mipMod.getSpdMips(device as unknown as VanillaGpuDevice),
+            mipMod!.getSpdMips(spdDevice),
             pool,
             x1 > x0 && y1 > y0 ? { x0, y0, x1, y1 } : undefined,
           )
         }
-        if (colorPatch && device) {
-          if (bleedMod && pool) {
-            bleedMod.encodeGpuColorBleedPatch(
-              device,
-              encoder,
-              colorPatch,
-              pool,
-              extraTransient,
-              colorPatch.target,
-              colorPatch.bandTop,
-              colorPatch.colorPatchTop,
-              colorPatch.runs,
-              mipMod,
-            )
-          } else if (cpuColor) {
-            const queue = device.queue as unknown as {
-              writeTexture?(
-                dest: {
-                  texture: AtlasGpuTexture
-                  mipLevel?: number
-                  origin?: [number, number, number]
-                },
-                data: Uint8Array,
-                layout: { offset?: number; bytesPerRow: number; rowsPerImage?: number },
-                size: [number, number, number],
-              ): void
-            }
-            if (typeof queue.writeTexture !== 'function') {
-              throw new Error('encodeGpuAtlasPatch: device queue cannot write colour patch')
-            }
-            for (const run of colorPatch.runs) {
-              queue.writeTexture(
-                {
-                  texture: colorPatch.target,
-                  mipLevel: 0,
-                  origin: [run.x, run.y - colorPatch.bandTop, 0],
-                },
-                cpuColor,
-                {
-                  offset: (run.top - colorPatch.colorPatchTop) * colorPatch.width * 4,
-                  bytesPerRow: colorPatch.width * 4,
-                  rowsPerImage: run.height,
-                },
-                [run.width, run.height, 1],
-              )
-            }
-            if (needColorMips) {
-              mipMod?.encodeMipmapChain(
-                device,
-                encoder,
-                colorPatch.target,
-                colorMips,
-                'rgba8unorm-srgb',
-              )
-            }
-          }
+        if (!colorPatch) return
+        const { target: texture, bandTop, colorPatchTop, runs: colorRuns } = colorPatch
+        if (bleedMod) {
+          bleedMod.encodeGpuColorBleedPatch(
+            device,
+            encoder,
+            colorPatch,
+            pool,
+            transient,
+            texture,
+            bandTop,
+            colorPatchTop,
+            colorRuns,
+            mipMod,
+          )
+          return
+        }
+        const queue = device.queue as unknown as {
+          writeTexture(
+            dest: { texture: AtlasGpuTexture; origin?: [number, number] },
+            data: Uint8Array,
+            layout: { offset?: number; bytesPerRow: number },
+            size: [number, number],
+          ): void
+        }
+        const bytesPerRow = colorPatch.width * 4
+        for (const { x, y, top, width, height } of colorRuns) {
+          queue.writeTexture(
+            { texture, origin: [x, y - bandTop] },
+            cpuColor!,
+            { offset: (top - colorPatchTop) * bytesPerRow, bytesPerRow },
+            [width, height],
+          )
+        }
+        if (colorMips > 1) {
+          mipMod!.encodeMipmapChain(device, encoder, texture, colorMips, 'rgba8unorm-srgb')
         }
       },
       undefined,
-      extraTransient,
       undefined,
-      useSpd,
-      !bleedMod,
-      undefined,
-      true,
+      () => useSpd,
+      useBleed,
     )
+    if (live.mipLevelCount > 1 && !useSpd) await generateAtlasMips(renderer, target)
   } catch {
-    if (useSpd && mipMod && device) {
-      mipMod.clearDeviceMipPipelines(device as unknown as VanillaGpuDevice)
-    }
+    if (useSpd) mipMod!.clearDeviceMipPipelines(spdDevice)
     return false
-  }
-  if (live.mipLevelCount > 1 && !useSpd) {
-    try {
-      const mips = generateAtlasMips(renderer, target)
-      if (mips) await mips
-    } catch {
-      return false
-    }
   }
   return true
 }

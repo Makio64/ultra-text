@@ -52,10 +52,11 @@ import { allFontsLoaded, lateFonts, settleFonts } from './fontCanvas.js'
 import { resolveAnchorFactor, snapshotFlags, withImmutableCapture } from './markup.js'
 import {
   collectDomSnapshot,
-  CJK_GLYPH,
   familyLanguage,
   languageOf,
+  glyphFontResolver,
   localizedFont,
+  sourceFonts,
 } from './snapshot.js'
 import type * as TabularModule from './tabular.js'
 import { classNames, cssDeclarations } from './textHost.js'
@@ -644,6 +645,12 @@ export class TextBatch extends Group {
       const initialPlacements: BatchedGlyphPlacement[] = []
       const requestMap = new Map<string, GlyphRequest>()
       const fonts = new Map<string, FontStyleSnapshot>()
+      const rememberFont = ({ shape, font }: GlyphRequest): void => {
+        if (extraChars.length && !shape) {
+          const source = sourceFonts.get(font) ?? font
+          fonts.set(source.key, source)
+        }
+      }
       let hasCustomScaleOrQuat = false
       let hiddenCount = 0
       let visibleCount = 0
@@ -680,7 +687,7 @@ export class TextBatch extends Group {
           }
           for (const req of anchored.requests) {
             if (!requestMap.has(req.key)) requestMap.set(req.key, req)
-            if (!req.shape && !fonts.has(req.font.key)) fonts.set(req.font.key, req.font)
+            rememberFont(req)
           }
           const [slot, placement] = makeSlotAndPlacement(el, item, anchor, anchored, tabularDigits)
           if (slot.scale !== 1 || slot.quaternion !== undefined) hasCustomScaleOrQuat = true
@@ -700,9 +707,7 @@ export class TextBatch extends Group {
           host.append(probe)
           try {
             const probeSnap = TextBatch.#ce(probe, probe.textContent, snapshotOpts)
-            for (const req of probeSnap.requests) {
-              if (!req.shape) fonts.set(req.font.key, req.font)
-            }
+            for (const req of probeSnap.requests) rememberFont(req)
           } finally {
             probe.remove()
           }
@@ -1522,13 +1527,14 @@ export class TextBatch extends Group {
         const { requests } = edits[i]!.snapshot
         let covered = true
         for (const req of requests) {
-          if (!req.shape && req.font !== lastFont) {
-            if (!fonts.has(req.font.key)) {
+          if (this.#ec.length && !req.shape && req.font !== lastFont) {
+            const font = sourceFonts.get(req.font) ?? req.font
+            if (!fonts.has(font.key)) {
               if (!fontsCloned) {
                 fonts = new Map(fonts)
                 fontsCloned = true
               }
-              fonts.set(req.font.key, req.font)
+              fonts.set(font.key, font)
             }
             lastFont = req.font
           }
@@ -1701,11 +1707,11 @@ export class TextBatch extends Group {
     for (const { language: tag, ...base } of fonts) {
       // Range tags CJK variants only. A batch may have captured either form first.
       if (tag) base.key = base.key.slice(0, -tag.length - '|lang='.length)
-      const cjk = localizedFont(base, language)
       const latin = localizedFont(base, familyLanguage(base.family, host))
+      const requestFont = glyphFontResolver(base, language, latin)
       const emojiFont = /\bemoji\b/i.test(base.family)
       for (const character of chars) {
-        const font = CJK_GLYPH.test(character) ? cjk : latin
+        const font = requestFont(character)
         const key = `${font.key}\u0000${character}`
         if (requestMap.has(key)) continue
         const req: GlyphRequest = { key, character, font }

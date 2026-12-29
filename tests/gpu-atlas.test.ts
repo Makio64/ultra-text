@@ -7,7 +7,7 @@ import {
   WebGPUBackend,
   type WebGPURenderer,
 } from 'three/webgpu'
-import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi, type Mock } from 'vitest'
 
 import { appendGlyphs } from '../src/atlas/appendAtlas.js'
 import { encodeColorBand } from '../src/atlas/colorGlyphs.js'
@@ -254,7 +254,7 @@ function rendererHarness() {
   const fake = fakeDevice()
   const backend = Object.create(WebGPUBackend.prototype) as WebGPUBackend
   const generateMipmaps = vi.fn()
-  Object.assign(backend, { device: fake.device, generateMipmaps })
+  Object.assign(backend, { isWebGPUBackend: true, device: fake.device, generateMipmaps })
   const initTexture = vi.fn()
   const renderer = {
     backend,
@@ -1235,7 +1235,7 @@ describe('prepareAtlasPasses', () => {
     expect(h.device.queue.submit).toHaveBeenCalledTimes(2)
   })
 
-  it('keeps each kind of kernel in a module of its own', () => {
+  it('keeps each kind of kernel in a module of its own', async () => {
     vi.stubGlobal('GPUTextureUsage', { ...TEXTURE_USAGE, STORAGE_BINDING: 8 })
     for (const dim of [8, 16] as const) {
       const wgsl = buildTiledWgsl(dim)
@@ -1250,19 +1250,18 @@ describe('prepareAtlasPasses', () => {
     // alone: the two-pass kernels always match the parameters that this version writes.
     const h = rendererHarness()
     h.device.limits = { ...compatLimits, maxComputeInvocationsPerWorkgroup: 256 }
-    const older = { id: 'older module' }
+    const older = { getBindGroupLayout: () => ({}) }
     Object.assign(h.device, {
       features: { has: (name: string) => name === 'texture-formats-tier1' },
       [Symbol.for('ultraTextPrewarmedAtlas')]: {
         tiled12: {
           workgroupDim: 16,
-          module: older,
-          promise: Promise.resolve({ getBindGroupLayout: () => ({}) }),
+          promise: Promise.resolve(older),
         },
       },
     })
     prepareAtlasPasses(h.renderer, 12)
-    expect(getJfaDeviceCache(h.device, 16, true)!.modules.tiled12).toBe(older)
+    await expect(getJfaDeviceCache(h.device).passes.tiled12!.pending).resolves.toEqual([older])
     expect(h.device.createShaderModule).not.toHaveBeenCalled()
     prepareAtlasPasses(h.renderer, 30)
     expect(h.device.createShaderModule.mock.calls.map(([desc]) => desc.code)).toEqual([
@@ -1431,7 +1430,7 @@ describe('encodeGpuSdf', () => {
     )
     const device = h.device as unknown as Parameters<typeof encodeGpuSdf>[0]
     const field = await encodeGpuSdf(device, raster(8, 8), 1, finish)
-    expect(finish).toHaveBeenCalledWith(expect.anything(), field)
+    expect(finish).toHaveBeenCalledWith(expect.anything(), field, expect.any(Array))
     expect(h.events.indexOf('copy to texture')).toBeGreaterThan(h.events.indexOf('draw'))
     expect(h.events.indexOf('copy to texture')).toBeLessThan(h.events.indexOf('submit'))
   })
@@ -1607,43 +1606,27 @@ describe('atlas GPU resource pool and explicit layouts', () => {
     expect(poolSizeClass(512 * 1024 + 4)).toBe((1024 * 1024 * 11) / 16)
     expect(poolSizeClass(750_000)).toBe((1024 * 1024 * 3) / 4)
     expect(poolSizeClass(800_000)).toBe(1024 * 1024)
-    expect(poolSizeClass(1000, 1500)).toBe(1024)
-    expect(poolSizeClass(1600, 1500)).toBe(1600)
   })
 
   it('frees cold first-build transients and reuses pooled scratch buffers, upload textures, and uniform ring slots on subsequent builds', async () => {
     const h = rendererHarness()
     const a1 = await buildGpuSdfAtlas(h.renderer, raster(17, 33))
     // Cold Build #1 destroys upload, seed, and uniform ring immediately leaving 0 resident scratch.
-    expect(getGpuPoolStats(h.device)).toMatchObject({
-      createdBuffers: 1,
-      createdTextures: 1,
-      reused: 0,
-      idle: 0,
-      live: 0,
-    })
+    expect(getGpuPoolStats(h.device)).toMatchObject({ idle: 0, live: 0 })
+    // Seed and uniform ring.
+    expect(h.buffers).toHaveLength(2)
+    expect(uploadsOf(h)).toHaveLength(1)
     for (const b of h.buffers) expect(b.destroy).toHaveBeenCalledOnce()
 
     // Build #2 activates warm pooling and retains scratch buffers/textures.
     const a2 = await buildGpuSdfAtlas(h.renderer, raster(20, 40))
-    expect(getGpuPoolStats(h.device)).toMatchObject({
-      createdBuffers: 2,
-      createdTextures: 2,
-      reused: 0,
-      idle: 2,
-      live: 0,
-    })
+    expect(getGpuPoolStats(h.device)).toMatchObject({ idle: 2, live: 0 })
+    expect(h.buffers).toHaveLength(4)
+    expect(uploadsOf(h)).toHaveLength(2)
 
     // Build #3 reuses Build #2's pooled buffer, upload texture, and uniform ring buffer.
     const a3 = await buildGpuSdfAtlas(h.renderer, raster(22, 44))
-    const stats = getGpuPoolStats(h.device)
-    expect(stats).toMatchObject({
-      createdBuffers: 2,
-      createdTextures: 2,
-      reused: 2,
-      idle: 2,
-      live: 0,
-    })
+    expect(getGpuPoolStats(h.device)).toMatchObject({ idle: 2, live: 0 })
     expect(h.buffers).toHaveLength(4)
     expect(uploadsOf(h)).toHaveLength(2)
     expect(h.device.queue.writeBuffer.mock.calls[1]![1]).toBe(0)
@@ -1655,34 +1638,28 @@ describe('atlas GPU resource pool and explicit layouts', () => {
   })
 
   it('evicts idle pool resources only after the 5-second idle timeout', () => {
-    const h = fakeDevice()
-    let clock = 100
-    let scheduled: (() => void) | undefined
-    let scheduledMs = 0
-    const pool = createGpuPool(h.device, {
-      now: () => clock,
-      setTimer: (fn, ms) => {
-        scheduled = fn
-        scheduledMs = ms
-        return 42
-      },
-      clearTimer: vi.fn(),
+    vi.useFakeTimers()
+    onTestFinished(() => {
+      vi.useRealTimers()
     })
+    const h = fakeDevice()
+    const pool = createGpuPool(h.device)
     const buf = pool.buffer(1024, BUFFER_USAGE.STORAGE)
     const tex = pool.uploadTexture(17, 33, 'rgba8unorm', TEXTURE_USAGE.COPY_DST)
     expect(pool.stats().live).toBe(2)
     pool.give(buf)
+    vi.advanceTimersByTime(1)
     pool.give(tex)
-    expect(scheduledMs).toBe(POOL_IDLE_TRIM_MS)
     expect(pool.stats().idle).toBe(2)
 
-    clock += POOL_IDLE_TRIM_MS - 1
-    scheduled?.()
+    vi.advanceTimersByTime(POOL_IDLE_TRIM_MS - 2)
     expect(pool.stats().idle).toBe(2)
     expect(h.buffers[0]!.destroy).not.toHaveBeenCalled()
 
-    clock += 1
-    scheduled?.()
+    // The timer the buffer started leaves the younger texture for the next one.
+    vi.advanceTimersByTime(1)
+    expect(pool.stats().idle).toBe(1)
+    vi.advanceTimersByTime(POOL_IDLE_TRIM_MS)
     expect(pool.stats().idle).toBe(0)
     expect(h.buffers[0]!.destroy).toHaveBeenCalledOnce()
     expect(h.textures[0]!.destroy).toHaveBeenCalledOnce()
@@ -1702,8 +1679,7 @@ describe('atlas GPU resource pool and explicit layouts', () => {
     expect(pool.stats().idle).toBe(1)
     expect(h.buffers[4]!.destroy).not.toHaveBeenCalled()
 
-    clock += POOL_IDLE_TRIM_MS
-    scheduled?.()
+    vi.advanceTimersByTime(POOL_IDLE_TRIM_MS)
     expect(pool.stats().idle).toBe(0)
     expect(h.buffers[3]!.destroy).toHaveBeenCalledOnce()
     expect(h.buffers[4]!.destroy).toHaveBeenCalledOnce()
@@ -2172,7 +2148,8 @@ describe('atlas GPU resource pool and explicit layouts', () => {
     expect(
       h.textures.filter((t) => t.format === 'r8unorm' && !uploadsOf(h).includes(t)),
     ).toHaveLength(2)
-    expect(getGpuPoolStats(h.device)!.reused).toBeGreaterThanOrEqual(2)
+    // One upload texture of the atlas build, and one that both patches shared.
+    expect(uploadsOf(h)).toHaveLength(2)
 
     destroyDeviceGpuPool(h.device)
     atlas.dispose()
@@ -3838,26 +3815,18 @@ describe('Wave 4 GPU atlas resource-leak and correctness fixes', () => {
     destroyDeviceGpuPool(h.device)
   })
 
-  it('destroys extraTransient resources when finish throws inside encodeGpuSdf', async () => {
+  it('releases the scratch of finish when it throws inside encodeGpuSdf', async () => {
     const h = rendererHarness()
     const extraDestroy = vi.fn()
-    const extra = [{ destroy: extraDestroy }]
 
     await expect(
-      encodeGpuSdf(
-        h.device as never,
-        raster(8, 8),
-        1,
-        () => {
-          throw new Error('finish callback boom')
-        },
-        undefined,
-        extra,
-      ),
+      encodeGpuSdf(h.device as never, raster(8, 8), 1, (_encoder, _texture, transient) => {
+        transient.push({ destroy: extraDestroy })
+        throw new Error('finish callback boom')
+      }),
     ).rejects.toThrow('finish callback boom')
 
     expect(extraDestroy).toHaveBeenCalledOnce()
-    expect(extra).toEqual([])
     expect(getGpuPoolStats(h.device)?.live).toBe(0)
     destroyDeviceGpuPool(h.device)
   })

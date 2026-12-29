@@ -38,6 +38,17 @@ export function prefersColdCpuDevice(
   return info.architecture === (nvidia ? 'blackwell' : 'rdna-3')
 }
 
+/** Whether a renderer is initialized and draws through WebGPU, not through its WebGL fallback. */
+export function isWebGpuReady(renderer: {
+  readonly initialized: boolean
+  readonly backend?: unknown
+}): boolean {
+  return (
+    renderer.initialized &&
+    (renderer.backend as { isWebGPUBackend?: boolean } | undefined)?.isWebGPUBackend === true
+  )
+}
+
 export function prefersColdCpu(
   renderer: { readonly backend?: unknown },
   mode: SdfAtlasMode | undefined,

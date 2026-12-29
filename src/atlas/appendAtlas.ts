@@ -22,10 +22,14 @@ import {
   createCanvas,
   glyphPainter,
   isColorCandidate,
+  loadLargeText,
   measureGlyph,
   packShelves,
+  releaseCanvas,
   slotOf,
   waitForFonts,
+  type LargeText,
+  type MagnifiedSlots,
   type MeasuredGlyph,
 } from './rasterize.js'
 
@@ -36,7 +40,6 @@ import {
  */
 const scratchCpuCanvases = new WeakMap<Document, HTMLCanvasElement>()
 const scratchGpuCanvases = new WeakMap<Document, HTMLCanvasElement>()
-const EMPTY_RUNS: Run[] = []
 let cachedColorMod: typeof ColorGlyphsModule | undefined
 let cachedCpuMod: typeof CpuSdfModule | undefined
 
@@ -184,6 +187,8 @@ interface ShelfState {
   y: number
   rowHeight: number
 }
+
+const shelfOf = ({ x, y, rowHeight }: Readonly<ShelfState>): ShelfState => ({ x, y, rowHeight })
 
 function packShelfRuns(
   glyphs: readonly MeasuredGlyph[],
@@ -410,6 +415,7 @@ export async function appendGlyphs(
   capture: readonly GlyphRequest[],
   options: Pick<DomSdfOptions, 'colorGlyphs' | 'bakeSize'>,
   signal: AbortSignal,
+  large?: LargeText,
 ): Promise<SdfAtlas | null> {
   const cursor = appendCursors.get(atlas.glyphs)
   const colorGlyphs = options.colorGlyphs ?? 'emoji'
@@ -437,10 +443,13 @@ export async function appendGlyphs(
       : import('./cpuSdf.js').then((m) => (cachedCpuMod = m))
     : undefined
   let shapingModule: typeof BrowserShapingModule | undefined
-  if (!fontsReady || needsShaping) {
-    ;[, shapingModule] = await Promise.all([
+  let magnifier: Awaited<ReturnType<typeof loadLargeText>>
+  const largeText = loadLargeText(large, cursor.bakeSize)
+  if (!fontsReady || needsShaping || largeText) {
+    ;[, shapingModule, magnifier] = await Promise.all([
       fontsReady ? undefined : waitForFonts(document, requests, signal),
       needsShaping ? import('../dom/browserShaping.js') : undefined,
+      largeText,
     ])
   }
   signal.throwIfAborted()
@@ -525,7 +534,8 @@ export async function appendGlyphs(
     let probeLight: Uint8ClampedArray | undefined
     let probeWidth = 0
     let probeHeight = 0
-    let colorSrcPos: Int32Array | undefined
+    /** Where the probe canvas holds the colour glyphs, before they move to their rows. */
+    let probed: MeasuredGlyph[] = []
     let textFresh: MeasuredGlyph[] = fresh
     const colorFresh: MeasuredGlyph[] = []
     let probeCanvasForSingleEmoji: HTMLCanvasElement | undefined
@@ -576,9 +586,7 @@ export async function appendGlyphs(
       probeDark = paint('#000', !probeResized && !probeFresh)
       probeLight = paint('#fff', true)
       if (!nativeScratch && tempProbeCanvas) {
-        tempProbeCanvas.width = 0
-        tempProbeCanvas.height = 0
-        tempProbeCanvas.remove()
+        releaseCanvas(tempProbeCanvas)
         tempProbeCanvas = undefined
       } else if (nativeScratch && !needsCpu) {
         probeCanvasForSingleEmoji = probeCanvas
@@ -599,47 +607,31 @@ export async function appendGlyphs(
           )
           return null
         }
-        colorSrcPos = new Int32Array(colorFresh.length * 2)
-        for (let i = 0; i < colorFresh.length; i++) {
-          colorSrcPos[i * 2] = colorFresh[i]!.x
-          colorSrcPos[i * 2 + 1] = colorFresh[i]!.y
-        }
-        textFresh = []
-        for (const glyph of fresh) {
-          if ((glyph.flags! & 1) === 0) textFresh.push(glyph)
-        }
+        probed = colorFresh.map((glyph) => ({ ...glyph }))
+        textFresh = fresh.filter((glyph) => (glyph.flags! & 1) === 0)
       }
     }
 
     // The full build's shelf, continued from its last text row (and colour band, if any).
     const runs: Run[] = []
-    const textState: ShelfState = { x: cursor.x, y: cursor.y, rowHeight: cursor.rowHeight }
-    const textPacked = textFresh.length
-      ? packShelfRuns(textFresh, width, cursor.bottom, textState, runs, 0)
-      : { patchWidth: 0, patchHeight: 0 }
+    const textState = shelfOf(cursor)
+    const textPacked = packShelfRuns(textFresh, width, cursor.bottom, textState, runs, 0)
     if (!textPacked) return null
 
     const colorRunStart = runs.length
-    const bandState: ShelfState | undefined = cursor.band
-      ? { x: cursor.band.x, y: cursor.band.y, rowHeight: cursor.band.rowHeight }
-      : undefined
-    const colorPacked =
-      colorFresh.length && bandState
-        ? packShelfRuns(
-            colorFresh,
-            width,
-            cursor.band!.bottom,
-            bandState,
-            runs,
-            textPacked.patchHeight,
-          )
-        : { patchWidth: 0, patchHeight: 0 }
+    const { band } = cursor
+    const bandState = band && shelfOf(band)
+    const colorPacked = bandState
+      ? packShelfRuns(colorFresh, width, band.bottom, bandState, runs, textPacked.patchHeight)
+      : { patchWidth: 0, patchHeight: 0 }
     if (!colorPacked) return null
+    const colorRuns = runs.slice(colorRunStart)
 
     const patchWidth = Math.max(textPacked.patchWidth, colorPacked.patchWidth)
     const patchHeight = textPacked.patchHeight + colorPacked.patchHeight
     if (patchWidth * patchHeight > PATCH_TEXELS) return null
 
+    let magnified: MagnifiedSlots | undefined
     let cBlack: Uint8ClampedArray | undefined
     let cWhite: Uint8ClampedArray | undefined
     const colorPatchTop = textPacked.patchHeight
@@ -659,12 +651,9 @@ export async function appendGlyphs(
         cBlack = new Uint8ClampedArray(bytes)
         cWhite = new Uint8ClampedArray(bytes)
         let ci = 0
-        for (let r = colorRunStart; r < runs.length; r++) {
-          const run = runs[r]!
+        for (const run of colorRuns) {
           for (const glyph of run.glyphs) {
-            const sx = colorSrcPos![ci * 2]!
-            const sy = colorSrcPos![ci * 2 + 1]!
-            ci++
+            const { x, y } = probed[ci++]!
             copyBandPair(
               cBlack,
               cWhite,
@@ -674,8 +663,8 @@ export async function appendGlyphs(
               probeDark,
               probeLight,
               probeWidth,
-              sx,
-              sy,
+              x,
+              y,
               glyph.width,
               glyph.height,
             )
@@ -685,7 +674,6 @@ export async function appendGlyphs(
     }
 
     const target: Texture & { mipmapsAutoUpdate?: boolean; sourceTexture?: unknown } = atlas.texture
-    const colorRuns = colorRunStart < runs.length ? runs.slice(colorRunStart) : EMPTY_RUNS
     const liveTarget = !needsCpu
       ? (target.sourceTexture as AtlasGpuTexture | null | undefined)
       : undefined
@@ -730,18 +718,25 @@ export async function appendGlyphs(
     ) {
       drawContext.drawImage(probeCanvasForSingleEmoji, 0, 0)
     } else {
-      for (const run of runs) {
-        for (const glyph of run.glyphs) {
-          const gx = glyph.x
-          const gy = glyph.y
-          glyph.x = gx - run.x
-          glyph.y = gy - run.y + run.top
-          try {
-            drawPainter.draw(glyph, (glyph.flags! & 1) === 0)
-          } finally {
-            glyph.x = gx
-            glyph.y = gy
-          }
+      const placed = runs.flatMap((run) =>
+        run.glyphs.map((glyph) => ({
+          ...glyph,
+          x: glyph.x - run.x,
+          y: glyph.y - run.y + run.top,
+        })),
+      )
+      magnified = magnifier?.drawMagnified(
+        drawContext,
+        patchWidth,
+        placed,
+        large!,
+        bakeSize,
+        needsCpu || useDirectGpuWrite,
+        (target) => glyphPainter(target, shaping, signal),
+      )
+      for (const glyph of placed) {
+        if (!magnified?.glyphs.includes(glyph)) {
+          drawPainter.draw(glyph, (glyph.flags! & 1) === 0)
         }
       }
     }
@@ -764,7 +759,7 @@ export async function appendGlyphs(
         colorPatchTop,
         width,
         atlas.colorLayer!.height,
-        cursor.band!.top,
+        band!.top,
       )
     const directField = useDirectGpuWrite
       ? encodeGustavsonSdfPatch(
@@ -804,7 +799,7 @@ export async function appendGlyphs(
               width: colorPatchWidth,
               height: colorPatchHeight,
               pxRange: padding,
-              bandTop: cursor.band!.top,
+              bandTop: band!.top,
               colorPatchTop,
               runs: colorRuns,
               encodeCpu: encodeColorCpu,
@@ -832,6 +827,7 @@ export async function appendGlyphs(
       const cpuEncoder = await cpuEncoderPromise
       signal.throwIfAborted()
       const field = cpuEncoder.encodeSdfFromRgba(pixels, patchWidth, patchHeight, padding)
+      magnified?.refine(field, pixels, padding)
       const cpuColorField =
         colorRuns.length && colorMod && cWhite && cBlack ? encodeColorCpu() : undefined
       signal.throwIfAborted()
@@ -875,33 +871,13 @@ export async function appendGlyphs(
     }
     appendCursors.set(glyphs, {
       ...cursor,
-      x: textState.x,
-      y: textState.y,
-      rowHeight: textState.rowHeight,
-      ...(bandState && cursor.band
-        ? {
-            band: {
-              top: cursor.band.top,
-              bottom: cursor.band.bottom,
-              x: bandState.x,
-              y: bandState.y,
-              rowHeight: bandState.rowHeight,
-            },
-          }
-        : {}),
+      ...textState,
+      ...(band && { band: { ...band, ...bandState } }),
     })
     atlasBaseMap.set(glyphs, atlasRootOf(atlas.glyphs))
     return { ...atlas, glyphs }
   } finally {
-    if (tempProbeCanvas) {
-      tempProbeCanvas.width = 0
-      tempProbeCanvas.height = 0
-      tempProbeCanvas.remove()
-    }
-    if (!nativeScratch && canvas) {
-      canvas.width = 0
-      canvas.height = 0
-      canvas.remove()
-    }
+    if (tempProbeCanvas) releaseCanvas(tempProbeCanvas)
+    if (!nativeScratch && canvas) releaseCanvas(canvas)
   }
 }

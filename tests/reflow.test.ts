@@ -9,6 +9,7 @@ import {
   isUnclippedSnapshot,
   snapshotFlags,
 } from '../src/dom/markup.js'
+import { computeBlockLayout } from '../src/dom/snapshot.js'
 import { reflowGlyphGeometryDirect } from '../src/text/directReflow.js'
 import { UNIFORM_DEPTH } from '../src/text/geometryUtils.js'
 import { createGlyphGeometry } from '../src/text/glyphGeometry.js'
@@ -122,6 +123,82 @@ describe('reflowSnapshot', () => {
       expect(glyph.originX).toBeCloseTo(original.originX, 6)
       expect(glyph.lineBottom).toBeCloseTo(original.lineBottom, 6)
     }
+  })
+
+  it('counts the captured lines by their pitch, however small the units are', () => {
+    // Text of 12px/16px at 100 CSS pixels a unit: its lines are less than a quarter unit apart.
+    const captured = capture(['alpha', 'beta', 'gamma', 'delta', 'epsilon', 'zeta', 'eta'], 100)
+    const small = (value: number): number => (value * 0.16) / PITCH
+    const clip = captured.blocks[0]!.clip.map(small) as [number, number, number, number]
+    const scaled: DomLayoutSnapshot = {
+      ...captured,
+      width: small(captured.width),
+      height: small(captured.height),
+      glyphs: captured.glyphs.map((glyph) => ({
+        ...glyph,
+        fontSize: 0.12,
+        originX: small(glyph.originX),
+        lineBottom: small(glyph.lineBottom),
+        advance: small(glyph.advance),
+        clip,
+      })),
+      blocks: [
+        {
+          ...captured.blocks[0]!,
+          firstBaseline: small(100),
+          linePitch: 0.16,
+          width: small(100),
+          clip,
+        },
+      ],
+    }
+    const reflowed = reflowSnapshot(scaled, scaled.width)
+    expect(lines(reflowed)).toEqual(lines(captured))
+    expect(reflowed.height).toBeCloseTo(scaled.height, 6)
+  })
+
+  it('measures the line pitch between lines, not between two fonts on one line', () => {
+    const { glyphs, blocks, ...captured } = capture(['alpha', 'beta', 'gamma', 'delta'], 100)
+    // `beta` is a smaller word: its box ends a pixel higher than the line's other letters.
+    const mixed = glyphs.map((glyph, index) =>
+      index >= 5 && index < 9
+        ? { ...glyph, fontSize: 13, lineBottom: glyph.lineBottom + 1 }
+        : glyph,
+    )
+    const { clip, width } = blocks[0]!
+    const block = computeBlockLayout(
+      mixed,
+      0,
+      0,
+      width,
+      clip,
+      '20px',
+      1,
+      1,
+      false,
+      'left',
+      'left',
+      false,
+    )
+    expect(block.linePitch).toBe(PITCH)
+    const snapshot = { ...captured, glyphs: mixed, blocks: [block] }
+    expect(reflowSnapshot(snapshot, width).height).toBe(snapshot.height)
+    expect(lines(reflowSnapshot(snapshot, 60))).toEqual(['alpha', 'beta', 'gamma', 'delta'])
+  })
+
+  it('keeps letters that sit lower than a later piece of their block', () => {
+    // As a price in two sizes, a drop cap, or a badge above its line.
+    const captured = capture(['alpha', '\nbeta'], 200)
+    const glyphs = captured.glyphs.map((glyph, index) =>
+      index < 5 ? glyph : { ...glyph, originX: glyph.originX + 60, lineBottom: 115 },
+    )
+    const snapshot = {
+      ...captured,
+      glyphs,
+      blocks: [{ ...captured.blocks[0]!, firstBaseline: 115 }],
+    }
+    const place = ({ originX, lineBottom }: GlyphLayout) => [originX, lineBottom]
+    expect(reflowSnapshot(snapshot, 200).glyphs.map(place)).toEqual(glyphs.map(place))
   })
 
   it.each([
@@ -544,6 +621,8 @@ describe('reflowSnapshot', () => {
     const captured = capture(words, 200)
     const rtlSnapshot: DomLayoutSnapshot = {
       ...captured,
+      // The browser starts the line at the right edge.
+      glyphs: captured.glyphs.map((glyph) => ({ ...glyph, originX: glyph.originX + 150 })),
       blocks: [
         {
           ...captured.blocks[0]!,
@@ -552,8 +631,8 @@ describe('reflowSnapshot', () => {
       ],
     }
 
-    const reflowed = reflowSnapshot(rtlSnapshot, 200)
-    expect(reflowed.glyphs[0]?.originX).toBe(150)
+    expect(reflowSnapshot(rtlSnapshot, 200).glyphs[0]?.originX).toBe(150)
+    expect(reflowSnapshot(rtlSnapshot, 100).glyphs[0]?.originX).toBe(50)
   })
 
   it('reflows captured RTL advances within the block and keeps word spacing', () => {
@@ -616,13 +695,18 @@ type Side = NonNullable<DomLayoutSnapshot['blocks'][number]['textAlign']>
  * word's last glyph keeps its own width; and the natural space is recorded before the first
  * word of each captured line, and before every word of a justified block. A word written with
  * a leading '\n' follows a forced break. `rtl` lays the lines from the right as `rtlReflow`
- * captures them: in logical order, with every glyph's own width.
+ * captures them: in logical order, with every glyph's own width. `limit` is the widest line that
+ * still fits.
  */
 function rangeCapture(
   words: readonly string[],
   width: number,
   align: Side = 'left',
-  { alignLast, rtl = false }: { readonly alignLast?: Side; readonly rtl?: boolean } = {},
+  {
+    alignLast,
+    rtl = false,
+    limit = width,
+  }: { readonly alignLast?: Side; readonly rtl?: boolean; readonly limit?: number } = {},
 ): DomLayoutSnapshot {
   const start: Side = rtl ? 'right' : 'left'
   const lines: { text: string; hard: boolean }[][] = [[]]
@@ -631,7 +715,7 @@ function rangeCapture(
     const hard = word.startsWith('\n')
     const text = hard ? word.slice(1) : word
     const line = lines.at(-1)!
-    if (line.length && (hard || pen + SPACE + text.length * ADVANCE > width)) {
+    if (line.length && (hard || pen + SPACE + text.length * ADVANCE > limit)) {
       lines.push([{ text, hard }])
       pen = text.length * ADVANCE
     } else {
@@ -721,6 +805,38 @@ function lineEdges(snapshot: DomLayoutSnapshot): { left: number; right: number }
 function expectEdges(edge: { left: number; right: number }, left: number, right: number): void {
   expect(edge.left).toBeCloseTo(left, 6)
   expect(edge.right).toBeCloseTo(right, 6)
+}
+
+/** An atlas with a slot of the same size for every letter, to draw a fixture. */
+function letterAtlas(): SdfAtlas {
+  const glyphs = new Map<string, GlyphSlot>()
+  for (const ch of 'abcdefghijklmnopqrstuvwxyz ') {
+    glyphs.set(`face\u0000${ch}`, {
+      key: `face\u0000${ch}`,
+      character: ch,
+      fontKey: 'face',
+      u0: 0,
+      v0: 0,
+      u1: 0.5,
+      v1: 0.5,
+      planeX0: 0.5,
+      planeY0: -2,
+      planeX1: 8.5,
+      planeY1: 12,
+      descent: 3,
+      advance: 10,
+    })
+  }
+  return {
+    mode: 'cpu',
+    bakeSize: 96,
+    pxRange: 4,
+    width: 64,
+    height: 64,
+    glyphs,
+    texture: {} as SdfAtlas['texture'],
+    dispose: vi.fn(),
+  }
 }
 
 const PROSE = ['alpha', 'beta', 'gamma', 'delta', 'epsilon', 'zeta', 'eta', 'theta', 'iota']
@@ -1197,35 +1313,7 @@ describe('reflowSnapshot alignment', () => {
   })
 
   it('reflowDirectToRects matches reflowSnapshot + updateGlyphGeometry bit-for-bit across alignments and widths', () => {
-    const atlasGlyphs = new Map<string, GlyphSlot>()
-    for (const ch of 'abcdefghijklmnop ') {
-      atlasGlyphs.set(`face\u0000${ch}`, {
-        key: `face\u0000${ch}`,
-        character: ch,
-        fontKey: 'face',
-        u0: 0,
-        v0: 0,
-        u1: 0.5,
-        v1: 0.5,
-        planeX0: 0.5,
-        planeY0: -2,
-        planeX1: 8.5,
-        planeY1: 12,
-        descent: 3,
-        advance: 10,
-      })
-    }
-    const atlas: SdfAtlas = {
-      mode: 'cpu',
-      bakeSize: 96,
-      pxRange: 4,
-      width: 64,
-      height: 64,
-      glyphs: atlasGlyphs,
-      texture: {} as SdfAtlas['texture'],
-      dispose: vi.fn(),
-    }
-
+    const atlas = letterAtlas()
     for (const align of ['left', 'center', 'right', 'justify'] as const) {
       const base = capture(['ab', 'cde', 'fg', '\nhi', 'jklm', 'no'], 160)
       let depthReads = 0
@@ -1299,5 +1387,179 @@ describe('reflowSnapshot alignment', () => {
         expect(dirGeom.boundingSphere?.radius).toBe(refGeom.boundingSphere?.radius)
       }
     }
+  })
+})
+
+/**
+ * The same capture in world units, `pixelsPerUnit` pixels each, with the layout scale a capture
+ * records. Chrome lays out in CSS pixels, or in device pixels (`layoutScale` to a CSS one).
+ */
+function inUnits(
+  snapshot: DomLayoutSnapshot,
+  pixelsPerUnit: number,
+  layoutScale = 1,
+): DomLayoutSnapshot {
+  const unit = 1 / pixelsPerUnit
+  const box = ([a, b, c, d]: GlyphLayout['clip']) =>
+    [a * unit, b * unit, c * unit, d * unit] as const
+  const scaled = {
+    ...snapshot,
+    width: snapshot.width * unit,
+    height: snapshot.height * unit,
+    glyphs: snapshot.glyphs.map((glyph) => ({
+      ...glyph,
+      fontSize: glyph.fontSize * unit,
+      originX: glyph.originX * unit,
+      lineBottom: glyph.lineBottom * unit,
+      advance: glyph.advance * unit,
+      clip: box(glyph.clip),
+      ...(glyph.gapBefore === undefined ? {} : { gapBefore: glyph.gapBefore * unit }),
+      ...(glyph.decorationWidth === undefined
+        ? {}
+        : { decorationWidth: glyph.decorationWidth * unit }),
+    })),
+    blocks: snapshot.blocks.map((block) => ({
+      ...block,
+      left: block.left * unit,
+      firstBaseline: block.firstBaseline * unit,
+      linePitch: block.linePitch * unit,
+      width: block.width * unit,
+      clip: box(block.clip),
+    })),
+    layoutScale: pixelsPerUnit * layoutScale,
+  }
+  return scaled
+}
+
+describe('reflowSnapshot line width', () => {
+  // Chrome cuts a width to 1/64 of a layout pixel, and a line may be one more 64th wide.
+  const widestLine = (width: number, layoutScale: number) =>
+    (Math.floor(width * 64 * layoutScale) + 1) / 64 / layoutScale
+  const SCALES = [
+    [1, 1],
+    [10, 1],
+    [3, 1],
+    [1, 2],
+    [10, 1.5],
+  ] as const
+
+  it.each([
+    ['left', false],
+    ['center', false],
+    ['right', false],
+    ['justify', false],
+    ['left', true],
+    ['center', true],
+    ['right', true],
+    ['justify', true],
+  ] as const)('breaks %s-aligned lines (rtl: %s) where Chrome does at any scale', (align, rtl) => {
+    const natural = rangeCapture(PROSE, 200, align, { rtl })
+    for (const [pixelsPerUnit, layoutScale] of SCALES) {
+      const captured = inUnits(natural, pixelsPerUnit, layoutScale)
+      const state = createReflowState(captured)
+      // Lines of these widths fit: 'alpha beta', 'gamma delta', 'epsilon zeta', three words.
+      for (const fits of [96, 106, 116, 152]) {
+        for (const missing of [0, 0.004, 0.01, 0.02, 0.5]) {
+          const width = fits - missing
+          const limit = widestLine(width, layoutScale)
+          const truth = rangeCapture(PROSE, width, align, { rtl, limit })
+          const at = `${width} px, ${pixelsPerUnit} px per unit, layout at ${layoutScale}`
+          for (const reflowed of [
+            reflowSnapshot(captured, width / pixelsPerUnit),
+            reflowSnapshotWithState(captured, width / pixelsPerUnit, state),
+          ]) {
+            expect(lines(reflowed), at).toEqual(lines(truth))
+            expect(reflowed.lineCount, at).toBe(truth.lineCount)
+            for (const [index, glyph] of truth.glyphs.entries()) {
+              const placed = reflowed.glyphs[index]!.originX * pixelsPerUnit
+              expect(Math.abs(placed - glyph.originX), at).toBeLessThan(0.016)
+            }
+          }
+        }
+      }
+    }
+  })
+
+  it('aligns, justifies and clips by the width itself', () => {
+    // 'gamma delta' is 106 wide: 0.01 too much, and still one line.
+    const width = 105.99
+    for (const [align, left, right] of [
+      ['right', 9.99, width],
+      ['center', 4.995, 100.995],
+      ['justify', 0, width],
+    ] as const) {
+      const reflowed = reflowSnapshot(inUnits(rangeCapture(PROSE, 200, align), 1), width)
+      expect(lines(reflowed).slice(0, 2)).toEqual(['alphabeta', 'gammadelta'])
+      const [first, second] = lineEdges(reflowed)
+      expectEdges(first!, left, right)
+      expectEdges(second!, 0, 106)
+      expect(reflowed.glyphs[0]!.clip[2]).toBeCloseTo(width, 9)
+    }
+  })
+
+  it.each([
+    ['one left-aligned block', 'left'],
+    ['a right-aligned one', 'right'],
+  ] as const)('breaks the drawn lines alike, retained between widths: %s', (_, align) => {
+    const atlas = letterAtlas()
+    const bare = { omitUnclipped: true, omitZeroMeta: true }
+    for (const [pixelsPerUnit, layoutScale] of SCALES) {
+      const captured = inUnits(rangeCapture(PROSE, 200, align), pixelsPerUnit, layoutScale)
+      snapshotFlags.set(
+        captured,
+        SNAPSHOT_FLAG_IMMUTABLE_DOM | SNAPSHOT_FLAG_NO_DECORATIONS | SNAPSHOT_FLAG_UNCLIPPED,
+      )
+      const drawn = createGlyphGeometry(captured, atlas, 6, undefined, bare).geometry
+      const expected = createGlyphGeometry(captured, atlas, 6, undefined, bare).geometry
+      const runs = ensureReflowRuns(captured, createReflowState(captured))
+      // Down past two limits and up again. 'alpha beta' is 96 wide: from 95.996 to 95.98, only the
+      // limit says whether it still fits.
+      for (const width of [96, 95.996, 95.99, 95.98, 95.99, 95.996, 96.5, 152, 151.99, 151.98]) {
+        const direct = reflowGlyphGeometryDirect(
+          drawn,
+          captured,
+          atlas,
+          width / pixelsPerUnit,
+          6,
+          runs,
+        )
+        const limit = widestLine(width, layoutScale)
+        expect(direct!.lines).toBe(rangeCapture(PROSE, width, align, { limit }).lineCount)
+        const reflowed = reflowSnapshot(captured, width / pixelsPerUnit)
+        expect(updateGlyphGeometry(expected, reflowed, atlas, 6)).toBe(direct!.maxSequence)
+        expect(Array.from(drawn.getAttribute('sdfRect').array)).toEqual(
+          Array.from(expected.getAttribute('sdfRect').array),
+        )
+      }
+    }
+  })
+
+  it('leaves columns of vertical text alone', () => {
+    const base = rangeCapture(PROSE, 200)
+    const columns: DomLayoutSnapshot = {
+      ...base,
+      blocks: [{ ...base.blocks[0]!, linePitch: 0, vertical: true }],
+    }
+    const captured = inUnits(columns, 1)
+    for (const width of [96, 95.99, 30]) {
+      expect(reflowSnapshot(captured, width).glyphs).toEqual(captured.glyphs)
+    }
+  })
+
+  it('finds the layout scale of a snapped capture in its grid, and fits exactly without one', () => {
+    const { layoutScale: _, ...unknown } = inUnits(
+      rangeCapture(PROSE, 200),
+      10,
+    ) as DomLayoutSnapshot & {
+      layoutScale: number
+    }
+    const firstLine = (snapshot: DomLayoutSnapshot, width: number) =>
+      lines(reflowSnapshot(snapshot, width / 10))[0]
+    // Two device pixels to a CSS one, ten CSS pixels to a unit.
+    const snapped: DomLayoutSnapshot = { ...unknown, snapGrid: [80, 20] }
+    expect(firstLine(snapped, 95.995)).toBe('alphabeta')
+    expect(firstLine(snapped, 95.99)).toBe('alpha')
+    expect(firstLine(unknown, 96.001)).toBe('alphabeta')
+    expect(firstLine(unknown, 95.995)).toBe('alpha')
   })
 })

@@ -100,11 +100,16 @@ const lightnessRgb = (r: number, g: number, b: number): number =>
       LUMINANCE[1] * srgbToLinear(g) +
       LUMINANCE[2] * srgbToLinear(b),
   )
-const lightnessOf = (c: Rgb): number => lightnessRgb(c[0], c[1], c[2])
-const rgbFromInt = (hex: number): [number, number, number, number] => {
-  const n = Math.floor(hex)
-  return [((n >> 16) & 255) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255, 1]
+const lightnessOf = (c: Rgb | Rgba): number => lightnessRgb(c[0], c[1], c[2])
+/** Four channels of `bits` bits each, the alpha last. */
+const channelsOf = (hex: number, bits: 4 | 8): [number, number, number, number] => {
+  const max = 2 ** bits - 1
+  const at = (channel: number): number => ((hex >>> (channel * bits)) & max) / max
+  return [at(3), at(2), at(1), at(0)]
 }
+/** `0xrrggbb` with an opaque alpha. */
+const rgbFromInt = (hex: number): [number, number, number, number] =>
+  channelsOf(Math.floor(hex) * 256 + 255, 8)
 const hue = (p: number, q: number, t: number): number => {
   const u = t < 0 ? t + 1 : t > 1 ? t - 1 : t
   return u < 1 / 6 ? p + (q - p) * 6 * u : u < 0.5 ? q : u < 2 / 3 ? p + (q - p) * (4 - 6 * u) : p
@@ -117,18 +122,10 @@ function parseStringColor(value: string): [number, number, number, number] | nul
   const named = NAMED_COLORS[s]
   if (named !== undefined) return rgbFromInt(named)
   if (s.startsWith('#')) {
-    const n = s.length - 1
-    let hex = n === 3 || n === 4 || n === 6 || n === 8 ? Number('0x' + s.slice(1)) : NaN
-    if (!Number.isFinite(hex)) return null
-    const bits = n <= 4 ? 4 : 8
-    const mask = (1 << bits) - 1
-    if (n === 3 || n === 6) hex = hex * (mask + 1) + mask
-    return [
-      ((hex >>> (bits * 3)) & mask) / mask,
-      ((hex >>> (bits * 2)) & mask) / mask,
-      ((hex >>> bits) & mask) / mask,
-      (hex & mask) / mask,
-    ]
+    if (!/^#([\da-f]{3,4}|[\da-f]{6}|[\da-f]{8})$/.test(s)) return null
+    // Digits left out are the alpha's: opaque.
+    const bits = s.length < 6 ? 4 : 8
+    return channelsOf(Number(`0x${s.slice(1).padEnd(bits, 'f')}`), bits)
   }
   const m = /^(rgb|hsl)a?\(([^)]+)\)$/.exec(s)
   if (!m) return null
@@ -136,9 +133,7 @@ function parseStringColor(value: string): [number, number, number, number] | nul
   if (ch.length < 3 || ch.length > 4) return null
   const a = clamp01(chVal(ch[3], 1, 1))
   if (m[1] === 'rgb') {
-    const r = clamp01(chVal(ch[0], 255)),
-      g = clamp01(chVal(ch[1], 255)),
-      b = clamp01(chVal(ch[2], 255))
+    const [r, g, b] = ch.map((c) => clamp01(chVal(c, 255))) as [number, number, number]
     return Number.isFinite(r + g + b + a) ? [r, g, b, a] : null
   }
   const hRaw = ch[0]!,
@@ -156,12 +151,12 @@ function parseStringColor(value: string): [number, number, number, number] | nul
 export function toneLightness(
   color: string | number | { readonly r: number; readonly g: number; readonly b: number },
 ): number {
-  if (typeof color === 'number') return lightnessOf(rgbFromInt(color) as unknown as Rgb)
+  if (typeof color === 'number') return lightnessOf(rgbFromInt(color))
   if (typeof color === 'object') {
     return srgbEncode(LUMINANCE[0] * color.r + LUMINANCE[1] * color.g + LUMINANCE[2] * color.b)
   }
   const parsed = parseStringColor(color)
-  return parsed ? lightnessRgb(parsed[0], parsed[1], parsed[2]) : 0
+  return parsed ? lightnessOf(parsed) : 0
 }
 
 /**
@@ -295,21 +290,27 @@ export function parseCssColor(
 
 const prop = (s: CSSStyleDeclaration, k: string): string => s.getPropertyValue(k).trim()
 
+/** False for an element whose own background CSS hides, or cuts to its text. */
+export function showsBackground(style: CSSStyleDeclaration): boolean {
+  return (
+    !/^(hidden|collapse)$/.test(prop(style, 'visibility')) &&
+    !prop(style, 'background-clip').includes('text') &&
+    !prop(style, '-webkit-background-clip').includes('text')
+  )
+}
+
 function domBackdrop(
   root: Element,
   above: boolean,
-  readRootStyle?: (view: Window) => CSSStyleDeclaration,
+  readRootStyle: (view: Window) => CSSStyleDeclaration,
 ): readonly [Rgb, boolean] | null {
-  let layer0: Rgba | undefined
-  let layers: Rgba[] | undefined
+  const layers: Rgba[] = []
   let known = false
   let image = false
   try {
     const doc = root.ownerDocument
     const view = doc.defaultView
     if (!view) return null
-    const docEl = doc.documentElement
-    const bodyEl = doc.body
     for (
       let el: Element | null = root;
       el;
@@ -319,27 +320,18 @@ function domBackdrop(
         (el.getRootNode() as Partial<ShadowRoot>).host ??
         null
     ) {
-      const style = el === root && readRootStyle ? readRootStyle(view) : view.getComputedStyle(el)
+      const style = el === root ? readRootStyle(view) : view.getComputedStyle(el)
       const bgImg = prop(style, 'background-image')
       const hasBgImg = !!bgImg && bgImg !== 'none'
       const layer = above && el === root ? null : parseCssColor(doc, style.backgroundColor)
-      if (!hasBgImg && (!layer || !(layer[3] > 0))) continue
-      if (prop(style, 'display') === 'contents') continue
-      if (el !== docEl && el !== bodyEl) {
-        const vis = prop(style, 'visibility')
-        if (
-          vis === 'hidden' ||
-          vis === 'collapse' ||
-          prop(style, 'background-clip').includes('text') ||
-          prop(style, '-webkit-background-clip').includes('text')
-        ) {
-          continue
-        }
+      const paints = layer && layer[3] > 0
+      if ((!hasBgImg && !paints) || prop(style, 'display') === 'contents') continue
+      if (el !== doc.documentElement && el !== doc.body && !showsBackground(style)) {
+        continue
       }
       if (hasBgImg) image = true
-      if (!layer || !(layer[3] > 0)) continue
-      if (layer0 === undefined) layer0 = layer
-      else (layers ??= [layer0]).push(layer)
+      if (!paints) continue
+      layers.push(layer)
       if (layer[3] >= 1) {
         known = !image
         break
@@ -348,8 +340,7 @@ function domBackdrop(
   } catch {
     return null
   }
-  if (layer0 === undefined) return [[1, 1, 1], known]
-  return [layers ? layers.reduceRight<Rgb>(over, [1, 1, 1]) : over([1, 1, 1], layer0), known]
+  return [layers.reduceRight<Rgb>(over, [1, 1, 1]), known]
 }
 
 function captureBackdrop(
@@ -401,7 +392,7 @@ function captureBackdrop(
     const gc = g.color
     if (gc !== prevColor) {
       prevColor = gc
-      prevLift = Math.min(Math.floor(4 * lightnessOf(gc as unknown as Rgb)), 3)
+      prevLift = Math.min(Math.floor(4 * lightnessOf(gc)), 3)
     }
     stack[3] += g.fontSize * prevLift
   }
@@ -421,19 +412,15 @@ function captureBackdrop(
 
 function domModel(
   root: Element,
-  readRootStyle?: (view: Window) => CSSStyleDeclaration,
+  readRootStyle: (view: Window) => CSSStyleDeclaration,
 ): Exclude<TextToneModel, 'auto'> {
   try {
-    const view = root.ownerDocument.defaultView
-    if (!view) return 'outline'
-    const nav = view.navigator as
-      | {
-          readonly platform?: string
-          readonly maxTouchPoints?: number
-          readonly userAgentData?: { readonly platform?: string }
-        }
-      | undefined
-    if (!nav) return 'outline'
+    const view = root.ownerDocument.defaultView!
+    const nav = view.navigator as {
+      readonly platform?: string
+      readonly maxTouchPoints?: number
+      readonly userAgentData?: { readonly platform?: string }
+    }
     const brand = nav.userAgentData?.platform
     const plat = nav.platform ?? ''
     if (plat ? plat.startsWith('Win') : brand === 'Windows') return 'windows'
@@ -444,14 +431,16 @@ function domModel(
     ) {
       return 'outline'
     }
-    const style = readRootStyle ? readRootStyle(view) : view.getComputedStyle(root)
-    const ws = prop(style, '-webkit-font-smoothing').toLowerCase()
-    if (ws === 'antialiased' || ws === 'none') return 'outline'
-    if (prop(style, '-moz-osx-font-smoothing').toLowerCase() === 'grayscale') return 'outline'
-    return prop(style, 'text-rendering').toLowerCase() === 'geometricprecision'
+    const style = readRootStyle(view)
+    const exact = (name: string): boolean =>
+      /^(antialiased|none|grayscale|geometricprecision)$/i.test(prop(style, name))
+    return exact('-webkit-font-smoothing') ||
+      exact('-moz-osx-font-smoothing') ||
+      exact('text-rendering')
       ? 'outline'
       : 'macos'
   } catch {
+    // Also a document without a window.
     return 'outline'
   }
 }

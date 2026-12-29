@@ -8,6 +8,34 @@ export const DEFAULT_TEXT_SELECTOR = '[data-text-block], [data-sdf-block]'
 export const DEFAULT_RECT_SELECTOR = '[data-text-rect], [data-sdf-rect]'
 export const DEFAULT_IGNORE_SELECTOR = '[data-text-ignore], [data-sdf-ignore]'
 
+/** @internal Listen for layout changes that can leave the root's size unchanged. */
+export function observeLayoutEvents(
+  source: HTMLElement,
+  missedFont: boolean,
+  refresh: (fontsLoaded: boolean) => void,
+): () => void {
+  const fonts = source.ownerDocument.fonts as FontFaceSet | undefined
+  const loaded = () => refresh(true)
+  // The mutation observer sees the style change before the panel opens or closes.
+  const resized = ({ propertyName }: TransitionEvent) => {
+    if (
+      /^((min-|max-)?(width|height|inline-size|block-size)|grid-template-(rows|columns))$/.test(
+        propertyName,
+      )
+    ) {
+      refresh(false)
+    }
+  }
+  fonts?.addEventListener('loadingdone', loaded)
+  source.addEventListener('transitionend', resized)
+  // A font that missed the first draw may already have loaded.
+  if (missedFont && fonts && fonts.status !== 'loading') loaded()
+  return () => {
+    fonts?.removeEventListener('loadingdone', loaded)
+    source.removeEventListener('transitionend', resized)
+  }
+}
+
 /** @internal Check before scheduling a deferred import as well as when building the cache. */
 export function supportsIncrementalCapture(options: DomSdfOptions): boolean {
   return (
@@ -81,29 +109,16 @@ let immutableCaptureDepth = 0
 
 export const isImmutableCapture = (): boolean => immutableCaptureDepth > 0
 
-const ANCHOR_PRESETS: Record<
-  Exclude<TextAnchor, readonly [number, number]>,
-  readonly [number, number]
-> = {
-  'bottom-left': [0, 0],
-  'bottom-center': [0.5, 0],
-  'bottom-right': [1, 0],
-  'center-left': [0, 0.5],
-  center: [0.5, 0.5],
-  'center-right': [1, 0.5],
-  'top-left': [0, 1],
-  'top-center': [0.5, 1],
-  'top-right': [1, 1],
-}
-
 /** @internal Resolve a `TextAnchor` preset or `[x, y]` fraction tuple to `[ax, ay]`. */
-export function resolveAnchorFactor(anchor: TextAnchor | undefined): readonly [number, number] {
-  if (anchor === undefined) return ANCHOR_PRESETS['bottom-left']
+export function resolveAnchorFactor(anchor: TextAnchor = 'bottom-left'): readonly [number, number] {
   if (typeof anchor === 'string') {
-    if (!Object.hasOwn(ANCHOR_PRESETS, anchor)) {
-      throw new RangeError(`ultra-text: invalid anchor preset "${anchor}"`)
-    }
-    return ANCHOR_PRESETS[anchor]
+    // Three rows from the bottom up, each from left to right.
+    const at =
+      'bottom-left bottom-center bottom-right center-left center center-right top-left top-center top-right'
+        .split(' ')
+        .indexOf(anchor)
+    if (at < 0) throw new RangeError(`ultra-text: invalid anchor preset "${anchor}"`)
+    return [(at % 3) / 2, Math.floor(at / 3) / 2]
   }
   if (
     !Array.isArray(anchor) ||

@@ -87,6 +87,7 @@ vi.mock('../src/atlas/gpuAtlas.js', () => ({
 import { disposeCpuWorkerPool } from '../src/atlas/cpuWorker.js'
 import * as domAnalytic from '../src/windfoil/mixed.js'
 import { DomSdf } from '../src/dom/DomSdf.js'
+import { DomSlug } from '../src/dom/DomSlug.js'
 import { prepareSdfText } from '../src/dom/prepareSdfText.js'
 import * as domTone from '../src/dom/tone.js'
 import { GlyphTextMaterial } from '../src/text/GlyphTextMaterial.js'
@@ -1305,6 +1306,53 @@ describe('DomSdf', () => {
     expect(secondAtlas.dispose).toHaveBeenCalledOnce()
   })
 
+  it.each(['DomSdf', 'DomSlug'])(
+    'recaptures a folded panel in %s when its size transition ends inside a fixed-size source',
+    async (kind) => {
+      vi.stubGlobal(
+        'ResizeObserver',
+        class {
+          readonly observe = vi.fn()
+          readonly disconnect = vi.fn()
+        },
+      )
+      const source = document.body.appendChild(document.createElement('div'))
+      const panel = source.appendChild(document.createElement('div'))
+      const removed = vi.spyOn(source, 'removeEventListener')
+      domMocks.snapshot.mockReturnValue(snapshot())
+      domMocks.rasterize.mockResolvedValue(raster())
+      domMocks.buildAtlas.mockResolvedValue(atlas())
+      const gpu = {
+        initialized: true,
+        backend: Object.assign(Object.create(WebGPUBackend.prototype) as object, {
+          has: () => false,
+        }),
+      } as unknown as WebGPURenderer
+      const content =
+        kind === 'DomSdf'
+          ? await DomSdf.create(renderer, source)
+          : await DomSlug.create(gpu, source, { outlineProvider: () => null })
+      const frame = vi.spyOn(window, 'requestAnimationFrame').mockReturnValue(11)
+      const end = (propertyName: string) =>
+        panel.dispatchEvent(
+          Object.assign(new Event('transitionend', { bubbles: true }), { propertyName }),
+        )
+      end('color')
+      end('background-size')
+      expect(frame).not.toHaveBeenCalled()
+      end('grid-template-rows')
+      expect(frame).toHaveBeenCalledOnce()
+      end('max-height')
+      expect(frame).toHaveBeenCalledOnce()
+      frame.mock.calls[0]![0](0)
+      await vi.waitFor(() => expect(domMocks.snapshot).toHaveBeenCalledTimes(2))
+      end('max-height')
+      expect(frame).toHaveBeenCalledTimes(2)
+      content.dispose()
+      expect(removed).toHaveBeenCalledWith('transitionend', expect.any(Function))
+    },
+  )
+
   it('observes transitive use references within their shadow root', async () => {
     class InertResizeObserver {
       readonly observe = vi.fn()
@@ -1819,6 +1867,8 @@ describe('DomSdf', () => {
         'Q',
         'A',
       ])
+      // Letters beside an analytic backend keep the plain mask.
+      expect(domMocks.rasterize.mock.calls[0]![2]!.large).toBeUndefined()
       expect(domSdf.stats).toMatchObject({
         textBackend: 'windfoil',
         atlasMode: 'cpu',
@@ -2403,6 +2453,7 @@ describe('DomSdf atlas appends', () => {
       textSnapshot('ABC').requests,
       domSdf.options,
       expect.any(AbortSignal),
+      expect.objectContaining({ over: 2.5 }),
     )
     expect(domMocks.rasterize).toHaveBeenCalledOnce()
     expect(domMocks.buildAtlas).toHaveBeenCalledOnce()
@@ -2423,6 +2474,40 @@ describe('DomSdf atlas appends', () => {
     domSdf.dispose()
     domSdf.dispose()
     expect(live.dispose).toHaveBeenCalledOnce()
+  })
+
+  it('tells the rasterizer which text shows over 2.5 times its bake, for a finer mask', async () => {
+    const layout = textSnapshot('AB')
+    const over = async (options: DomSdfOptions = {}) => {
+      domMocks.rasterize.mockReset()
+      domMocks.rasterize.mockResolvedValue(raster())
+      domMocks.buildAtlas.mockResolvedValueOnce(atlasWith('AB'))
+      domMocks.snapshot.mockReturnValue(layout)
+      const source = document.body.appendChild(document.createElement('article'))
+      const text = await DomSdf.create(renderer, source, { ...options, observe: false })
+      text.dispose()
+      const { large } = domMocks.rasterize.mock.calls[0]![2]!
+      expect(large!.glyphs).toBe(layout.glyphs)
+      return large!.over
+    }
+    // Layout units for each pixel of the bake size, which a crowded atlas lowers.
+    expect(await over()).toBe(2.5)
+    expect(await over({ bakeSize: 128 })).toBe(2.5)
+    expect(await over({ pixelsPerUnit: 100 })).toBe(0.025)
+    // With browser shaping, the analytic backends draw their text from an atlas too.
+    expect(await over({ textBackend: 'windfoil', textShaping: 'browser' })).toBe(2.5)
+    vi.stubGlobal('devicePixelRatio', 2)
+    expect(await over()).toBe(1.25)
+
+    // New letters join the live atlas the same way.
+    const live = atlasWith('AB')
+    const domSdf = await createWith(live, 'AB')
+    domMocks.append.mockResolvedValueOnce(patched(live, 'C'))
+    const grown = textSnapshot('ABC')
+    domMocks.snapshot.mockReturnValue(grown)
+    await domSdf.rebuild()
+    expect(domMocks.append.mock.calls[0]![6]).toEqual({ glyphs: grown.glyphs, over: 1.25 })
+    domSdf.dispose()
   })
 
   it('never disposes the live texture for a patch that a newer build supersedes', async () => {

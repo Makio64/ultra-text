@@ -7,6 +7,7 @@ import {
   prewarmCpuSdfWasm,
 } from '../src/atlas/cpuSdf.js'
 import { encodeSdfWasm, encodeSdfWasmSlices } from '../src/atlas/cpuSdfWasm.js'
+import { refineContour } from '../src/atlas/shapeRaster.js'
 
 function at(values: Uint8Array, index: number): number {
   const value = values[index]
@@ -823,5 +824,134 @@ describe('encodeSdfFromAlpha', () => {
     expect(() => encodeSdfFromRgbaSlices(onePx, empty, 1, 1, Number.NaN)).toThrow(
       /pxRange must be a positive finite number/,
     )
+  })
+})
+
+describe('refineContour', () => {
+  const size = 24
+
+  /** RGBA coverage of a shape, from the distance that a point lies inside its edge. */
+  function covered(inside: (x: number, y: number) => number) {
+    const rgba = new Uint8ClampedArray(size * size * 4)
+    const steps = 16
+    for (let y = 2; y < size - 2; y++) {
+      for (let x = 2; x < size - 2; x++) {
+        let hits = 0
+        for (let v = 0; v < steps; v++) {
+          for (let u = 0; u < steps; u++) {
+            if (inside(x + (u + 0.5) / steps, y + (v + 0.5) / steps) > 0) hits++
+          }
+        }
+        rgba[(y * size + x) * 4 + 3] = Math.round((hits / steps ** 2) * 255)
+      }
+    }
+    return { rgba, distance: (x: number, y: number) => inside(x + 0.5, y + 0.5) }
+  }
+
+  /** A half plane whose edge passes `shift` texels from the centre. */
+  const halfPlane = (angle: number, shift: number) =>
+    covered((x, y) => (x - size / 2) * Math.cos(angle) + (y - size / 2) * Math.sin(angle) - shift)
+
+  /** The farthest that the drawn contour, between texel centres, lies from the real edge. */
+  function contourError(
+    field: Uint8Array,
+    distance: (x: number, y: number) => number,
+    [stepX, stepY]: readonly [number, number],
+    margin = 8,
+  ): number {
+    let worst = 0
+    for (let y = margin; y < size - margin; y++) {
+      for (let x = margin; x < size - margin; x++) {
+        const here = at(field, y * size + x) - 127.5
+        const next = at(field, (y + stepY) * size + x + stepX) - 127.5
+        if (here * next > 0) continue
+        const t = here / (here - next)
+        worst = Math.max(worst, Math.abs(distance(x + t * stepX, y + t * stepY)))
+      }
+    }
+    return worst
+  }
+
+  it.each([2, 4, 12])('puts a straight edge where its coverage does, at a range of %i', (range) => {
+    let refinedError = 0
+    let plainError = 0
+    for (let degrees = 0; degrees < 360; degrees += 11) {
+      for (const shift of [0, 0.2, 0.45, 0.7]) {
+        const { rgba, distance } = halfPlane((degrees * Math.PI) / 180, shift)
+        const plain = encodeSdfFromRgba(rgba, size, size, range)
+        const refined = plain.slice()
+        refineContour(refined, rgba, size, range, [{ x: 2, y: 2, width: 20, height: 20 }])
+        for (const step of [
+          [1, 0],
+          [0, 1],
+        ] as const) {
+          refinedError = Math.max(refinedError, contourError(refined, distance, step))
+          plainError = Math.max(plainError, contourError(plain, distance, step))
+        }
+      }
+    }
+    expect(plainError).toBeGreaterThan(0.15)
+    expect(refinedError).toBeLessThan(0.05)
+  })
+
+  // Where a circle runs along a border of texels, one side has partly covered neighbours beside
+  // it and the other has none: correcting one side alone would move the contour.
+  it.each([6, 8])('follows a circle with a radius of %i texels', (radius) => {
+    let worst = 0
+    for (const right of [0, 0.31, 0.5, 0.77]) {
+      for (const down of [0, 0.21, 0.5]) {
+        const { rgba, distance } = covered(
+          (x, y) => radius - Math.hypot(x - size / 2 - right, y - size / 2 - down),
+        )
+        const field = encodeSdfFromRgba(rgba, size, size, 4)
+        refineContour(field, rgba, size, 4, [{ x: 1, y: 1, width: 22, height: 22 }])
+        worst = Math.max(
+          worst,
+          contourError(field, distance, [1, 0], 2),
+          contourError(field, distance, [0, 1], 2),
+        )
+      }
+    }
+    expect(worst).toBeLessThan(0.035)
+  })
+
+  it.each([0.7, 0.8, 0.9])('keeps a hairline %f texels wide inside one row of texels', (width) => {
+    for (const step of [1, size]) {
+      const rgba = new Uint8ClampedArray(size * size * 4)
+      const line = 12 * (size + 1 - step)
+      for (let along = 4; along < size - 4; along++) {
+        rgba[(line + along * step) * 4 + 3] = Math.round(width * 255)
+      }
+      const plain = encodeSdfFromRgba(rgba, size, size, 12)
+      const refined = plain.slice()
+      refineContour(refined, rgba, size, 12, [{ x: 2, y: 2, width: 20, height: 20 }])
+      const middle = line + 12 * step
+      expect(at(refined, middle)).toBeGreaterThan(128)
+      expect(at(refined, middle)).toBe(at(plain, middle))
+    }
+  })
+
+  it('only changes texels beside the contour, inside the given boxes', () => {
+    const { rgba, distance } = halfPlane(0.4, 0.3)
+    const plain = encodeSdfFromRgba(rgba, size, size, 12)
+    const refined = plain.slice()
+    refineContour(refined, rgba, size, 12, [{ x: 0, y: 0, width: size, height: 12 }])
+    let changed = 0
+    for (let y = 0; y < size; y++) {
+      for (let x = 0; x < size; x++) {
+        if (refined[y * size + x] === plain[y * size + x]) continue
+        changed++
+        expect(y).toBeLessThan(12)
+        const edge = Math.min(
+          Math.abs(distance(x, y)),
+          ...[x - 2, size - 3 - x, y - 2].map((far) => Math.abs(far + 0.5)),
+        )
+        expect(edge).toBeLessThan(2)
+      }
+    }
+    expect(changed).toBeGreaterThan(10)
+    const untouched = plain.slice()
+    refineContour(untouched, rgba, size, 12, [])
+    expect(untouched).toEqual(plain)
   })
 })

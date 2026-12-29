@@ -3,6 +3,7 @@ import type {
   CommonCommandEncoderLike,
   CommonPipelineLike,
   CommonTextureLike,
+  JfaDeviceCache,
 } from './gpuCommon.js'
 import {
   bufUsageOf,
@@ -227,8 +228,7 @@ export function clearDeviceMipPipelines(device: VanillaGpuDevice): void {
 
 export function canUseSpdMips(
   device: VanillaGpuDevice,
-  directStore: boolean,
-  workgroupDim: 8 | 16,
+  { directStore, workgroupDim }: Pick<JfaDeviceCache, 'directStore' | 'workgroupDim'>,
 ): boolean {
   const texUsage = texUsageOf()
   return (

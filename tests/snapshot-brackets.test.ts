@@ -240,8 +240,8 @@ describe('brackets in right-to-left text', () => {
       return spy.mock.calls.length
     }
     expect(reads('abcd (efgh)', '00000000000')).toBeLessThan(5)
-    // Eight letters, and the lines of both text nodes.
-    expect(reads(' - 12 abcd', '1112200000')).toBe(10)
+    // Eight letters, and the lines of their text node. One letter keeps no boxes.
+    expect(reads(' - 12 abcd', '1112200000')).toBe(9)
   })
 
   it('takes no emoji for right-to-left text', () => {

@@ -1,6 +1,7 @@
 import type {
   ColorGlyphMode,
   DomSdfOptions,
+  GlyphLayout,
   GlyphRequest,
   GlyphSlot,
   RasterAtlas,
@@ -16,10 +17,10 @@ import {
   createCanvas,
   createSharedMeasureContext,
   isColorCandidate,
+  measureLetter,
   setFontContext,
-  waitForFonts,
   type ShapingContext,
-  turnedMetrics,
+  waitForFonts,
 } from '../dom/fontCanvas.js'
 
 export { createCanvas, isColorCandidate, setFontContext, waitForFonts }
@@ -81,6 +82,27 @@ export interface MeasuredGlyph {
  */
 export interface ShapeRows {
   readonly shapeTop?: number
+}
+
+/**
+ * @internal A layout whose large glyphs take a finer mask: those over `over` units for each pixel
+ * of the bake size. The bake size is not known before the atlas is packed; see `adaptiveBakeSize`.
+ */
+export interface LargeText {
+  readonly glyphs: readonly GlyphLayout[]
+  readonly over: number
+}
+
+/** @internal The slots of large text, which `drawMagnified` drew. */
+export interface MagnifiedSlots {
+  readonly glyphs: readonly MeasuredGlyph[]
+  /** Re-measures their contours in a field of the CPU encoder. */
+  refine(field: Uint8Array, rgba: Uint8ClampedArray, pxRange: number): void
+}
+
+/** @internal A raster with large text. */
+export interface MagnifiedRaster {
+  readonly magnified?: MagnifiedSlots
 }
 
 /**
@@ -213,7 +235,21 @@ export interface RasterizeOptions {
    * @internal Defer CPU BFS colour-band dilation so WebGPU callers can run GPU colour-band bleed.
    */
   deferColorBleed?: boolean | undefined
+  /** @internal Set by `DomSdf`; see `drawMagnified` in shapeRaster.ts. */
+  large?: LargeText | undefined
 }
+
+/**
+ * @internal Loads `drawMagnified` when a bake of `bakeSize` leaves some text large. Without this
+ * chunk, large text still draws, a little coarser.
+ */
+export const loadLargeText = (
+  large: LargeText | undefined,
+  bakeSize: number,
+): Promise<typeof ShapeRasterModule | undefined> | undefined =>
+  large?.glyphs.some((glyph) => glyph.fontSize > large.over * bakeSize)
+    ? import('./shapeRaster.js').catch(() => undefined)
+    : undefined
 
 function throwIfAborted(signal?: AbortSignal): void {
   if (signal?.aborted) {
@@ -237,7 +273,7 @@ export function measureGlyph(
   trimSideBearings = false,
 ): MeasuredGlyph {
   if (lastFont !== request.font || shaping) setFontContext(context, request, shaping, lastFont)
-  const metrics = turnedMetrics(context.measureText(request.character), request.rotation)
+  const metrics = measureLetter(context, request)
   const slice = request.shaping?.slice
   const from = slice?.[0] ?? 0
   const to = slice?.[1] ?? 1
@@ -1093,12 +1129,19 @@ export async function rasterizeGlyphAtlas(
   }
   let shapingModule: typeof BrowserShapingModule | undefined
   let shapes: typeof ShapeRasterModule | undefined
-  if (!fontsReady || needsShaping || needsShapes || (needsColor && !colorRasterModule)) {
+  const largeText = loadLargeText(options.large, bakeSize)
+  if (
+    !fontsReady ||
+    needsShaping ||
+    needsShapes ||
+    largeText ||
+    (needsColor && !colorRasterModule)
+  ) {
     let loadedColor: typeof ColorRasterModule | undefined
     ;[, shapingModule, shapes, loadedColor] = await Promise.all([
       fontsReady ? undefined : waitForFonts(document, requests, options.signal),
       needsShaping ? import('../dom/browserShaping.js') : undefined,
-      needsShapes ? import('./shapeRaster.js') : undefined,
+      needsShapes ? import('./shapeRaster.js') : largeText,
       needsColor && !colorRasterModule ? loadColorRaster() : undefined,
     ])
     if (loadedColor) colorRasterModule = loadedColor
@@ -1375,6 +1418,7 @@ function rasterizeLoaded(
     const ch = best.height
     const bandTop = band.length ? topOf(band) : 0
     const glyphSlots = new Map<string, GlyphSlot>()
+    let magnified: MagnifiedSlots | undefined
     const existingCanvas = canvas
     if (!existingCanvas) {
       ensureMainCanvas(cw, ch)
@@ -1394,8 +1438,21 @@ function rasterizeLoaded(
         !multiFont && !needsShapes
           ? drawItems
           : groupByFont(drawItems, (g) => (g.request.shape ? '' : g.request.font.key))
+      magnified =
+        options.large &&
+        shapes?.drawMagnified(
+          context!,
+          cw,
+          drawList,
+          options.large,
+          bakeSize,
+          softwareMain,
+          (target) => glyphPainter(target, shaping, options.signal),
+        )
       for (const glyph of drawList) {
-        painter!.draw(glyph, !glyph.request.shape && (glyph.flags! & 1) === 0)
+        if (!magnified?.glyphs.includes(glyph)) {
+          painter!.draw(glyph, !glyph.request.shape && (glyph.flags! & 1) === 0)
+        }
         if ((glyph.flags! & 1) === 0) {
           glyphSlots.set(
             glyph.request.key,
@@ -1444,6 +1501,7 @@ function rasterizeLoaded(
     return {
       ...(colorBand ? { colorBand } : {}),
       ...(shapeTop !== undefined ? { shapeTop } : {}),
+      ...(magnified ? { magnified } : {}),
       canvas: canvas!,
       width: cw,
       height: ch,

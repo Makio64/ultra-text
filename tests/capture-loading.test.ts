@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import type { GlyphRequest } from '../src/types.js'
+import type { GlyphLayout, GlyphRequest } from '../src/types.js'
 import { installFakeGlyphCanvas } from './helpers/fake-glyph-canvas.js'
 
 const font = {
@@ -156,6 +156,37 @@ describe('optional capture loading', () => {
       releaseFonts()
       await expect(capture).rejects.toThrow('cancel pending fonts')
     }
+  })
+
+  it('loads the large-text part beside the fonts, and draws plain text without it', async () => {
+    const canvases = installFakeGlyphCanvas({ A: { boxes: [[0, 0, 0.6, 0.7]], advance: 0.6 } })
+    let releaseFonts!: () => void
+    const fontsLoading = new Promise<void>((resolve) => {
+      releaseFonts = resolve
+    })
+    const loadFonts = vi.fn(() => fontsLoading)
+    Object.defineProperty(document, 'fonts', { configurable: true, value: { load: loadFonts } })
+    const offline = vi.fn(() => {
+      throw new Error('offline')
+    })
+    vi.doMock('../src/atlas/shapeRaster.js', offline)
+    const { rasterizeGlyphAtlas } = await import('../src/atlas/rasterize.js')
+    const request: GlyphRequest = { key: 'A', character: 'A', font }
+    const glyphs = [{ glyphKey: 'A', fontSize: 160 } as GlyphLayout]
+    const capture = rasterizeGlyphAtlas(document, [request], { large: { glyphs, over: 1 } })
+    try {
+      await vi.waitFor(() => {
+        expect(loadFonts).toHaveBeenCalledOnce()
+        expect(offline).toHaveBeenCalledOnce()
+      })
+    } finally {
+      releaseFonts()
+    }
+    const atlas = await capture
+    atlas.canvas.remove()
+    expect(canvases.draws.map((draw) => draw.text)).toEqual(['A'])
+    expect(atlas.glyphs.has('A')).toBe(true)
+    expect('magnified' in atlas).toBe(false)
   })
 
   it('keeps ordinary rasterization independent of optional modules', async () => {

@@ -8,6 +8,7 @@ import type {
 import {
   createSharedMeasureContext,
   isNativeMeasureBrowser,
+  setCanvasFont,
   setCanvasLanguage,
 } from './fontCanvas.js'
 import { precedingCharacter, transformText, type TextTransform } from './textTransform.js'
@@ -39,7 +40,6 @@ function isNativeFn(fn: unknown): boolean {
   return cached
 }
 const sharedRanges = new WeakMap<Document, Range>()
-const fallbackLangContexts = new WeakMap<Document, CanvasRenderingContext2D | null>()
 const HAS_RTL = /[\u0590-\u08ff\u200f\u202b\u202e\u2067\ufb1d-\ufeff]/
 const HAS_LTR = /[A-Za-z0-9\u00c0-\u02b8\u0370-\u052f\u200e\u202a\u202d\u2066]/
 
@@ -93,7 +93,8 @@ export function setShapingContext(context: CanvasRenderingContext2D, request: Gl
     throw new RangeError('Browser shaping slices must satisfy 0 <= start < end <= 1')
   }
   context.direction = request.shaping?.direction ?? 'inherit'
-  setCanvasLanguage(context, request.shaping?.language ?? request.font.language)
+  if (setCanvasLanguage(context, request.shaping?.language ?? request.font.language))
+    setCanvasFont(context, request.font)
   const size = request.shaping
     ? Number.parseFloat(/[\d.]+px/.exec(request.font.canvasFont)?.[0] ?? '0')
     : 0
@@ -185,32 +186,20 @@ export function createBrowserCapture(document: Document) {
             (rootRect.bottom - (bounds.top + bounds.bottom) / 2) * invScale,
             motionIdx++,
           ]
-          if (mc) {
+          // Safari's canvas has no language here, and rounds what its layout does not: the descent
+          // stays that of the baked letters.
+          if (mc && 'lang' in mc) {
             let byText = descents.get(request.font)
             if (!byText) descents.set(request.font, (byText = new Map<string, number>()))
             const lang = request.shaping?.language ?? ''
             const mk = lang ? `${lang}\u0000${request.character}` : request.character
             let d = byText.get(mk)
             if (d === undefined) {
-              let measureCtx: CanvasRenderingContext2D | null = mc
-              const canvasEl = (measureCtx as { canvas?: HTMLCanvasElement }).canvas
-              if (lang && !('lang' in measureCtx) && !(canvasEl && 'lang' in canvasEl)) {
-                let fb = fallbackLangContexts.get(document)
-                if (fb === undefined) {
-                  fb = document.createElement('canvas').getContext('2d')
-                  fallbackLangContexts.set(document, fb)
-                }
-                measureCtx = fb ?? mc
-              }
-              const targetCanvas = (measureCtx as { canvas?: HTMLCanvasElement }).canvas
-              if (targetCanvas && 'lang' in targetCanvas) {
-                targetCanvas.lang = lang
-              }
-              if ('lang' in measureCtx) measureCtx.lang = lang || 'inherit'
-              measureCtx.font =
+              setCanvasLanguage(mc, lang)
+              mc.font =
                 inline.layoutFont?.split('\u0000')[0] ??
                 request.font.canvasFont.replace(/[\d.]+px/, `${inline.font.size}px`)
-              d = measureCtx.measureText(request.character).fontBoundingBoxDescent
+              d = mc.measureText(request.character).fontBoundingBoxDescent
               byText.set(mk, d)
             }
             bo = d * invScale

@@ -113,6 +113,7 @@ function installPerCharacterLayout(boxes: ReadonlyMap<Text, readonly (Box | null
 function pretextContext(): CanvasRenderingContext2D {
   return {
     canvas: { lang: '' },
+    lang: 'inherit',
     font: '',
     textAlign: 'left',
     textBaseline: 'alphabetic',
@@ -364,6 +365,51 @@ describe('collectDomSnapshot', () => {
     expect(drawn()).toBe('S')
     details.open = true
     expect(drawn()).toBe('STxBodyQ')
+  })
+
+  // A folded panel, or words for screen readers.
+  it('draws no text of a box in a block that clips it and has no room for it', () => {
+    const root = document.body.appendChild(document.createElement('div'))
+    root.dataset['sdfBlock'] = ''
+    const clip = 'style="display: inline-block; overflow: hidden"'
+    root.innerHTML =
+      `<b ${clip}></b><b ${clip}>A</b><p style="overflow: hidden">B<i>C</i></p>` +
+      '<u style="overflow: hidden">D</u>'
+    const [empty, filled] = root.querySelectorAll('b')
+    const panel = root.querySelector('p')!
+    const size = (element: Element, clientWidth: number, clientHeight: number): void => {
+      Object.defineProperties(element, {
+        clientWidth: { value: clientWidth, configurable: true },
+        clientHeight: { value: clientHeight, configurable: true },
+      })
+    }
+    setBox(root, { left: 0, top: 0, width: 200, height: 100 })
+    const at = (left: number) => ({ left, top: 0, width: 10, height: 20 })
+    installRangeLayout(
+      new Map([
+        [filled!.firstChild as Text, at(0)],
+        [panel.firstChild as Text, at(10)],
+        [panel.querySelector('i')!.firstChild as Text, at(20)],
+        [root.querySelector('u')!.firstChild as Text, at(30)],
+      ]),
+    )
+    const drawn = (): string =>
+      collectDomSnapshot(root, { includeRootBackground: false })
+        .glyphs.map(({ glyphKey }) => glyphKey.at(-1))
+        .join('')
+    size(empty!, 0, 20)
+    size(filled!, 10, 20)
+    size(panel, 200, 0)
+    // `overflow` does nothing to an inline box, whose client size is always 0.
+    expect(drawn()).toBe('AD')
+    size(panel, 1, 1)
+    expect(drawn()).toBe('AD')
+    size(panel, 200, 20)
+    expect(drawn()).toBe('ABCD')
+    // The source of a scene may be hidden this way: it draws.
+    root.style.overflow = 'hidden'
+    size(root, 1, 1)
+    expect(drawn()).toBe('ABCD')
   })
 
   it('draws none of the contents of an element with content-visibility: hidden', () => {
@@ -980,6 +1026,24 @@ describe('collectDomSnapshot', () => {
     expect(snapshot.rects[0]!.rect).toEqual([10, 20, 110, 40])
   })
 
+  it.each([
+    ['oblique 10deg', 'oblique 10deg'],
+    // Safari's canvas draws a bare one upright.
+    ['oblique', 'oblique 14deg'],
+    ['italic', 'italic'],
+  ])('draws letters with the slant of the page: %s', (style, slant) => {
+    const root = document.body.appendChild(document.createElement('section'))
+    root.innerHTML = `<p data-sdf-block style="font-family: serif; font-weight: 400; font-size: 20px; font-style: ${style}">A</p>`
+    const block = root.firstElementChild!
+    setBox(root, { left: 0, top: 0, width: 200, height: 80 })
+    setBox(block, { left: 0, top: 0, width: 200, height: 20 })
+    installRangeLayout(
+      new Map([[block.firstChild as Text, { left: 0, top: 0, width: 10, height: 20 }]]),
+    )
+    const [request] = collectDomSnapshot(root, { bakeSize: 64 }).requests
+    expect(request!.font).toMatchObject({ canvasFont: `${slant} 400 64px serif`, style })
+  })
+
   it('reserves extraGlyphs for every captured font without emitting instances', () => {
     const root = document.createElement('section')
     root.innerHTML =
@@ -1527,6 +1591,221 @@ describe('collectDomSnapshot', () => {
       'hard',
     ])
     expect(snapshot.glyphs.slice(1, 4).map((g) => g.gapBefore)).toEqual([0, 0, 0])
+  })
+
+  describe('where reflow() may or must end a line', () => {
+    /** Captures one block; every text node lists its lines as [text from, left, top, height]. */
+    const capture = (
+      html: string,
+      css: string,
+      layout: readonly (readonly (readonly [
+        text: string,
+        left: number,
+        top: number,
+        height?: number,
+      ])[])[],
+    ): DomLayoutSnapshot => {
+      const root = document.createElement('div')
+      root.setAttribute('data-sdf-block', '')
+      root.style.cssText = `font: 16px/20px sans-serif; color: #fff; ${css}`
+      root.innerHTML = html
+      document.body.append(root)
+      setBox(root, { left: 0, top: 0, width: 200, height: 200 })
+      const boxes = new Map<Text, (Box | null)[]>()
+      const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT)
+      for (const lines of layout) {
+        const node = walker.nextNode() as Text
+        const row: (Box | null)[] = Array.from(node.data, () => null)
+        let from = 0
+        for (const [text, left, top, height = 16] of lines) {
+          from = node.data.indexOf(text, from)
+          for (let i = 0; i < text.length; i++) {
+            const shown = !/[\s\u200b]/.test(text[i]!)
+            row[from + i] = { left: left + i * 10, top, width: shown ? 10 : 0, height }
+          }
+          from += text.length
+        }
+        boxes.set(node, row)
+      }
+      installPerCharacterLayout(boxes)
+      return collectDomSnapshot(root, { includeRootBackground: false })
+    }
+    /** `/` before a glyph that may start a line, `!` before one that must; `0` where no space is. */
+    const marks = (snapshot: DomLayoutSnapshot): string =>
+      snapshot.glyphs
+        .map((g) => {
+          const mark = { none: '', soft: '/', hard: '!' }[g.breakBefore]
+          return `${mark}${g.gapBefore === 0 ? '0' : ''}${g.glyphKey.at(-1)!}`
+        })
+        .join('')
+
+    it('records a wrap without a space, as after a hyphen', () => {
+      expect(
+        marks(
+          capture('to-day', '', [
+            [
+              ['to-', 0, 0],
+              ['day', 0, 20],
+            ],
+          ]),
+        ),
+      ).toBe('/to-/0day')
+    })
+
+    it('does not take a smaller font on the same line for a wrap', () => {
+      const snapshot = capture('ab<small>cd</small>', '', [[['ab', 0, 0]], [['cd', 20, 3, 12]]])
+      expect(marks(snapshot)).toBe('/abcd')
+      expect(snapshot.blocks[0]!.linePitch).toBe(20)
+    })
+
+    it.each(['pre-wrap', 'pre-line', 'break-spaces'])('keeps the newlines of %s', (space) => {
+      const snapshot = capture('ab\ncd\n\nef', `white-space: ${space}`, [
+        [
+          ['ab', 0, 0],
+          ['cd', 0, 20],
+          ['ef', 0, 60],
+        ],
+      ])
+      expect(marks(snapshot)).toBe('/ab!cd!ef')
+      expect(snapshot.blocks[0]!.linePitch).toBe(20)
+    })
+
+    it('takes other newlines for spaces', () => {
+      expect(
+        marks(
+          capture('ab\ncd', '', [
+            [
+              ['ab', 0, 0],
+              ['cd', 0, 20],
+            ],
+          ]),
+        ),
+      ).toBe('/ab/cd')
+    })
+
+    it('starts a line at the edges of a block inside the text', () => {
+      const snapshot = capture('ab<h3 style="display: block">cd</h3>ef gh', '', [
+        [['ab', 0, 0]],
+        [['cd', 0, 36]],
+        [
+          ['ef', 0, 72],
+          ['gh', 0, 92],
+        ],
+      ])
+      expect(marks(snapshot)).toBe('/ab!cd!ef/gh')
+      // Margins around the heading are no pitch.
+      expect(snapshot.blocks[0]!.linePitch).toBe(20)
+    })
+
+    it.each([
+      ['<wbr>', 'ab<wbr>cd', [[['ab', 0, 0]], [['cd', 20, 0]]]],
+      [
+        'a zero-width space',
+        'ab\u200bcd',
+        [
+          [
+            ['ab', 0, 0],
+            ['cd', 20, 0],
+          ],
+        ],
+      ],
+    ] as const)('may end a line at %s', (_, html, layout) => {
+      expect(marks(capture(html, '', layout))).toBe('/ab/0cd')
+    })
+
+    it.each([
+      ['normal', '/정/0원/0에/꽃/0이'],
+      ['keep-all', '/정원에/꽃이'],
+    ])('parts Korean words as word-break: %s asks', (value, expected) => {
+      const snapshot = capture('정원에 꽃이', `word-break: ${value}`, [
+        [
+          ['정원에', 0, 0],
+          ['꽃이', 40, 0],
+        ],
+      ])
+      expect(marks(snapshot)).toBe(expected)
+    })
+
+    const two = [[['ab', 0, 0]], [['cd', 0, 20]]] as const
+    const three = [[['ab', 0, 0]], [['cd', 0, 20]], [['ef', 0, 40]]] as const
+    const mark = (css: string) => `<i style="display: block; ${css}"></i>`
+    it.each([
+      ['a positioned mark', `ab ${mark('position: absolute')}cd`, two, '/ab/cd'],
+      ['a floating mark', `ab ${mark('float: right')}cd`, two, '/ab/cd'],
+      ['a mark before two texts', `${mark('position: fixed')}ab <!-- -->cd`, two, '/ab/cd'],
+      ['a space before <wbr>', 'ab <wbr>cd', two, '/ab/cd'],
+      ['a space before a zero-width space', 'ab \u200bcd', [[...two[0], ['cd', 25, 0]]], '/ab/cd'],
+    ] as const)('leaves a line whole around %s', (_, html, layout, expected) => {
+      expect(marks(capture(html, '', layout))).toBe(expected)
+    })
+
+    it.each([
+      ['<br>', 'ab<br>cd<!-- --> ef', three, '/ab!cd/ef'],
+      ['a block', '<h3 style="display: block">ab</h3>cd<!-- --> ef', three, '/ab!cd/ef'],
+      [
+        '<br> with Chinese',
+        'ab<br>東<!-- -->京',
+        [two[0], [['東', 0, 20]], [['京', 10, 20]]],
+        '/ab!東/0京',
+      ],
+      ['a block, inside a link', '<h3 style="display: block">ab</h3><a>cd</a>', two, '/ab!cd'],
+      [
+        'a block with a text of its own',
+        'ab<h3 data-sdf-block style="display: block">ef</h3><a>cd</a>',
+        [two[0], [['ef', 0, 40]], two[1]],
+        '/ab!cd',
+      ],
+      [
+        'a block in an inline element',
+        '<b>ab<h3 style="display: block">cd</h3></b>ef',
+        three,
+        '/ab!cd!ef',
+      ],
+      ['<hr>', 'ab<hr style="display: block; overflow: hidden">cd', two, '/ab!cd'],
+    ] as const)('starts one line after %s', (_, html, layout, expected) => {
+      expect(marks(capture(html, '', layout))).toBe(expected)
+    })
+
+    it('captures the background of a line one pixel high in a block', () => {
+      const line = 'display: block; overflow: hidden; background: #c00'
+      capture(`ab<hr data-sdf-rect style="${line}">cd`, '', two)
+      const root = document.body.lastElementChild as HTMLElement
+      setBox(root.querySelector('hr')!, { left: 0, top: 18, width: 200, height: 1 })
+      expect(collectDomSnapshot(root, { includeRootBackground: false }).rects).toHaveLength(1)
+    })
+
+    it('reads the text again once word-break changes', () => {
+      const layout = [
+        [
+          ['정원에', 0, 0],
+          ['꽃이', 40, 0],
+        ],
+      ] as const
+      expect(marks(capture('정원에 꽃이', '', layout))).toBe('/정/0원/0에/꽃/0이')
+      const root = document.body.lastElementChild as HTMLElement
+      root.style.wordBreak = 'keep-all'
+      const again = collectDomSnapshot(root, { includeRootBackground: false })
+      expect(marks(again)).toBe('/정원에/꽃이')
+    })
+
+    it.each([
+      ['a wrap after a hyphen', 'to-day', '', '/to-/0day'],
+      ['a wrap at a space', 'to day', '', '/to/day'],
+      ['newlines that count', 'to\nday\n\nis', 'white-space: pre-wrap', '/to!day!is'],
+      ['newlines that do not', 'to\nday', '', '/to/day'],
+      ['a wrap inside inline tags', 'to-<b>day</b> <i>is</i>', '', '/to-/0day/is'],
+      ['Korean', '정원에 꽃이', '', '/정/0원/0에/꽃/0이'],
+      ['Korean kept whole', '정원에 꽃이', 'word-break: keep-all', '/정원에/꽃이'],
+    ])('records %s with the Pretext engine', async (_, html, css, expected) => {
+      const root = document.createElement('div')
+      root.setAttribute('data-sdf-block', '')
+      root.style.cssText = `font: 16px/20px sans-serif; color: #fff; ${css}`
+      root.innerHTML = html
+      document.body.append(root)
+      setBox(root, { left: 0, top: 0, width: 35, height: 80 })
+      vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(pretextContext())
+      expect(marks(await collectDomSnapshot(root, { layoutEngine: 'pretext' }))).toBe(expected)
+    })
   })
 
   it('rejects reshape callbacks that change Range offsets or whitespace', () => {
@@ -2247,7 +2526,8 @@ describe('emoji cluster capture', () => {
     expect(snapshot.glyphs.map(({ lineBottom }) => lineBottom)).toEqual([18, -2, -2])
     expect(snapshot.glyphs.map(({ breakBefore }) => breakBefore)).toEqual(['soft', 'soft', 'none'])
     expect(snapshot.glyphs[0]!.advance).toBe(10)
-    expect(reflowSnapshot(snapshot, 400).glyphs.map(({ originX }) => originX)).toEqual([0, 0, 20])
+    // 30 is too narrow for 'A' and the emoji, and holds the emoji with 'B'.
+    expect(reflowSnapshot(snapshot, 390).glyphs.map(({ originX }) => originX)).toEqual([0, 0, 20])
   })
 
   it('reserves whole extra emoji sequences and preserves reshape and CJK breaks', () => {
@@ -2437,6 +2717,11 @@ describe('emoji cluster capture', () => {
         expect(fonts('sans-serif', lang)).toEqual(plain)
       }
       expect(fonts('monospace', 'ru').map(([, language]) => language)).toEqual(['ru', 'ru'])
+      // But Safari has another monospace font for them than for no language.
+      const mono = fonts('monospace', 'fr-CA')
+      expect(mono.map(([, language]) => language)).toEqual(['en', 'en'])
+      expect(fonts('Missing, monospace', '')[0]![1]).toBeUndefined()
+      expect(fonts('monospace', 'en')).toEqual(mono)
       // The bake canvas knows no page: the page's own language is passed on too.
       document.documentElement.lang = 'ja'
       expect(fonts('sans-serif', 'ja')[0]).toEqual(ja)
@@ -2535,7 +2820,6 @@ describe('emoji cluster capture', () => {
       ]),
     )
     const canvas = pretextContext()
-    Object.assign(canvas, { lang: 'inherit' })
     canvas.measureText = vi.fn(() => ({
       width: 16,
       fontBoundingBoxAscent: 12,
@@ -2776,13 +3060,15 @@ describe('emoji cluster capture', () => {
     })
     try {
       const root = document.body.appendChild(document.createElement('section'))
-      root.innerHTML = '<p data-sdf-block style="font: 16px Arial">Scrollable</p>'
+      root.innerHTML =
+        '<p data-sdf-block style="font: 16px Arial; text-align: justify">Scrollable</p>'
       const block = root.firstElementChild!
       const node = block.firstChild as Text
 
       let rangeReads = 0
       let scrollX = 0
       let scrollY = 0
+      let shift = 0
       const updateBoxes = () => {
         setBox(root, { left: 20 - scrollX, top: 100 - scrollY, width: 300, height: 200 })
         setBox(block, { left: 40 - scrollX, top: 120 - scrollY, width: 200, height: 40 })
@@ -2799,11 +3085,23 @@ describe('emoji cluster capture', () => {
             const unit = width / Math.max(1, node.data.length)
             return domRect({
               left: 44 - scrollX + range.startOffset * unit,
-              top: 124 - scrollY,
+              top: 124 - scrollY + shift,
               width: (range.endOffset - range.startOffset) * unit,
               height: 20,
             })
           },
+        })
+        // The line box, which tells whether the cached letter boxes still hold.
+        Object.defineProperty(range, 'getClientRects', {
+          configurable: true,
+          value: () => [
+            domRect({
+              left: 44 - scrollX,
+              top: 124 - scrollY + shift,
+              width: node.data.length * 10,
+              height: 20,
+            }),
+          ],
         })
         return range
       })
@@ -2830,6 +3128,7 @@ describe('emoji cluster capture', () => {
       expect(scrolledBack).toEqual(first)
 
       // Shifting the block inside root misses the cache and re-reads the updated layout.
+      shift = 20
       setBox(block, { left: 40 - scrollX, top: 140 - scrollY, width: 200, height: 40 })
       const moved = collectDomSnapshot(root, { includeRootBackground: false })
       expect(rangeReads).toBe(10)
@@ -8900,7 +9199,8 @@ describe('dom-reader capture optimizations', () => {
         return collectDomSnapshot(copy, { includeRootBackground: false })
       }
       const reference = capture('pre-wrap')
-      expect(reads).toBe(reference.glyphs.length)
+      // Each letter, and the box of their line for the next capture.
+      expect(reads).toBe(reference.glyphs.length + 1)
       expect(reference.glyphs.length).toBeGreaterThan(25)
       expect(capture('pre')).toEqual(reference)
       expect(reads).toBeLessThanOrEqual(4)

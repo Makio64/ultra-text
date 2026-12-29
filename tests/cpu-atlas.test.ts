@@ -11,7 +11,12 @@ import { describe, expect, it, vi } from 'vitest'
 import { buildCpuSdfAtlas } from '../src/atlas/cpuAtlas.js'
 import { alphaOfRgba, encodeSdfFromAlpha } from '../src/atlas/cpuSdf.js'
 import { disposeCpuWorkerPool } from '../src/atlas/cpuWorker.js'
-import { rasterizeGlyphAtlas } from '../src/atlas/rasterize.js'
+import {
+  rasterizeGlyphAtlas,
+  rasterRgbaCache,
+  type MagnifiedSlots,
+} from '../src/atlas/rasterize.js'
+import { refineContour } from '../src/atlas/shapeRaster.js'
 import { buildVanillaCpuSdfAtlas } from '../src/atlas/vanillaCpuAtlas.js'
 import type { GlyphRequest, RasterAtlas } from '../src/types.js'
 
@@ -133,6 +138,72 @@ describe('buildCpuSdfAtlas', () => {
 
       firstAtlas.dispose()
       secondAtlas.dispose()
+    } finally {
+      disposeCpuWorkerPool()
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('refines the slots of magnified glyphs, on the main thread and after a worker', async () => {
+    const width = 24
+    const textRows = 12
+    const height = 16
+    const pxRange = 4
+    const rgba = new Uint8ClampedArray(width * height * 4)
+    for (let y = 2; y < textRows - 2; y++) {
+      for (let x = 2; x < width - 2; x++) {
+        if (x > 9 && x < 14) continue
+        rgba[(y * width + x) * 4 + 3] = Math.max(0, Math.min(255, ((x % 12) - 3 - y / 4) * 170))
+      }
+    }
+    const canvas = document.createElement('canvas')
+    const read = vi.fn(() => ({ data: rgba.slice() }))
+    vi.spyOn(canvas, 'getContext').mockReturnValue({
+      getImageData: read,
+    } as unknown as GPUCanvasContext)
+    const plain = { canvas, width, height, bakeSize: 32, pxRange, glyphs: new Map() }
+    const refine: MagnifiedSlots['refine'] = (field, pixels, range) => {
+      refineContour(field, pixels, width, range, [{ x: 0, y: 0, width: 12, height: textRows }])
+    }
+    const raster = { ...plain, magnified: { glyphs: [], refine } } as RasterAtlas
+    class TakingWorker {
+      onmessage: ((event: MessageEvent<unknown>) => void) | null = null
+      terminate = vi.fn()
+      postMessage = vi.fn((payload: { rgba: Uint8ClampedArray }) => {
+        const alpha = alphaOfRgba(payload.rgba, width * height)
+        structuredClone(payload.rgba, { transfer: [payload.rgba.buffer] })
+        const data = encodeSdfFromAlpha(alpha, width, height, pxRange)
+        queueMicrotask(() => this.onmessage?.(new MessageEvent('message', { data })))
+      })
+    }
+    vi.stubGlobal('Worker', TakingWorker)
+    const bytes = async (from: RasterAtlas, cpuWorker: boolean): Promise<Uint8Array> => {
+      const atlas = await buildCpuSdfAtlas(from, { cpuWorker })
+      const { data } = (atlas.texture as DataTexture).image
+      atlas.dispose()
+      return data as Uint8Array
+    }
+    try {
+      const field = encodeSdfFromAlpha(alphaOfRgba(rgba, width * height), width, height, pxRange)
+      expect(await bytes(plain, false)).toEqual(field)
+      const refined = field.slice()
+      refine(refined, rgba, pxRange)
+      expect(refined).not.toEqual(field)
+      expect(await bytes(raster, false)).toEqual(refined)
+      expect(await bytes(raster, true)).toEqual(refined)
+      // The pixels of an atlas with emoji come in two parts, all its text in the first.
+      read.mockClear()
+      const cut = textRows * width * 4
+      for (const cpuWorker of [false, true]) {
+        rasterRgbaCache.set(canvas, { top: rgba.slice(0, cut), bottom: rgba.slice(cut) })
+        expect(await bytes(raster, cpuWorker)).toEqual(refined)
+      }
+      expect(read).not.toHaveBeenCalled()
+      // The other slot keeps the plain field.
+      for (let y = 0; y < height; y++) {
+        const row = [y * width + 13, (y + 1) * width] as const
+        expect(refined.slice(...row)).toEqual(field.slice(...row))
+      }
     } finally {
       disposeCpuWorkerPool()
       vi.unstubAllGlobals()

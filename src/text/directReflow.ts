@@ -8,6 +8,7 @@ import {
   type CachedRun,
   type ReflowState,
   ensureReflowRuns,
+  lineLimit,
   reflowSnapshotWithState,
 } from './reflow.js'
 
@@ -178,18 +179,19 @@ function reflowDirectLeftRun(
   blockLeft: number,
   firstBaseline: number,
   linePitch: number,
-  available: number,
+  limit: number,
   metadata: Float32Array | null,
   metaItemSize: number,
+  indent: number,
 ): LeftWrap | null {
-  // Left-aligned glyphs stay put across the widths that preserve every greedy break.
+  // Left-aligned glyphs stay put across the limits that preserve every greedy break.
   let minWidth = 0
   let nextWidth = Infinity
   const wLen = words.length
   const total = origX.length
   let prevEnd = 0
   let line = 0
-  let penX = 0
+  let penX = indent
   let lineSequence = 0
   let maxSequence = 0
   for (let wi = 0; wi < wLen; wi += 7) {
@@ -201,8 +203,8 @@ function reflowDirectLeftRun(
     const ink = words[wi + 3]!
     const gapBefore = words[wi + 4]!
     const joinedWidth = penX + gapBefore + ink
-    if (lineSequence > 0 && ((flags & 1) !== 0 || joinedWidth > available)) {
-      if ((flags & 1) === 0) nextWidth = Math.min(nextWidth, joinedWidth)
+    if (lineSequence > 0 && joinedWidth > limit) {
+      nextWidth = Math.min(nextWidth, joinedWidth)
       if (lineSequence - 1 > maxSequence) maxSequence = lineSequence - 1
       line++
       penX = 0
@@ -210,7 +212,7 @@ function reflowDirectLeftRun(
     } else if (lineSequence > 0) {
       minWidth = Math.max(minWidth, joinedWidth)
     }
-    penX = (lineSequence > 0 ? penX + gapBefore : 0) + ink
+    penX = (lineSequence > 0 ? penX + gapBefore : penX) + ink
     lineSequence += end - start
   }
   if (prevEnd !== total) return null
@@ -225,19 +227,18 @@ function reflowDirectLeftRun(
     let wi = 0
     let wEnd = words[1]!
     line = 0
-    penX = words[3]!
+    penX = indent + words[3]!
     lineSequence = wEnd
     let seq = 0
-    let baseX = blockLeft - words[5]!
+    let baseX = blockLeft + indent - words[5]!
     let baseline = base0
     for (let i = 0; i < total; i++) {
       if (i === wEnd) {
         wi += 7
         wEnd = words[wi + 1]!
-        const flags = words[wi + 2]!
         const ink = words[wi + 3]!
         const gapBefore = words[wi + 4]!
-        if ((flags & 1) !== 0 || penX + gapBefore + ink > available) {
+        if (penX + gapBefore + ink > limit) {
           line++
           penX = 0
           lineSequence = 0
@@ -342,17 +343,18 @@ function reflowDirectGeneral(
     const lastAlign = alignCodeOf(
       block.textAlignLast ?? (block.textAlign === 'justify' ? undefined : block.textAlign),
     )
-    const available = Math.max(1, block.width + widthDelta)
-    const blockLeft = block.left
-    const firstBaseline = block.firstBaseline - flowShift
-    const linePitch = block.linePitch
+    const available = Math.max(0, block.width + widthDelta - run.inset)
+    const limit = lineLimit(snapshot, available)
+    const blockLeft = block.left + run.inset
+    const firstBaseline = run.first - flowShift
+    const linePitch = run.pitch
     const words = run.words
     const wLen = words.length
 
     let line = 0
-    let penX = 0
+    let penX = run.indent
     let lineSequence = 0
-    let lineStart = wLen > 0 ? words[0]! : 0
+    let lineStart = words[0]!
     let lineSpaces = 0
     let curLine = globalLine++
     lineBaseline[curLine] = firstBaseline
@@ -366,17 +368,8 @@ function reflowDirectGeneral(
       if ((flags & 12) !== 0) return null
       const ink = words[wi + 3]!
       const gapBefore = words[wi + 4]!
-      const isHard = (flags & 1) !== 0
-      if (lineSequence > 0 && (isHard || penX + gapBefore + ink > available)) {
-        finishDirectLineAlign(
-          isHard ? lastAlign : align,
-          available,
-          penX,
-          lineSpaces,
-          curLine,
-          lineShift,
-          lineJustify,
-        )
+      if (lineSequence > 0 && penX + gapBefore + ink > limit) {
+        finishDirectLineAlign(align, available, penX, lineSpaces, curLine, lineShift, lineJustify)
         if (lineSequence - 1 > maxSequence) maxSequence = lineSequence - 1
         line++
         penX = 0
@@ -388,7 +381,7 @@ function reflowDirectGeneral(
         lineShift[curLine] = 0
         lineJustify[curLine] = 0
       }
-      const x = lineSequence > 0 ? penX + gapBefore : 0
+      const x = lineSequence > 0 ? penX + gapBefore : penX
       if (start > lineStart && (flags & 2) !== 0) lineSpaces++
       wordLine[outW] = curLine
       wordBaseX[outW] = blockLeft + x - words[wi + 5]!
@@ -497,7 +490,7 @@ export function reflowGlyphGeometryDirect(
   }
   if (hasDecorations(snapshot)) return null
   for (const run of runs) {
-    if (run.motion) return null
+    if (run.motion || run.rises) return null
   }
   const target = getDirectReflowTarget(geometry, snapshot, atlas)
   if (!target) return null
@@ -524,7 +517,7 @@ export function reflowGlyphGeometryDirect(
       alignCodeOf(block.textAlign) === 0 &&
       alignCodeOf(block.textAlignLast) === 0
     ) {
-      const available = Math.max(1, block.width + widthDelta)
+      const limit = lineLimit(snapshot, Math.max(0, block.width + widthDelta - run.inset))
       const last = cache.lw
       if (
         last?.snapshot === snapshot &&
@@ -533,8 +526,8 @@ export function reflowGlyphGeometryDirect(
         last.version === rectAttribute.version &&
         last.metaVersion === (metaAttribute?.version ?? 0) &&
         last.clipVersion === (clipAttribute?.version ?? 0) &&
-        available >= last.result.minWidth &&
-        available < last.result.nextWidth
+        limit >= last.result.minWidth &&
+        limit < last.result.nextWidth
       ) {
         res = last.result
         dirDirty[0] = 0
@@ -548,12 +541,13 @@ export function reflowGlyphGeometryDirect(
           origX,
           run.words,
           run.lines,
-          block.left,
-          block.firstBaseline,
-          block.linePitch,
-          available,
+          block.left + run.inset,
+          run.first,
+          run.pitch,
+          limit,
           metadata,
           metaItemSize,
+          run.indent,
         )
         res = newWrap
       }

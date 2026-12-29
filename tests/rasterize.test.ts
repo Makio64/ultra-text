@@ -10,6 +10,7 @@ import { afterEach, beforeEach, describe, expect, expectTypeOf, it, vi, type Moc
 import { appendGlyphs, encodeGustavsonSdfPatch } from '../src/atlas/appendAtlas.js'
 import { buildSdfAtlas } from '../src/atlas/buildAtlas.js'
 import { buildCpuSdfAtlas } from '../src/atlas/cpuAtlas.js'
+import { encodeSdfFromRgba } from '../src/atlas/cpuSdf.js'
 import { rememberConfirmedColorKeys, takeConfirmedColorKeys } from '../src/atlas/colorGlyphs.js'
 import { peekDeferredColorBleed, takeDeferredColorBleed } from '../src/atlas/gpuCommon.js'
 import {
@@ -19,9 +20,12 @@ import {
   setFontContext,
   takeRasterRgba,
   takeRasterSlices,
+  type LargeText,
+  type MagnifiedRaster,
   type ShapeRows,
 } from '../src/atlas/rasterize.js'
-import type { GlyphRequest, GlyphSlot, RasterAtlas, SdfAtlas } from '../src/types.js'
+import { refineContour } from '../src/atlas/shapeRaster.js'
+import type { GlyphLayout, GlyphRequest, GlyphSlot, RasterAtlas, SdfAtlas } from '../src/types.js'
 
 const request: GlyphRequest = {
   key: 'face\u0000A',
@@ -949,18 +953,14 @@ describe('rasterizeGlyphAtlas', () => {
         character: '骨',
         font: { ...request.font, key: language, language },
       })
-      // WebKit takes the language of the canvas's style, and only for a font it has to look up.
+      // WebKit takes the language of the canvas's element, and only for a font it has to look up.
       let font = context.font
-      let styled = ''
       let drawn = ''
-      vi.spyOn(context.canvas.style, 'setProperty').mockImplementation((name, value) => {
-        if (name === '-webkit-locale') styled = value!.slice(1, -1)
-      })
       Object.defineProperty(context, 'font', {
         configurable: true,
         get: () => font,
         set(value: string) {
-          if (value !== font) drawn = styled
+          if (value !== font) drawn = context.canvas.lang
           font = value
         },
       })
@@ -977,7 +977,7 @@ describe('rasterizeGlyphAtlas', () => {
         bakeSize: 32,
       })
       // No language is none, not the page's, which an offscreen canvas would inherit.
-      expect(measured).toEqual(['ja', 'zh-Hant', ''])
+      expect(measured).toEqual(['ja', 'zh-Hant', native ? 'und' : ''])
       expect(painted.toSorted()).toEqual(measured.toSorted())
     },
   )
@@ -1018,11 +1018,11 @@ describe('rasterizeGlyphAtlas', () => {
       [shaped, { ...shaped, key: 'b-run', character: 'دار' }, { ...request, key: 'z-plain' }],
       { bakeSize: 32 },
     )
-    expect(writeLanguage.mock.calls).toEqual([['ar'], [''], ['ar'], ['']])
+    expect(writeLanguage.mock.calls).toEqual([['ar'], ['und'], ['ar'], ['und']])
     expect(draws).toEqual([
       { text: 'سلام', direction: 'rtl', language: 'ar', letter: '4px', word: '8px' },
       { text: 'دار', direction: 'rtl', language: 'ar', letter: '4px', word: '8px' },
-      { text: 'A', direction: 'inherit', language: '', letter: '0px', word: '0px' },
+      { text: 'A', direction: 'inherit', language: 'und', letter: '0px', word: '0px' },
     ])
   })
 
@@ -2375,6 +2375,391 @@ describe('rasterizeGlyphAtlas', () => {
     expect(bytes.every((byte, index) => byte === (patchedTexel(index) ? 255 : 0))).toBe(true)
   })
 
+  /** What `DomSdf` passes for a layout, whose `large` text shows far over 2.5 times its bake. */
+  const layout = (large: GlyphRequest[], small: GlyphRequest[] = []): LargeText => {
+    const sized = (requests: GlyphRequest[], fontSize: number) =>
+      requests.map((each) => ({ glyphKey: each.key, fontSize }) as GlyphLayout)
+    return { glyphs: [...sized(large, 1000), ...sized(small, 16)], over: 2.5 }
+  }
+
+  /** One recording context per canvas, in the order the canvases were made. */
+  function recordCanvases() {
+    const recorded: {
+      canvas: HTMLCanvasElement
+      readBack: boolean | undefined
+      /** The canvas size at its last text. */
+      size: number[]
+      text: string[]
+      log: string[]
+    }[] = []
+    const getContext = vi.spyOn(HTMLCanvasElement.prototype, 'getContext')
+    getContext.mockImplementation(function (
+      this: HTMLCanvasElement,
+      _kind: string,
+      settings?: CanvasRenderingContext2DSettings,
+    ) {
+      const entry: (typeof recorded)[number] = {
+        canvas: this,
+        readBack: settings?.willReadFrequently,
+        size: [],
+        text: [],
+        log: [],
+      }
+      recorded.push(entry)
+      let matrix = [1, 0, 0, 1, 0, 0]
+      const own = {
+        ...(context as object),
+        canvas: this,
+        globalCompositeOperation: 'source-over',
+        setTransform: (...values: number[]) => {
+          matrix = values
+        },
+        fillText: (character: string, x: number, y: number) => {
+          entry.size = [this.width, this.height]
+          entry.text.push(character)
+          entry.log.push(
+            `${character} at ${matrix[0]! * x + matrix[4]!},${matrix[3]! * y + matrix[5]!}`,
+          )
+          context.fillText(character, x, y)
+        },
+        clearRect: (_x: number, _y: number, width: number, height: number) => {
+          entry.log.push(`clear ${width}x${height}`)
+        },
+        // Drawn into itself, or a part of another canvas into a slot.
+        drawImage: (source: HTMLCanvasElement, ...box: number[]) => {
+          const [x, y, w, h, slotX, slotY, slotW, slotH] = box as [number, number, ...number[]]
+          entry.log.push(
+            source === this
+              ? `${own.globalCompositeOperation} of itself at ${x},${y} times ${matrix[0]!}`
+              : `canvas ${recorded.findIndex((each) => each.canvas === source)}: ` +
+                  `${w}x${h} at ${x},${y} to ${slotW}x${slotH} at ${slotX},${slotY}`,
+          )
+        },
+        getImageData: (_x: number, _y: number, width: number, height: number) => {
+          entry.log.push(`read ${width}x${height}`)
+          return { data: readPixels(width, height) }
+        },
+      }
+      return own
+    } as never)
+    let readPixels = (width: number, height: number) => new Uint8ClampedArray(width * height * 4)
+    return {
+      recorded,
+      getContext,
+      read: (pixels: typeof readPixels) => {
+        readPixels = pixels
+      },
+    }
+  }
+
+  it('draws magnified text larger on a scratch canvas and averages it into its slot', async () => {
+    const { recorded } = recordCanvases()
+    const { requests, sizes } = mockSlotSizes([
+      ['A', [40, 48]],
+      ['B', [30, 40]],
+    ])
+    const plain = await rasterizeGlyphAtlas(document, requests, {
+      padding: 2,
+      gpuUpload: true,
+      large: layout([], requests),
+    })
+    const [main] = recorded.splice(0)
+    // Text at normal sizes takes one canvas and no copies.
+    expect(recorded).toHaveLength(0)
+    expect(main!.log).toHaveLength(2)
+
+    const atlas: RasterAtlas & MagnifiedRaster = await rasterizeGlyphAtlas(document, requests, {
+      padding: 2,
+      gpuUpload: true,
+      large: layout([requests[0]!], [requests[1]!]),
+    })
+    const [bake, scratch, ...rest] = recorded
+    expect(rest).toHaveLength(0)
+    expect(bake!.text).toEqual(['B'])
+    expect(bake!.log[1]).toBe(main!.log[1])
+    // The same pen position in its slot, four times larger, then halved once and copied at half
+    // its size.
+    const slot = slotRects(atlas, sizes).find((each) => each.w === 40)!
+    const [x, y] = main!.log[0]!.slice('A at '.length).split(',').map(Number)
+    expect(scratch!.log).toEqual([
+      `A at ${(x! - slot.x) * 4},${(y! - slot.y) * 4}`,
+      'copy of itself at 0,0 times 0.5',
+    ])
+    expect(scratch!.size).toEqual([160, 192])
+    expect(bake!.log[0]).toBe(`canvas 1: 80x96 at 0,0 to 40x48 at ${slot.x},${slot.y}`)
+    expect(scratch!.readBack).toBe(bake!.readBack)
+    expect([scratch!.canvas.width, scratch!.canvas.isConnected]).toEqual([0, false])
+    // Slots are those of the plain bake, and the CPU encoders learn which ones to refine.
+    expect(atlas.glyphs).toEqual(plain.glyphs)
+    expect(atlas.magnified!.glyphs.map((each) => each.request.character)).toEqual(['A'])
+    expect('magnified' in plain).toBe(false)
+  })
+
+  it.each([
+    [96, 4],
+    [160, 4],
+    [192, 2],
+    // The sizes that a crowded atlas comes down to.
+    [76, 8],
+    [48, 8],
+    [38, 4],
+    [16, 4],
+  ])(
+    'draws magnified text of a %i px bake %i times larger, 2 by 4 times on a software canvas',
+    async (bakeSize, scale) => {
+      const { requests } = mockSlotSizes([['A', [20, 20]]])
+      for (const gpuUpload of [true, false]) {
+        const { recorded } = recordCanvases()
+        const [columns, rows] = gpuUpload ? [scale, scale] : [2, 4]
+        await rasterizeGlyphAtlas(document, requests, {
+          padding: 2,
+          bakeSize,
+          gpuUpload,
+          large: layout(requests),
+        })
+        const [bake, scratch] = recorded
+        expect(scratch!.readBack).toBe(!gpuUpload)
+        expect(scratch!.size).toEqual([20 * columns, 20 * rows])
+        // Halved on the scratch until the copy into the atlas is the last exact half.
+        const halvings = Math.log2(rows) - 1
+        expect(scratch!.log.slice(1)).toEqual(
+          Array.from({ length: halvings }, () => 'copy of itself at 0,0 times 0.5'),
+        )
+        const [w, h] = [(20 * columns) / 2 ** halvings, (20 * rows) / 2 ** halvings]
+        expect(bake!.log[0]).toBe(`canvas 1: ${w}x${h} at 0,0 to 20x20 at 0,0`)
+      }
+      // Chrome draws text of 162 to 324 pixels from distance fields on a GPU canvas.
+      expect(Math.abs(bakeSize * scale - 243)).toBeGreaterThan(81)
+    },
+  )
+
+  it('takes only the ink of magnified text onto the scratch canvas, side by side', async () => {
+    const { recorded } = recordCanvases()
+    // 40 by 34 and 20 by 24 texels of ink, 11 from the edges of their slots.
+    const { requests } = mockSlotSizes([
+      ['A', [46, 40]],
+      ['B', [26, 30]],
+    ])
+    const atlas: RasterAtlas & MagnifiedRaster = await rasterizeGlyphAtlas(document, requests, {
+      padding: 12,
+      large: layout(requests),
+    })
+    const [a, b] = atlas.magnified!.glyphs
+    expect([a!.width, a!.height, b!.width, b!.height]).toEqual([66, 60, 46, 50])
+    const [bake, scratch] = recorded
+    // Each with four texels around it.
+    expect(scratch!.size).toEqual([(48 + 28) * 2, 42 * 4])
+    expect(scratch!.log).toEqual([
+      `A at ${4 * 2},${37 * 4}`,
+      `B at ${(48 + 4) * 2},${27 * 4}`,
+      'copy of itself at 0,0 times 0.5',
+    ])
+    expect(bake!.log.slice(0, 2)).toEqual([
+      `canvas 1: 48x84 at 0,0 to 48x42 at ${a!.x + 9},${a!.y + 9}`,
+      `canvas 1: 28x64 at 48,0 to 28x32 at ${b!.x + 9},${b!.y + 9}`,
+    ])
+  })
+
+  it('draws magnified East Asian text with two rows for each texel', async () => {
+    const { recorded } = recordCanvases()
+    const { requests } = mockSlotSizes([
+      ['A', [20, 20]],
+      ['漢', [20, 20]],
+      ['漢A', [20, 20]],
+      ['が 한', [20, 20]],
+    ])
+    await rasterizeGlyphAtlas(document, requests, { padding: 2, large: layout(requests) })
+    const [bake, scratch] = recorded
+    expect(scratch!.size).toEqual([80, 80])
+    expect(scratch!.log).toEqual([
+      'が 한 at 6,32',
+      '漢 at 46,32',
+      'clear 80x80',
+      'A at 6,64',
+      '漢A at 46,64',
+      'copy of itself at 0,0 times 0.5',
+    ])
+    // The atlas takes its copies before the scratch changes.
+    expect(bake!.log.map((entry) => entry.split(' to ')[0])).toEqual([
+      'canvas 1: 40x40 at 0,0',
+      'canvas 1: 40x40 at 40,0',
+      'read 1x1',
+      'canvas 1: 20x40 at 0,0',
+      'canvas 1: 20x40 at 20,0',
+    ])
+
+    recorded.length = 0
+    await rasterizeGlyphAtlas(document, requests, {
+      padding: 2,
+      gpuUpload: true,
+      large: layout(requests),
+    })
+    // A GPU canvas draws them all alike, and nothing is read back from it.
+    expect(recorded[1]!.size).toEqual([320, 80])
+    expect(recorded[1]!.log).toHaveLength(5)
+    expect(recorded[0]!.log.filter((entry) => entry.startsWith('read'))).toEqual([])
+  })
+
+  it('magnifies the letters held ready for large text, not those of small text', async () => {
+    const { recorded } = recordCanvases()
+    const { requests } = mockSlotSizes([
+      ['A', [40, 48]],
+      ['B', [40, 40]],
+      ['7', [40, 32]],
+      ['8', [40, 24]],
+    ])
+    const [large, small, ready, other] = requests
+    const body = { ...other!, key: 'body\u00008', font: { ...other!.font, key: 'body' } }
+    const atlas: RasterAtlas & MagnifiedRaster = await rasterizeGlyphAtlas(
+      document,
+      [large!, small!, ready!, body],
+      { padding: 2, large: layout([large!], [small!]) },
+    )
+    expect(recorded[0]!.text).toEqual(['B', '8'])
+    expect(recorded[1]!.text).toEqual(['A', '7'])
+    expect(atlas.magnified!.glyphs.map((each) => each.request.character)).toEqual(['A', '7'])
+  })
+
+  it('leaves small text plain beside SVG shapes, which load the same part', async () => {
+    const { recorded } = recordCanvases()
+    const { requests } = mockSlotSizes([['A', [40, 48]]])
+    for (const method of ['save', 'beginPath', 'rect', 'clip', 'transform', 'restore']) {
+      Object.assign(context, { [method]: vi.fn() })
+    }
+    const shape: GlyphRequest = {
+      ...request,
+      key: 'shape',
+      character: '',
+      shape: { paths: [], box: [1000, 1000], bounds: [0, 0, 100, 100] },
+    }
+    const atlas = await rasterizeGlyphAtlas(document, [...requests, shape], {
+      large: layout([], requests),
+    })
+    expect(atlas.glyphs.has('shape')).toBe(true)
+    expect(recorded.map((each) => each.text)).toEqual([['A']])
+    expect('magnified' in atlas).toBe(false)
+  })
+
+  it('draws magnified text plainly when no scratch canvas is left', async () => {
+    const { recorded, getContext } = recordCanvases()
+    const { requests } = mockSlotSizes([['A', [40, 48]]])
+    const record = getContext.getMockImplementation()!
+    getContext.mockImplementationOnce(record).mockReturnValueOnce(null)
+    const atlas: RasterAtlas & MagnifiedRaster = await rasterizeGlyphAtlas(document, requests, {
+      large: layout(requests),
+    })
+    expect(getContext).toHaveBeenCalledTimes(2)
+    expect(recorded.map((each) => each.text)).toEqual([['A']])
+    expect('magnified' in atlas).toBe(false)
+    expect(document.querySelector('canvas')).toBeNull()
+  })
+
+  it('judges large text by the bake size that a crowded atlas comes down to', async () => {
+    const { recorded } = recordCanvases()
+    // Letters as large as their font: a smaller bake takes less room.
+    measureText.mockImplementation(function (this: CanvasRenderingContext2D) {
+      const size = Number.parseFloat(/[\d.]+px/.exec(this.font)![0])
+      return {
+        width: size,
+        actualBoundingBoxLeft: 0,
+        actualBoundingBoxRight: size,
+        actualBoundingBoxAscent: size,
+        actualBoundingBoxDescent: 0,
+        fontBoundingBoxAscent: size,
+        fontBoundingBoxDescent: 0,
+      }
+    })
+    const font = { ...request.font, canvasFont: '600 96px sans-serif' }
+    const requests = Array.from({ length: 40 }, (_, index) => ({
+      ...glyph(String.fromCharCode(65 + index)),
+      font,
+    }))
+    const [title, ...body] = requests
+    const sized = (each: GlyphRequest, fontSize: number) =>
+      ({ glyphKey: each.key, fontSize }) as GlyphLayout
+    // 160 pixels are under 2.5 times a bake of 96, but over 2.5 times one of 38.
+    const large = {
+      glyphs: [sized(title!, 160), ...body.map((each) => sized(each, 40))],
+      over: 2.5,
+    }
+    const roomy: RasterAtlas & MagnifiedRaster = await rasterizeGlyphAtlas(document, requests, {
+      large,
+    })
+    expect(roomy.bakeSize).toBe(96)
+    expect('magnified' in roomy).toBe(false)
+    recorded.length = 0
+    const crowded: RasterAtlas & MagnifiedRaster = await rasterizeGlyphAtlas(document, requests, {
+      large,
+      maxAtlasSize: 512,
+    })
+    expect(crowded.bakeSize).toBe(38)
+    expect(crowded.magnified!.glyphs.map((each) => each.request.character)).toEqual(['A'])
+    expect(recorded.at(-1)!.text).toEqual(['A'])
+  })
+
+  it('draws a lot of magnified text in strips of 4096 pixels', async () => {
+    const { recorded } = recordCanvases()
+    const { requests } = mockSlotSizes([
+      ['A', [1000, 40]],
+      ['B', [1000, 36]],
+      ['C', [1000, 32]],
+      ['D', [3000, 28]],
+      ['E', [20, 20]],
+    ])
+    const atlas: RasterAtlas & MagnifiedRaster = await rasterizeGlyphAtlas(document, requests, {
+      padding: 2,
+      maxAtlasSize: 4096,
+      large: layout(requests.slice(0, 4), requests.slice(4)),
+    })
+    const [bake, scratch] = recorded
+    expect(bake!.text).toEqual(['E'])
+    // D alone is wider, and gives the scratch its width.
+    expect(scratch!.size).toEqual([6000, 160])
+    const halving = 'copy of itself at 0,0 times 0.5'
+    expect(scratch!.log).toEqual([
+      ...['A at 6,144', 'B at 2006,128', halving, 'clear 6000x160'],
+      ...['C at 6,112', halving, 'clear 6000x160'],
+      ...['D at 6,96', halving],
+    ])
+    const slots = atlas.magnified!.glyphs.map(({ x, y, width, height }, index) => {
+      const left = index === 1 ? 1000 : 0
+      return `canvas 1: ${width}x${height * 2} at ${left},0 to ${width}x${height} at ${x},${y}`
+    })
+    expect(bake!.log.slice(0, 6)).toEqual([
+      ...slots.slice(0, 2),
+      'read 1x1',
+      slots[2],
+      'read 1x1',
+      slots[3],
+    ])
+  })
+
+  it('frees the scratch canvas when magnified text fails or is superseded', async () => {
+    const { recorded } = recordCanvases()
+    const { requests } = mockSlotSizes([['A', [40, 48]]])
+    fillText.mockImplementationOnce(() => {
+      throw new Error('draw failed')
+    })
+    await expect(
+      rasterizeGlyphAtlas(document, requests, { large: layout(requests) }),
+    ).rejects.toThrow('draw failed')
+    const two = mockSlotSizes([
+      ['A', [40, 48]],
+      ['B', [40, 48]],
+    ]).requests
+    const controller = new AbortController()
+    fillText.mockImplementationOnce(() => {
+      controller.abort(new Error('superseded'))
+    })
+    await expect(
+      rasterizeGlyphAtlas(document, two, { large: layout(two), signal: controller.signal }),
+    ).rejects.toThrow('superseded')
+    expect(recorded).toHaveLength(4)
+    for (const { canvas } of recorded) {
+      expect([canvas.width, canvas.height, canvas.isConnected]).toEqual([0, 0, false])
+    }
+  })
+
   it('zeroes temporary raster canvas backing stores right after CPU readback and on error', async () => {
     Object.assign(context, {
       getImageData: vi.fn((_x: number, _y: number, width: number, height: number) => ({
@@ -2490,6 +2875,79 @@ describe('rasterizeGlyphAtlas', () => {
     } finally {
       Object.defineProperty(HTMLCanvasElement.prototype, 'getContext', getContextDesc)
     }
+  })
+
+  it.each([
+    ['its own size', false],
+    ['the larger size it keeps', true],
+  ])('appends magnified text like a full bake on a canvas of %s', async (_size, kept) => {
+    const { recorded, read, getContext } = recordCanvases()
+    const spied = Object.getOwnPropertyDescriptor(HTMLCanvasElement.prototype, 'getContext')!
+    if (kept) {
+      // Native canvases stay between patches, in multiples of 64 pixels.
+      Object.defineProperty(HTMLCanvasElement.prototype, 'getContext', {
+        ...spied,
+        value: function (this: HTMLCanvasElement, ...settings: Parameters<typeof getContext>) {
+          return getContext.apply(this, settings)
+        },
+      })
+      const described = Object.getOwnPropertyDescriptor(Function.prototype, 'toString')!.value as (
+        this: unknown,
+      ) => string
+      vi.spyOn(Function.prototype, 'toString').mockImplementation(function (this: unknown) {
+        return this === HTMLCanvasElement ? '[native code]' : described.call(this)
+      })
+    }
+    const { requests } = mockSlotSizes([
+      ['A', [40, 40]],
+      ['D', [40, 20]],
+      ['E', [30, 20]],
+    ])
+    const base = cpuAtlas(
+      await rasterizeGlyphAtlas(document, requests.slice(0, 1), {
+        padding: 2,
+        appendable: 'headroom',
+      }),
+    )
+    recorded.length = 0
+    // Half-covered ink with a slanted edge, so the refined field differs from the plain one.
+    const ink = (width: number, height: number) => {
+      const pixels = new Uint8ClampedArray(width * height * 4)
+      for (let y = 4; y < height - 4; y++) {
+        for (let x = 4; x < width - 4; x++) {
+          pixels[(y * width + x) * 4 + 3] = Math.max(0, Math.min(255, (x - 8 - y / 3) * 200))
+        }
+      }
+      return pixels
+    }
+    read(ink)
+    const [renderer] = copyingRenderer()
+    const signal = new AbortController().signal
+    const large = layout([requests[1]!], [requests[2]!])
+    const patched = await appendGlyphs(renderer, document, base, requests, {}, signal, large)
+    Object.defineProperty(HTMLCanvasElement.prototype, 'getContext', spied)
+    expect(patched!.glyphs.size).toBe(3)
+    const [patch, scratch] = recorded
+    expect(patch!.size).toEqual(kept ? [64, 64] : [40, 40])
+    expect(patch!.text).toEqual(['E'])
+    expect(scratch!.text).toEqual(['D'])
+    expect(patch!.log).toContain('canvas 1: 40x40 at 0,0 to 40x20 at 0,0')
+
+    // D ends A's row and E starts the next: rows 0-19 and 20-39 of a 40 texel wide patch.
+    const pixels = ink(40, 40)
+    const field = encodeSdfFromRgba(pixels, 40, 40, 2)
+    const plain = field.slice()
+    refineContour(field, pixels, 40, 2, [{ x: 0, y: 0, width: 40, height: 20 }])
+    expect(field).not.toEqual(plain)
+    const bytes = (base.texture.image as { data: Uint8Array }).data
+    for (let y = 0; y < 20; y++) {
+      expect(bytes.slice(y * 80 + 40, y * 80 + 80)).toEqual(field.slice(y * 40, y * 40 + 40))
+      expect(bytes.slice((y + 40) * 80, (y + 40) * 80 + 30)).toEqual(
+        field.slice((y + 20) * 40, (y + 20) * 40 + 30),
+      )
+    }
+    if (kept) patch!.canvas.remove()
+    expect(document.querySelector('canvas')).toBeNull()
   })
 
   it('downscales mixed-atlas colour probes to 32px on non-mocked contexts and keeps full bakeSize for color-only', async () => {

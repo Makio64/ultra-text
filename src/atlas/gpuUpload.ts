@@ -1,17 +1,18 @@
 // Shared upload pool and dispatch loop for Three.js and vanilla WebGPU atlases.
+import type { RasterAtlas } from '../types.js'
 import {
   TILED_SINGLE_UPLOAD_MAX_TEXELS,
+  edtRadius,
   seedRing,
-  shouldUseTiledStrips,
-  type AtlasModeKind,
+  type BuiltJfaPasses,
   type CommonBufferLike,
   type CommonCommandEncoderLike,
   type CommonJfaDeviceLike,
-  type CommonJfaPipelines,
   type CommonPipelineLike,
   type CommonTextureLike,
+  type JfaDeviceCache,
   type JfaPassKind,
-  type UsageGlobals,
+  type JfaPassesKey,
 } from './gpuCommon.js'
 
 const POOL_MAX_PER_CLASS = 2
@@ -27,39 +28,20 @@ export const POOL_STAGING_ROUND = 64
 
 const align4Bytes = (n: number): number => Math.ceil(n / 4) * 4
 
-export function poolSizeClass(size: number, maxBufferSize = Infinity): number {
-  const need = Math.max(256, align4Bytes(size))
-  const pow2 = 2 ** Math.ceil(Math.log2(need))
-  let b = pow2 <= maxBufferSize ? pow2 : need
-  if (b >= 512 * 1024) {
-    b = size <= (b * 11) / 16 ? (b * 11) / 16 : size <= (b * 3) / 4 ? (b * 3) / 4 : b
-  }
-  return b
+export function poolSizeClass(size: number): number {
+  const b = 2 ** Math.ceil(Math.log2(Math.max(256, align4Bytes(size))))
+  if (b < 512 * 1024) return b
+  return size <= (b * 11) / 16 ? (b * 11) / 16 : size <= (b * 3) / 4 ? (b * 3) / 4 : b
 }
+
+type PoolResource = CommonBufferLike | CommonTextureLike
 
 export interface AtlasGpuPoolStats {
-  readonly liveBuffers: number
-  readonly liveTextures: number
-  readonly liveBytes: number
-  readonly idleBytes: number
-  readonly createdBuffers: number
-  readonly createdTextures: number
-  readonly reused: number
-  readonly idle: number
+  /** Buffers and textures lent out. */
   readonly live: number
-}
-
-interface PoolIdleItem {
-  readonly resource: CommonBufferLike | CommonTextureLike
-  readonly key: string
-  readonly bytes: number
-  readonly time: number
-}
-
-interface PoolResourceMeta {
-  readonly key: string
-  readonly bytes: number
-  readonly kind: 'Buffers' | 'Textures'
+  /** Those kept for a later build, and their bytes. */
+  readonly idle: number
+  readonly idleBytes: number
 }
 
 export interface AtlasGpuPool {
@@ -67,157 +49,108 @@ export interface AtlasGpuPool {
   endBuild(transient: readonly { destroy(): void }[], retain: boolean, failed?: boolean): void
   buffer(size: number, usage: number): CommonBufferLike
   uploadTexture(width: number, height: number, format: string, usage: number): CommonTextureLike
+  /** Room for one uniform struct, far smaller than the ring. */
   ringAlloc(bytes: number, usage: number): { buffer: CommonBufferLike; offset: number }
   resetRing(): void
   discardRing(): void
-  give(resource: CommonBufferLike | CommonTextureLike | null | undefined): void
-  discard(resource: CommonBufferLike | CommonTextureLike | null | undefined): void
+  give(resource: PoolResource | null | undefined): void
+  discard(resource: PoolResource | null | undefined): void
   trim(all?: boolean): void
   stats(): AtlasGpuPoolStats
   destroy(): void
 }
 
-export function createGpuPool(
-  device: CommonJfaDeviceLike,
-  options: {
-    readonly now?: () => number
-    readonly setTimer?: (fn: () => void, ms: number) => unknown
-    readonly clearTimer?: (id: unknown) => void
-  } = {},
-): AtlasGpuPool {
-  const now = options.now ?? (() => performance.now())
-  const setTimer = options.setTimer ?? ((fn, ms) => setTimeout(fn, ms))
-  const clearTimer =
-    options.clearTimer ?? ((id) => clearTimeout(id as ReturnType<typeof setTimeout>))
-  const maxBuf = device.limits?.maxBufferSize ?? Infinity
-  const maxStorageBuf = device.limits?.maxStorageBufferBindingSize ?? maxBuf
+export function createGpuPool(device: CommonJfaDeviceLike): AtlasGpuPool {
+  const now = (): number => performance.now()
   const maxDim = device.limits?.maxTextureDimension2D ?? Infinity
-  const ringBytes = Math.min(POOL_RING_BYTES, maxBuf)
+  const ringBytes = Math.min(POOL_RING_BYTES, device.limits?.maxBufferSize ?? Infinity)
   const align = Math.max(256, device.limits?.minUniformBufferOffsetAlignment ?? 256)
 
-  const idle = new Map<string, PoolIdleItem[]>()
-  const meta = new WeakMap<object, PoolResourceMeta>()
-  const counters = {
-    liveBuffers: 0,
-    liveTextures: 0,
-    liveBytes: 0,
-    idleBytes: 0,
-    createdBuffers: 0,
-    createdTextures: 0,
-    reused: 0,
-  }
-  let ringBuffers: CommonBufferLike[] = []
-  let oversizedRing: CommonBufferLike[] = []
+  const idle = new Map<string, { readonly resource: PoolResource; readonly time: number }[]>()
+  const meta = new WeakMap<object, { readonly key: string; readonly bytes: number }>()
+  let live = 0
+  let idleBytes = 0
+  let ring: CommonBufferLike[] = []
   let ringIndex = 0
   let ringOffset = 0
-  let timer: unknown = null
+  let timer: ReturnType<typeof setTimeout> | null = null
   let destroyed = false
   let builds = 0
   let activeBuilds = 0
   let warm = false
   let lastBuildTime = now()
 
-  const lend = (m: PoolResourceMeta, sign: number): void => {
-    counters[`live${m.kind}`] += sign
-    counters.liveBytes += sign * m.bytes
-  }
-
-  const lendOut = <T extends CommonBufferLike | CommonTextureLike>(
-    key: string,
-    bytes: number,
-    kind: PoolResourceMeta['kind'],
-    make: () => T,
-  ): T => {
-    const list = idle.get(key)
-    const item = list?.pop()
-    let resource: T
-    if (item) {
-      if (!list!.length) idle.delete(key)
-      counters.idleBytes -= item.bytes
-      counters.reused++
-      resource = item.resource as T
-    } else {
-      resource = make()
-      meta.set(resource, { key, bytes, kind })
-      counters[`created${kind}`]++
-    }
-    lend(meta.get(resource)!, 1)
+  const lendOut = <T extends PoolResource>(key: string, bytes: number, make: () => T): T => {
+    const item = idle.get(key)?.pop()
+    const resource = item ? (item.resource as T) : make()
+    if (item) idleBytes -= bytes
+    else meta.set(resource, { key, bytes })
+    live++
     return resource
   }
 
+  /** Scratch of a warm pool is rounded up to a common size, so that the next build finds it. */
+  const rounds = (bytes: number): boolean => (warm || builds === 0) && bytes <= POOL_MAX_KEPT_BYTES
+
   const arm = (): void => {
-    if (timer !== null || destroyed || (!idle.size && !warm && builds === 0)) return
-    const id = setTimer(() => {
+    if (timer !== null || destroyed || (!idleBytes && !warm && builds === 0)) return
+    timer = setTimeout(() => {
       timer = null
       trim(false)
     }, POOL_IDLE_TRIM_MS)
-    ;(id as { unref?: () => void } | null)?.unref?.()
-    timer = id
+    ;(timer as { unref?: () => void }).unref?.()
   }
 
   function discardRing(): void {
-    for (const b of ringBuffers) b.destroy()
-    for (const b of oversizedRing) b.destroy()
-    ringBuffers = []
-    oversizedRing = []
+    for (const buffer of ring) buffer.destroy()
+    ring = []
     resetRing()
   }
 
   function resetRing(): void {
-    ringIndex = 0
-    ringOffset = 0
+    ringIndex = ringOffset = 0
   }
 
-  function give(resource: CommonBufferLike | CommonTextureLike | null | undefined): void {
-    if (!resource) return
-    const m = meta.get(resource)
-    const list = m ? (idle.get(m.key) ?? []) : undefined
+  function give(resource: PoolResource | null | undefined): void {
+    const m = resource && meta.get(resource)
+    const list = m && (idle.get(m.key) ?? [])
     if (
-      !m ||
       !list ||
       destroyed ||
       m.bytes > POOL_MAX_KEPT_BYTES ||
       list.length >= POOL_MAX_PER_CLASS ||
-      counters.idleBytes + m.bytes > POOL_MAX_IDLE_BYTES
+      idleBytes + m.bytes > POOL_MAX_IDLE_BYTES
     ) {
       discard(resource)
       return
     }
-    lend(m, -1)
-    list.push({ resource, key: m.key, bytes: m.bytes, time: now() })
+    live--
+    idleBytes += m.bytes
+    list.push({ resource, time: now() })
     idle.set(m.key, list)
-    counters.idleBytes += m.bytes
     arm()
   }
 
-  function discard(resource: CommonBufferLike | CommonTextureLike | null | undefined): void {
+  function discard(resource: PoolResource | null | undefined): void {
     if (!resource) return
-    const m = meta.get(resource)
-    if (m) {
-      lend(m, -1)
-      meta.delete(resource)
-    }
+    if (meta.delete(resource)) live--
     resource.destroy()
   }
 
   function trim(all = true): void {
     const t = now()
+    const isOld = (time: number): boolean => all || t - time >= POOL_IDLE_TRIM_MS
     for (const [key, list] of idle) {
-      const keep = list.filter((item) => {
-        if (!all && t - item.time < POOL_IDLE_TRIM_MS) return true
-        counters.idleBytes -= item.bytes
-        item.resource.destroy()
+      const keep = list.filter(({ resource, time }) => {
+        if (!isOld(time)) return true
+        idleBytes -= meta.get(resource)!.bytes
+        resource.destroy()
         return false
       })
       if (keep.length) idle.set(key, keep)
       else idle.delete(key)
     }
-    if (
-      counters.liveBuffers === 0 &&
-      counters.liveTextures === 0 &&
-      idle.size === 0 &&
-      (all || t - lastBuildTime >= POOL_IDLE_TRIM_MS)
-    ) {
+    if (!live && !idleBytes && isOld(lastBuildTime)) {
       discardRing()
       warm = false
       builds = 0
@@ -229,13 +162,9 @@ export function createGpuPool(
     beginBuild() {
       activeBuilds++
       lastBuildTime = now()
-      if (builds === 0 && !warm && idle.size === 0) {
-        builds = 1
-        return false
-      }
+      warm ||= builds > 0 || idleBytes > 0
       builds++
-      warm = true
-      return true
+      return warm
     },
     endBuild(transient, retain, failed = false) {
       activeBuilds = Math.max(0, activeBuilds - 1)
@@ -247,45 +176,32 @@ export function createGpuPool(
       arm()
     },
     buffer(size, usage) {
-      const bufUsage = (globalThis as UsageGlobals).GPUBufferUsage
-      const isStorage = bufUsage ? (usage & bufUsage.STORAGE) !== 0 : (usage & 128) !== 0
-      const limit = isStorage ? Math.min(maxBuf, maxStorageBuf) : maxBuf
-      const bytes =
-        (warm || builds === 0) && size <= POOL_MAX_KEPT_BYTES
-          ? poolSizeClass(size, limit)
-          : Math.max(256, align4Bytes(size))
-      return lendOut(`b|${usage}|${bytes}`, bytes, 'Buffers', () =>
+      const bytes = rounds(size) ? poolSizeClass(size) : Math.max(256, align4Bytes(size))
+      return lendOut(`b|${usage}|${bytes}`, bytes, () =>
         device.createBuffer({ size: bytes, usage }),
       )
     },
     uploadTexture(width, height, format, usage) {
-      const bpp = format === 'r8unorm' ? 1 : 4
-      const round = (warm || builds === 0) && width * height * bpp <= POOL_MAX_KEPT_BYTES
-      const w = round
-        ? Math.min(maxDim, Math.ceil(width / POOL_STAGING_ROUND) * POOL_STAGING_ROUND)
-        : Math.min(maxDim, width)
-      const h = round
-        ? Math.min(maxDim, Math.ceil(height / POOL_STAGING_ROUND) * POOL_STAGING_ROUND)
-        : Math.min(maxDim, height)
-      return lendOut(`t|${format}|${usage}|${w}|${h}`, w * h * bpp, 'Textures', () =>
+      const texel = format === 'r8unorm' ? 1 : 4
+      const step = rounds(width * height * texel) ? POOL_STAGING_ROUND : 1
+      const side = (length: number): number => Math.min(maxDim, Math.ceil(length / step) * step)
+      const w = side(width)
+      const h = side(height)
+      return lendOut(`t|${format}|${usage}|${w}|${h}`, w * h * texel, () =>
         device.createTexture({ size: [w, h], format, usage }),
       )
     },
     ringAlloc(bytes, usage) {
-      const aligned = Math.ceil(bytes / align) * align
-      const size = aligned <= ringBytes || bytes > ringBytes ? aligned : align4Bytes(bytes)
-      if (size > ringBytes) {
-        const buffer = device.createBuffer({ size, usage })
-        oversizedRing.push(buffer)
-        return { buffer, offset: 0 }
-      }
-      if (ringOffset + size > ringBytes) {
+      if (ringOffset && ringOffset + bytes > ringBytes) {
         ringIndex++
         ringOffset = 0
       }
-      const buffer = (ringBuffers[ringIndex] ??= device.createBuffer({ size: ringBytes, usage }))
+      const buffer = (ring[ringIndex] ??= device.createBuffer({
+        size: Math.max(ringBytes, bytes),
+        usage,
+      }))
       const offset = ringOffset
-      ringOffset += size
+      ringOffset = Math.ceil((offset + bytes) / align) * align
       return { buffer, offset }
     },
     resetRing,
@@ -294,15 +210,13 @@ export function createGpuPool(
     discard,
     trim,
     stats() {
-      let idleCount = 0
-      for (const list of idle.values()) idleCount += list.length
-      return { ...counters, idle: idleCount, live: counters.liveBuffers + counters.liveTextures }
+      return { live, idle: [...idle.values()].flat().length, idleBytes }
     },
     destroy() {
       if (destroyed) return
       trim(true)
       destroyed = true
-      if (timer !== null) clearTimer(timer)
+      if (timer !== null) clearTimeout(timer)
       timer = null
       discardRing()
     },
@@ -346,50 +260,16 @@ const viewOf = (texture: CommonTextureLike, desc?: { mipLevelCount: number }): u
 
 export interface PreparedJfaUpload {
   readonly upload: CommonTextureLike
-  readonly uploadView: unknown
-  readonly strip: boolean
-  readonly alongX: boolean
-  readonly axisLen: number
+  /** Texels of the longer side that one upload covers. */
   readonly tileSpan: number
 }
 
-function writeJfaUniforms(
-  device: CommonJfaDeviceLike,
-  width: number,
-  height: number,
-  pxRange: number,
-  radius: number,
-  paramBytes: 16 | 32,
-  buffers: { COPY_DST: number; UNIFORM: number },
-  pool: AtlasGpuPool,
-  dx = 0,
-  dy = 0,
-  ex = width,
-  ey = height,
-): { buffer: unknown; offset: number; size: number } {
-  const slot = pool.ringAlloc(paramBytes, buffers.UNIFORM | buffers.COPY_DST)
-  jfaParamsI32[0] = width
-  jfaParamsI32[1] = height
-  jfaParamsI32[2] = radius
-  jfaParamsF32[3] = 1 / pxRange
-  jfaParamsI32[4] = dx
-  jfaParamsI32[5] = dy
-  jfaParamsI32[6] = ex
-  jfaParamsI32[7] = ey
-  device.queue.writeBuffer(
-    slot.buffer,
-    slot.offset,
-    paramBytes === 32 ? jfaParamsI32 : jfaShortParams,
-  )
-  return { buffer: slot.buffer, offset: slot.offset, size: paramBytes }
-}
+type JfaRaster = Pick<RasterAtlas, 'canvas' | 'width' | 'height' | 'pxRange'>
 
 function uploadSliceTexture(
   device: CommonJfaDeviceLike,
-  canvas: HTMLCanvasElement,
+  { canvas, width, height }: JfaRaster,
   upload: CommonTextureLike,
-  width: number,
-  height: number,
   strip: boolean,
   dx: number,
   dy: number,
@@ -423,18 +303,15 @@ function uploadSliceTexture(
  */
 export function prepareJfaFirstUpload(
   device: CommonJfaDeviceLike,
-  canvas: HTMLCanvasElement,
-  width: number,
-  height: number,
-  mode: AtlasModeKind,
-  workgroupDim: 8 | 16,
+  raster: JfaRaster,
+  { workgroupDim }: JfaDeviceCache,
+  key: JfaPassesKey,
   transient: { destroy(): void }[],
   textures: { COPY_DST: number; TEXTURE_BINDING: number; RENDER_ATTACHMENT: number },
   pool: AtlasGpuPool,
-  forceStrip = false,
 ): PreparedJfaUpload {
-  const strip =
-    mode === 'tiled12' && (forceStrip || shouldUseTiledStrips(device, mode, width, height))
+  const { width, height } = raster
+  const strip = key === 'tiledStrip'
   const alongX = width > height
   const axisLen = alongX ? width : height
   const stripCount = width * height <= TILED_SINGLE_UPLOAD_MAX_TEXELS ? 1 : 4
@@ -448,78 +325,56 @@ export function prepareJfaFirstUpload(
     textures.TEXTURE_BINDING | textures.COPY_DST | textures.RENDER_ATTACHMENT,
   )
   transient.push(upload)
-  const uploadView = viewOf(upload)
   const ex = alongX ? tileSpan : width
   const ey = alongX ? height : tileSpan
-  uploadSliceTexture(device, canvas, upload, width, height, strip, 0, 0, ex, ey)
-  return { upload, uploadView, strip, alongX, axisLen, tileSpan }
+  uploadSliceTexture(device, raster, upload, strip, 0, 0, ex, ey)
+  return { upload, tileSpan }
 }
 
+/** Encodes the passes of `key` over the raster into level 0 of `output`. */
 export function encodeJfaWork(
   device: CommonJfaDeviceLike,
   encoder: CommonCommandEncoderLike,
-  pipelines: CommonJfaPipelines,
-  canvas: HTMLCanvasElement,
-  width: number,
-  height: number,
-  pxRange: number,
-  radius: number,
+  raster: JfaRaster,
+  cache: JfaDeviceCache,
+  key: JfaPassesKey,
+  passes: BuiltJfaPasses,
   output: CommonTextureLike,
   transient: { destroy(): void }[],
   buffers: { COPY_DST: number; UNIFORM: number; STORAGE: number },
   textures: { COPY_DST: number; TEXTURE_BINDING: number; RENDER_ATTACHMENT: number },
   pool: AtlasGpuPool,
   prepared?: PreparedJfaUpload,
-  forceStrip = false,
-): CommonTextureLike {
-  const { mode, workgroupDim, directStore, layouts } = pipelines
-  const [first, second] = pipelines.passes as readonly [CommonPipelineLike, CommonPipelineLike?]
-  let seed: CommonBufferLike | undefined
+): void {
+  const { width, height, pxRange } = raster
+  const { workgroupDim, directStore } = cache
+  const radius = edtRadius(pxRange)
+  const strip = key === 'tiledStrip'
+  const [first, second] = passes as readonly [CommonPipelineLike, CommonPipelineLike?]
+  const { upload, tileSpan } =
+    prepared ?? prepareJfaFirstUpload(device, raster, cache, key, transient, textures, pool)
+  const uploadView = viewOf(upload)
   const ring = second && seedRing(width, height, radius)
+  const seed = ring && pool.buffer(ring.bytes, buffers.STORAGE)
+  if (seed) transient.push(seed)
   let paramsBinding: { buffer: unknown; offset: number; size: number } | undefined
-  let initial: PreparedJfaUpload
-  try {
-    if (ring) seed = pool.buffer(ring.bytes, buffers.STORAGE)
-    initial =
-      prepared ??
-      prepareJfaFirstUpload(
-        device,
-        canvas,
-        width,
-        height,
-        mode,
-        workgroupDim,
-        transient,
-        textures,
-        pool,
-        forceStrip,
-      )
-  } finally {
-    if (seed) transient.push(seed)
+  const writeUniforms = (bytes: 16 | 32, dx = 0, dy = 0, ex = width, ey = height): void => {
+    const { buffer, offset } = pool.ringAlloc(bytes, buffers.UNIFORM | buffers.COPY_DST)
+    jfaParamsI32.set([width, height, radius, 0, dx, dy, ex, ey])
+    jfaParamsF32[3] = 1 / pxRange
+    device.queue.writeBuffer(buffer, offset, bytes === 32 ? jfaParamsI32 : jfaShortParams)
+    paramsBinding = { buffer, offset, size: bytes }
   }
-  const { upload, uploadView, strip, alongX, axisLen, tileSpan } = initial
-  const bind = (kind: JfaPassKind, pipeline: CommonPipelineLike, r0: unknown, r1?: unknown) => {
-    const entries =
-      r1 !== undefined
-        ? [
-            { binding: 0, resource: paramsBinding },
-            { binding: 1, resource: r0 },
-            { binding: 2, resource: r1 },
-          ]
-        : [
-            { binding: 0, resource: paramsBinding },
-            { binding: 1, resource: r0 },
-          ]
-    return device.createBindGroup({
-      layout: layouts?.group(kind) ?? pipeline.getBindGroupLayout(0),
-      entries,
+  const bind = (kind: JfaPassKind, pipeline: CommonPipelineLike, ...resources: unknown[]) =>
+    device.createBindGroup({
+      layout: cache.group(kind) ?? pipeline.getBindGroupLayout(0),
+      entries: [paramsBinding, ...resources].map((resource, binding) => ({ binding, resource })),
     })
-  }
 
   const finalView = viewOf(output, { mipLevelCount: 1 })
   if (!second || !ring) {
-    const bindKind: JfaPassKind = strip ? 'tiledStrip' : 'tiled'
-    const paramBytes: 16 | 32 = strip ? 32 : 16
+    const alongX = width > height
+    const axisLen = alongX ? width : height
     for (let start = 0; start < axisLen; start += tileSpan) {
       const end = Math.min(axisLen, start + tileSpan)
       const dx = alongX ? start : 0
@@ -529,25 +384,12 @@ export function encodeJfaWork(
       const last = !strip || end >= axisLen
       const enc = last ? encoder : device.createCommandEncoder!()
       const pass = enc.beginComputePass()
-      paramsBinding = writeJfaUniforms(
-        device,
-        width,
-        height,
-        pxRange,
-        radius,
-        paramBytes,
-        buffers,
-        pool,
-        dx,
-        dy,
-        ex,
-        ey,
-      )
+      writeUniforms(strip ? 32 : 16, dx, dy, ex, ey)
       if (start > 0) {
-        uploadSliceTexture(device, canvas, upload, width, height, strip, dx, dy, ex, ey)
+        uploadSliceTexture(device, raster, upload, strip, dx, dy, ex, ey)
       }
       pass.setPipeline(first)
-      pass.setBindGroup(0, bind(bindKind, first, uploadView, finalView))
+      pass.setBindGroup(0, bind(strip ? 'tiledStrip' : 'tiled', first, uploadView, finalView))
       pass.dispatchWorkgroups(
         Math.ceil((ex - dx) / workgroupDim),
         Math.ceil((ey - dy) / workgroupDim),
@@ -555,29 +397,17 @@ export function encodeJfaWork(
       pass.end()
       if (!last) device.queue.submit!([enc.finish!()])
     }
-    return upload
+    return
   }
 
   const seedBinding = { buffer: seed, offset: 0, size: ring.bytes }
-  const rowsPerGroup = mode === 'sep12' ? 4 : 1
+  const rowsPerGroup = key === 'sep12' ? 4 : 1
   const flood = directStore ? encoder.beginComputePass() : undefined
   for (let top = 0, seeded = 0; top < height; top += ring.band) {
     const bottom = Math.min(height, top + ring.band)
     // The second pass reads `radius` rows past the band; the rows before it are still in the ring.
     const seedEnd = Math.min(height, Math.ceil((bottom + radius) / rowsPerGroup) * rowsPerGroup)
-    paramsBinding = writeJfaUniforms(
-      device,
-      width,
-      height,
-      pxRange,
-      radius,
-      32,
-      buffers,
-      pool,
-      seeded,
-      top,
-      ring.mask,
-    )
+    writeUniforms(32, seeded, top, ring.mask)
     // The rows of a short last band can all be in the ring already.
     if (seedEnd > seeded) {
       const horiz = flood ?? encoder.beginComputePass()
@@ -606,5 +436,4 @@ export function encodeJfaWork(
     resolve.end()
   }
   flood?.end()
-  return upload
 }

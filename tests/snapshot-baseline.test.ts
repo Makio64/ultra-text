@@ -56,10 +56,11 @@ function installLayout(boxes: ReadonlyMap<Text, readonly (Box | null)[]>): void 
 }
 
 /** A canvas that measures the font above, rounding at the size it is asked for. */
-function installCanvas(): { readonly sizes: number[]; readonly getContext: unknown } {
+function installCanvas() {
   const sizes: number[] = []
   const context = {
     font: '',
+    lang: 'inherit',
     textAlign: 'left',
     textBaseline: 'alphabetic',
     measureText: (text: string) => {
@@ -75,7 +76,7 @@ function installCanvas(): { readonly sizes: number[]; readonly getContext: unkno
   const getContext = vi
     .spyOn(HTMLCanvasElement.prototype, 'getContext')
     .mockReturnValue(context as unknown as CanvasRenderingContext2D)
-  return { sizes, getContext }
+  return { sizes, context, getContext }
 }
 
 const view = document.defaultView!
@@ -216,11 +217,13 @@ describe('captured baselines', () => {
 
   it("measures a generic family in the font of the text's language, not the page's", () => {
     browser()
-    // One text box height, three fonts: Japanese, the default, and the page's own language.
-    const fonts: Record<'ja' | '' | 'inherit', readonly [number, number]> = {
+    // One text box height, three fonts: Japanese, the default, and the page's own language, which
+    // Firefox also takes for none on an offscreen canvas.
+    const fonts: Record<'ja' | 'und' | 'inherit' | '', readonly [number, number]> = {
       ja: [18, 2],
-      '': [16, 4],
+      und: [16, 4],
       inherit: [11, 9],
+      '': [11, 9],
     }
     const context = {
       font: '',
@@ -379,6 +382,39 @@ describe('captured baselines of shaped and Pretext text', () => {
     browser(2)
     installCanvas()
     const shaped = await collectDomSnapshot(layout([20]), {
+      includeRootBackground: false,
+      textShaping: 'browser',
+    })
+    expect(baselines(shaped)).toEqual([4])
+  })
+
+  it('leaves a shaped run its own descent on a canvas without a language, as in Safari', async () => {
+    browser(2)
+    Reflect.deleteProperty(installCanvas().context, 'lang')
+    const shaped = await collectDomSnapshot(layout([20]), {
+      includeRootBackground: false,
+      textShaping: 'browser',
+    })
+    expect(baselines(shaped)).toEqual([undefined])
+  })
+
+  it("measures a shaped run without a language in none, not in the page's", async () => {
+    browser(2)
+    const context = {
+      font: '',
+      lang: 'inherit',
+      measureText: () => ({
+        width: 24,
+        fontBoundingBoxAscent: 16,
+        fontBoundingBoxDescent: context.lang === 'und' ? 4 : 9,
+      }),
+    }
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(
+      context as unknown as CanvasRenderingContext2D,
+    )
+    const root = layout([20])
+    root.querySelector('p')!.lang = ''
+    const shaped = await collectDomSnapshot(root, {
       includeRootBackground: false,
       textShaping: 'browser',
     })

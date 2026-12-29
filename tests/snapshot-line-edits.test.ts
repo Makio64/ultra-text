@@ -49,8 +49,12 @@ function layOut(paragraph: HTMLElement): Map<Node, Box[]> {
   }
   const align = paragraph.style.textAlign
   const width = paragraph.style.width === 'max-content' ? text.length * CHAR : WIDTH
+  const float = paragraph.querySelector<HTMLElement>('[style*="float"]')
+  const floatHeight = parseFloat(float?.style.height ?? '')
+  const floatWidth = parseFloat(float?.style.width ?? '')
   for (let start = 0, line = 0; start < text.length; line++) {
-    let end = Math.min(text.length, start + WIDTH / CHAR)
+    const available = line * LINE < floatHeight ? WIDTH - floatWidth : WIDTH
+    let end = Math.min(text.length, start + available / CHAR)
     if (end < text.length) end = text.lastIndexOf(' ', end) + 1
     if (end <= start) end = text.indexOf(' ', start) + 1 || text.length
     const length = text.slice(start, end).trimEnd().length
@@ -183,6 +187,18 @@ describe('text moved by an edit elsewhere on its line', () => {
     while (walker.nextNode()) texts.push(walker.currentNode as Text)
     return texts
   }
+
+  it('remeasures later lines when a float grows during an edit on the first line', () => {
+    const root = page(
+      '<i style="float: right; width: 60px; height: 20px"></i><u style="text-decoration-line: underline">one two three four five six seven eight nine ten</u>',
+    )
+    capture(root)
+    root.querySelector('i')!.style.height = '60px'
+    const text = textsOf(root)[0]!
+    text.data = 'O' + text.data.slice(1)
+    const fresh = capture(page(root.firstElementChild!.innerHTML))
+    expect(capture(root).glyphs).toEqual(fresh.glyphs)
+  })
 
   // Text with an emoji is read letter by letter and cached; plain text takes a faster path.
   it.each([

@@ -11,7 +11,12 @@ import type { BuildSdfAtlasOptions, RasterAtlas, SdfAtlas } from '../types.js'
 import type { PreparedCpuWorker } from './cpuWorker.js'
 import type * as CpuSdfModule from './cpuSdf.js'
 import { shouldUseCpuWorker } from './cpuWorkerPolicy.js'
-import { takeRasterRgba, takeRasterSlices, type ShapeRows } from './rasterize.js'
+import {
+  takeRasterRgba,
+  takeRasterSlices,
+  type MagnifiedRaster,
+  type ShapeRows,
+} from './rasterize.js'
 
 let loadedEncoder: typeof CpuSdfModule.encodeSdfFromRgba | undefined
 let loadedSliceEncoder: typeof CpuSdfModule.encodeSdfFromRgbaSlices | undefined
@@ -59,9 +64,12 @@ export async function buildCpuSdfAtlas(
   /** @internal */
   controllerPolicy = false,
 ): Promise<SdfAtlas> {
-  const { width, height, pxRange, bakeSize, glyphs, shapeTop } = raster as RasterAtlas & ShapeRows
+  const { width, height, pxRange, bakeSize, glyphs, shapeTop, magnified } = raster as RasterAtlas &
+    ShapeRows &
+    MagnifiedRaster
   const { signal, mipmaps = false, anisotropy = 1, cpuWorker } = options
   let sdf: Uint8Array | undefined
+  let rgba: Uint8ClampedArray
   try {
     signal?.throwIfAborted()
     const useWorker = controllerPolicy
@@ -73,7 +81,7 @@ export async function buildCpuSdfAtlas(
       : cpuWorker !== false && typeof Worker !== 'undefined'
     const workerImport = useWorker ? loadCpuWorkers() : undefined
     if (workerImport) {
-      let rgba = readPixels(raster)
+      rgba = readPixels(raster)
       try {
         const { encodeInWorker } = await workerImport
         // The worker takes the alpha out of the pixels directly via encodeSdfFromRgba.
@@ -109,12 +117,18 @@ export async function buildCpuSdfAtlas(
         const encodeSlices = loadedSliceEncoder ?? (await pendingEncoder!).encodeSdfFromRgbaSlices
         signal?.throwIfAborted()
         sdf = encodeSlices(slices.top, slices.bottom, width, height, pxRange)
+        rgba = slices.top
       } else {
-        const rgba = readPixels(raster)
+        rgba = readPixels(raster)
         const encode = loadedEncoder ?? (await pendingEncoder!).encodeSdfFromRgba
         signal?.throwIfAborted()
         sdf = encode(rgba, width, height, pxRange)
       }
+    }
+    if (magnified) {
+      // A worker may have taken the pixels it encoded.
+      if (!rgba.byteLength) rgba = readPixels(raster)
+      magnified.refine(sdf, rgba, pxRange)
     }
   } finally {
     preparedWorker?.dispose()

@@ -259,7 +259,7 @@ describe('letters of a ligature shared by elements', () => {
   )
 
   it.each([
-    ['en', ''],
+    ['en', 'und'],
     ['ja', 'ja'],
   ])('measures a generic family in the language of the text: %s', (lang, measured) => {
     installBrowser(ligatures, measured)
@@ -267,6 +267,30 @@ describe('letters of a ligature shared by elements', () => {
     const html = '<a style="font: 20px/1 sans-serif">f</a><b style="font: 20px/1 sans-serif">i</b>x'
     expect(read(html, 'sans-serif', lang)).toEqual(letters)
     expect(readAgain()).toEqual(letters)
+  })
+
+  it('measures one that only the font settings of the text draw', () => {
+    // An offscreen canvas has no such settings, and measures `fi` as two letters.
+    installBrowser({ fi: 17 }, 'none')
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation(function (
+      this: HTMLCanvasElement,
+    ) {
+      const set = () => this.style.getPropertyValue('font-feature-settings') === '"dlig"'
+      return {
+        canvas: this,
+        lang: 'inherit',
+        measureText: (text: string) => ({ width: text === 'fi' && set() ? 17 : text.length * 10 }),
+      } as unknown as CanvasRenderingContext2D
+    } as never)
+    const html = (settings: string) => {
+      const style = `style='font-feature-settings: ${settings}'`
+      return `<a ${style}>f</a><span ${style}>i</span>x`
+    }
+    const letters = ['f@0', 'i@8.5', 'x@17']
+    expect(read(html('"dlig"'))).toEqual(letters)
+    expect(readAgain()).toEqual(letters)
+    // Other settings of the same font are measured on their own.
+    expect(read(html('"tnum"'))).toEqual(['f@0', 'x@17'])
   })
 
   it('underlines each letter over its own width', () => {

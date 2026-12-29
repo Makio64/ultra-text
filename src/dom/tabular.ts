@@ -77,7 +77,7 @@ function anchorKey(anchor: TextAnchor): string {
 function measureDigits(canvas: HTMLCanvasElement, font: FontStyleSnapshot): GlyphRequest[] | null {
   const ctx = canvas.getContext('2d')
   if (!ctx) return null
-  const layoutFont = formatCanvasFont(font.family, font.weight, font.style, font.variant, font.size)
+  const layoutFont = formatCanvasFont(font, font.size)
   const fonts = canvas.ownerDocument.fonts as Partial<FontFaceSet> | undefined
   if (fonts?.check && !fonts.check(layoutFont, DIGITS)) return null
   setCanvasLanguage(ctx, font.language)
@@ -1111,14 +1111,7 @@ export class BatchFlatCapture {
     const rootRect0 = el.getBoundingClientRect()
     const letterSpacing = parsePx(s.letterSpacing, 0, font.size)
     const allowLigF = s.fontVariantLigatures === 'none'
-    const layoutFont = formatCanvasFont(
-      s.fontFamily,
-      s.fontWeight || '400',
-      s.fontStyle || 'normal',
-      s.fontVariant,
-      font.size,
-      familyLanguage(s.fontFamily, el),
-    )
+    const layoutFont = formatCanvasFont(font, font.size, familyLanguage(font.family, el))
     const wt = sharedWidthTables.get(layoutFont)
     if (!wt) return null
     const widths = wt[0]

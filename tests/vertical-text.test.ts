@@ -166,41 +166,94 @@ describe('vertical writing', () => {
     expect(narrow.glyphs.map(({ lineBottom }) => lineBottom)).toEqual([184, 164, 160, 148, 120])
   })
 
-  it('starts a bracket above its box when the browser trims the empty half', () => {
-    installCanvas()
-    // Widths are measured on an OffscreenCanvas, which a browser has and jsdom lacks.
-    vi.stubGlobal(
-      'OffscreenCanvas',
-      class {
-        getContext() {
-          return document.createElement('canvas').getContext('2d')
-        }
-      },
-    )
+  /** Captures a column of text whose letters have boxes of these heights. */
+  const captureColumn = (text: string, css: string, heights: readonly number[]) => {
     const root = document.body.appendChild(document.createElement('section'))
-    root.innerHTML =
-      '<p data-sdf-block style="writing-mode: vertical-rl; font: 20px Test; color: #fff">。「あ</p>'
-    const block = root.firstElementChild as HTMLElement
+    root.innerHTML = `<p data-sdf-block style='writing-mode: vertical-rl; font: 20px Test; ${css}'>${text}</p>`
+    const block = root.firstElementChild!
     for (const element of [root, block]) {
       vi.spyOn(element, 'getBoundingClientRect').mockReturnValue(
         domRect({ left: 0, top: 0, width: 100, height: 200 }),
       )
     }
-    installLayout(
-      new Map([
-        [
-          block.firstChild as Text,
-          [
-            { left: 76, top: 0, width: 24, height: 20 },
-            { left: 76, top: 20, width: 24, height: 10 },
-            { left: 76, top: 30, width: 24, height: 20 },
-          ],
-        ],
-      ]),
-    )
-    const { glyphs } = collectDomSnapshot(root, { includeRootBackground: false })
+    let top = 0
+    const boxes = heights.map((height) => {
+      top += height
+      return { left: 76, top: top - height, width: 24, height }
+    })
+    installLayout(new Map([[block.firstChild as Text, boxes]]))
+    return collectDomSnapshot(root, { includeRootBackground: false })
+  }
+
+  it.each([
     // The bracket is turned, so its pen is the top of its em: 10 above the box.
-    expect(glyphs.map(({ lineBottom }) => lineBottom)).toEqual([184, 190, 154])
+    ['a bracket whose empty half is trimmed', '。「あ', [20, 10, 20], '', [16, 10, 46]],
+    // Their boxes end with the ink.
+    ['a comma and a full stop cut in half', '、。」あ', [10, 10, 10, 20], '', [16, 26, 20, 46]],
+    ['spacing after a letter', 'あ、「', [24, 24, 24], 'letter-spacing: 4px', [16, 40, 48]],
+    // `palt` trims the bracket of a canvas, and not its box in vertical text.
+    [
+      'a bracket that a font setting makes narrow',
+      'あ「あ',
+      [20, 20, 20],
+      'font-feature-settings: "palt"',
+      [16, 30, 56],
+    ],
+    // Here a font of Latin text has the quote.
+    ['a quote with room below it', '“あ', [20, 20], '', [0, 36]],
+    // Both widths have the setting.
+    [
+      'a quote that a font setting makes wider',
+      '“あ',
+      [14, 20],
+      'font-variation-settings: "wght" 900',
+      [0, 30],
+    ],
+  ])('places %s', (_, text, heights, css, pens) => {
+    installCanvas()
+    const context = document.createElement('canvas').getContext('2d')!
+    vi.stubGlobal(
+      'OffscreenCanvas',
+      class {
+        getContext() {
+          return context
+        }
+      },
+    )
+    // A canvas takes such settings from its element.
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation(function (
+      this: HTMLCanvasElement,
+    ) {
+      const setting = (name: string) => this.style.getPropertyValue(`font-${name}-settings`)
+      return {
+        canvas: this,
+        lang: 'inherit',
+        measureText: (text: string) => {
+          const metrics = context.measureText(text)
+          let { width } = metrics
+          if (setting('feature') === '"palt"') width /= 2
+          if (setting('variation') === '"wght" 900') width += 2
+          return Object.assign(metrics, { width })
+        },
+      } as unknown as CanvasRenderingContext2D
+    } as never)
+    const { glyphs } = captureColumn(text, css, heights)
+    // From the top: the baseline of an upright letter is 16 below the start of its em, and the
+    // pen of a turned one where its advance starts.
+    expect(glyphs.map(({ lineBottom }) => 200 - lineBottom)).toEqual(pens)
+  })
+
+  it.each([
+    ['"vert"', 'vertical-rl', 'normal'],
+    // "vkna" draws another letter.
+    ['"palt", "vpal", "vkrn" 0, "vkna"', 'vertical-rl', '"palt","vkna"'],
+    // In a line of text Chrome moves the letters with them, as its canvas does.
+    ['"palt", "vpal"', 'horizontal-tb', '"palt","vpal"'],
+  ])('draws the letters of %s in %s with %s', (features, mode, drawn) => {
+    installCanvas()
+    const css = `font-feature-settings: ${features}; writing-mode: ${mode}`
+    const { requests } = captureColumn('日', css, [20])
+    expect(requests[0]!.font.featureSettings.replaceAll(', ', ',')).toBe(drawn)
   })
 
   it('turns every glyph of sideways-lr text counter-clockwise from the foot of its advance', () => {
