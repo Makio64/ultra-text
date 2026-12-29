@@ -1410,6 +1410,22 @@ const matchLineW = (
   (trailSpace && Math.abs(w + spaceAdvanceCss - target) <= tol) ||
   (letterSpacing !== 0 && Math.abs(w - letterSpacing - target) <= tol)
 
+/** Whether the content of an inline block stood in one line when it was captured. */
+const oneLine = new WeakMap<Element, boolean>()
+
+function standsInOneLine(range: Range, box: Element): boolean {
+  let top = -Infinity
+  let bottom = Infinity
+  range.selectNodeContents(box)
+  for (const rect of range.getClientRects()) {
+    if (rect.width > 0 && rect.height > 0) {
+      top = Math.max(top, rect.top)
+      bottom = Math.min(bottom, rect.bottom)
+    }
+  }
+  return top < bottom
+}
+
 /**
  * @internal Enters text `k` of a block that a live edit lays out again. False if the line may now
  * break at another place before or behind it: only a whole capture tells.
@@ -1430,7 +1446,41 @@ export function enterRun(
       return false
     s[39] = true
   }
+  // An inline block that got its second line, or lost it, ends the line around it or lets it go on.
+  for (let box = run[1]; box !== s[28]; box = box.parentElement!) {
+    const captured = oneLine.get(box)
+    if (captured !== undefined && captured !== standsInOneLine(s[13], box)) return false
+  }
   return true
+}
+
+/**
+ * @internal Whether the space in front of a text takes room, for a text whose first line is one
+ * space wider than its words. After an icon or another box without text, and beside a float or a
+ * raised mark, only the layout tells.
+ */
+export const startsWithSpace = (
+  s: RangeSnapCtx,
+  textNode: Text,
+  first: number,
+  line: DOMRect,
+  space: number,
+): boolean => {
+  const next = textNode.nextSibling as Element | null
+  // The usual first text of a block: the space before the next element of its line takes the room.
+  if (
+    next?.firstChild &&
+    !textNode.previousSibling &&
+    textNode.parentNode === s[28] &&
+    Math.abs(line.left - s[2] - s[32][0] - s[30][2]) < 0.5 &&
+    next.getBoundingClientRect().top < line.top + line.height / 2
+  ) {
+    return false
+  }
+  const range = s[13]
+  range.setEnd(textNode, first + 1)
+  range.setStart(textNode, first)
+  return range.getBoundingClientRect().left - line.left > space / 2
 }
 
 function writeBox5(
@@ -1694,7 +1744,7 @@ export function runFastTextNode(
   const lr0 = clientRects[0]!
   const sharesLinePrev = sharesPrevLine(s, lr0.top, lr0.bottom, lr0.height, sameBlock)
   const leadSpace = leadKind === 1 || (leadKind === 2 && !preLine)
-  const hasLeadGap = leadSpace && !s[37] && (!s[44] || sharesLinePrev)
+  let hasLeadGap = leadSpace && !s[37] && (!s[44] || sharesLinePrev)
   let skipWordKern = kerningNone
   const canCacheGlyphs = canCacheWords && !s[26]
   const it = canCacheGlyphs ? inlineStyleKey(inline) : ''
@@ -1854,6 +1904,17 @@ export function runFastTextNode(
       }
     }
     if (firstOnLine) return false
+    if (
+      leadSpace &&
+      activeLines === 0 &&
+      (hasLeadGap ? s[39] : Math.abs((curW + spaceAdvanceCss) * scale - lrWidth) <= 0.25) &&
+      hasLeadGap !== startsWithSpace(s, textNode, wStartArr[0]!, lr, spaceAdvanceCss)
+    ) {
+      hasLeadGap = !hasLeadGap
+      li = -1
+      wi = 0
+      continue
+    }
     if (
       !matchLineW(curW * scale, lrWidth, 0.25, trailSpace, spaceAdvanceCss * scale, letterSpacing)
     ) {
@@ -3574,11 +3635,14 @@ export function runSlowRangeTextNode(
       const sameBlock = previous?.block === blockIndex
       const emoji = partAscii < 0 && emojiText && isEmojiCandidate(character)
       const sharesLine = sharesPrevLine(s, pTop, pBottom, pHeight, sameBlock)
-      const sameEmojiLine = sharesLine && (emoji || s[48])
+      const sameEmojiLine =
+        sharesLine && (emoji || s[48]) && !s[39] && previous!.fontSize === fontSize
       const lineKey = sameEmojiLine ? s[42] : Math.round(pTop * 4)
       const sequence = st[3](lineKey)
 
-      const lineBottom = sameEmojiLine ? previous!.lineBottom : (rootBottom - pBottom) * invScale
+      // An emoji's own box can reach below its line; that of the letter after it does not.
+      const lineBottom =
+        sameEmojiLine && emoji ? previous!.lineBottom : (rootBottom - pBottom) * invScale
       const lineChanged = sameBlock && previous.lineBottom !== lineBottom
       let kernShift = 0
       let kernCarry = 0
@@ -3757,14 +3821,21 @@ export function computeBlockLayout(
   // like, and a forced break may part paragraphs.
   let line = first
   let pitch = Infinity
+  let under = Infinity
   for (let index = blockStart + 1; index < glyphs.length; index++) {
-    const { lineBottom, breakBefore } = glyphs[index]!
+    const { lineBottom, breakBefore, originX, fontSize } = glyphs[index]!
     const step = line - lineBottom
     if (Math.abs(step) * 2 > cssPitch) {
       if (lineBottom > first) first = lineBottom
-      if (step > 0 && (breakBefore !== 'hard' || step < cssPitch * 1.5)) {
+      // Larger text that goes on beside a mark raised by more than that is still on its line.
+      const mark = glyphs[index - 1]!
+      const back =
+        Math.abs(under - lineBottom) * 2 > cssPitch &&
+        (mark.fontSize >= fontSize || rtl === originX > mark.originX)
+      if (step > 0 && back && (breakBefore !== 'hard' || step < cssPitch * 1.5)) {
         pitch = Math.min(pitch, step)
       }
+      under = line
       line = lineBottom
     }
   }
@@ -4618,6 +4689,7 @@ export function collectDomSnapshotSync(
         ]
       | undefined, // 19
     breaksText?: boolean, // 20
+    isPiece?: boolean, // 21
   ]
   const defaultTextAttr = textSelector === DEFAULT_TEXT_SELECTOR
   const defaultIgnoreAttr = ignoreSelector === DEFAULT_IGNORE_SELECTOR
@@ -5103,6 +5175,21 @@ export function collectDomSnapshotSync(
           )))
   const endsLine = (el: Element, rec = nodeOf(el)): boolean =>
     breaksText(el, rec) && !hasNoBox(el, rec)
+  // An inline block that holds one line is a part of the line around it, whatever boxes are in it.
+  const isPiece = (box: NodeRecord): boolean => {
+    if (box[21] === undefined) {
+      box[21] = boxOf(box[0], box).startsWith('inline-')
+      if (box[21]) oneLine.set(box[0], (box[21] = standsInOneLine(range!, box[0])))
+    }
+    return box[21]
+  }
+  // Whether a text and `other` stand in different boxes of the same flow.
+  const isApart = (from: NodeRecord, other: Element): boolean => {
+    let apart = false
+    for (let box = from; !box[0].contains(other); box = box[1]!)
+      apart = !isInlineBox(box[0], box) || (apart && !isPiece(box))
+    return apart
+  }
 
   const transformSeed = (node: Text, transform: TextTransform): string | undefined =>
     transform.caseMap === 'capitalize' ? precedingCharacter(node, styleOf) : undefined
@@ -5644,7 +5731,10 @@ export function collectDomSnapshotSync(
           }
           let lineOffsetX64 = 0
           let directBlockLineBreak = false
+          // The parent of the text before and the box around that; an inline block with a line end.
+          let last = blockRec
           let textBox: Element = block
+          let endIn: Element | undefined
           let node: Node | null = walker ? walker.nextNode() : block.firstChild
           while (node) {
             if (
@@ -5687,7 +5777,17 @@ export function collectDomSnapshotSync(
               const element = node as Element
               const elRec = nodeOf(element)
               const ends = endsLine(element, elRec)
-              rs[39] ||= ends
+              if (ends) {
+                let box = elRec[1]!
+                while (
+                  box[0] !== block &&
+                  (isInlineBox(box[0], box) ? !isPiece(box) : breaksText(box[0], box))
+                ) {
+                  box = box[1]!
+                }
+                if (box[0] === block) rs[39] = true
+                else if (box[0].contains(last[0])) endIn = box[0]
+              }
               if (pm && !pm.hasFloat && !elRec[3] && !displayNone(element, elRec)) {
                 const fl = styleOf(element, elRec).float
                 if (fl && fl !== 'none') pm.disabled = pm.hasFloat = true
@@ -5763,10 +5863,17 @@ export function collectDomSnapshotSync(
                   // Text of another box than the text before it starts a line.
                   let box = record
                   while (box[0] !== block && isInlineBox(box[0], box)) box = box[1]!
-                  if (box[0] !== textBox) {
+                  if ((endIn || box[0] !== textBox) && /\S/.test(textData)) {
+                    if (
+                      endIn?.contains(parent) ||
+                      isApart(last, record[0]) ||
+                      isApart(record, last[0])
+                    ) {
+                      rs[39] = true
+                      rs[43] = ''
+                    }
                     textBox = box[0]
-                    rs[39] = true
-                    rs[43] = ''
+                    endIn = undefined
                   }
                   if (
                     shown ||
@@ -5796,6 +5903,7 @@ export function collectDomSnapshotSync(
                       runSlowRangeTextNode(rs, inline, textNode, parent, textData, shown, runStart)
                     }
                   }
+                  if (glyphs.length > runStart) last = record
                 }
               }
               if (pm && node.parentNode === block && textNode.data.length > 0) {

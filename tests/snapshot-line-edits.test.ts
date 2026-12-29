@@ -345,6 +345,31 @@ describe('text moved by an edit elsewhere on its line', () => {
     expect(isIncrementalSnapshot(snapshot)).toBe(true)
   })
 
+  it.each(['inline-block', 'inline-flex', 'inline-table'])(
+    'ends the line behind an %s with a block in it only while that takes two lines',
+    (display) => {
+      const options = { includeRootBackground: false }
+      const html = (text: string) =>
+        `ab <span style="display: ${display}"><i style="display: block">${text}</i><i style="display: block"></i></span> cd <b>ef</b>`
+      const root = page(html('one'))
+      let snapshot = capture(root)
+      hydrateCache(snapshot, root, options)
+      // Edits that keep its number of lines need no whole capture.
+      for (const [text, breakBefore, cheap] of [
+        ['one two three fou', 'soft', true],
+        ['one two three four five six sevens', 'hard', false],
+        ['six two three four five six sevens', 'hard', true],
+        ['one two three', 'soft', false],
+      ] as const) {
+        textsOf(root)[1]!.data = text
+        snapshot = collectDomSnapshotIncremental(root, options, snapshot)
+        expect(isIncrementalSnapshot(snapshot)).toBe(cheap)
+        expect(snapshot.glyphs).toEqual(capture(page(html(text))).glyphs)
+        expect(snapshot.glyphs.at(-4)!.breakBefore).toBe(breakBefore)
+      }
+    },
+  )
+
   it.each([
     ['pre-line', false],
     ['normal', true],

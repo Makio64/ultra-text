@@ -60,6 +60,7 @@ import {
   shapedRequestKey,
   shapesClusters,
   sharedReqCaches,
+  startsWithSpace,
   tmplPrefixOf,
   type BlockBox,
   type BlockStyle,
@@ -2321,7 +2322,7 @@ function runSingleBlockIncremental(
             Math.min(lr0.bottom, rs[46]) - Math.max(lr0.top, rs[45]) >
               Math.min(lr0.height, rs[47]) * 0.5
           const leadSpace = word[5] === 1 || (word[5] === 2 && !inline[14])
-          const hasLeadGap = leadSpace && !rs[37] && (!rs[44] || sharesLinePrev)
+          let hasLeadGap = leadSpace && !rs[37] && (!rs[44] || sharesLinePrev)
           const fastFlags =
             (rs[37] ? 1 : 0) | (rs[39] ? 2 : 0) | (sameBlock ? 4 : 0) | (hasLeadGap ? 16 : 0)
           const entryGap = rs[38]
@@ -2383,6 +2384,17 @@ function runSingleBlockIncremental(
               curW += add
               firstOnLine = false
               wi++
+            }
+            if (
+              leadSpace &&
+              li === 0 &&
+              (hasLeadGap ? rs[39] : Math.abs(curW + spaceAdvanceCss - lr.width) <= 0.25) &&
+              hasLeadGap !== startsWithSpace(rs, tn, wStart[0]!, lr, spaceAdvanceCss)
+            ) {
+              hasLeadGap = !hasLeadGap
+              li = -1
+              wi = 0
+              continue
             }
             if (
               firstOnLine ||

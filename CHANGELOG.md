@@ -180,6 +180,12 @@ All notable changes to this project are documented here. The format follows
 - `reflow()` no longer joins lines that a kept newline or the end of a heading had parted, adds no
   space where the browser wrapped after a hyphen, and wraps boxes narrower than one unit, as with
   `pixelsPerUnit: 100`, at their own width.
+- Text after an icon, an image, a checkbox or a badge starts where the page puts it. It could sit
+  one space too far left, and after a float one space too far right.
+- An emoji after larger or smaller text stands where the page puts it. It was a few pixels too high
+  or too low, and with a very tight line height it could sit on the line above.
+- In Firefox the first letter of a link or a bold word after an emoji no longer stands 2 px lower than
+  the rest.
 - Text meant for screen readers only, such as `.sr-only`, and text in folded panels are no longer drawn
   over the page. Observed panels update when a size or grid track transition ends, even when the
   root stays the same size.

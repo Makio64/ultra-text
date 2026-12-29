@@ -106,6 +106,13 @@ function installPerCharacterLayout(boxes: ReadonlyMap<Text, readonly (Box | null
         return domRect(box ?? { left: 0, top: 0, width: 0, height: 0 })
       },
     })
+    Object.defineProperty(range, 'getClientRects', {
+      configurable: true,
+      value: (): DOMRect[] =>
+        [...boxes].flatMap(([node, row]) =>
+          range.intersectsNode(node) ? row.flatMap((box) => (box ? [domRect(box)] : [])) : [],
+        ),
+    })
     return range
   })
 }
@@ -1665,6 +1672,45 @@ describe('collectDomSnapshot', () => {
       expect(snapshot.blocks[0]!.linePitch).toBe(20)
     })
 
+    it.each([
+      ['sup', '', [0, 20, 30]],
+      ['i', '', [0, 20, 30]],
+      ['sup', 'direction: rtl', [30, 20, 0]],
+    ] as const)('takes no line pitch from a highly raised <%s>, %s', (tag, style, at) => {
+      const [ab, mark, cd] = at
+      const snapshot = capture(`ab<${tag}>2</${tag}>cd ef`, style, [
+        [['ab', ab, 14]],
+        [['2', mark, 0]],
+        [
+          ['cd', cd, 14],
+          ['ef', 0, 34],
+        ],
+      ])
+      expect(snapshot.blocks[0]!.linePitch).toBe(20)
+    })
+
+    it('takes no line pitch from larger text beside a raised mark', () => {
+      const { blocks } = capture('<sup style="font-size: 8px">1</sup>ab cd', '', [
+        [['1', 0, 0]],
+        [
+          ['ab', 10, 14],
+          ['cd', 0, 34],
+        ],
+      ])
+      expect(blocks[0]!.linePitch).toBe(20)
+    })
+
+    it.each([
+      ['left-to-right text in a right-to-left block', 'direction: rtl', 16],
+      ['larger text on the next line', '', 8],
+    ])('takes the line pitch of %s', (_name, style, size) => {
+      const { blocks } = capture(`<b style="font-size: ${size}px">ab</b> cd`, style, [
+        [['ab', 180, 0]],
+        [['cd', 170, 30]],
+      ])
+      expect(blocks[0]!.linePitch).toBe(30)
+    })
+
     it.each(['pre-wrap', 'pre-line', 'break-spaces'])('keeps the newlines of %s', (space) => {
       const snapshot = capture('ab\ncd\n\nef', `white-space: ${space}`, [
         [
@@ -1771,6 +1817,23 @@ describe('collectDomSnapshot', () => {
       ['<hr>', 'ab<hr style="display: block; overflow: hidden">cd', two, '/ab!cd'],
     ] as const)('starts one line after %s', (_, html, layout, expected) => {
       expect(marks(capture(html, '', layout))).toBe(expected)
+    })
+
+    const block = (text: string) => `<div style="display: block">${text}</div>`
+    const inline = (html: string) => `<b style="display: inline-block">${html}</b>`
+    it.each([
+      ['before a space', `${inline(block('ab'))} cd`, two, '/ab/cd'],
+      ['before a letter', `${inline(block('ab'))}cd`, two, '/ab/0cd'],
+      ['behind a text', `ab ${inline(block('cd'))}`, two, '/ab/cd'],
+      ['between two', `ab ${inline(block('cd'))} ef`, three, '/ab/cd/ef'],
+    ] as const)('may join an inline block of one line %s', (_, html, layout, expected) => {
+      expect(marks(capture(html, '', layout))).toBe(expected)
+    })
+
+    it('ends the line at an inline block of two lines', () => {
+      const html = `ef ${inline(block('ab') + block('cd'))}`
+      const layout = [[['ef', 0, 20]], [['ab', 30, 0]], [['cd', 30, 20]]] as const
+      expect(marks(capture(html, '', layout))).toBe('/ef!ab!cd')
     })
 
     it('captures the background of a line one pixel high in a block', () => {
@@ -2492,6 +2555,18 @@ describe('emoji cluster capture', () => {
     expect(snapshot.glyphs.map((glyph) => glyph.advance)).toEqual([10, 15, 10])
   })
 
+  it('keeps the word behind an emoji in one piece', () => {
+    const root = fixture('👍 AB', [
+      { left: 0, top: 0, width: 15, height: 26 },
+      null,
+      { left: 15, top: 3, width: 5, height: 20 },
+      { left: 20, top: 3, width: 10, height: 20 },
+      { left: 30, top: 3, width: 10, height: 20 },
+    ])
+    const { glyphs } = collectDomSnapshot(root, { includeRootBackground: false })
+    expect(glyphs.map(({ lineBottom }) => lineBottom)).toEqual([14, 17, 17])
+  })
+
   // A 20-unit line-height under 22-unit text boxes: each line's boxes reach 2 into the next's.
   // The block is 40 wide, so the last word wraps.
   const tight = (left: number, line: number, width = 10) => ({
@@ -2538,6 +2613,25 @@ describe('emoji cluster capture', () => {
     expect(snapshot.glyphs[0]!.advance).toBe(10)
     // 30 is too narrow for 'A' and the emoji, and holds the emoji with 'B'.
     expect(reflowSnapshot(snapshot, 390).glyphs.map(({ originX }) => originX)).toEqual([0, 0, 20])
+  })
+
+  it.each([
+    ['in a block of its own', '<b style="display: block">A</b><b style="display: block">👍</b>', 8],
+    ['above smaller text', '<b style="display: block">👍</b><small>A</small>', 8],
+    ['behind smaller text', '<small style="font-size: 8px">A</small>👍', 3],
+  ])('keeps an emoji on its own line %s', (_, html, top) => {
+    const root = document.body.appendChild(document.createElement('section'))
+    root.innerHTML = `<p data-sdf-block>${html}</p>`
+    for (const element of [root, root.firstElementChild!])
+      setBox(element, { left: 0, top: 0, width: 100, height: 40 })
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT)
+    const boxes = [
+      [{ left: 0, top: 0, width: 10, height: 22 }, null],
+      [{ left: 10, top, width: 10, height: 22 }, null],
+    ]
+    installPerCharacterLayout(new Map(boxes.map((row) => [walker.nextNode() as Text, row])))
+    const { glyphs } = collectDomSnapshot(root, { includeRootBackground: false })
+    expect(glyphs.map(({ lineBottom }) => lineBottom)).toEqual([18, 18 - top])
   })
 
   it('reserves whole extra emoji sequences and preserves reshape and CJK breaks', () => {
@@ -9163,6 +9257,72 @@ describe('dom-reader capture optimizations', () => {
       expect(slowU.originX - slowN.originX).toBe(20)
       expect(slowN.advance).toBe(20)
       expect(slowU.breakBefore).toBe('soft')
+    } finally {
+      env.restore()
+      root.remove()
+    }
+  })
+
+  it.each([
+    ['takes room behind an icon', '<i style="display: inline-block"></i>\n  Save all\n', 30],
+    [
+      'takes none beside a float',
+      '<i style="float: left; display: block">1</i> Save all <b>now</b>',
+      20,
+    ],
+    // `::before { content: ''; display: inline-block; height: 100% }` centres text vertically.
+    ['takes room behind generated content', '\n  Save all\n', 30],
+    ['takes room there before a line break', '\n  Save all\n<br>now', 30],
+    ['takes room there if the next word wraps', '\n  Save all <b>now</b>', 30, 24],
+    ['takes none at the start of a paragraph', '\n  Save all <b>now</b>', 20],
+  ])('asks the layout whether a space in front of a text %s', (_name, html, left, nextTop = 0) => {
+    const env = installNativeEnv()
+    const root = document.body.appendChild(document.createElement('div'))
+    root.style.cssText = 'font: 16px LeadSpaceFont; color: rgb(255, 255, 255)'
+    root.innerHTML = `<p data-sdf-block style="padding-left: 20px">${html}</p>`
+    const text = Array.from(root.firstElementChild!.childNodes).find(
+      (node) => node instanceof Text && node.data.includes('Save'),
+    ) as Text
+    for (const element of [root, root.firstElementChild!])
+      setBox(element, { left: 0, top: 0, width: 600, height: 24 })
+    const next = text.nextElementSibling
+    if (next) setBox(next, { left: nextTop ? 0 : 110, top: nextTop, width: 30, height: 24 })
+    const createRange = document.createRange.bind(document)
+    vi.spyOn(document, 'createRange').mockImplementation(() => {
+      const range = createRange()
+      const read = (at: number, width: number) => ({
+        value: () => {
+          const node = range.startContainer as Text
+          const own = node === text
+          const x = own ? at + (range.startOffset - text.data.search(/\S/)) * 10 : 0
+          const bold = node.parentElement!.localName === 'b'
+          const box = { left: bold && !nextTop ? 110 : 0, top: bold ? nextTop : 0 }
+          return own
+            ? domRect({ left: x, top: 0, width, height: 24 })
+            : domRect({ ...box, width: node.data.length * 10, height: 24 })
+        },
+      })
+      // The line of the text starts at 20 and is one space wider than its words.
+      Object.defineProperties(range, {
+        getBoundingClientRect: read(left, 10),
+        getClientRects: {
+          value: () =>
+            range.startContainer === text
+              ? [domRect({ left: 20, top: 0, width: 90, height: 24 })]
+              : [read(left, 10).value()],
+        },
+      })
+      return range
+    })
+    try {
+      const options = { includeRootBackground: false }
+      let snapshot = withImmutableCapture(() => collectDomSnapshotIncremental(root, options, null))
+      const at = () => snapshot.glyphs.find(({ glyphKey }) => glyphKey.endsWith('S'))!.originX
+      expect(at()).toBe(left)
+      text.data = text.data.replace('all', 'one')
+      snapshot = withImmutableCapture(() => collectDomSnapshotIncremental(root, options, snapshot))
+      expect(isIncrementalSnapshot(snapshot)).toBe(!html.includes('<br>'))
+      expect(at()).toBe(left)
     } finally {
       env.restore()
       root.remove()
