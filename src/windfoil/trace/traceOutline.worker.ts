@@ -59,7 +59,7 @@ export interface TraceWorkerReadyMessage {
 const scope = globalThis as unknown as {
   onmessage: (event: MessageEvent<TraceWorkerRequest | TraceWorkerWarmupMessage>) => void
   postMessage: (
-    value: TraceWorkerPackedResult | TraceWorkerGlyphResult[] | TraceWorkerReadyMessage,
+    value: TraceWorkerPackedResult | TraceWorkerGlyphResult[] | TraceWorkerReadyMessage | null,
     transfer: ArrayBuffer[],
   ) => void
 }
@@ -330,7 +330,12 @@ function processRequest(data: TraceWorkerRequest, post: boolean): void {
       tolerance,
     )
     if (!fitted) {
-      void finishJsFallback(i)
+      // Bundlers copy this file without its lazy fallback, which a sheet too large for WASM needs,
+      // and every sheet if the page's CSP blocks WASM. The main thread traces the sheet then, and
+      // all others too after an empty answer.
+      finishJsFallback(i).catch(() => {
+        if (post) scope.postMessage(wasmRaw ? null : [], [])
+      })
       return
     }
     appendTile(i, fitted.quadratics, fitted.bbox)

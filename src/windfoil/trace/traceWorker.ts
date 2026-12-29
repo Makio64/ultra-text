@@ -40,6 +40,13 @@ type PooledWorker = [
 
 const warmPool: PooledWorker[] = []
 const readyWorkers = new WeakSet<Worker>()
+/** Set when a worker could load no tracer: the others cannot either. */
+let tracerMissing = false
+/** Ends the wait for each sheet that is with a worker. */
+const waiting = new Set<(error: Error) => void>()
+
+/** @internal Whether outlines can be traced in workers, as far as this page has seen. */
+export const traceWorkersWork = (): boolean => typeof Worker !== 'undefined' && !tracerMissing
 
 const isReady = (data: unknown): boolean =>
   Boolean(data && typeof data === 'object' && 'ready' in data)
@@ -124,6 +131,7 @@ export function warmTraceWorkerCount(): number {
 
 /** @internal Terminates any idle pooled outline trace workers. */
 export function disposeTraceWorkerPool(): void {
+  tracerMissing = false
   while (warmPool.length > 0) {
     removeEntry(warmPool[warmPool.length - 1]!, true)
   }
@@ -300,8 +308,8 @@ export function traceSheetInWorker(
     prepared.dispose()
     return Promise.reject(earlyError instanceof Error ? earlyError : new Error(WORKER_FAILED))
   }
-  const owned = prepared?.take() ?? null
-  const ctor = typeof Worker !== 'undefined' ? Worker : null
+  const owned = tracerMissing ? null : (prepared?.take() ?? null)
+  const ctor = traceWorkersWork() ? Worker : null
   if (!ctor && !owned) {
     prepared?.dispose()
     return Promise.reject(new Error('Worker is unavailable'))
@@ -317,10 +325,8 @@ export function traceSheetInWorker(
       return
     }
     const workerCtor = ctor ?? (owned!.constructor as typeof Worker)
-    let settled = false
     const finish = (error?: unknown, result?: TraceWorkerGlyphResult[]): void => {
-      if (settled) return
-      settled = true
+      if (!waiting.delete(finish)) return
       signal?.removeEventListener('abort', abort)
       if (result) {
         releaseWarm(worker, workerCtor)
@@ -333,13 +339,19 @@ export function traceSheetInWorker(
         reject(error)
       }
     }
+    waiting.add(finish)
     const abort = (): void => finish(signal?.reason)
     signal?.addEventListener('abort', abort, { once: true })
     worker.onmessage = (event: MessageEvent<unknown>) => {
       if (isReady(event.data)) return
       const result = unpackResult(event.data, request.tiles.length, request.slugTargetPiecesPerBand)
-      if (!result) finish(new Error('Invalid outline trace worker result'))
-      else finish(undefined, result)
+      if (result) finish(undefined, result)
+      else {
+        const error = new Error('Invalid outline trace worker result')
+        tracerMissing ||= Array.isArray(event.data) && !event.data.length
+        if (tracerMissing) for (const end of waiting) end(error)
+        finish(error)
+      }
     }
     worker.onerror = (event) => {
       event.preventDefault()

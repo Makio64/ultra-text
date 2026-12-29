@@ -1,4 +1,4 @@
-import { verticalForm } from '../dom/vertical.js'
+import { MIRRORED, verticalForm } from '../dom/vertical.js'
 import type { GlyphLayout, GlyphSlot } from '../types.js'
 
 let segmenter: Intl.Segmenter | undefined
@@ -64,8 +64,14 @@ export function createGlyphReveal(
   for (let i = 0; i < result.length; i++) {
     const text = atlas.glyphs.get(snapshot.glyphs[i]!.glyphKey)?.character
     if (!text) throw mismatch()
-    // Vertical text draws the corner punctuation in its vertical form.
-    while (!source.startsWith(text, cursor) && verticalForm(source.charAt(cursor)) !== text) {
+    // Vertical text draws the corner punctuation in its vertical form, right-to-left text the
+    // brackets mirrored.
+    const mirrored = MIRRORED[MIRRORED.indexOf(text) ^ 1]
+    while (
+      !source.startsWith(text, cursor) &&
+      verticalForm(source.charAt(cursor)) !== text &&
+      source.charAt(cursor) !== mirrored
+    ) {
       if (!UNDRAWN.test(source.charAt(cursor))) throw mismatch()
       cursor++
     }

@@ -533,6 +533,25 @@ describe('shape slot drawing variants', () => {
     drawShapeSlot(ctx, measureShape({ ...source, shape: { ...source.shape!, image } }, 100, 4), 100)
     expect(ctx.drawImage).toHaveBeenCalledWith(image, 0, 0, 1000, 500)
   })
+  it('draws a shape and its opacity groups in rows that start elsewhere', () => {
+    mockPath()
+    const ctx = canvasContext()
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation(function (
+      this: HTMLCanvasElement,
+    ) {
+      return canvasContext(this)
+    })
+    const color = [1, 0, 0, 1] as const
+    const group = { ...path, color, opacityGroups: [[0, 0.8]] as const }
+    const measured = { ...measureShape(request([group], true), 100, 4), x: 7, y: 40 }
+    const y = (offset?: number) => {
+      vi.mocked(ctx.setTransform).mockClear()
+      drawShapeSlot(ctx, measured, 100, offset)
+      expect(ctx.drawImage).toHaveBeenLastCalledWith(expect.anything(), 7, 40 + (offset ?? 0))
+      return (vi.mocked(ctx.setTransform).mock.calls[0] as unknown as number[])[5]!
+    }
+    expect(y(-32)).toBe(y() - 32)
+  })
   it('composites each nested opacity group once and releases temporary canvases', () => {
     mockPath()
     const ctx = canvasContext(),

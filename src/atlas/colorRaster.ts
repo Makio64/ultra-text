@@ -194,7 +194,6 @@ function scaleProbeGlyphs(tested: readonly MeasuredGlyph[], probeScale: number):
 type RasterPainter = ReturnType<typeof glyphPainter>
 type InitCanvasFn = (
   readBack: boolean,
-  onShape?: (g: MeasuredGlyph) => void,
   width?: number,
   height?: number,
 ) => readonly [HTMLCanvasElement, CanvasRenderingContext2D, RasterPainter]

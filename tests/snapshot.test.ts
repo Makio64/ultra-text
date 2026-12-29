@@ -3565,6 +3565,8 @@ describe('emoji cluster capture', () => {
           configurable: true,
           value: () => {
             const container = range.startContainer as Text
+            // Right-to-left letters are read from the list of their boxes.
+            if (range.toString().length < container.data.length) rangeBboxCalls++
             return [domRect({ left: 0, top: 0, width: container.data.length * 10, height: 20 })]
           },
         })

@@ -1575,15 +1575,17 @@ export class TextBatch extends Group {
         nextAtlas.width !== prevAtlas.width ||
         nextAtlas.height !== prevAtlas.height ||
         nextAtlas.shapeTop !== prevAtlas.shapeTop ||
-        Boolean(nextAtlas.colorLayer) !== Boolean(prevAtlas.colorLayer) ||
         nextAtlas.colorLayer?.texture !== prevAtlas.colorLayer?.texture
 
+      // A material made while motion is off cannot take one later: the batch is static again, and
+      // the next motion swaps in an animated twin.
+      const animated = this.#an && (!needNewMaterial || isMotionActive(this.#mo))
       if (needNewMaterial) {
         // A custom fill can move live labels. Collect placements only after it returns.
-        nextMaterial = TextBatch.#cm(this.options, nextAtlas, 0, this.#mo, this.#an)
+        nextMaterial = TextBatch.#cm(this.options, nextAtlas, 0, this.#mo, animated)
         throwIfAborted(signal)
       }
-      const built = this.#rg(nextAtlas, this.#mo, this.#an, edits, addition?.placement)
+      const built = this.#rg(nextAtlas, this.#mo, animated, edits, addition?.placement)
       nextGeometry = built.geometry
       if (nextMaterial) nextMaterial.maxSequence.value = built.maxSequence
       const geometryBuildMs = now() - geomStarted
@@ -1598,6 +1600,7 @@ export class TextBatch extends Group {
       }
       this.#pe(edits, fonts)
       this.#at = nextAtlas
+      this.#an = animated
       this.#ap(built, nextMaterial)
 
       this.#us({

@@ -48,12 +48,13 @@ function layOut(paragraph: HTMLElement): Map<Node, Box[]> {
     if (!position) text += data
   }
   const align = paragraph.style.textAlign
+  const width = paragraph.style.width === 'max-content' ? text.length * CHAR : WIDTH
   for (let start = 0, line = 0; start < text.length; line++) {
     let end = Math.min(text.length, start + WIDTH / CHAR)
     if (end < text.length) end = text.lastIndexOf(' ', end) + 1
     if (end <= start) end = text.indexOf(' ', start) + 1 || text.length
     const length = text.slice(start, end).trimEnd().length
-    const free = WIDTH - length * CHAR
+    const free = width - length * CHAR
     const indent = align === 'center' ? free / 2 : align === 'right' ? free : 0
     for (let k = start; k < start + length; k++) {
       const [own, i, rise] = letters[k]!
@@ -69,13 +70,16 @@ const union = (of: readonly Box[]): DOMRect =>
 
 describe('text moved by an edit elsewhere on its line', () => {
   let reads = 0
+  /** How much larger the page shows text than a canvas, which knows nothing of the page. */
+  let zoom = 1
 
   beforeEach(() => {
+    zoom = 1
     // The caches are used in a browser whose canvas and range are native: a bound function says so.
     const context = {
       font: '',
       letterSpacing: '0px',
-      measureText: (text: string) => ({ width: text.length * CHAR }),
+      measureText: (text: string) => ({ width: (text.length * CHAR) / zoom }),
     }
     vi.stubGlobal(
       'OffscreenCanvas',
@@ -99,10 +103,12 @@ describe('text moved by an edit elsewhere on its line', () => {
       const boxes = (): Box[] => {
         reads++
         const paragraph = range.startContainer.parentElement!.closest('p')!
+        const { left, top } = paragraph.getBoundingClientRect()
         return layOut(paragraph)
           .get(range.startContainer)!
           .slice(range.startOffset, range.endOffset)
           .filter(Boolean)
+          .map(([x, y]) => [left + x, top + y])
       }
       Object.defineProperties(range, {
         getBoundingClientRect: { value: () => union(boxes()) },
@@ -135,6 +141,40 @@ describe('text moved by an edit elsewhere on its line', () => {
     const root = document.body.appendChild(document.createElement('section'))
     root.innerHTML = `<p data-sdf-block style="font: 16px ${family}; ${style}">${html}</p>`
     return setHeight(root, 100)
+  }
+  /**
+   * Paragraphs under each other in a box as high as they are, or as high as `fixed`. The first one
+   * stands where `place` puts it, given the end of all the others and that of the text in the first
+   * of them.
+   */
+  const column = (
+    html: string,
+    place: (end: number, firstEnd: number) => DOMRect,
+    fixed?: number,
+    columns = '',
+  ): HTMLElement => {
+    const root = document.body.appendChild(document.createElement('section'))
+    root.style.cssText = `display: block; ${columns}`
+    root.innerHTML = html
+    const [placed, ...flow] = Array.from(root.children) as HTMLElement[]
+    const textHeight = (block: HTMLElement): number =>
+      new Set([...layOut(block).values()].flat().map(([, top]) => top)).size * LINE
+    const endOf = (count: number): number =>
+      flow
+        .slice(0, count)
+        .reduce((end, block) => end + (parseFloat(block.style.height) || textHeight(block)), 0)
+    vi.spyOn(root, 'getBoundingClientRect').mockImplementation(() =>
+      rect(0, 0, WIDTH, fixed ?? endOf(flow.length)),
+    )
+    vi.spyOn(placed!, 'getBoundingClientRect').mockImplementation(() =>
+      place(endOf(flow.length), textHeight(flow[0]!)),
+    )
+    for (const [i, block] of flow.entries()) {
+      vi.spyOn(block, 'getBoundingClientRect').mockImplementation(() =>
+        rect(0, endOf(i), WIDTH, endOf(i + 1) - endOf(i)),
+      )
+    }
+    return root
   }
   const capture = (root: HTMLElement) => collectDomSnapshot(root, { includeRootBackground: false })
   const textsOf = (root: HTMLElement): Text[] => {
@@ -286,6 +326,141 @@ describe('text moved by an edit elsewhere on its line', () => {
     expect(isIncrementalSnapshot(after)).toBe(true)
     const fresh = capture(page(root.firstElementChild!.innerHTML, centred))
     expect(after.glyphs).toEqual(fresh.glyphs)
+  })
+
+  const ABSOLUTE = 'position: absolute'
+  const INLINE = 'display: inline-block'
+  const CELL = 'display: table-cell'
+  const FIXED = `${INLINE}; height: 100px`
+  type Place = (end: number, firstEnd: number) => DOMRect
+  it.each([
+    ['hangs from the bottom', true, ABSOLUTE, '', (end) => rect(0, end - LINE, 100, LINE)],
+    ['stands half way down', true, ABSOLUTE, '', (end) => rect(0, end / 2, 100, LINE)],
+    ['hangs from a later one', true, ABSOLUTE, '', (_, at) => rect(0, at, 100, LINE), 200],
+    ['hangs from the top', true, ABSOLUTE, '', () => rect(0, 0, 100, LINE)],
+    ['reaches from top to bottom', false, ABSOLUTE, '', (end) => rect(0, 0, 100, end)],
+    ['sticks to a window', false, 'position: sticky', '', (end) => rect(0, end - LINE, 200, LINE)],
+    ['floats at the bottom', false, 'float: right', '', (end) => rect(300, end - LINE, 100, LINE)],
+    ['stands on its last line', false, INLINE, INLINE, (_, at) => rect(0, at - LINE, 100, LINE)],
+    ['stands on a line in it', false, INLINE, FIXED, (_, at) => rect(0, at - LINE, 100, LINE)],
+    ['stands on its first line', true, INLINE, INLINE, () => rect(0, 0, 100, LINE)],
+    ['is a cell beside it', false, CELL, CELL, (_, at) => rect(0, at / 2, 100, LINE)],
+  ] as [string, boolean, string, string, Place, number?][])(
+    'places a block before the edited one that %s, without a whole capture: %s',
+    (_name, incremental, style, others, place, fixed) => {
+      const options = { includeRootBackground: false }
+      const root = column(
+        `<p data-sdf-block style="font: 16px Arial; ${style}">note</p>` +
+          `<p data-sdf-block style="font: 16px Arial; ${others}">one two</p>`.repeat(3),
+        place,
+        fixed,
+      )
+      for (const [index, data] of [
+        [1, 'one two one two one two'],
+        [2, 'two one two one two one'],
+        [1, 'one'],
+      ] as const) {
+        const before = withImmutableCapture(() =>
+          collectDomSnapshotIncremental(root, options, null),
+        )
+        textsOf(root)[index]!.data = data
+        const after = withImmutableCapture(() =>
+          collectDomSnapshotIncremental(root, options, before),
+        )
+        expect(after.glyphs).toEqual(capture(column(root.innerHTML, place, fixed)).glyphs)
+        if (incremental) expect(isIncrementalSnapshot(after)).toBe(true)
+      }
+    },
+  )
+
+  it.each([
+    ['moved with an edit', false],
+    ['moved while it was edited', true],
+  ])('draws a label from its cached line where it stands after it %s', (_name, together) => {
+    const options = { includeRootBackground: false }
+    const place: Place = (end) => rect(0, end / 2, 100, LINE)
+    const root = column(
+      `<p data-sdf-block style="font: 16px Arial; ${ABSOLUTE}; left: 0; top: 50%; width: 100px; white-space: nowrap">note</p>` +
+        '<p data-sdf-block style="font: 16px Arial">one two</p>',
+      place,
+    )
+    const update = (snapshot: ReturnType<typeof capture> | null) =>
+      withImmutableCapture(() => collectDomSnapshotIncremental(root, options, snapshot))
+    const [label, text] = textsOf(root) as [Text, Text]
+    const before = update(null)
+    text.data = 'one two one two one two'
+    if (together) label.data = 'memo'
+    const moved = update(before)
+    label.data = 'nota'
+    reads = 0
+    const after = update(moved)
+    expect(reads).toBe(0)
+    expect(isIncrementalSnapshot(moved) && isIncrementalSnapshot(after)).toBe(true)
+    expect(after.glyphs).toEqual(capture(column(root.innerHTML, place)).glyphs)
+  })
+
+  it.each([
+    ['in a scaled or zoomed page', 1.25, 'left: 0', () => 0],
+    ['centred by a translation', 1, 'left: 50%; translate: -50%', (width) => 100 - width / 2],
+    [
+      'centred in a box as wide as it',
+      1,
+      'left: 0; width: max-content; text-align: center',
+      () => 0,
+    ],
+  ] as [string, number, string, (width: number) => number][])(
+    'places the letters of an edited label %s',
+    (_name, scale, style, left) => {
+      zoom = scale
+      const options = { includeRootBackground: false }
+      const label = document.createTextNode('label')
+      const place: Place = () => rect(left(label.length * CHAR), 0, label.length * CHAR, LINE)
+      const html =
+        `<p data-sdf-block style="font: 16px Arial; ${ABSOLUTE}; top: 0; white-space: nowrap; ${style}">label</p>` +
+        '<p data-sdf-block style="font: 16px Arial">one two</p>'
+      const root = column(html, place)
+      const update = (snapshot: ReturnType<typeof capture> | null) =>
+        withImmutableCapture(() => collectDomSnapshotIncremental(root, options, snapshot))
+      root.firstElementChild!.replaceChildren(label)
+      let snapshot = update(null)
+      for (const data of ['a longer label', 'one']) {
+        label.data = data
+        snapshot = update(snapshot)
+        expect(isIncrementalSnapshot(snapshot)).toBe(true)
+        expect(snapshot.glyphs).toEqual(capture(column(root.innerHTML, place)).glyphs)
+      }
+    },
+  )
+
+  it.each(['column-count: 2', 'column-width: 100px'])(
+    'follows a block above the edited one into another column: %s',
+    (columns) => {
+      const options = { includeRootBackground: false }
+      const place: Place = (end) =>
+        end > 2 * LINE ? rect(0, 80, 100, LINE) : rect(100, 0, 100, LINE)
+      const blocks = ['above', 'one two'].map(
+        (text) => `<p data-sdf-block style="font: 16px Arial">${text}</p>`,
+      )
+      const root = column(blocks.join(''), place, 100, columns)
+      const before = withImmutableCapture(() => collectDomSnapshotIncremental(root, options, null))
+      textsOf(root)[1]!.data = 'one two one two one two one two one two one two'
+      const after = withImmutableCapture(() => collectDomSnapshotIncremental(root, options, before))
+      expect(after.glyphs).toEqual(capture(column(root.innerHTML, place, 100, columns)).glyphs)
+    },
+  )
+
+  it('keeps the letters of a block that moved with an edit for the next whole capture', () => {
+    const options = { includeRootBackground: false }
+    const block = '<p data-sdf-block style="font: 16px Arial">'
+    const root = column(`${block}A</p>${block}XYZ</p>${block}one</p>`, () => rect(0, 0, 100, LINE))
+    const update = (snapshot: ReturnType<typeof capture> | null, data: string) => {
+      textsOf(root)[2]!.data = data
+      return withImmutableCapture(() => collectDomSnapshotIncremental(root, options, snapshot))
+    }
+    const moved = update(update(null, 'one'), 'one two one two one two')
+    expect(isIncrementalSnapshot(moved)).toBe(true)
+    const { requests } = update(null, 'two one two one two one')
+    expect(requests.map(({ character }) => character).join('')).toBe('AXYZenotw')
   })
 
   const BIG = '<b style="font-size: 42px">Two</b>'

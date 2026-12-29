@@ -95,10 +95,11 @@ const STYLE_SNAP_PROPS = [
   'overflowY',
   'textDecorationLine',
   'textTransform',
+  'cssFloat',
 ] as const
 type StyleSnapshot = readonly string[]
 
-type NowrapBlockMetrics = readonly [
+type NowrapBlockMetrics = [
   lineRelLeft: number,
   lineRelTop: number,
   lineRelBottom: number,
@@ -108,6 +109,9 @@ type NowrapBlockMetrics = readonly [
   blockRelWidth: number,
   blockRelHeight: number,
   autoWidth: boolean,
+  /** The captured text and its width. 0 once the canvas gave the same. */
+  lineWidth: number,
+  text: string,
 ]
 
 type RootParentMeta = readonly [
@@ -377,6 +381,7 @@ function sameStyleSnap(
   return a[len] === transformOf(el, s)
 }
 
+const isFloat = (style: StyleSnapshot): boolean => !!style[11] && style[11] !== 'none'
 const isAutoOrEmpty = (value: string): boolean => value === 'auto' || value === ''
 
 interface StyleMapLike {
@@ -883,7 +888,11 @@ export function hydrateMultiBlockCache(
               : 0)
         if (
           Math.abs(lineRelLeft - expLeft) <= 0.5 &&
-          (!autoWidth || Math.abs(prevLineW - contentW) <= 0.5)
+          (autoWidth
+            ? Math.abs(prevLineW - contentW) <= 0.5 &&
+              !style.getPropertyValue('translate').includes('%')
+            : // Text that fills its box may have given it its width.
+              blockStyle[8] === 'left' || prevLineW < contentW - 0.5)
         ) {
           nowrap = [
             lineRelLeft,
@@ -895,6 +904,8 @@ export function hydrateMultiBlockCache(
             tmpl[10][2],
             tmpl[10][3],
             autoWidth,
+            autoWidth ? contentW : prevLineW,
+            tmpl[9],
           ]
         }
       }
@@ -1035,6 +1046,16 @@ const kernWords = (
   measure?: ReturnType<typeof createMeasureEnv>[1],
 ): void => kernFastWords(wc, ws, we, ww, xs, cw, lf, ls, w, pw, txt, me[3], measure)
 
+/** The cached line of a label that moved: an edit of the label alone is drawn from it. */
+const movedLine = (line: NowrapBlockMetrics | null, dy: number): NowrapBlockMetrics | null => {
+  if (!line || dy === 0) return line
+  const moved: NowrapBlockMetrics = [...line]
+  moved[1] += dy
+  moved[2] += dy
+  moved[5] += dy
+  return moved
+}
+
 function runZeroLayoutNowrapBlock(
   entry: MultiBlockEntry,
   bi: number,
@@ -1071,29 +1092,36 @@ function runZeroLayoutNowrapBlock(
     color,
     z,
   ] = inline
-  const wordCount = scanFastWords(textData, layoutFont, letterSpacing, widths, asciiWidths, me[2])
-  if (wordCount <= 0 || fastHasConsecSpace) return null
-  kernWords(
-    wordCount,
-    fastWStart,
-    fastWEnd,
-    fastWWidth,
-    fastXs,
-    fastCharW,
-    layoutFont,
-    letterSpacing,
-    widths,
-    pairWidths,
-    textData,
-    me,
-    me[6]() ? me[1] : undefined,
-  )
-
   const spaceCss =
     asciiWidths[32]! >= 0 ? asciiWidths[32]! : (asciiWidths[32] = me[1](layoutFont, ' '))
   const spaceAdvanceCss = spaceCss + letterSpacing
-  let lineW = (wordCount - 1) * spaceAdvanceCss
-  for (let w = 0; w < wordCount; w++) lineW += fastWWidth[w]!
+  let wordCount = 0
+  const widthOf = (text: string): number => {
+    wordCount = scanFastWords(text, layoutFont, letterSpacing, widths, asciiWidths, me[2])
+    if (wordCount <= 0 || fastHasConsecSpace) return 0
+    kernWords(
+      wordCount,
+      fastWStart,
+      fastWEnd,
+      fastWWidth,
+      fastXs,
+      fastCharW,
+      layoutFont,
+      letterSpacing,
+      widths,
+      pairWidths,
+      text,
+      me,
+      me[6]() ? me[1] : undefined,
+    )
+    let width = (wordCount - 1) * spaceAdvanceCss
+    for (let w = 0; w < wordCount; w++) width += fastWWidth[w]!
+    return width
+  }
+  // The canvas knows no scale and no zoom: where it gives another width, the page has to be read.
+  if (m[9] && Math.abs(widthOf(m[10]) - m[9]) > 0.05) return (entry[21] = null)
+  m[9] = 0
+  const lineW = widthOf(textData)
   if (lineW <= 0) return null
 
   const bs = entry[13]
@@ -1248,7 +1276,7 @@ function buildInlineFromStyle(
     cssColorToSrgba(document, style.color, opacity),
     textDepth,
     null,
-    `${layoutFont}|${spacing}|${wordSpacing}`,
+    `${layoutFont}|${spacing}|${wordSpacing}|${style.direction}`,
   ]
 }
 
@@ -1890,7 +1918,6 @@ function setTmplSlice(
         : cloneGlyphSlice(glyphs, start, end, clip)
       : []
   tmpl[3] = undefined
-  tmpl[4] = undefined
   tmpl[5] = 0
   tmpl[6] = len
 }
@@ -3217,12 +3244,12 @@ export function collectDomSnapshotIncremental(
   if (hasInFlowDirty) {
     dirtyBoxes = new Map()
     let allDirtySameBox = dRootH === 0
-    let noFloatDirty = true
+    // An edit in a line, a table row or a float can move what stands before it.
+    let stackedDirty = true
     for (const bi of dirtyIndices) {
       const entry = entries[bi]!
       const prevBox = entry[19]
-      const fl = (entry[20] ?? view.getComputedStyle(entry[0])).cssFloat
-      if (fl && fl !== 'none') noFloatDirty = false
+      if (isFloat(entry[14]) || /inline|table-|ruby/.test(entry[14][0]!)) stackedDirty = false
       const rect = entry[0].getBoundingClientRect()
       if (rect.width <= 0 || rect.height <= 0) return fullCapture()
       const relLeft = rect.left - rootLeft
@@ -3242,18 +3269,20 @@ export function collectDomSnapshotIncremental(
       dirtyBoxes.set(bi, rect)
     }
     const isHorizBlockRoot =
-      noFloatDirty &&
+      stackedDirty &&
       !!rootStyle &&
       (rootStyle.display === 'block' || rootStyle.display === 'flow-root') &&
-      (!rootStyle.columnCount || rootStyle.columnCount === 'auto') &&
+      [rootStyle.columnCount, rootStyle.columnWidth].every((v) => !v || v === 'auto') &&
       !verticalMode(rootStyle.writingMode, rootStyle.textOrientation)
     if (!allDirtySameBox || !isHorizBlockRoot) {
       blockDys = new Float64Array(blockCount)
       let expectedDy = 0
-      const startI = isHorizBlockRoot ? dirtyIndices[0]! : 0
+      const firstDirty = isHorizBlockRoot ? dirtyIndices[0]! : 0
       let dPtr = 0
-      for (let i = startI; i < blockCount; i++) {
+      for (let i = 0; i < blockCount; i++) {
         const entry = entries[i]!
+        // What stands above the edit stays, but a positioned block or a float can follow the height.
+        if (i < firstDirty && entry[14][3] === 'static' && !isFloat(entry[14])) continue
         const prevBox = entry[19]
         const isDirty = dPtr < dirtyIndices.length && dirtyIndices[dPtr] === i
         const rect = isDirty ? dirtyBoxes.get(i)! : entry[0].getBoundingClientRect()
@@ -3270,7 +3299,7 @@ export function collectDomSnapshotIncremental(
           relLeft !== prevBox[0] ||
           rect.width !== prevBox[2] ||
           rect.height !== prevBox[3] ||
-          ((!entry[8] || dy !== 0) && Math.abs(dy - expectedDy) >= 0.02)
+          (!entry[8] && Math.abs(dy - expectedDy) >= 0.02)
         ) {
           return fullCapture()
         }
@@ -3527,6 +3556,7 @@ export function collectDomSnapshotIncremental(
     updatedEntry[17] = occ
     updatedEntry[18] = odc
     updatedEntry[19] = rel
+    updatedEntry[21] = movedLine(prevEntry[21], rel[1] - prevEntry[19][1])
     updatedEntry[23] = language ?? prevEntry[23]
     const prevTmpl = cachedBlockTemplates.get(prevEntry[0])
     if (prevTmpl) {
@@ -3636,6 +3666,7 @@ export function collectDomSnapshotIncremental(
         if (dy !== 0) {
           const pb = prevEntry[19]
           shiftedEntry[19] = [pb[0], pb[1] + dy, pb[2], pb[3]]
+          shiftedEntry[21] = movedLine(prevEntry[21], dy)
         }
         nextEntries[i] = shiftedEntry
       }

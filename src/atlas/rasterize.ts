@@ -371,7 +371,8 @@ export function glyphPainter(
   context: CanvasRenderingContext2D,
   shaping: ShapingContext | undefined,
   signal: AbortSignal | undefined,
-  drawShape?: (glyph: MeasuredGlyph) => void,
+  shapes?: typeof ShapeRasterModule,
+  bakeSize?: number,
 ): {
   draw(glyph: MeasuredGlyph, text: boolean, fill?: string, offsetY?: number): void
   reset(): void
@@ -399,7 +400,7 @@ export function glyphPainter(
         lastFill = targetFill
       }
       if (glyph.request.shape) {
-        drawShape!(glyph)
+        shapes!.drawShapeSlot(context, glyph, bakeSize!, offsetY)
         lastFill = ''
         return
       }
@@ -1160,19 +1161,14 @@ function rasterizeLoaded(
   let canvas: HTMLCanvasElement | null = null
   let context: CanvasRenderingContext2D | null = null
   let painter: ReturnType<typeof glyphPainter> | undefined
-  const initCanvas = (
-    readBack: boolean,
-    onShape?: (g: MeasuredGlyph) => void,
-    width?: number,
-    height?: number,
-  ) => {
+  const initCanvas = (readBack: boolean, width?: number, height?: number) => {
     const c = createCanvas(document)
     try {
       if (width !== undefined) c.width = width
       if (height !== undefined) c.height = height
       const ctx = c.getContext('2d', { willReadFrequently: readBack })
       if (!ctx) throw new Error('rasterizeGlyphAtlas: Canvas 2D is unavailable')
-      return [c, ctx, glyphPainter(ctx, shaping, options.signal, onShape)] as const
+      return [c, ctx, glyphPainter(ctx, shaping, options.signal, shapes, bakeSize)] as const
     } catch (error) {
       releaseCanvas(c)
       throw error
@@ -1180,14 +1176,7 @@ function rasterizeLoaded(
   }
   const ensureMainCanvas = (width?: number, height?: number): void => {
     if (canvas) return
-    ;[canvas, context, painter] = initCanvas(
-      softwareMain,
-      (g) => {
-        shapes!.drawShapeSlot(context!, g, bakeSize)
-      },
-      width,
-      height,
-    )
+    ;[canvas, context, painter] = initCanvas(softwareMain, width, height)
   }
   const color = needsColor
     ? colorRasterModule!.createColorRaster(

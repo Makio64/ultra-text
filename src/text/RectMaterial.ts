@@ -19,6 +19,7 @@ import {
   min,
   mix,
   positionGeometry,
+  positionPrevious,
   smoothstep,
   uniform,
   varying,
@@ -27,7 +28,7 @@ import {
   vec4,
 } from 'three/tsl'
 
-import { srgbAttributeToWorking } from './GlyphTextMaterial.js'
+import { srgbAttributeToWorking, writesVelocity } from './GlyphTextMaterial.js'
 
 class CssShadowLightingModel extends LightingModel {
   readonly v = float(1).toVar('ultraSdfShadowVisibility')
@@ -117,12 +118,13 @@ export function createRectMaterial(lit: boolean, shadowFloor = 0.24): NodeMateri
     'either',
   )
 
-  material.positionNode = Fn<Node<'vec3'>>((): Node<'vec3'> => {
+  material.positionNode = Fn<Node<'vec3'>>((builder: NodeBuilder): Node<'vec3'> => {
     const quad = positionGeometry.xy
     const size = rect.zw.sub(rect.xy).toConst()
     localUv.assign(quad.sub(0.5).mul(size))
-    const transformed = rect.xy.add(size.mul(quad))
-    return vec3(transformed, z)
+    const place = vec3(rect.xy.add(size.mul(quad)), z)
+    if (writesVelocity(builder)) positionPrevious.assign(place)
+    return place
   })()
 
   const point = abs(localUv).sub(sizeVarying).toConst()

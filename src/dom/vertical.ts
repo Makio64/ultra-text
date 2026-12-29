@@ -35,3 +35,9 @@ export const verticalTurn = (mode: number, cluster: string): 0 | 90 | -90 =>
 
 /** @internal What an upright cluster draws: its vertical form, where it has one. */
 export const verticalForm = (cluster: string): string => VERTICAL_FORMS[cluster] ?? cluster
+
+/**
+ * @internal What a browser draws mirrored in right-to-left text. The two of a pair stand side by
+ * side.
+ */
+export const MIRRORED = '()[]{}<>«»‹›≤≥'

@@ -1416,6 +1416,75 @@ describe('rasterizeGlyphAtlas', () => {
     expect(warm.glyphs.get('icon')!.color).toBe(false)
   })
 
+  it.each([
+    ['alone', []],
+    ['beside an emoji', [{ ...request, key: 'emoji', character: '👨‍👩‍👧' }]],
+  ])('draws a bitmap shape %s on the canvas of the colour band', async (_name, beside) => {
+    vi.stubGlobal(
+      'Path2D',
+      class {
+        constructor(readonly d?: string) {}
+      },
+    )
+    let fills: { readable: boolean; x: number; y: number }[] = []
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation(function (
+      this: HTMLCanvasElement,
+      _type: string,
+      options?: CanvasRenderingContext2DSettings,
+    ) {
+      let place = { x: 0, y: 0 }
+      return {
+        canvas: this,
+        // Ink that ignores the fill: the shape and the emoji have colours of their own.
+        getImageData: (_x: number, _y: number, width: number, height: number) => {
+          const data = new Uint8ClampedArray(width * height * 4)
+          for (let i = 0; i < data.length; i += 4) data.set([40, 120, 220, 255], i)
+          return { data }
+        },
+        clearRect: vi.fn(),
+        drawImage: vi.fn(),
+        fillText,
+        measureText,
+        save: vi.fn(),
+        restore: vi.fn(),
+        setTransform: (...matrix: number[]) => {
+          place = { x: matrix[4]!, y: matrix[5]! }
+        },
+        beginPath: vi.fn(),
+        rect: vi.fn(),
+        clip: vi.fn(),
+        transform: vi.fn(),
+        fill: () => fills.push({ readable: options?.willReadFrequently === true, ...place }),
+      }
+    } as never)
+    const icon: GlyphRequest = {
+      ...request,
+      key: 'icon',
+      character: '',
+      shape: {
+        paths: [{ d: 'M0 0h10v10z', transform: [1, 0, 0, 1, 0, 0], color: [1, 0, 0, 1] }],
+        box: [1000, 1000],
+        bounds: [0, 0, 300, 300],
+        bitmap: true,
+      },
+    }
+    const bake = async (gpuUpload: boolean) => {
+      fills = []
+      const requests = [glyph('A'), ...beside, icon]
+      const atlas = await rasterizeGlyphAtlas(document, requests, { padding: 4, gpuUpload })
+      expect(atlas.glyphs.get('icon')!.color).toBe(true)
+      return { top: atlas.colorBand!.top, fills }
+    }
+    const cpu = await bake(false)
+    const gpu = await bake(true)
+    expect(gpu.top).toBe(cpu.top)
+    expect(gpu.top).toBeGreaterThan(0)
+    // Once in black and once in white. The canvas for the GPU is never read, so its colour band is
+    // drawn on another one, which starts at the first row of the band.
+    expect(cpu.fills).toHaveLength(2)
+    expect(gpu.fills).toEqual(cpu.fills.map((at) => ({ ...at, y: at.y - gpu.top })))
+  })
+
   it('probes non-emoji candidates like © on a dedicated zeroed CPU scratch canvas when gpuUpload is true', async () => {
     const sign = { ...request, key: 'sign', character: '©' }
     const created: {

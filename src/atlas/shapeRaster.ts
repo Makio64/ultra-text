@@ -36,8 +36,10 @@ export function drawShapeSlot(
   context: CanvasRenderingContext2D,
   glyph: MeasuredGlyph,
   bakeSize: number,
+  offsetY = 0,
 ): void {
   const shape = glyph.request.shape!
+  const top = glyph.y + offsetY
   const scale = bakeSize / 1000
   const prepare = (target: CanvasRenderingContext2D, x: number, y: number) => {
     target.setTransform(
@@ -99,7 +101,7 @@ export function drawShapeSlot(
   }
   context.save()
   try {
-    prepare(context, glyph.x, glyph.y)
+    prepare(context, glyph.x, top)
     if (shape.image) context.drawImage(shape.image, 0, 0, ...shape.box)
     else if (shape.bitmap && shape.paths.some((path) => path.opacityGroups?.length)) {
       // Canvas applies opacity to each paint. Isolate SVG element/group opacity so
@@ -112,11 +114,7 @@ export function drawShapeSlot(
         try {
           parent.setTransform(1, 0, 0, 1, 0, 0)
           parent.globalAlpha = group.alpha
-          parent.drawImage(
-            group.context.canvas,
-            stack.length ? 0 : glyph.x,
-            stack.length ? 0 : glyph.y,
-          )
+          parent.drawImage(group.context.canvas, stack.length ? 0 : glyph.x, stack.length ? 0 : top)
         } finally {
           parent.restore()
           group.context.canvas.width = group.context.canvas.height = 0

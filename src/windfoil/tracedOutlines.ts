@@ -27,6 +27,7 @@ const loadOutlineMod = (): Promise<typeof OutlineMod> =>
 import {
   prepareTraceWorker,
   traceSheetInWorker,
+  traceWorkersWork,
   warmTraceWorkerCount,
   type PreparedTraceWorker,
 } from './trace/traceWorker.js'
@@ -67,7 +68,7 @@ function isMockedCanvas(document?: Document): boolean {
 }
 
 const canUseWorkers = (document?: Document): boolean =>
-  typeof Worker !== 'undefined' && !(document && isMockedCanvas(document))
+  traceWorkersWork() && !(document && isMockedCanvas(document))
 
 const maxTraceShards = (): number =>
   Math.max(

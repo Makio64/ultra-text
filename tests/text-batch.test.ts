@@ -608,6 +608,16 @@ describe('TextBatch', () => {
     batch.dispose()
   })
 
+  it('empties a label that is empty already as the first edit of a page', async () => {
+    vi.resetModules()
+    const { TextBatch: Fresh } = await import('../src/dom/TextBatch.js')
+    const batch = await Fresh.create(makeRenderer(), [{ text: 'A' }, { text: '' }])
+    await batch.setText(1, '')
+    await batch.setText(1, 'B')
+    expect(batch.stats.glyphs).toBe(2)
+    batch.dispose()
+  })
+
   it.each(['1', '09'])(
     'falls back for a proportional digit or kerned pair (%s)',
     async (sample) => {
@@ -1750,6 +1760,45 @@ describe('TextBatch', () => {
     mocks.buildAtlas.mockResolvedValueOnce(repackedAtlas)
     await batch.setText(2, 'Ω')
     expect([uvX(0), uvX(1), uvX(2), uvX(3), uvX(4)]).toEqual([0, 5, 2, 1, 0])
+    batch.dispose()
+  })
+
+  it.each([
+    ['a batch created still', undefined],
+    ['a batch created moving', { mode: 'offset', strength: 4 } as const],
+  ])('takes motion again when new letters came while it was off, in %s', async (_name, motion) => {
+    const batch = await TextBatch.create(
+      makeRenderer(),
+      [{ text: 'A' }, { text: 'B' }],
+      motion ? { motion } : {},
+    )
+    if (!motion) batch.setMotion({ mode: 'offset', strength: 4 })
+    batch.setMotion({ mode: 'none' })
+
+    const repacked = makeAtlas(['A', 'B', 'C'])
+    mocks.buildAtlas.mockResolvedValueOnce(repacked)
+    await batch.setText(0, 'C')
+    expect(batch.atlasTexture).toBe(repacked.texture)
+    // The new material is a still one, and the batch treats it so: edits patch in place again.
+    const still = batch.mesh.geometry
+    await batch.setText(1, 'A')
+    expect(batch.mesh.geometry).toBe(still)
+
+    batch.setMotion({ strength: 6 })
+    batch.setMotion({ mode: 'slide-up' })
+    let { material } = batch.mesh
+    expect(material.animated).toBe(true)
+    expect(material.motionMode.value).toBe(4)
+    expect(material.motionStrength.value).toBe(6)
+    expect(batch.mesh.geometry.hasAttribute('sdfClip')).toBe(true)
+
+    // Letters that come while it moves keep it moving, and it can still change.
+    mocks.buildAtlas.mockResolvedValueOnce(makeAtlas(['A', 'B', 'C', 'D']))
+    await batch.setText(1, 'D')
+    batch.setMotion({ mode: 'scale' })
+    material = batch.mesh.material
+    expect(material.animated).toBe(true)
+    expect(material.motionMode.value).toBe(2)
     batch.dispose()
   })
 

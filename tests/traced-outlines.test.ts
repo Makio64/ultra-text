@@ -1597,6 +1597,76 @@ describe('outline trace worker pool & sharding', () => {
     expect(wasmOut.slug).toEqual(jsOut.slug)
   })
 
+  it.each([
+    ['WASM is blocked', true],
+    ['a sheet is too large for WASM', false],
+  ])('traces on the main thread if a worker lacks its lazy tracer and %s', async (_, blocked) => {
+    const original = Object.getOwnPropertyDescriptor(HTMLCanvasElement.prototype, 'getContext')!
+    installFakeGlyphCanvas(glyphs)
+    // The tracer starts no worker while `getContext` is a spy.
+    const spied = Reflect.get(HTMLCanvasElement.prototype, 'getContext') as (
+      this: HTMLCanvasElement,
+      ...args: unknown[]
+    ) => unknown
+    Object.defineProperty(HTMLCanvasElement.prototype, 'getContext', {
+      ...original,
+      value: function (this: HTMLCanvasElement, ...args: unknown[]) {
+        return spied.apply(this, args)
+      },
+    })
+    try {
+      const trace = (characters: string, worker?: boolean) => {
+        const tracer = createTracedOutlineProvider(document, worker === false ? { worker } : {})
+        const scope = signal()
+        return Promise.all(
+          Array.from(characters, (ch) => Promise.resolve(tracer.provider(request(ch), scope))),
+        )
+      }
+      const expected = await trace('HIJ©', false)
+
+      // Bundlers copy the worker file without its lazy chunk.
+      vi.doMock('../src/windfoil/trace/outline.js', () => {
+        throw new Error('404')
+      })
+      if (blocked) vi.stubGlobal('WebAssembly', undefined)
+      else
+        vi.doMock('../src/windfoil/trace/traceWorkerWasm.js', () => ({
+          createWorkerWasmTracer: () => ({ loadSheet: () => false }),
+        }))
+      vi.stubGlobal('onmessage', null)
+      let reply: (value: unknown) => void = () => undefined
+      vi.stubGlobal('postMessage', (value: unknown) => {
+        reply(value)
+      })
+      vi.resetModules()
+      await import('../src/windfoil/trace/traceOutline.worker.js')
+      const handler = (globalThis as unknown as { onmessage: (event: { data: unknown }) => void })
+        .onmessage
+      class LoneWorker extends FakeTraceWorker {
+        override postMessage = vi.fn((data: unknown, transfer: Transferable[]) => {
+          const copy = structuredClone(data, { transfer })
+          // Where WASM is blocked, only the first worker answers.
+          if (blocked && FakeTraceWorker.instances[0] !== this) return
+          reply = (value) => this.onmessage?.(new MessageEvent('message', { data: value }))
+          handler({ data: copy })
+        })
+      }
+      FakeTraceWorker.instances = []
+      vi.stubGlobal('Worker', LoneWorker)
+      handler({ data: { warmup: true } })
+      expect((await Promise.all([trace('HI'), trace('J©')])).flat()).toEqual(expected)
+      expect(FakeTraceWorker.instances).toHaveLength(2)
+
+      // Later texts start another worker unless none can trace.
+      expect(await trace('J©')).toEqual(expected.slice(2))
+      expect(FakeTraceWorker.instances).toHaveLength(blocked ? 2 : 3)
+    } finally {
+      vi.doUnmock('../src/windfoil/trace/traceWorkerWasm.js')
+      vi.doUnmock('../src/windfoil/trace/outline.js')
+      Object.defineProperty(HTMLCanvasElement.prototype, 'getContext', original)
+    }
+  })
+
   it('skips loading outline.js on the worker WASM fast path and ignores ready acks while prioritizing ready workers', async () => {
     const outlineLoads: number[] = []
     vi.doMock('../src/windfoil/trace/outline.js', async (importOriginal) => {

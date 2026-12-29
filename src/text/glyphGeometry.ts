@@ -1687,7 +1687,7 @@ function borrowPatchScratch(count: number) {
   if (count > MAX_PATCH_SCRATCH) {
     return allocateGlyphArrays(count, true, null, false)
   }
-  if (count > patchScratchCap) {
+  if (count > patchScratchCap || !patchRects) {
     let cap = patchScratchCap || 256
     while (cap < count) cap *= 2
     patchScratchCap = Math.min(cap, MAX_PATCH_SCRATCH)
@@ -1698,7 +1698,7 @@ function borrowPatchScratch(count: number) {
   }
   const n = count * 4
   return {
-    rects: patchRects!.subarray(0, n),
+    rects: patchRects.subarray(0, n),
     uvRects: patchUvs!.subarray(0, n),
     trims: patchTrims!.subarray(0, n),
     colors: patchColors!.subarray(0, n),

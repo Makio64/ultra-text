@@ -5,7 +5,7 @@ import type * as CssEffects from './cssEffects.js'
 import { snapGlyph } from '../text/snap.js'
 import type * as BrowserShaping from './browserShaping.js'
 import { glyphClusters, isEmojiCandidate, isShapedCluster } from './clusters.js'
-import { verticalForm, verticalMode, verticalTurn } from './vertical.js'
+import { MIRRORED, verticalForm, verticalMode, verticalTurn } from './vertical.js'
 import {
   DEFAULT_IGNORE_SELECTOR,
   DEFAULT_RECT_SELECTOR,
@@ -502,6 +502,9 @@ const isSafeFastChar = (c0: number): boolean =>
   (c0 >= 0x2010 && c0 <= 0x2027) ||
   (c0 >= 0x2030 && c0 <= 0x205e) ||
   c0 === 0x20ac
+
+/** Letters and controls of right-to-left text. */
+const HAS_RTL = /[\u0590-\u08ff\u200f\u202b\u202e\u2067\ufb1d-\ufdff\ufe70-\ufefc]/
 
 const TRANSPARENT_SRGBA = [0, 0, 0, 0] as unknown as [number, number, number, number]
 const SMALL_CAPS_RE = /(?:^|\s)small-caps(?:\s|$)/
@@ -1067,6 +1070,7 @@ export type RangeSnapCtx = [
    */
   fm?: (cssFont: string, size: number, text: string) => readonly [number, number, number],
   templateLanguage?: string | undefined,
+  hasRtlText?: boolean,
 ]
 
 /** @internal */
@@ -1536,8 +1540,11 @@ export function runFastTextNode(
     inline[0].length > 0 ||
     s[36] ||
     keepsSpaces ||
-    // RTL blocks take the Range path; RTL reflow, on by default, changes only them.
+    // RTL blocks and elements take the Range path; RTL reflow, on by default, changes only blocks.
     s[35] ||
+    inline[18].endsWith('rtl') ||
+    // Behind Hebrew or Arabic, signs and digits before the first letter can still be of that text.
+    (s[58] && /^\s*[^\p{L}\s]/u.test(textData)) ||
     s[30][14] ||
     font.featureSettings !== 'normal' ||
     (font.variant !== 'normal' && /caps|unicase/i.test(font.variant)) ||
@@ -3075,6 +3082,7 @@ export function runSlowRangeTextNode(
   const element = parent ?? s[28]
   const language = languageOf(element)
   if (s[26]) s[57] = language
+  if (inline[18].endsWith('rtl') || HAS_RTL.test(textData)) s[58] = true
   // The same Han code point can select different glyphs in Japanese and Chinese.
   // Localize only CJK requests so Latin and emoji still share atlas slots.
   let localized: FontStyleSnapshot | undefined
@@ -3121,7 +3129,8 @@ export function runSlowRangeTextNode(
         ) {
           tail++
         }
-        if (tail > 2) {
+        // In right-to-left text a letter can stay where it was while those behind it move.
+        if (tail > 2 && !s[35] && !(s[58] ||= HAS_RTL.test(prevText))) {
           suffixStart = nB - tail
           prevRects = prevHit[2]
           prevDelta = nA - nB
@@ -3171,6 +3180,8 @@ export function runSlowRangeTextNode(
   const totalItems = rawString ? textData.length : clusterArr!.length
   let pos = 0
   let ci = -1
+  // Text that can run in both directions. Without a layout, as in jsdom, letters have no boxes.
+  const bidi = (s[35] || s[58]) && typeof range.getClientRects === 'function'
   const skipSpace = (nextOff: number, after: boolean): void => {
     if (!s[38] || inline[13]) s[38] += space
     if (after) s[37] = true
@@ -3256,7 +3267,11 @@ export function runSlowRangeTextNode(
     } else {
       range.setEnd(textNode, nextOffset)
       range.setStart(textNode, utf16Offset)
-      const d = range.getBoundingClientRect()
+      // Where the direction changes, Safari can add an empty box at the end of the text before.
+      const boxes = bidi ? range.getClientRects() : undefined
+      let d = boxes?.[0] ?? range.getBoundingClientRect()
+      const other = boxes?.[1]
+      if (other?.width) d = d.width ? range.getBoundingClientRect() : other
       bLeft = d.left
       bTop = d.top
       bBottom = d.bottom
@@ -3274,7 +3289,7 @@ export function runSlowRangeTextNode(
             prevGlyph.lineBottom !== (rootBottom - bBottom) * invScale
           const pOff = (ci + prevDelta) * 5
           if (
-            (newLine || (s[34] === 'left' && !s[35])) &&
+            (newLine || s[34] === 'left') &&
             pOff >= 0 &&
             sameRect(prevRects, pOff, rLeft, rTop, bWidth, bHeight)
           ) {
@@ -3435,18 +3450,41 @@ export function runSlowRangeTextNode(
         s[41] = true
         continue
       }
+      let drawn = character
+      const pair = bidi && !options.reshape ? MIRRORED.indexOf(character) : -1
+      if (pair >= 0) {
+        // Empty ranges give the caret before and after a letter: at its right and its left edge if it
+        // runs to the left, or up to a pixel beside it in WebKit. A caret at neither edge belongs to
+        // the letter beside it, which can stand elsewhere, even on the line above. If none tells,
+        // the direction of the element does.
+        let votes = inline[18].endsWith('rtl') ? 0.5 : -0.5
+        for (let after = 0; after < 2; after++) {
+          range.setStart(textNode, nextOffset - 1 + after)
+          range.collapse(true)
+          for (const caret of range.getClientRects()) {
+            const x = caret.left - pLeft - pWidth / 2
+            if (
+              Math.abs(caret.top - pTop) < pHeight / 2 &&
+              Math.abs(Math.abs(x) - pWidth / 2) < Math.min(pWidth / 2.1, 1.01)
+            )
+              votes += x > 0 === !after ? 1 : -1
+          }
+        }
+        if (votes > 0) drawn = MIRRORED[pair ^ 1]!
+      }
       const cache =
         partAscii < 0 && (nodeKeys ??= new Map<string, string>()).size < 64 ? nodeKeys : undefined
-      let key = cachedKey ?? cache?.get(character)
+      let key = drawn === character ? cachedKey : undefined
+      key ??= cache?.get(drawn)
       if (key === undefined) {
         key = s[55](
-          requestFont(character),
+          requestFont(drawn),
           keys,
-          character,
+          drawn,
           asciiKeys,
           shaped ? (shaping ??= clusterShaping(element, inline, language)) : undefined,
         )
-        cache?.set(character, key)
+        cache?.set(drawn, key)
       }
       const previous = glyphs[glyphs.length - 1]
       const sameBlock = previous?.block === blockIndex
@@ -4872,7 +4910,7 @@ export function collectDomSnapshotSync(
       cssColorToSrgba(document, style.color, opacity),
       depthOf(parent, textDepth),
       resolveTextTransform(style.textTransform, parent),
-      `${layoutFont}|${spacing}|${wordSpacing}`,
+      `${layoutFont}|${spacing}|${wordSpacing}|${style.direction}`,
     ]
   }
 
@@ -5288,7 +5326,7 @@ export function collectDomSnapshotSync(
         rs[37] = true
         rs[40] = isSingleTextChild(block)
         rs[38] = rs[42] = rs[45] = rs[46] = rs[47] = rs[53] = 0
-        rs[39] = rs[41] = rs[44] = rs[48] = false
+        rs[39] = rs[41] = rs[44] = rs[48] = rs[58] = false
         rs[43] = ''
         rs[49] = minLeft
         rs[50] = maxRight

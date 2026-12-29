@@ -18,7 +18,7 @@ import {
   attribute,
   bool,
   cameraProjectionMatrix,
-  cameraWorldMatrix,
+  cameraViewMatrix,
   clamp,
   colorSpaceToWorking,
   cos,
@@ -34,10 +34,12 @@ import {
   mix,
   mod,
   modelViewMatrix,
-  modelWorldMatrixInverse,
+  modelNormalMatrix,
   NodeUpdateType,
+  normalGeometry,
   positionGeometry,
   positionLocal,
+  positionPrevious,
   sin,
   time,
   uint,
@@ -47,6 +49,7 @@ import {
   vec2,
   vec3,
   vec4,
+  velocity,
   viewportSize,
 } from 'three/tsl'
 
@@ -368,6 +371,29 @@ class ClipSpaceNode extends Node {
   }
 }
 
+/** @internal Whether the pass writes three's `velocity`, which TRAA and motion blur read. */
+export const writesVelocity = (builder: NodeBuilder | undefined): boolean =>
+  !!(builder as { needsPreviousData?(): boolean } | undefined)?.needsPreviousData?.()
+
+type Columns = Node<'mat4'> & { element(i: number): Node<'vec4'> }
+const mv = modelViewMatrix as unknown as Columns
+
+/**
+ * A place in view space, in the object. Both matrices stand behind the direction, which undoes them:
+ * the camera's world matrix can hold a scale that its view matrix does not have.
+ */
+const viewToLocal = (place: Node<'vec3'>): Node<'vec3'> =>
+  vec4(place.sub(mv.element(3).xyz), 0)
+    .mul(cameraViewMatrix)
+    .xyz.mul(modelNormalMatrix)
+    .toConst()
+
+/** Three's types leave out this method of a node. */
+type Overridable = Node & { overrideNode(node: Node, by: (builder: NodeBuilder) => Node): Node }
+interface OverrideContext {
+  overrideNodes?: Map<Node, ((builder: NodeBuilder) => Node) | null>
+}
+
 function canUseFastClipSpace(builder: NodeBuilder | undefined, material: Material): boolean {
   const b = builder as
     | {
@@ -470,6 +496,7 @@ export class GlyphTextMaterial extends MeshBasicNodeMaterial {
   #cw!: Node<'float'>
   readonly #cs: boolean
   readonly #hk: boolean
+  readonly #vx: boolean
   readonly #bb: TextBillboardMode
   readonly #sa: boolean
   #pr: UniformNode<'float', number> | null = null
@@ -551,6 +578,52 @@ export class GlyphTextMaterial extends MeshBasicNodeMaterial {
     return this.#bb || !this.#sa ? `${base}|bb:${String(this.#bb)}|sa:${this.#sa ? 1 : 0}` : base
   }
 
+  override setupPosition(builder: NodeBuilder): Node {
+    const context = builder.context as OverrideContext
+    // The normals of the unit quad are all this one. Read from the geometry they take a vertex
+    // buffer, the ninth of some texts, and WebGPU draws nothing with more than eight.
+    const nodes = (context.overrideNodes = new Map([
+      [normalGeometry, () => vec3(0, 0, 1)],
+      ...(context.overrideNodes ?? []),
+    ]))
+    const position = super.setupPosition(builder)
+    if (!writesVelocity(builder)) return position
+    if (this.#bb === true) {
+      // The places in the object of a label that faces the camera. Only `velocity` gets them: fog,
+      // clipping or a `fill` find in `positionLocal` what they find there in other passes. And it
+      // works them out itself, where it reads them. In the vertex stage they could change the last
+      // digits of what is drawn, and two passes can share a depth buffer.
+      const label = (b: NodeBuilder): Node => {
+        const group = this.#gtf?.(b) ?? null
+        const place = (local: Node<'vec3'>): [Node, Node] => [
+          local,
+          viewToLocal(this.#bv!(local, group)),
+        ]
+        return velocity.overrideNodes([
+          place(positionLocal),
+          // Without a hook the label was where it is.
+          this.#vx ? place(positionPrevious) : [positionPrevious, positionLocal],
+        ])
+      }
+      // An override of the app's own stays. `velocity` means that of the label in it.
+      const own = nodes.get(velocity)
+      nodes.set(
+        velocity,
+        own ? (b) => (own(b) as Overridable).overrideNode(velocity, label) : label,
+      )
+    }
+    // Three takes the previous place of a vertex from the geometry, which is a corner of the unit
+    // quad here. Text moves with its object, so its previous place in the object is this one, unless
+    // a `vertex` hook wrote its own. Three loses such a write behind the size switch.
+    Fn((_: unknown, b: NodeBuilder) => {
+      const data = b as unknown as { getDataFromNode(node: Node): { assign?: boolean } }
+      if (this.#hk || !data.getDataFromNode(positionPrevious).assign) {
+        positionPrevious.assign(position)
+      }
+    }, 'void')()
+    return position
+  }
+
   override setupPositionView(builder: NodeBuilder): Node {
     if (
       this.#bb !== true ||
@@ -597,6 +670,7 @@ export class GlyphTextMaterial extends MeshBasicNodeMaterial {
     const animated = (this.animated = isAnimatedMotion(options.motion))
     this.#cs = options.castShadow !== false
     this.#hk = Boolean(options.keepGlyph)
+    this.#vx = Boolean(options.vertex)
     const billboard = (this.#bb = options.billboard ?? false)
     const sizeAttenuation = (this.#sa = options.sizeAttenuation ?? true)
     const hasCustomPlacement = billboard !== false || !sizeAttenuation
@@ -699,12 +773,7 @@ export class GlyphTextMaterial extends MeshBasicNodeMaterial {
 
       if (hasCustomPlacement) {
         this.#gtf = loadGroupTransform
-        const mv = modelViewMatrix as unknown as Node<'mat4'> & {
-          element(i: number): Node<'vec4'>
-        }
-        const proj = cameraProjectionMatrix as unknown as Node<'mat4'> & {
-          element(i: number): Node<'vec4'>
-        }
+        const proj = cameraProjectionMatrix as unknown as Columns
         const getPixelRatio = (): UniformNode<'float', number> => {
           if (!this.#pr) {
             const node = (this.#pr = uniform(1))
@@ -755,11 +824,7 @@ export class GlyphTextMaterial extends MeshBasicNodeMaterial {
         if (billboard === true) {
           this.#bv = computeBillboardView
           applyPlacement = (finalLocal, group, isShadow) =>
-            isShadow
-              ? modelWorldMatrixInverse
-                  .mul(cameraWorldMatrix.mul(vec4(computeBillboardView(finalLocal, group), 1)))
-                  .xyz.toConst()
-              : finalLocal
+            isShadow ? viewToLocal(computeBillboardView(finalLocal, group)) : finalLocal
         } else if (billboard === 'y') {
           applyPlacement = (finalLocal, group) => {
             const scaled = group ? finalLocal.mul(group.pos.w).toConst() : finalLocal
@@ -902,7 +967,8 @@ export class GlyphTextMaterial extends MeshBasicNodeMaterial {
         const group = batched ? loadGroupTransform(builder) : null
         const fastClip = !hasCustomPlacement && canUseFastClipSpace(builder, this)
         const clipOut = fastClip ? vec4(2, 2, 2, 1).toVar() : null
-        const outPosition = fastClip ? null : vec3(center, depth).toVar()
+        const outPosition =
+          fastClip && !writesVelocity(builder) ? null : vec3(center, depth).toVar()
         if (builderRec) {
           if (clipOut) builderRec[KEEP_CLIP_KEY] = clipOut
           else Reflect.deleteProperty(builderRec, KEEP_CLIP_KEY)
@@ -941,12 +1007,12 @@ export class GlyphTextMaterial extends MeshBasicNodeMaterial {
                 : null)
             if (!fast) return false
             clipOut.assign(fast)
+            outPosition?.assign(vec3(drawnPosition, depth))
             return true
           })
           if (placed) {
-            if (clipOut)
-              clipOut.assign(cameraProjectionMatrix.mul(modelViewMatrix.mul(vec4(placed, 1))))
-            else outPosition!.assign(placed)
+            clipOut?.assign(cameraProjectionMatrix.mul(modelViewMatrix.mul(vec4(placed, 1))))
+            outPosition?.assign(placed)
           }
         })
         return outPosition ?? vec3(0)
@@ -1072,9 +1138,7 @@ export class GlyphTextMaterial extends MeshBasicNodeMaterial {
                 const local = positionNode
                 if (drawsShadow(builder)) return local
                 const group = loadGroupTransform(builder)
-                return modelWorldMatrixInverse
-                  .mul(cameraWorldMatrix.mul(vec4(this.#bv!(local, group), 1)))
-                  .xyz.toConst()
+                return viewToLocal(this.#bv!(local, group))
               })()
             : positionNode
       }
