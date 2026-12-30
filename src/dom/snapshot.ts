@@ -2,7 +2,7 @@ import type * as SvgCapture from './svgCapture.js'
 import type * as PretextLayout from './pretextLayout.js'
 import type * as CssEffects from './cssEffects.js'
 
-import { CJK_BREAKABLE, canBreakCjk } from '../text/lineBreaks.js'
+import { CJK_BREAKABLE, canBreakCjk, pieceOf } from '../text/lineBreaks.js'
 import { snapGlyph } from '../text/snap.js'
 import type * as BrowserShaping from './browserShaping.js'
 import { glyphClusters, isEmojiCandidate, isEmojiGrapheme, isShapedCluster } from './clusters.js'
@@ -886,12 +886,14 @@ function hasExactHeights(): boolean {
   if (exactHeights === undefined && 'GestureEvent' in globalThis) {
     const probe = document.createElement('span')
     const range = document.createRange()
-    probe.style.font = '10.3px serif'
+    probe.style.cssText = 'all:initial!important;font:10.3px serif!important'
     probe.textContent = 'x'
     document.documentElement.append(probe)
     range.selectNodeContents(probe)
-    exactHeights = range.getBoundingClientRect().height % 1 > 0
+    const { height } = range.getBoundingClientRect()
     probe.remove()
+    // A hidden page has no heights yet.
+    if (height) exactHeights = height % 1 > 0
   }
   return !!exactHeights
 }
@@ -1090,6 +1092,9 @@ export type RangeSnapCtx = [
     rotation?: 90 | -90,
   ) => string,
   hasRtlText?: boolean,
+  /** Where a box ends that touches the last one and is as wide, and the first glyph of such a row. */
+  nextRight?: number,
+  equalFrom?: number,
 ]
 
 /** @internal */
@@ -3184,6 +3189,9 @@ const PARTS =
 
 const isSpace = (text: string): boolean => text <= ' ' || text === '\xa0'
 
+/** The text without the invisible signs that a ligature can have inside, or a kerned pair between. */
+const visible = (text: string): string => text.replace(/[\xad\u200b\u2060]/g, '')
+
 type Measure = (text: string) => number
 type Measures = Map<string | undefined, Measure>
 
@@ -3194,7 +3202,11 @@ const pageMeasures = new WeakMap<FontStyleSnapshot, Measures>()
  * Measures text as the page draws it. Safari picks the fonts of a language and kerns kana by it,
  * and a canvas takes its language and the other settings only from its element in the page.
  */
-function measureOf(font: FontStyleSnapshot, layoutFont: string, element: Element): Measure {
+function measureOf(
+  font: FontStyleSnapshot,
+  layoutFont: string,
+  element: Element,
+): Measure | undefined {
   const language = element.closest<HTMLElement>('[lang]')?.lang
   let languages = pageMeasures.get(font)
   if (!languages) pageMeasures.set(font, (languages = new Map() as Measures))
@@ -3205,9 +3217,10 @@ function measureOf(font: FontStyleSnapshot, layoutFont: string, element: Element
     else canvas.lang = language
     for (const [name, value] of elementSettings({ ...font, opticalSize: 0 }))
       canvas.style.setProperty(name, value, 'important')
-    const context = canvas.getContext('2d')!
-    context.font = layoutFont.split('\u0000')[0]!
+    const context = canvas.getContext('2d')
+    if (context) context.font = layoutFont.split('\u0000')[0]!
     canvas.remove()
+    if (!context) return undefined
     const widths = new Map<string, number>()
     measure = (text) => {
       let width = widths.get(text)
@@ -3225,19 +3238,21 @@ function measureOf(font: FontStyleSnapshot, layoutFont: string, element: Element
 /**
  * Safari rounds the box of a part of a text outward to whole pixels, but not that of a whole line:
  * from there on, its letters stand where a canvas puts them. Reads the letter in the range, which
- * the page shows as `text`, the cluster number `index`.
+ * the page shows as `text`, the cluster number `index`. Without a canvas there is no reader.
  */
 function createLetterReader(
   s: RangeSnapCtx,
   inline: InlineStyle,
   node: Text,
   shown: readonly string[] | undefined,
+  shape: boolean,
   boxes: ArrayLike<DOMRect>,
-): (text: string, index: number) => LetterBox {
+): ((text: string, index: number) => LetterBox) | undefined {
   const range = s[13]
   const { data } = node
   const parent = node.parentElement!
   const width = measureOf(inline[1], inline[6], parent)
+  if (!width) return undefined
   const letterSpacing = inline[10]
   const wordSpacing = inline[11]
   const keepsSpaces = inline[13]
@@ -3320,13 +3335,20 @@ function createLetterReader(
     const middle = (box.top + box.bottom) / 2
     const onLine = ({ top, bottom }: DOMRect): boolean => top < middle && bottom > middle
     const inBox = (rect: DOMRect): boolean => onLine(rect) && rect.left < box.right - 1.05
-    // Its last letter.
-    let last = start
-    for (let step = 256; step >= 1; step /= 2) {
-      let at = last + step
-      if (at >= data.length) continue
-      while (at > start && /\s/.test(data[at]!)) at--
-      if (inBox(read(at))) last += step
+    // Its last letter. With word spacing that of a word, unless the line breaks inside it.
+    let last = wordSpacing ? data.indexOf(' ', start) - 1 : -1
+    if (last < start || !inBox(read(last))) {
+      last = start
+      for (let step = 256; step >= 1; step /= 2) {
+        let at = last + step
+        if (at >= data.length) continue
+        while (at > start && /\s/.test(data[at]!)) at--
+        if (inBox(read(at))) {
+          last += step
+          // Some lines are longer than two such steps.
+          if (step > 128) step *= 2
+        }
+      }
     }
     while (last > start && /\s/.test(data[last]!)) last--
     const after = boxes[line! + 1]
@@ -3339,7 +3361,9 @@ function createLetterReader(
       if (!space.width || !inBox(space)) break
     }
     const letters = shown
-      ? shown.slice(index, index + last - start).join('')
+      ? shown
+          .slice(index, index + Array.from(glyphClusters(data.slice(start, last), shape)).length)
+          .join('')
       : data.slice(start, last)
     const sign = letters.at(-1)!
     // What the box of the last letter has beside it: less than 2 px, from rounding.
@@ -3369,7 +3393,7 @@ function createLetterReader(
       if (isSpace(text)) over -= wordSpacing
     }
     // There is no gap at the end of a line, nor room for one in the box of its last letter.
-    if (open && !more && (ends || (!isSpace(sign) && extra() < over / gaps))) gaps--
+    if (open && !more && (ends || (!isSpace(sign) && extra() < over / gaps - 0.05))) gaps--
     const each = gaps > 0 ? Math.max(0, over / gaps) : 0
     ;[gaps, open] = held
     return each
@@ -3451,7 +3475,7 @@ function createLetterReader(
     // It stands in the first pixel of its box. The letters of a ligature share its box, each the
     // same part, and the last one ends with it. Signs without a width can have a part, too.
     const after = data[endOffset]
-    const shared = '\xad\u200b\u2060'.includes(after!)
+    const shared = !!after && !visible(after)
     const slack = joined && !letterSpacing && high - low < 0.1 ? own / 4 : 0
     const ends = shared || Math.abs(left + room - low - own - 0.5) < 0.6
     const first = left - 0.03 - (ends ? 1.3 * slack : slack)
@@ -3472,7 +3496,8 @@ function createLetterReader(
       (gap && box ? Math.min(full + gaps * spread, box.right - place) : full) +
       (after === ' ' ? kerning(text, after) : 0)
     const whole = joined || shared || Math.abs(room - wide - 1) < 1.03
-    return { left: place, top, bottom, width: whole ? wide : room, height }
+    // Tight spacing can leave a letter no width of its own, though it has a box.
+    return { left: place, top, bottom, width: whole && wide > 0 ? wide : room, height }
   }
 }
 
@@ -3548,7 +3573,6 @@ export function runSlowRangeTextNode(
   let boxHeight = 0
   const widthOf = (text: string): number => me[2](layoutFont, widths, asciiWidths, text)
   let kernPrevChar = ''
-  let kernPrevLeft = 0
   let kernPrevWidth = 0
   let kernPrevEnd = 0
   let hit: CachedWidthRun | undefined
@@ -3695,8 +3719,10 @@ export function runSlowRangeTextNode(
       range.selectNodeContents(textNode)
       lines = range.getClientRects()
     }
-    readLetter = createLetterReader(s, inline, textNode, shown, lines)
+    readLetter = createLetterReader(s, inline, textNode, shown, shape, lines)
   }
+  /** The width of the text without the signs that have none inside a ligature. */
+  const roomOf = (text: string): number => pageWidth(visible(text))
   const skipSpace = (nextOff: number, after: boolean, code: number): void => {
     if (code === 10 && (inline[13] || inline[14])) s[39] = true
     if (!s[38] || inline[13]) s[38] += space
@@ -3815,48 +3841,6 @@ export function runSlowRangeTextNode(
     }
     utf16Offset = nextOffset
     if (measuresBaselines && !rounded && (!grid[0] || grid[1])) s[54](bLeft, bWidth)
-    // Chromium gives the whole width of a ligature that spans elements to its letters in the first
-    // one. Share it between all of them, so each keeps its own glyph, style and sequence.
-    if (!bWidth && bHeight && s[41] && !s[35] && !letterSpacing && /^[bfh-l]$/.test(share)) {
-      // Later elements can hold one more letter.
-      for (const [before, next] of [
-        [1, ''],
-        [1, 'i'],
-        [1, 'l'],
-        [2, ''],
-      ] as const) {
-        const start = glyphs.length - before
-        const first = glyphs[start]
-        if (
-          !first ||
-          first.glyphKey !== asciiKeys[102] ||
-          first.lineBottom !== (rootBottom - bBottom) * invScale
-        ) {
-          break
-        }
-        const width = bLeft - rootLeft - first.originX / invScale
-        const text = 'f'.repeat(before) + share + next
-        const whole = measuresKerning ? pageWidth(text) : first.advance / invScale
-        if (Math.abs(whole - width) < 0.1) {
-          // The previous node's advances depend on this sibling. Keep
-          // its word measurements, but don't cache the patched glyph slice.
-          if (s[22].at(-1)?.[1][6] === runStart) s[22].pop()
-          bWidth = width / text.length
-          bLeft += before * bWidth - width
-          const advance = bWidth * invScale
-          for (let k = 0; k < before; k++) {
-            const glyph: MutableGlyph = {
-              ...glyphs[start + k]!,
-              originX: first.originX + k * advance,
-              advance,
-            }
-            if (glyph.decorationWidth) glyph.decorationWidth = advance
-            glyphs[start + k] = glyph
-          }
-          break
-        }
-      }
-    }
     // After other punctuation, as in 。「, a browser trims the empty half of an opening bracket, and
     // may spread the line then. In vertical text, `palt` trims the one that a canvas draws instead.
     let trimmed = 0
@@ -3881,16 +3865,78 @@ export function runSlowRangeTextNode(
     const partLen = parts ? parts.length : 1
     for (let part = 0; part < partLen; part++) {
       const box = parts?.[part]
-      const pLeft = box ? box[0] : bLeft
+      let pLeft = box ? box[0] : bLeft
       const pTop = bTop
       const pBottom = bBottom
-      const pWidth = box ? box[1] : bWidth
+      let pWidth = box ? box[1] : bWidth
       const pHeight = bHeight
       const character = box ? box[2] : share
       const partAscii = parts || shown ? -1 : asciiCode
+      const pRight = pLeft + pWidth
+      // The first of the letters whose boxes touch and are as wide as this one. Empty ones do not count.
+      if (pWidth && !(Math.abs(pRight - s[57]!) < 0.05)) s[58] = glyphs.length
+      s[57] = pWidth ? pRight + pWidth : s[57]!
+      // Browsers give each letter of a ligature the same part of its box, and Chromium gives none to
+      // the letters in later elements. Put them all where a canvas has them, so that each keeps its
+      // own glyph, style and sequence.
+      if (
+        !letterSpacing &&
+        /[bfh-lt]$/.test(character) &&
+        (measuresKerning ? Math.abs(pWidth - widthOf(character)) > 0.1 : !pWidth && !s[35])
+      ) {
+        const letters = [character]
+        for (let k = glyphs.length; k-- > (s[58] ?? 0);) {
+          const first = glyphs[k]!
+          const left = rootLeft + first.originX / invScale
+          const width = pRight - left
+          letters.unshift(pieceOf(first.glyphKey)[0])
+          if (
+            first.lineBottom !== (rootBottom - pBottom) * invScale ||
+            first.fontSize !== fontSize ||
+            /[^f]/.test(visible(letters[0]!))
+          )
+            break
+          // For a letter without a box, a later element can hold one more.
+          const later = (pWidth ? [''] : ['', 'i', 'l']).find(
+            (next) =>
+              Math.abs(
+                (measuresKerning ? roomOf(letters.join('') + next) : first.advance / invScale) /
+                  width -
+                  1,
+              ) < 0.01,
+          )
+          if (later == null) continue
+          // The advances of the nodes before depend on this one. Keep their
+          // word measurements, but don't cache the patched glyph slices.
+          while ((s[22].at(-1)?.[1][6] ?? 0) > k) s[22].pop()
+          let end = pRight
+          for (let n = letters.length; n--;) {
+            const place =
+              left +
+              // In some fonts for code, a ligature is as wide as one letter: each has the same part.
+              (!measuresKerning || width - roomOf(character) < 0.04
+                ? (width * n) / letters.length
+                : width - roomOf(letters.slice(n).join('') + later))
+            const glyph = glyphs[k + n]
+            const advance = (end - place) * invScale
+            if (glyph) {
+              glyphs[k + n] = {
+                ...glyph,
+                originX: (place - rootLeft) * invScale,
+                advance,
+                decorationWidth: advance,
+              }
+            } else {
+              pLeft = place
+              pWidth = pRight - place
+            }
+            end = place
+          }
+          kernPrevChar = ''
+        }
+      }
       if (pWidth <= 0 || pHeight <= 0) {
         const previous = glyphs[glyphs.length - 1]
-        kernPrevChar = ''
         if (character === '\u200b') s[43] = character
         if (!s[41] || !previous || blockStyle[14] || !/^\p{M}/u.test(character)) continue
         const key = s[55](font, keys, character, asciiKeys)
@@ -3915,7 +3961,6 @@ export function runSlowRangeTextNode(
         continue
       }
 
-      const pRight = pLeft + pWidth
       expandBounds(s, pLeft, pRight, pTop, pBottom)
 
       const cachedKey =
@@ -4019,28 +4064,31 @@ export function runSlowRangeTextNode(
         sameEmojiLine && emoji ? previous!.lineBottom : (rootBottom - pBottom) * invScale
       const measured = measuresKerning && !parts && !emoji && !shaped
       const charWidth = measured ? widthOf(character) : 0
-      let kernCarry = 0
-      if (kernPrevChar && measured && previous!.lineBottom === lineBottom) {
+      if (measured && kernPrevChar && previous!.lineBottom === lineBottom) {
         const shownKern = pLeft - kernPrevEnd
         if (Math.abs(shownKern) > 0.02) {
-          const both = kernPrevChar + character
-          const pair = widthOf(both) - kernPrevWidth - charWidth
+          const pair = widthOf(kernPrevChar + character) - kernPrevWidth - charWidth
           if (
             // Keep the browser's midpoint caret when a ligature absorbs the first letter.
             kernPrevWidth + pair > 0.04 &&
-            (Math.abs(shownKern - pair / 2) <= Math.min(0.25, Math.abs(pair) / 4) ||
-              // Each letter of a ligature has the same part of its box.
-              (kernPrevChar === 'f' &&
-                Math.abs(pLeft - kernPrevLeft - pWidth) < 0.04 &&
-                [both, 'f' + both, both + 'i', both + 'l'].some(
-                  (text) => Math.abs(widthOf(text) - text.length * pWidth) < 0.04,
-                )))
+            Math.abs(shownKern - pair / 2) <= Math.min(0.25, Math.abs(pair) / 4)
           ) {
-            kernCarry = pair - shownKern
+            pLeft += pair - shownKern
+            pWidth -= pair - shownKern
           }
         }
       }
-      const originX = (pLeft - rootLeft + kernCarry) * invScale
+      const originX = (pLeft - rootLeft) * invScale
+      // The line under a word has no holes, whatever the letters have between them.
+      if (
+        rounded &&
+        glyphs.length > runStart &&
+        previous!.decorationWidth &&
+        previous!.lineBottom === lineBottom &&
+        !s[37]
+      ) {
+        previous!.decorationWidth = originX - previous!.originX
+      }
       boxHeight ||= pHeight
       if (pixelSnap) {
         const lt = s[17]
@@ -4055,15 +4103,13 @@ export function runSlowRangeTextNode(
       s[48] = emoji
       const isCjkSoft = cjk && canBreakCjk(s[43], character)
       const lone = measured ? charWidth + letterSpacing : pWidth
-      // The letter moved within its box, whose end stays.
-      const room = pWidth - kernCarry
       pushRangeGlyph(
         s,
         key,
         inline,
         originX,
         lineBottom,
-        (Math.abs(lone - room) < 0.04 ? lone : room) * invScale,
+        (Math.abs(lone - pWidth) < 0.04 ? lone : pWidth) * invScale,
         sequence,
         s[37],
         s[38],
@@ -4075,9 +4121,8 @@ export function runSlowRangeTextNode(
       s[39] = false
       // Letters that stand exactly where the page paints them have their whole kerning.
       kernPrevChar = measured && !rounded ? character : ''
-      kernPrevLeft = pLeft
       kernPrevWidth = charWidth
-      kernPrevEnd = pLeft + kernCarry + charWidth + letterSpacing
+      kernPrevEnd = pLeft + charWidth + letterSpacing
       s[37] = false
       if (cjk) s[43] = character
       s[42] = lineKey

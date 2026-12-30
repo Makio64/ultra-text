@@ -186,7 +186,9 @@ All notable changes to this project are documented here. The format follows
   “AVAILABLE TODAY” in the Mac system font at 16 px. Its letters stood up to 10 px beside their
   places.
 - Letters after an “f” stand where the page draws them in fonts that join “fi”, “fl” or “ff”, also
-  before a soft hyphen. In justified and `white-space: pre` text they stood too close to the “f”.
+  around a soft hyphen and when a link begins between them. In justified and `white-space: pre` text
+  they stood too close to the “f”.
+- A kerned pair with a soft hyphen between its letters, such as “To”, keeps its whole kerning.
 - Words that end in a kerned pair, such as “To” in Helvetica, keep their full width. After
   `reflow()`, the words behind them stood up to 2 px too far left in justified text.
 - After a live edit, underlines and `reflow()` no longer use the distance to a text that has wrapped

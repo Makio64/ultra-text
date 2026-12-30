@@ -5,6 +5,7 @@ import { collectDomSnapshot } from '../src/dom/snapshot.js'
 interface Box {
   readonly left: number
   readonly width: number
+  readonly top?: number
 }
 
 function domRect(left: number, top: number, width: number, height: number): DOMRect {
@@ -30,7 +31,7 @@ function installRangeBoxes(node: Text, boxes: readonly Box[]): void {
       configurable: true,
       value: (): DOMRect => {
         const box = range.startContainer === node ? boxes[range.startOffset] : undefined
-        return box ? domRect(box.left, 0, box.width, 340) : domRect(0, 0, 0, 0)
+        return box ? domRect(box.left, box.top ?? 0, box.width, 340) : domRect(0, 0, 0, 0)
       },
     })
     return range
@@ -44,7 +45,8 @@ function installCanvas(advances: Record<string, number>, kerning: Record<string,
     let width = 0
     for (const [index, character] of characters.entries()) {
       width += advances[character] ?? 0
-      if (index > 0) width += kerning[characters[index - 1]! + character] ?? 0
+      for (let from = 0; from < index; from++)
+        width += kerning[characters.slice(from, index + 1).join('')] ?? 0
     }
     return width
   }
@@ -155,18 +157,25 @@ describe('Range capture of kerned pairs', () => {
 })
 
 describe('Range capture of a word', () => {
-  /** The place and the width of each letter of a word, whose letters have boxes of these widths. */
-  const lettersOf = (word: string, widths: readonly number[]): number[][] => {
+  /** The place and the width of each letter of a word, whose letters have these boxes. */
+  const lettersIn = (word: string, boxes: readonly Box[]): number[][] => {
     const root = document.body.appendChild(document.createElement('section'))
     root.innerHTML = `<h1 data-sdf-block style="font: 40px KernTest">${word}</h1>`
     for (const element of [root, root.firstElementChild!]) {
       vi.spyOn(element, 'getBoundingClientRect').mockReturnValue(domRect(0, 0, 400, 340))
     }
-    let left = 0
-    const boxes = widths.map((width) => ({ left: (left += width) - width, width }))
-    installRangeBoxes(root.firstElementChild!.firstChild as Text, boxes)
+    const { firstChild } = root.firstElementChild!
+    installRangeBoxes((firstChild!.firstChild ?? firstChild) as Text, boxes)
     const { glyphs } = collectDomSnapshot(root, { textSelector: 'h1', bakeSize: 64 })
     return glyphs.map((glyph) => [glyph.originX, glyph.advance].map((x) => Number(x.toFixed(2))))
+  }
+  /** The same with boxes of these widths. */
+  const lettersOf = (word: string, widths: readonly number[]): number[][] => {
+    let left = 0
+    return lettersIn(
+      word,
+      widths.map((width) => ({ left: (left += width) - width, width })),
+    )
   }
 
   it('ends where the page ends it after a split legacy kern', () => {
@@ -177,24 +186,118 @@ describe('Range capture of a word', () => {
     ])
   })
 
+  /** Boxes as Chrome gives them: from and to a whole 1/64 px, or empty. */
+  const boxesOf = (...edges: number[]): Box[] =>
+    edges.slice(1).map((right, i) => {
+      const left = Math.floor(edges[i]! * 64) / 64
+      return { left, width: right > edges[i]! ? Math.ceil(right * 64) / 64 - left : 0 }
+    })
+  const near = (places: readonly number[]) => places.map((x) => expect.closeTo(x, 1) as number)
+  /** The edges of the equal parts that a browser gives to the letters of a ligature. */
+  const parts = (width: number, count: number): number[] =>
+    Array.from({ length: count + 1 }, (_, i) => (i * width) / count)
+  const placesOf = (word: string, boxes: readonly Box[]): number[] =>
+    lettersIn(word, boxes).map(([left]) => left!)
+
+  // Chrome 153 on macOS, 40 px.
+  const gillSans = { f: 10, i: 8.77, l: 8.77 }
+  const helvetica = { f: 11.84, i: 8.88, l: 8.88, T: 22.96, o: 22.96 }
+  const hiragino = { f: 17.36, i: 9.94, l: 9.72 }
+
   it.each([
-    ['fl', 12.88, [0, 16.04]],
-    ['ffi', 13.04, [0, 13.28, 29.18]],
-  ])('puts the letters of a ligature that looks like %s where they are', (word, part, places) => {
-    // Chrome 153 on macOS, Hiragino Sans 40 px: every letter has the same part of the box.
-    installCanvas({ f: 17.36, l: 9.72, i: 9.94 }, { ff: -4.08, fl: -1.32, fi: -1.46 })
-    const letters = lettersOf(
-      word,
-      Array.from(word, () => part),
-    )
-    expect(letters.map(([left]) => left)).toEqual(places)
-    expect(letters.at(-1)![1]).toBeCloseTo(word === 'fl' ? 9.72 : 9.94)
+    // The canvas has 1.23 px more between the letters than they have on their own.
+    ['Gill Sans', 'fi', gillSans, { fi: 1.23 }, 20, [0, 11.23]],
+    ['Helvetica Neue', 'fi', helvetica, {}, 20.72, [0, 11.84]],
+    ['Helvetica Neue', 'ffi', helvetica, { ff: -0.6 }, 31.96, [0, 11.24, 23.08]],
+    ['Helvetica Neue', 'ffl', helvetica, { ff: -0.6 }, 31.96, [0, 11.24, 23.08]],
+    ['Hiragino Sans', 'fl', hiragino, { fl: -1.32 }, 25.76, [0, 16.04]],
+    ['Hiragino Sans', 'ffi', hiragino, { ff: -4.08, fi: -1.46 }, 39.12, [0, 13.28, 29.18]],
+  ])(
+    'puts the letters of a ligature where they are: %s, "%s"',
+    (_, word, advances, kerning, width, places) => {
+      installCanvas(advances, kerning)
+      const letters = lettersIn(word, boxesOf(...parts(width, word.length)))
+      expect(letters.map(([left]) => left)).toEqual(near(places))
+      // Each one ends where the next begins, and the last one with the ligature.
+      const ends = letters.map(([left, advance]) => left! + advance!)
+      expect(ends).toEqual(near([...places.slice(1), width]))
+    },
+  )
+
+  it('puts the letters of a ligature that is kerned with the letter before where they are', () => {
+    // Half of the kerning lies in the box of the ligature, as in "affluent" in Hoefler Text.
+    installCanvas({ a: 19, f: 13.4, l: 10.36 }, { af: -0.38, ff: -2.16, fl: -0.36 })
+    const edges = parts(34.45, 3).map((x) => 18.81 + x)
+    expect(placesOf('affl', boxesOf(0, ...edges))).toEqual(near([0, 18.62, 29.86, 42.9]))
   })
 
-  it.each(['fo', 'fl'])('leaves "%s" in its boxes where the page is zoomed', (word) => {
-    // The canvas measures the letters at their size without the zoom of 1.13.
-    installCanvas({ f: 24, o: 24, l: 24 }, {})
-    expect(lettersOf(word, [27.12, 27.12]).map(([left]) => left)).toEqual([0, 27.12])
+  it.each([
+    // Chrome gives the soft hyphen a part, too, and Firefox does not.
+    ['a part of the box', 'f\xadi', parts(25.84, 3), [0, 15.9, 15.9]],
+    ['no box', 'f\xadi', [0, 12.92, 12.92, 25.84], [0, 15.9]],
+    ['a part of three letters', 'f\xadfi', parts(39.12, 4), [0, 13.28, 13.28, 29.18]],
+  ])('puts the letters around a soft hyphen with %s where they are', (_, word, edges, places) => {
+    installCanvas(hiragino, { ff: -4.08, fi: -1.46 })
+    const letters = lettersIn(word, boxesOf(...edges))
+    expect(letters.map(([left]) => left)).toEqual(near(places))
+    expect(letters.at(-1)![1]).toBeCloseTo(9.94, 1)
+  })
+
+  it('draws the second glyph of a pair that is kerned across a soft hyphen in its place', () => {
+    installCanvas(helvetica, { To: -4.44 })
+    expect(placesOf('T\xado', boxesOf(0, 20.74, 20.74, 41.48))).toEqual(near([0, 18.52]))
+  })
+
+  it.each([
+    ['two letters that only look like one', 'fl', { f: 24, l: 24 }, [0, 27.12, 54.24], [0, 27.12]],
+    ['letters that are as wide by themselves', 'fo', { f: 12, o: 12 }, [0, 12, 24], [0, 12]],
+    ['a pair without an "f"', 'xy', { x: 10, y: 14 }, [0, 12, 24], [0, 12]],
+    ['a space after an "f"', 'f i', { f: 10, ' ': 6, i: 14 }, [0, 10, 20, 30], [0, 20]],
+  ])('leaves %s in its boxes', (_, word, advances, edges, places) => {
+    // The page can be zoomed, and then draws its letters wider than the canvas.
+    installCanvas(advances, {})
+    expect(placesOf(word, boxesOf(...edges))).toEqual(near(places))
+  })
+
+  it('leaves the letters of a monospaced font exactly in their boxes', () => {
+    installCanvas({ f: 24.08, i: 24.08 }, {})
+    expect(placesOf('fi', boxesOf(0, 24.08, 48.16))).toEqual([0, 24.08])
+  })
+
+  it.each([
+    ['in one element', [0, 13.32, 25.42, 37.52]],
+    ['with the "i" in another element', [0, 13.32, 37.52, 37.52]],
+  ])('leaves the first "f" of "ffi" alone where only "fi" is a ligature, %s', (_, edges) => {
+    // As in Palatino, which joins "ff" too, but not before an "i".
+    installCanvas({ f: 13.32, i: 11.64 }, { ff: -0.7, fi: -0.76, ffi: 0.7 })
+    expect(placesOf('ffi', boxesOf(...edges))).toEqual(near([0, 13.3, 25.9]))
+  })
+
+  it('kerns a pair that is followed by another kerned one', () => {
+    // Half of the second kerning lies in the box of the "i", which is not its place.
+    installCanvas({ f: 10, i: 10, x: 10 }, { fi: -2, ix: -0.2 })
+    expect(placesOf('fix', boxesOf(0, 9, 17.9, 27.8))).toEqual(near([0, 8, 17.8]))
+  })
+
+  it('leaves letters of one width in their boxes when they are spaced', () => {
+    installCanvas({ f: 20, t: 20 }, {})
+    const word = '<span style="letter-spacing: 0.15px">ft</span>'
+    expect(placesOf(word, boxesOf(0, 20.15, 40.3))).toEqual([0, 20.14])
+  })
+
+  it('leaves the letters of a long word in their boxes where a GPOS kern makes one narrow', () => {
+    installCanvas({ f: 12, o: 20, n: 20, m: 30, a: 18, V: 22 }, { aV: -0.6 })
+    const edges = [0, 12, 32, 52, 72, 102, 119.4, 141.4]
+    expect(placesOf('fonomaV', boxesOf(...edges))).toEqual(near(edges.slice(0, -1)))
+  })
+
+  it('leaves an "f" at the end of a line where it is', () => {
+    installCanvas(gillSans, { fi: 1.23 })
+    const boxes = [
+      { left: 0, width: 10 },
+      { left: 10, width: 10, top: 340 },
+    ]
+    expect(placesOf('fi', boxes)).toEqual([0, 10])
   })
 
   it('leaves a ligature that takes the whole room of its first letter in its boxes', () => {

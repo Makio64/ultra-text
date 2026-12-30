@@ -73,9 +73,11 @@ describe('ligatures across inline boundaries', () => {
 /**
  * One line of text in a browser that draws ligatures. As Chromium does, it gives the width of a
  * ligature to its letters in the first element, and an empty box after it to the other letters.
- * With a `language`, only the font of that language has ligatures on the canvas.
+ * Letters with `transform: scaleX(0)` have an empty box where they stand. With a `language`, only
+ * the font of that language has ligatures on the canvas. The page draws the letters `zoom` times as
+ * large as a canvas, as with `font-size-adjust` or `font-variant-caps`.
  */
-function installBrowser(ligatures: Record<string, number>, language?: string) {
+function installBrowser(ligatures: Record<string, number>, language?: string, zoom = 1) {
   const runs = Object.keys(ligatures).sort((a, b) => b.length - a.length)
   const measureText = (text: string) => {
     let width = 0
@@ -101,6 +103,7 @@ function installBrowser(ligatures: Record<string, number>, language?: string) {
     ...(language !== undefined && { lang: 'inherit' }),
   }
   const size = (node: Node) => getComputedStyle(node.parentElement!).fontSize
+  const hidden = (node: Node) => !!node.parentElement!.style.transform
   /** Left and right of every letter of `target`. */
   const boxes = (target: Node): [left: number, right: number][] => {
     const letters: { node: Node; ch: string; box: [number, number] }[] = []
@@ -114,11 +117,13 @@ function installBrowser(ligatures: Record<string, number>, language?: string) {
       const run = runs.find(
         (r) =>
           text.startsWith(r, i) &&
-          letters.slice(i, i + r.length).every(({ node }) => size(node) === size(letters[i]!.node)),
+          letters
+            .slice(i, i + r.length)
+            .every(({ node }) => !hidden(node) && size(node) === size(letters[i]!.node)),
       )
       const cluster = letters.slice(i, i + (run?.length ?? 1))
       const first = cluster.filter(({ node }) => node === cluster[0]!.node)
-      const width = (run ? ligatures[run]! : 10) / first.length
+      const width = (zoom * (run ? ligatures[run]! : 10)) / first.length
       for (const [k, letter] of cluster.entries()) {
         const left = pen + Math.min(k, first.length) * width
         letter.box = [left, k < first.length ? left + width : left]
@@ -126,7 +131,10 @@ function installBrowser(ligatures: Record<string, number>, language?: string) {
       pen += width * first.length
       i += cluster.length
     }
-    return letters.filter(({ node }) => node === target).map(({ box }) => box)
+    const found = letters.filter(({ node }) => node === target).map(({ box }) => box)
+    if (!hidden(target)) return found
+    const middle = (found[0]![0] + found.at(-1)![1]) / 2
+    return found.map(() => [middle, middle])
   }
   const rect = (range: Range) => {
     const all = boxes(range.startContainer).slice(range.startOffset, range.endOffset)
@@ -185,28 +193,57 @@ describe('letters of a ligature shared by elements', () => {
   const ligatures = { ffi: 24, ffl: 24, ff: 18, fi: 17, fl: 17, fj: 17 }
 
   it.each([
-    // After an "f" of its own element, a letter stands where the kerning of the two puts it.
-    ['one letter, then two', '<a>f</a><span>fi</span>x', ['f@0', 'f@8', 'i@15', 'x@24']],
-    ['two letters, then one', '<a>ff</a><span>i</span>x', ['f@0', 'f@8', 'i@16', 'x@24']],
-    ['three elements', '<a>f</a><span>f</span><u>l</u>x', ['f@0', 'f@8', 'l@16', 'x@24']],
+    ['one letter, then two', '<a>f</a><span>fi</span>x', ['f@0', 'f@7', 'i@14', 'x@24']],
+    ['two letters, then one', '<a>ff</a><span>i</span>x', ['f@0', 'f@7', 'i@14', 'x@24']],
+    ['three elements', '<a>f</a><span>f</span><u>l</u>x', ['f@0', 'f@7', 'l@14', 'x@24']],
     [
       'a word cut in its middle',
       'of<span>fice</span>',
-      ['o@0', 'f@10', 'f@18', 'i@25', 'c@34', 'e@44'],
+      ['o@0', 'f@10', 'f@17', 'i@24', 'c@34', 'e@44'],
     ],
     [
       'a word cut after two',
       'off<span>ice</span>',
-      ['o@0', 'f@10', 'f@18', 'i@26', 'c@34', 'e@44'],
+      ['o@0', 'f@10', 'f@17', 'i@24', 'c@34', 'e@44'],
     ],
-    ['words around it', 'a <a>f</a>ine day', 'a@0 f@20 i@28.5 n@37 e@47 d@67 a@77 y@87'.split(' ')],
-    ['a rarer pair', '<a>f</a>jord', ['f@0', 'j@8.5', 'o@17', 'r@27', 'd@37']],
-  ])('keeps every letter: %s', (_, html, letters) => {
+    ['words around it', 'a <a>f</a>ine day', 'a@0 f@20 i@27 n@37 e@47 d@67 a@77 y@87'.split(' ')],
+    ['a rarer pair', '<a>f</a>jord', ['f@0', 'j@7', 'o@17', 'r@27', 'd@37']],
+  ])('puts every letter where a canvas has it: %s', (_, html, letters) => {
     installBrowser(ligatures)
     expect(read(html)).toEqual(letters)
     // The second read takes what it can from the caches of the first.
     expect(readAgain()).toEqual(letters)
   })
+
+  it.each([
+    // Two parts of the ligature are as wide as its first two letters, which it moves first.
+    [{ fft: 27, ff: 18 }, ['fft', '<b>ff</b>t'], ['f@0', 'f@7', 't@17']],
+    // The last two letters look like a kerned pair then.
+    [{ ffi: 27, ff: 19, fi: 16 }, ['ffi', '<b>ff</b>i', 'f<b>fi</b>'], ['f@0', 'f@11', 'i@17']],
+  ])(
+    'puts every letter in its place, once, where the parts look like others: %o',
+    (widths, texts, letters) => {
+      installBrowser(widths)
+      for (const html of texts) {
+        expect(read(html)).toEqual(letters)
+        expect(readAgain()).toEqual(letters)
+      }
+    },
+  )
+
+  it.each([
+    // Four letters and spaces are as wide as three letters of a canvas.
+    ['of fly', 3 / 4, ['o@0', 'f@7.5', 'f@22.5', 'l@30', 'y@37.5']],
+    // Three letters are as wide as four of a canvas.
+    ['afflux', 4 / 3, ['a@0', 'f@13.33', 'f@26.67', 'l@40', 'u@53.33', 'x@66.67']],
+  ])(
+    'keeps the boxes of letters that a setting makes smaller or larger: %s',
+    (text, zoom, letters) => {
+      installBrowser({}, undefined, zoom)
+      expect(read(text)).toEqual(letters)
+      expect(read(`<a>${text.slice(0, 2)}</a>${text.slice(2)}`)).toEqual(letters)
+    },
+  )
 
   it('reads a font with ligatures of one cell letter by letter before a space', () => {
     installBrowser({ ff: 10, fi: 10, fl: 10 })
@@ -227,6 +264,27 @@ describe('letters of a ligature shared by elements', () => {
     expect(readAgain()).toEqual(joined)
   })
 
+  it.each([
+    ['of', [10, 5, 5]],
+    ['off', [10, 3.33, 3.33]],
+  ])('keeps nothing of a ligature that an edit after "%s" takes apart', (start, first) => {
+    installBrowser({ fi: 10, ff: 10, ffi: 10 })
+    const widths = () =>
+      collectDomSnapshot(document.body.firstElementChild as HTMLElement).glyphs.map((g) => [
+        g.originX,
+        g.advance,
+        g.decorationWidth,
+      ])
+    read(`<a>${start}</a>it`)
+    expect(widths()[1]!.map((x) => Number(x!.toFixed(2)))).toEqual(first)
+    const text = document.querySelector('a')!.nextSibling as Text
+    text.data = ' it'
+    const edited = widths()
+    document.body.replaceChildren()
+    read(`<a>${start}</a> it`)
+    expect(edited).toEqual(widths())
+  })
+
   it('gives the same letters whether or not the font was read before', () => {
     installBrowser(ligatures)
     const html = 'f<a style="font-size: 30px">first </a>x'
@@ -242,7 +300,7 @@ describe('letters of a ligature shared by elements', () => {
     // Han text with a language takes two places for each font here. A full table is emptied.
     for (let i = 0; i < MAX_SHARED_FONT_CACHES; i++)
       getSharedReqEntry(sharedReqCaches, { ...font, size: 100 + i }, undefined)
-    expect(read('<a>f</a>ix')).toEqual(['f@0', 'i@8.5', 'x@17'])
+    expect(read('<a>f</a>ix')).toEqual(['f@0', 'i@7', 'x@17'])
   })
 
   it.each([0, 1, 2, 3])(
@@ -255,7 +313,7 @@ describe('letters of a ligature shared by elements', () => {
       for (let i = 0; sharedReqCaches.size < MAX_SHARED_FONT_CACHES - left; i++)
         getSharedReqEntry(sharedReqCaches, { ...font, size: 100 + i }, undefined)
       const html = '<b style="font-size: 30px">o</b><a>f</a>ix'
-      expect(read(html, `Lig${left}`)).toEqual(['o@0', 'f@10', 'i@18.5', 'x@27'])
+      expect(read(html, `Lig${left}`)).toEqual(['o@0', 'f@10', 'i@17', 'x@27'])
     },
   )
 
@@ -264,7 +322,7 @@ describe('letters of a ligature shared by elements', () => {
     ['ja', 'ja'],
   ])('measures a generic family in the language of the text: %s', (lang, measured) => {
     installBrowser(ligatures, measured)
-    const letters = ['f@0', 'i@8.5', 'x@17']
+    const letters = ['f@0', 'i@7', 'x@17']
     const html = '<a style="font: 20px/1 sans-serif">f</a><b style="font: 20px/1 sans-serif">i</b>x'
     expect(read(html, 'sans-serif', lang)).toEqual(letters)
     expect(readAgain()).toEqual(letters)
@@ -287,11 +345,25 @@ describe('letters of a ligature shared by elements', () => {
       const style = `style='font-feature-settings: ${settings}'`
       return `<a ${style}>f</a><span ${style}>i</span>x`
     }
-    const letters = ['f@0', 'i@8.5', 'x@17']
+    const letters = ['f@0', 'i@7', 'x@17']
     expect(read(html('"dlig"'))).toEqual(letters)
     expect(readAgain()).toEqual(letters)
     // Other settings of the same font are measured on their own.
     expect(read(html('"tnum"'))).toEqual(['f@0', 'x@17'])
+  })
+
+  it.each([
+    [
+      'a word right after a letter',
+      'of<b style="transform: scaleX(0)">fice</b> x',
+      'o@0 f@10 x@70',
+    ],
+    ['one letter that would join', 'f<b style="transform: scaleX(0)">i</b> x', 'f@0 x@30'],
+    ['two letters', 'f<b style="transform: scaleX(0)">fi</b>x', 'f@0 x@30'],
+  ])('leaves out what the page hides: %s', (_, html, letters) => {
+    installBrowser(ligatures)
+    expect(read(html).join(' ')).toBe(letters)
+    expect(readAgain().join(' ')).toBe(letters)
   })
 
   it('underlines each letter over its own width', () => {
@@ -300,8 +372,8 @@ describe('letters of a ligature shared by elements', () => {
     read(`<a ${line}>f</a><span ${line}>i</span>x`)
     const { glyphs } = collectDomSnapshot(document.body.firstElementChild as HTMLElement)
     expect(glyphs.map((g) => [g.originX, g.decorationWidth])).toEqual([
-      [0, 8.5],
-      [8.5, 8.5],
+      [0, 7],
+      [7, 10],
       [17, undefined],
     ])
   })
