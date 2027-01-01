@@ -1,7 +1,7 @@
 // Two-pass colour probing and band encoding are unnecessary on monochrome atlases.
 import type { GlyphRequest, GlyphSlot, RasterColorBand } from '../types.js'
 import { isEmojiGrapheme } from '../dom/clusters.js'
-import { registerDeferredColorBleed } from './gpuCommon.js'
+import { registerDeferredColorBleed } from './gpuState.js'
 import {
   classifyColorBandSlots,
   encodeColorBand,

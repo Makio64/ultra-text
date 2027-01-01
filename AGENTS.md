@@ -71,10 +71,15 @@ pnpm install --frozen-lockfile
 - Keep GPU and CPU atlas modes compatible at the public `SdfAtlas` boundary. `auto` must
   remain able to fall back to CPU generation.
 - For live SDF text in Three.js, use `atlasMode: 'auto'` unless a workload needs a specific
-  encoder. CPU generation gave faster cold first frames on the Windows RTX 5060 Laptop and
-  Radeon 780M. The measured policy covers monochrome atlases up to 1,048,576 texels with
-  padding up to 12 and no mipmaps. Leave GPU prewarming off for this path.
-  Rendering still uses WebGPU. Respect explicit CPU/GPU choices and existing GPU preparation.
+  encoder. Cold monochrome atlases can use CPU generation up to 1,048,576 texels with
+  padding up to 12 and no mipmaps. Leave GPU prewarming off for this path. Preserve the
+  existing CPU EDT on the Windows RTX 5060 Laptop and Radeon 780M, and keep the vanilla
+  policy specific to those devices. Rendering still uses WebGPU. Respect explicit CPU/GPU
+  choices and existing GPU preparation.
+- Choose canvas backing before the first `getContext('2d')`. For immediate CPU pixel reads
+  pass the internal `gpuUpload: false` and reuse measured pixels where possible. Keep direct
+  uploads on the GPU path. Check the initialized renderer backend since `navigator.gpu`
+  can exist after a WebGL2 fallback.
 - When changing atlas selection, time `auto`, forced CPU, and prewarmed GPU in interleaved
   first-frame trials. Record the encoder actually used and check the selection in ordinary
   Chrome, which can expose only the GPU architecture.

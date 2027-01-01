@@ -80,8 +80,8 @@ vi.mock('../src/atlas/appendAtlas.js', () => ({
   appendGlyphs: domMocks.append,
 }))
 
-vi.mock('../src/atlas/gpuAtlas.js', () => ({
-  prepareAtlasPasses: domMocks.prepare,
+vi.mock('../src/atlas/gpuLoader.js', () => ({
+  prepareGpuAtlas: domMocks.prepare,
 }))
 
 import { disposeCpuWorkerPool } from '../src/atlas/cpuWorker.js'
@@ -1649,7 +1649,8 @@ describe('DomSdf', () => {
     ] as const) {
       domMocks.rasterize.mockClear()
       const other = await DomSdf.create(target as unknown as WebGPURenderer, source, options)
-      expect(domMocks.rasterize.mock.calls[0]![2]).not.toHaveProperty('gpuUpload')
+      if (target.initialized) expect(domMocks.rasterize.mock.calls[0]![2]?.gpuUpload).toBe(false)
+      else expect(domMocks.rasterize.mock.calls[0]![2]).not.toHaveProperty('gpuUpload')
       other.dispose()
     }
     expect(domMocks.prepare).toHaveBeenCalledOnce()
@@ -2573,9 +2574,8 @@ describe('DomSdf atlas appends', () => {
       expect(miss.atlasTexture).toBe(privateAtlas.texture)
       expect(domMocks.prepare).toHaveBeenCalledTimes(path === 'gpu' ? 1 : 0)
       expect(worker).toHaveBeenCalledTimes(path === 'worker' ? 1 : 0)
-      expect(preparation).toHaveBeenCalledTimes(path === 'gpu' ? 0 : 1)
-      if (path !== 'gpu')
-        expect(preparation).toHaveBeenCalledWith(path === 'worker', expect.any(Number))
+      expect(preparation).toHaveBeenCalledTimes(path === 'worker' ? 1 : 0)
+      if (path === 'worker') expect(preparation).toHaveBeenCalledWith(true, expect.any(Number))
       miss.dispose()
     },
   )
@@ -3225,6 +3225,8 @@ describe('DomSdf atlas appends', () => {
     expect(domMocks.prepare).toHaveBeenCalledTimes(4)
     backend.device.adapterInfo.vendor = 'apple'
     DomSdf.prewarmGpu(gpu, { atlasMode: 'auto' })
+    expect(domMocks.prepare).toHaveBeenCalledTimes(4)
+    DomSdf.prewarmGpu(gpu, { atlasMode: 'auto', expectedTexels: 1_048_577 })
     expect(domMocks.prepare).toHaveBeenCalledTimes(5)
   })
 
@@ -4504,6 +4506,7 @@ describe('DomSdf atlas appends', () => {
 
     try {
       const source = document.body.appendChild(document.createElement('div'))
+      vi.stubGlobal('Worker', vi.fn())
       source.textContent = 'Abort worker prepare'
       domMocks.snapshot.mockReturnValue(textSnapshot('AB'))
       const abortCtrl = new AbortController()
@@ -4517,6 +4520,7 @@ describe('DomSdf atlas appends', () => {
         DomSdf.create(renderer, source, {
           observe: false,
           atlasMode: 'cpu',
+          cpuWorker: true,
           signal: abortCtrl.signal,
         }),
       ).rejects.toThrow('aborted during rasterize')

@@ -1,5 +1,5 @@
 import type { WebGPURenderer } from 'three/webgpu'
-import { gpuAtlasDevices } from './coldAtlas.js'
+import { atlasDevice, gpuAtlasDevices } from './coldAtlas.js'
 import {
   compileJfaPasses,
   CORE_WORKGROUP_DIMENSION,
@@ -34,6 +34,7 @@ type AtlasDeviceLimits = AtlasDeviceLimitsLike & {
 /** @internal The WebGPU texture calls the atlas makes (no `@webgpu/types` needed). */
 export interface AtlasGpuTexture {
   readonly mipLevelCount: number
+  readonly usage: number
   createView(descriptor?: { baseMipLevel?: number; mipLevelCount?: number }): unknown
   destroy(): void
 }
@@ -56,7 +57,12 @@ interface AtlasPass {
 export interface AtlasEncoder {
   copyTextureToBuffer(
     source: { texture: AtlasGpuTexture },
-    destination: { buffer: AtlasGpuBuffer; bytesPerRow: number; rowsPerImage: number },
+    destination: { buffer: AtlasGpuBuffer; bytesPerRow: number; rowsPerImage?: number },
+    size: [number, number],
+  ): void
+  copyBufferToTexture(
+    source: { buffer: AtlasGpuBuffer; bytesPerRow: number },
+    destination: { texture: AtlasGpuTexture },
     size: [number, number],
   ): void
   copyTextureToTexture(
@@ -73,6 +79,7 @@ export interface AtlasEncoder {
 
 /** @internal The device calls of the atlas passes, called with the device as `this`. */
 export interface AtlasDevice {
+  readonly adapterInfo?: { readonly vendor?: string }
   readonly features?: { has(name: string): boolean }
   readonly limits?: AtlasDeviceLimits
   createTexture(descriptor: {
@@ -267,7 +274,4 @@ export function prepareAtlasPasses(
   })
 }
 
-/** @internal The device behind a WebGPU-backend renderer, or `undefined`. */
-export function atlasDevice(renderer: WebGPURenderer): AtlasDevice | undefined {
-  return (renderer.backend as unknown as { device?: AtlasDevice } | null | undefined)?.device
-}
+export { atlasDevice }

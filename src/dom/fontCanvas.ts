@@ -1,6 +1,6 @@
 import type { ColorGlyphMode, GlyphRequest } from '../types.js'
 import type { setShapingContext } from './browserShaping.js'
-import { isEmojiCandidate } from './clusters.js'
+import { isEmojiCandidate, isEmojiGrapheme } from './clusters.js'
 
 export type ShapingContext = typeof setShapingContext
 
@@ -30,6 +30,18 @@ function canvasFontStretch(value: string): CanvasFontStretch {
 export function isColorCandidate(request: GlyphRequest, mode: ColorGlyphMode = 'emoji'): boolean {
   if (request.shape) return request.shape.bitmap === true
   return mode === 'all' || (mode === 'emoji' && isEmojiCandidate(request.character))
+}
+
+/** @internal Predict colour before choosing canvas backing. A bare © or ↗ usually uses text ink.
+ * An actual colour band still takes precedence after the raster is packed. */
+export function needsGpuEncoder(
+  requests: readonly GlyphRequest[],
+  mode: ColorGlyphMode = 'emoji',
+): boolean {
+  return requests.some(
+    ({ shape, character }) =>
+      !!shape || mode === 'all' || (mode === 'emoji' && isEmojiGrapheme(character)),
+  )
 }
 
 /**
@@ -158,6 +170,10 @@ export function setFontContext(
         style.setProperty(name, value, 'important')
         changed = true
       })
+    } else if (!shaping && (font.variant === 'none' || lastFont?.variant === 'none')) {
+      // In Chrome even subpixel spacing disables ligatures and contextual alternates, as
+      // font-variant: none does. Reset this when returning to ordinary text on the same canvas.
+      context.letterSpacing = font.variant === 'none' ? '1e-9px' : '0px'
     }
     // After the settings: each font that is set reads the element's style again.
     if (!shaping && !request.shaping && setCanvasLanguage(context, font.language)) changed = true
@@ -397,13 +413,17 @@ export function createSharedMeasureContext(
   document: Document,
   nativeOnly = false,
   requests?: readonly GlyphRequest[],
+  chromeCpu = false,
 ): CanvasRenderingContext2D | null {
   const view = document.defaultView
   if (view && isNativeMeasureBrowser(document)) {
     if (sharedOffscreenMeasure === undefined) {
-      sharedOffscreenMeasure = new (
-        view as Window & { OffscreenCanvas: typeof OffscreenCanvas }
-      ).OffscreenCanvas(1, 1).getContext('2d')
+      try {
+        sharedOffscreenMeasure = new view.OffscreenCanvas(1, 1).getContext('2d')
+      } catch {
+        // Native constructor exposed but no 2D backing available.
+        sharedOffscreenMeasure = null
+      }
     }
     if (sharedOffscreenMeasure) {
       // Font settings and, in Safari, a language need an element: measure on the bake canvas then.
@@ -412,8 +432,13 @@ export function createSharedMeasureContext(
       for (const { font } of requests ?? []) {
         if (font === last) continue
         last = font
-        if ((plain && font.language) || hasSettings(font)) return null
+        if (plain && font.language) return null
+        const noLigatures =
+          chromeCpu && font.variant === 'none' && 'letterSpacing' in sharedOffscreenMeasure
+        if (hasSettings(noLigatures ? { ...font, variant: 'normal' } : font)) return null
       }
+      if ('direction' in sharedOffscreenMeasure)
+        sharedOffscreenMeasure.direction = chromeCpu ? 'ltr' : 'inherit'
       if ('lang' in sharedOffscreenMeasure) sharedOffscreenMeasure.lang = 'inherit'
       if ('letterSpacing' in sharedOffscreenMeasure) sharedOffscreenMeasure.letterSpacing = '0px'
       sharedOffscreenMeasure.textAlign = 'left'

@@ -215,7 +215,9 @@
         "./dist/dom/preparedText.js",
         "./dist/text/directReflow.js",
         "./dist/windfoil/tracedOutlines.js",
-        "./dist/dom/updateSdfContent.js"
+        "./dist/dom/updateSdfContent.js",
+        "./dist/atlas/gpuAtlas.js",
+        "./dist/atlas/gpuEncode.js"
       ]
     },
     {
@@ -233,7 +235,8 @@
         "./dist/atlas/rasterize.js",
         "./dist/atlas/buildAtlas.js",
         "./dist/text/glyphGeometry.js",
-        "./dist/text/SdfTextMaterial.js"
+        "./dist/text/SdfTextMaterial.js",
+        "./dist/dom/earlyPipeline.js"
       ]
     },
     {
@@ -393,6 +396,18 @@
       "limit": "1 kB"
     },
     {
+      "name": "optional GPU atlas pipelines",
+      "path": "dist/atlas/gpuAtlas.js",
+      "limit": "6.25 kB",
+      "ignore": [
+        "three",
+        "./dist/atlas/gpuMipmaps.js",
+        "./dist/atlas/threeMips.js",
+        "./dist/atlas/gpuState.js",
+        "./dist/atlas/coldAtlas.js"
+      ]
+    },
+    {
       "name": "GPU atlas encoder",
       "path": "dist/atlas/gpuEncode.js",
       "limit": "5.5 kB",
@@ -401,7 +416,9 @@
         "./dist/atlas/gpuAtlas.js",
         "./dist/atlas/gpuMipmaps.js",
         "./dist/atlas/gpuColorBleed.js",
-        "./dist/atlas/gpuCommon.js"
+        "./dist/atlas/gpuCommon.js",
+        "./dist/atlas/atlasField.js",
+        "./dist/atlas/gpuState.js"
       ]
     },
     {
@@ -570,7 +587,10 @@
         "./dist/atlas/rasterize.js",
         "./dist/atlas/gpuPatch.js",
         "./dist/atlas/colorGlyphs.js",
-        "./dist/dom/browserShaping.js"
+        "./dist/dom/browserShaping.js",
+        "./dist/dom/fontCanvas.js",
+        "./dist/atlas/atlasField.js",
+        "./dist/atlas/gpuState.js"
       ]
     },
     {

@@ -13,6 +13,7 @@ import { appendGlyphs } from '../src/atlas/appendAtlas.js'
 import { encodeColorBand } from '../src/atlas/colorGlyphs.js'
 import { createColorLayer } from '../src/atlas/colorTexture.js'
 import { buildSdfAtlas } from '../src/atlas/buildAtlas.js'
+import { gpuAtlasDevices } from '../src/atlas/coldAtlas.js'
 import { COLOR_BLEED_WGSL, encodeGpuColorBleed } from '../src/atlas/gpuColorBleed.js'
 import { clearDeviceMipPipelines, prepareMipPipelineAsync } from '../src/atlas/gpuMipmaps.js'
 import { buildGpuSdfAtlas, encodeGpuSdf } from '../src/atlas/gpuEncode.js'
@@ -1471,6 +1472,7 @@ describe('buildSdfAtlas on a device that cannot run the GPU passes', () => {
   it('falls back to the CPU encoder in auto mode before any GPU work, and rethrows in gpu mode', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
     const h = rendererHarness()
+    gpuAtlasDevices.add(h.device)
     // A device below even compatibility mode's limits for the workgroup.
     h.device.limits = { ...compatLimits, maxComputeInvocationsPerWorkgroup: 32 }
     const fallback = cpuAtlas()
@@ -1487,6 +1489,7 @@ describe('buildSdfAtlas on a device that cannot run the GPU passes', () => {
   it('falls back to the CPU encoder when the device reports an error for the passes', async () => {
     vi.spyOn(console, 'warn').mockImplementation(() => undefined)
     const h = rendererHarness()
+    gpuAtlasDevices.add(h.device)
     // What a device reports at submission when a kernel failed to build (Chrome's wording).
     const invalid = { message: '[Invalid ComputePipeline (unlabeled)] is invalid.' }
     h.report.mockImplementation((filter) =>
@@ -1507,6 +1510,7 @@ describe('buildSdfAtlas on a device that cannot run the GPU passes', () => {
     async (failure) => {
       vi.spyOn(console, 'warn').mockImplementation(() => undefined)
       const h = rendererHarness()
+      gpuAtlasDevices.add(h.device)
       if (failure === 'no encoder') Object.assign(h.device, { createCommandEncoder: undefined })
       else
         h.device.queue.copyExternalImageToTexture.mockImplementation(() => {

@@ -8,6 +8,7 @@ import {
   type WebGPURenderer,
 } from 'three/webgpu'
 import type { BuildSdfAtlasOptions, RasterAtlas, SdfAtlas } from '../types.js'
+import { offerGpuField } from './atlasField.js'
 import { gpuAtlasDevices } from './coldAtlas.js'
 import {
   checkCommonAtlasLimits,
@@ -323,6 +324,7 @@ export async function buildGpuSdfAtlas(
     texture.magFilter = LinearFilter
     texture.anisotropy = Math.min(Math.max(1, options.anisotropy ?? 1), maxAnisotropy)
     if (shapeTop !== undefined) texture.userData['ultraShapeTop'] = shapeTop
+    if (!colorBand && !mipmaps) offerGpuField(texture, renderer, gpuTexture, markGpuDestroyed)
     const atlas: SdfAtlas = {
       ...(shapeTop === undefined ? {} : { shapeTop }),
       texture,

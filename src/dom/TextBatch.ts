@@ -13,7 +13,6 @@ import type * as AppendAtlasModule from '../atlas/appendAtlas.js'
 import {
   buildSdfAtlas,
   planBatchAtlasOptions,
-  prepareBatchAtlas,
   type ProvisionalAtlasHook,
 } from '../atlas/buildAtlas.js'
 import {
@@ -47,6 +46,7 @@ import type {
   TextClass,
   TextCss,
 } from '../types.js'
+import { startBatchPipeline, needsTransformTexture } from './earlyPipeline.js'
 import { allFontsLoaded, lateFonts, settleFonts } from './fontCanvas.js'
 import { resolveAnchorFactor, snapshotFlags, withImmutableCapture } from './markup.js'
 import {
@@ -596,12 +596,23 @@ export class TextBatch extends Group {
     let batch: TextBatch | undefined
 
     try {
-      prepareBatchAtlas(
-        renderer,
-        frozen.atlasMode,
-        frozen.padding ?? 12,
-        frozen.quality === 'high',
-        controller.signal,
+      const initialPlacements: BatchedGlyphPlacement[] = []
+      const slots: BatchSlot[] = []
+      const motion: SdfMotionOptions | false =
+        frozen.motion === false ? false : { mode: 'none', ...frozen.motion }
+      const animated = isMotionActive(motion)
+      const pack = (candidate: SdfAtlas) =>
+        TextBatch.#pk(
+          slots.map((s) => s.snapshot),
+          candidate,
+          initialPlacements,
+          motion,
+          animated,
+          frozen,
+        )
+      // Before capture both arrays are empty. Only the first batch primes a pipeline.
+      startBatchPipeline(renderer, frozen, controller.signal, pack, (blank) =>
+        TextBatch.#cm(frozen, blank, 0, motion, animated),
       )
       const helpersPromise =
         !batchHelpersMod && (items.length > 1 || frozen.layout === 'tabular')
@@ -640,8 +651,6 @@ export class TextBatch extends Group {
         frozen.layout === 'tabular' && helpers
           ? new helpers.TabularLayout(atlasFonts, sameBatchFonts)
           : undefined
-      const slots: BatchSlot[] = []
-      const initialPlacements: BatchedGlyphPlacement[] = []
       const requestMap = new Map<string, GlyphRequest>()
       const fonts = new Map<string, FontStyleSnapshot>()
       const rememberFont = ({ shape, font }: GlyphRequest): void => {
@@ -716,18 +725,6 @@ export class TextBatch extends Group {
       const layoutReadMs = now() - layoutStarted
       throwIfAborted(controller.signal)
 
-      const motion: SdfMotionOptions | false =
-        frozen.motion === false ? false : { mode: 'none', ...frozen.motion }
-      const animated = isMotionActive(motion)
-      const pack = (candidate: SdfAtlas) =>
-        TextBatch.#pk(
-          slots.map((s) => s.snapshot),
-          candidate,
-          initialPlacements,
-          motion,
-          animated,
-          frozen,
-        )
       let stagedAtlas: SdfAtlas | undefined
       let stagedMs = 0
       const rollback = (): void => {
@@ -773,12 +770,7 @@ export class TextBatch extends Group {
       } catch {
         // The renderer reports this itself when it draws.
       }
-      // Vertex shaders of a compatibility-mode device, which older Android phones get, cannot
-      // read the storage buffer that holds the labels' transforms.
-      const backend = renderer.backend as {
-        readonly device?: { readonly limits?: { readonly maxStorageBuffersInVertexStage?: number } }
-      } | null
-      if (backend?.device?.limits?.maxStorageBuffersInVertexStage === 0)
+      if (needsTransformTexture(renderer))
         frozen = Object.freeze({ ...frozen, ...(await import('../text/transformTexture.js')) })
       material = TextBatch.#cm(frozen, atlas, maxSequence, motion, animated)
       throwIfAborted(controller.signal)

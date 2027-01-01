@@ -1,3 +1,4 @@
+import { DataTexture } from 'three/webgpu'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type { RasterAtlas, SdfAtlas } from '../src/types.js'
@@ -16,6 +17,9 @@ vi.mock('../src/atlas/gpuEncode.js', () => ({
 }))
 
 import { buildSdfAtlas } from '../src/atlas/buildAtlas.js'
+import { encodeGustavsonSdfPatch } from '../src/atlas/appendAtlas.js'
+import * as gpuAtlasModule from '../src/atlas/gpuAtlas.js'
+import { rasterRgbaCache } from '../src/atlas/rasterize.js'
 import { gpuAtlasDevices } from '../src/atlas/coldAtlas.js'
 import {
   registerDeferredColorBleed,
@@ -164,45 +168,44 @@ describe('buildSdfAtlas', () => {
   })
 })
 
-describe('cold Windows atlas selection', () => {
+describe('the first atlas of a device', () => {
   const nvidia = { vendor: 'nvidia', architecture: 'blackwell', device: '', description: '' }
-  const amd = { vendor: 'amd', architecture: 'rdna-3', device: '', description: '' }
-  function native(info: typeof nvidia) {
-    const device = { adapterInfo: info }
+  function native(info: Partial<typeof nvidia> = nvidia) {
+    const device = { adapterInfo: { ...nvidia, ...info } }
     const gpu = { initialized: true, backend: { isWebGPUBackend: true, device } }
     return { device, renderer: gpu as unknown as typeof renderer }
   }
   beforeEach(() => {
-    vi.spyOn(navigator, 'platform', 'get').mockReturnValue('Win32')
     atlasMocks.cpu.mockReset().mockResolvedValue(atlas('cpu'))
     atlasMocks.gpu.mockReset().mockResolvedValue(atlas('gpu'))
   })
-  afterEach(() => vi.restoreAllMocks())
+  afterEach(() => {
+    vi.restoreAllMocks()
+    vi.unstubAllGlobals()
+  })
 
   it.each([
-    nvidia,
-    amd,
-    { ...nvidia, device: '0x2d59' },
-    { ...amd, description: 'AMD Radeon(TM) 780M Graphics' },
-  ])(
-    'chooses CPU for a small cold text atlas on %o and applies the worker size policy',
-    async (info) => {
-      const gpu = native(info).renderer
-      expect((await buildSdfAtlas(gpu, raster)).mode).toBe('cpu')
-      expect(atlasMocks.cpu).toHaveBeenCalledWith(raster, {}, undefined, true)
-      expect((await buildSdfAtlas(gpu, raster, { mode: 'gpu' })).mode).toBe('gpu')
-    },
-  )
-  it.each([
-    { ...nvidia, device: '0x2b85' },
-    { ...amd, description: 'Radeon RX 7700 XT' },
-    { ...nvidia, architecture: 'ampere' },
-    { ...nvidia, vendor: 'intel' },
-  ])('preserves GPU selection for unprofiled adapters %o', async (info) => {
-    expect((await buildSdfAtlas(native(info).renderer, raster)).mode).toBe('gpu')
+    ['Win32', { vendor: 'nvidia' }],
+    ['Win32', { vendor: 'amd', architecture: 'rdna-3' }],
+    ['Win32', { vendor: 'intel', architecture: 'xe-2lpg' }],
+    ['MacIntel', { vendor: 'apple', architecture: 'metal-3' }],
+    ['Linux armv81', { vendor: 'qualcomm', architecture: 'adreno-8xx' }],
+  ])('comes from the CPU on %s with %o, under the worker size policy', async (platform, info) => {
+    vi.stubGlobal('WebAssembly', undefined)
+    vi.spyOn(navigator, 'platform', 'get').mockReturnValue(platform)
+    const prepare = vi
+      .spyOn(gpuAtlasModule, 'prepareAtlasPasses')
+      .mockImplementation(() => undefined)
+    const gpu = native(info).renderer
+    expect((await buildSdfAtlas(gpu, raster)).mode).toBe('cpu')
+    expect(atlasMocks.cpu).toHaveBeenCalledWith(raster, {}, undefined, true)
+    // It does not start the GPU encoder either, whose compile would hold up the text's own shader.
+    expect(prepare).not.toHaveBeenCalled()
+    expect((await buildSdfAtlas(gpu, raster, { mode: 'gpu' })).mode).toBe('gpu')
   })
-  it('keeps large atlases, wide distance fields, mipmaps, shapes and colour on GPU', async () => {
-    const gpu = native(nvidia).renderer
+  it('stays on the GPU when large, wide, mipmapped, or with shapes or colour', async () => {
+    vi.stubGlobal('WebAssembly', undefined)
+    const gpu = native().renderer
     const withShape = { ...raster, shapeTop: 0 }
     const withColor = { ...raster, colorBand: { top: 0, height: 4, data: new Uint8Array(64) } }
     const colorRenderer = Object.assign(gpu, { getMaxAnisotropy: () => 1 })
@@ -217,21 +220,45 @@ describe('cold Windows atlas selection', () => {
     }
     expect((await buildSdfAtlas(gpu, raster, { mipmaps: true })).mode).toBe('gpu')
   })
-  it('uses GPU on other operating systems or when GPU preparation is underway', async () => {
-    const { device, renderer: gpu } = native(nvidia)
-    vi.spyOn(navigator, 'platform', 'get').mockReturnValue('Linux x86_64')
-    expect((await buildSdfAtlas(gpu, raster)).mode).toBe('gpu')
-    vi.spyOn(navigator, 'platform', 'get').mockReturnValue('Win32')
+  it('comes from the GPU once other text has needed its encoder, or where the page prepared one', async () => {
+    const { device, renderer: gpu } = native()
     gpuAtlasDevices.add(device)
     expect((await buildSdfAtlas(gpu, raster)).mode).toBe('gpu')
-    const early = native(amd)
+    const early = native()
     Object.assign(early.device, { [Symbol.for('ultraTextPrewarmedAtlas')]: {} })
     expect((await buildSdfAtlas(early.renderer, raster)).mode).toBe('gpu')
   })
+  it('follows the encoder that the controller drew the raster for', async () => {
+    vi.stubGlobal('WebAssembly', undefined)
+    const prepare = vi
+      .spyOn(gpuAtlasModule, 'prepareAtlasPasses')
+      .mockImplementation(() => undefined)
+    const { device, renderer: gpu } = native()
+    const drawnFor = (gpuUpload: boolean) => ({ ...raster, gpuUpload }) as RasterAtlas
+    expect((await buildSdfAtlas(gpu, drawnFor(true))).mode).toBe('gpu')
+    // The encoder compiled after the glyphs were drawn on a canvas for the CPU.
+    gpuAtlasDevices.add(device)
+    expect((await buildSdfAtlas(gpu, drawnFor(false))).mode).toBe('cpu')
+    expect(prepare).not.toHaveBeenCalled()
+  })
+  it('comes from the GPU when a sign drawn for the CPU turns out to have colours of its own', async () => {
+    const gpu = Object.assign(native().renderer, { getMaxAnisotropy: () => 1 })
+    const colorBand = { top: 0, height: 4, data: new Uint8Array(64) }
+    const drawn = { ...raster, colorBand, gpuUpload: false } as RasterAtlas
+    expect((await buildSdfAtlas(gpu, drawn)).mode).toBe('gpu')
+    expect(atlasMocks.gpu.mock.calls[0]![1]).toBe(drawn)
+    expect(atlasMocks.cpu).not.toHaveBeenCalled()
+  })
   it('recovers from a CPU encoding failure on GPU, and propagates aborts before a retry', async () => {
-    const gpu = native(nvidia).renderer
+    vi.stubGlobal('WebAssembly', undefined)
+    const gpu = native().renderer
     atlasMocks.cpu.mockRejectedValueOnce(new Error('CPU unavailable'))
     expect((await buildSdfAtlas(gpu, raster)).mode).toBe('gpu')
+    // A raster that a controller drew for the CPU gets one attempt there too.
+    atlasMocks.cpu.mockRejectedValueOnce(new Error('CPU unavailable'))
+    const drawnForCpu = { ...raster, gpuUpload: false } as RasterAtlas
+    expect((await buildSdfAtlas(gpu, drawnForCpu)).mode).toBe('gpu')
+    expect(atlasMocks.cpu).toHaveBeenCalledTimes(2)
     const controller = new AbortController()
     atlasMocks.cpu.mockImplementationOnce(() => {
       controller.abort(new Error('Cancelled'))
@@ -240,7 +267,112 @@ describe('cold Windows atlas selection', () => {
     await expect(buildSdfAtlas(gpu, raster, { signal: controller.signal })).rejects.toThrow(
       'Cancelled',
     )
-    expect(atlasMocks.gpu).toHaveBeenCalledOnce()
+    expect(atlasMocks.gpu).toHaveBeenCalledTimes(2)
+  })
+  it.each([
+    [{ vendor: 'nvidia', architecture: 'blackwell' }, true],
+    [{ vendor: 'nvidia', architecture: 'blackwell', device: '0x2d59' }, true],
+    [{ vendor: 'amd', architecture: 'rdna-3' }, true],
+    [{ vendor: 'amd', description: 'AMD Radeon(TM) 780M Graphics' }, true],
+    [{ vendor: 'nvidia', architecture: 'blackwell', device: '0x2b85' }, false],
+    [{ vendor: 'amd', architecture: 'rdna-3', description: 'Radeon RX 7700 XT' }, false],
+    [{ vendor: 'intel', architecture: 'xe-2lpg' }, false],
+  ])(
+    'keeps the original Windows CPU distance transform for %o where previously used',
+    async (info, original) => {
+      vi.spyOn(navigator, 'platform', 'get').mockReturnValue('Win32')
+      const { device, renderer: gpu } = native(info)
+      const mask = {
+        ...raster,
+        pxRange: 12,
+        canvas: document.createElement('canvas'),
+        gpuUpload: false,
+      }
+      rasterRgbaCache.set(mask.canvas, new Uint8ClampedArray(64))
+      // Starting another build after drawing for the CPU must not change the choice of CPU kernel.
+      gpuAtlasDevices.add(device)
+      const result = await buildSdfAtlas(gpu, mask)
+      expect(atlasMocks.cpu).toHaveBeenCalledTimes(original ? 1 : 0)
+      expect('encodeSmall' in result.texture).toBe(!original)
+      result.dispose()
+    },
+  )
+
+  it.each([{ isWebGLBackend: true }, { isWebGPUBackend: true, device: undefined }])(
+    'keeps the original CPU distance transform without a WebGPU device on %o',
+    async (backend) => {
+      const renderer = { initialized: true, backend } as unknown as Parameters<
+        typeof buildSdfAtlas
+      >[0]
+      const mask = {
+        ...raster,
+        pxRange: 12,
+        canvas: document.createElement('canvas'),
+        gpuUpload: false,
+      }
+      const pixels = new Uint8ClampedArray(64)
+      rasterRgbaCache.set(mask.canvas, pixels)
+      const built = await buildSdfAtlas(renderer, mask)
+      expect(atlasMocks.cpu).toHaveBeenCalledOnce()
+      if ('isWebGLBackend' in backend) expect(atlasMocks.cpu).toHaveBeenCalledWith(mask, {})
+      expect('encodeSmall' in built.texture).toBe(false)
+      expect(rasterRgbaCache.get(mask.canvas)).toBe(pixels)
+      expect(atlasMocks.gpu).not.toHaveBeenCalled()
+      built.dispose()
+    },
+  )
+
+  it('keeps explicit CPU and worker requests on their original encoders', async () => {
+    const gpu = native().renderer
+    const mask = { ...raster, pxRange: 12, canvas: document.createElement('canvas') }
+    const pixels = new Uint8ClampedArray(mask.width * mask.height * 4)
+    rasterRgbaCache.set(mask.canvas, pixels)
+    await buildSdfAtlas(gpu, mask, { mode: 'cpu', cpuWorker: false }, undefined, null, true)
+    expect(atlasMocks.cpu).toHaveBeenCalledWith(
+      mask,
+      { mode: 'cpu', cpuWorker: false },
+      undefined,
+      true,
+    )
+    vi.stubGlobal('Worker', vi.fn())
+    await buildSdfAtlas(gpu, mask, { cpuWorker: true })
+    expect(atlasMocks.cpu).toHaveBeenLastCalledWith(mask, { cpuWorker: true }, undefined, true)
+    expect(rasterRgbaCache.get(mask.canvas)).toBe(pixels)
+    expect(atlasMocks.gpu).not.toHaveBeenCalled()
+  })
+
+  it('disposes the small atlas when aborted before the caller receives it', async () => {
+    const mask = { ...raster, pxRange: 12, canvas: document.createElement('canvas') }
+    rasterRgbaCache.set(mask.canvas, new Uint8ClampedArray(mask.width * mask.height * 4))
+    const dispose = vi.spyOn(DataTexture.prototype, 'dispose')
+    const controller = new AbortController()
+    const pending = buildSdfAtlas(native().renderer, mask, { signal: controller.signal })
+    controller.abort(new Error('cancel small atlas'))
+    await expect(pending).rejects.toThrow('cancel small atlas')
+    expect(dispose).toHaveBeenCalledOnce()
+    expect(atlasMocks.cpu).not.toHaveBeenCalled()
+    expect(atlasMocks.gpu).not.toHaveBeenCalled()
+  })
+  it('encodes a small raster on this thread, without the optional CPU module', async () => {
+    const width = 32
+    const height = 32
+    const rgba = new Uint8ClampedArray(width * height * 4)
+    for (let y = 8; y < 24; y++) rgba.fill(255, (y * width + 8) * 4, (y * width + 24) * 4)
+    const canvas = document.createElement('canvas')
+    rasterRgbaCache.set(canvas, rgba)
+    const mask = { ...raster, width, height, pxRange: 12, canvas }
+    const built = await buildSdfAtlas(native().renderer, mask)
+    expect(atlasMocks.cpu).not.toHaveBeenCalled()
+    expect(built).toMatchObject({ mode: 'cpu', width, height, pxRange: 12 })
+    expect(built.texture.image).toMatchObject({ width, height })
+    expect((built.texture.image as { data: Uint8Array }).data).toEqual(
+      encodeGustavsonSdfPatch(rgba, width, height, 12),
+    )
+    const disposed = vi.fn()
+    built.texture.addEventListener('dispose', disposed)
+    built.dispose()
+    built.dispose()
+    expect(disposed).toHaveBeenCalledOnce()
   })
 })
 

@@ -84,6 +84,11 @@ export interface ShapeRows {
   readonly shapeTop?: number
 }
 
+/** @internal Canvas backing chosen before the first draw, if the encoder was known. */
+export interface RasterUpload {
+  readonly gpuUpload?: boolean
+}
+
 /**
  * @internal A layout whose large glyphs take a finer mask: those over `over` units for each pixel
  * of the bake size. The bake size is not known before the atlas is packed; see `adaptiveBakeSize`.
@@ -1170,10 +1175,12 @@ export async function rasterizeGlyphAtlas(
   )
 }
 
-export function releaseCanvas(canvas: HTMLCanvasElement): void {
-  canvas.width = 0
-  canvas.height = 0
-  canvas.remove()
+export function releaseCanvas(
+  canvas: HTMLCanvasElement | OffscreenCanvas,
+  keepPixels = false,
+): void {
+  if (!keepPixels) canvas.width = canvas.height = 0
+  if ('remove' in canvas) canvas.remove()
 }
 
 /**
@@ -1204,12 +1211,45 @@ function rasterizeLoaded(
   // except in WebKit on iPhone and iPad, where a software canvas reaches the GPU sooner.
   const willReadFrequently = !gpuUpload
   const softwareMain = willReadFrequently || softwareUploadCanvas(document)
+  // Chrome's first software canvas waits for the GPU process when it has an element. For
+  // internal CPU reads exact geometry gives the same mask offscreen, except for synthesized
+  // bold (600 and up). The public stage API always returns an HTMLCanvasElement.
+  const view = document.defaultView
+  const chromeCpu =
+    options.gpuUpload === false &&
+    !needsColor &&
+    !shapes &&
+    !!view &&
+    'userAgentData' in view.navigator &&
+    !!view.navigator.userAgentData &&
+    requests.every(({ font }) => +font.weight > 0 && +font.weight < 600)
   const sharedMeasure =
-    !needsShaping && !mockedCanvas ? createSharedMeasureContext(document, true, requests) : null
+    !needsShaping && !mockedCanvas
+      ? createSharedMeasureContext(document, true, requests, chromeCpu)
+      : null
   let canvas: HTMLCanvasElement | null = null
   let context: CanvasRenderingContext2D | null = null
   let painter: ReturnType<typeof glyphPainter> | undefined
   const initCanvas = (readBack: boolean, width?: number, height?: number) => {
+    if (chromeCpu && sharedMeasure) {
+      let mask: OffscreenCanvas | undefined
+      try {
+        mask = new view.OffscreenCanvas(width!, height!)
+        const ctx = mask.getContext('2d', { willReadFrequently: true })
+        if (ctx && 'textRendering' in ctx && 'lang' in ctx && 'letterSpacing' in ctx) {
+          ctx.direction = 'ltr'
+          const target = ctx as unknown as CanvasRenderingContext2D
+          return [
+            mask as unknown as HTMLCanvasElement,
+            target,
+            glyphPainter(target, shaping, options.signal),
+          ] as const
+        }
+      } catch {
+        // The browser can reject a full-sized software canvas even when measurement works.
+      }
+      if (mask) releaseCanvas(mask)
+    }
     const c = createCanvas(document)
     try {
       if (width !== undefined) c.width = width
@@ -1507,6 +1547,7 @@ function rasterizeLoaded(
       ...(colorBand ? { colorBand } : {}),
       ...(shapeTop !== undefined ? { shapeTop } : {}),
       ...(magnified ? { magnified } : {}),
+      ...(options.gpuUpload === undefined ? {} : { gpuUpload }),
       canvas: canvas!,
       width: cw,
       height: ch,
@@ -1519,9 +1560,6 @@ function rasterizeLoaded(
   function release(): void {
     color?.releaseBandCanvas()
     const active = canvas
-    if (active) {
-      if (returned) active.remove()
-      else releaseCanvas(active)
-    }
+    if (active) releaseCanvas(active, returned)
   }
 }

@@ -50,6 +50,8 @@ import type {
   SdfOutlineOptions,
   SdfTextQuality,
 } from '../types.js'
+import { atlasField, atlasVersion, fieldSource } from '../atlas/atlasField.js'
+import { attributeStorage } from './storageNode.js'
 import { UNIFORM_DEPTH } from './geometryUtils.js'
 import {
   blendsWithoutDiscard,
@@ -169,6 +171,9 @@ interface StreamNodeProps {
   s?: Node
   t?: Node
   u?: Node
+  v?: Node
+  w?: Node
+  x?: Node
 }
 
 interface StreamBuilder {
@@ -218,10 +223,15 @@ interface StreamObserverLike {
   ): number | boolean
 }
 
+// Metal compiles the small-atlas program faster when its projection is four columns.
+type Column = UniformNode<'vec4', Vector4>
+type Projection = UniformNode<'mat4', Matrix4> | readonly [Column, Column, Column, Column]
+const projection = /* @__PURE__ */ new Matrix4()
+
 class SdfStreamVertexNode extends Node {
   static readonly type = 'UltraSdfStreamVertexNode'
   readonly #f: number
-  readonly #mvp: UniformNode<'mat4', Matrix4>
+  readonly #mvp: Projection
   readonly #d: UniformNode<'float', number> | null
   readonly #vt: UniformNode<'vec4', Vector4> | null
   readonly #tr: UniformNode<'vec4', Vector4> | null
@@ -231,7 +241,7 @@ class SdfStreamVertexNode extends Node {
 
   constructor(
     flags: number,
-    mvpUniform: UniformNode<'mat4', Matrix4>,
+    mvpUniform: Projection,
     depthUniform: UniformNode<'float', number> | null,
     vertTone: UniformNode<'vec4', Vector4> | null,
     vertTrim: UniformNode<'vec4', Vector4> | null,
@@ -259,7 +269,8 @@ class SdfStreamVertexNode extends Node {
     const p = b.getNodeProperties(this)
     const f = this.#f
     const attrs = getStreamAttrs()
-    p.a = this.#mvp
+    if ('value' in this.#mvp) p.a = this.#mvp
+    else [p.a, p.v, p.w, p.x] = this.#mvp
     p.c = positionGeometry
     p.d = attrs.rect
     p.e = attrs.uvRect
@@ -293,7 +304,9 @@ class SdfStreamVertexNode extends Node {
     const p = b.getNodeProperties(this)
     const f = this.#f
     const sn = (n: Node | undefined, o?: string) => (n ? snip(n, builder, o) : '')
-    const mvp = sn(p.a, 'mat4')
+    const mvp = p.v
+      ? `let m0=${sn(p.a)};let m1=${sn(p.v)};let m2=${sn(p.w)};let m3=${sn(p.x)};`
+      : `let m=${sn(p.a, 'mat4')};`
     const q = sn(p.c, 'vec3')
     const r = sn(p.d, 'vec4')
     const u = sn(p.e, 'vec4')
@@ -303,10 +316,12 @@ class SdfStreamVertexNode extends Node {
     const z = metaExpr ? `${metaExpr}.y` : p.n ? `${toneExpr}.w` : sn(p.m, 'float')
     const uvProp = vary(b, 0, 'vertex')
     const colProp = vary(b, 1, 'vertex')
-    let code = `let q=${q}.xy;let r=${r};let u=${u};let m=${mvp};`
+    let code = `let q=${q}.xy;let r=${r};let u=${u};${mvp}`
     let useCols = !(f & 16)
     if (!(f & 16)) {
-      code += `let cx=m[0u];let cy=m[1u];let cz=m[2u]*${z}+m[3u];`
+      code += p.v
+        ? `let cx=m0;let cy=m1;let cz=m2*${z}+m3;`
+        : `let cx=m[0u];let cy=m[1u];let cz=m[2u]*${z}+m[3u];`
     } else {
       const gIdx = sn(p.t, 'uint')
       const group = sn(p.u)
@@ -314,7 +329,8 @@ class SdfStreamVertexNode extends Node {
       if (f & 2) {
         useCols = true
         code +=
-          `let m0=m[0u];let m1=m[1u];let m2=m[2u];let m3=m[3u];let s=gp.w;` +
+          (p.v ? '' : 'let m0=m[0u];let m1=m[1u];let m2=m[2u];let m3=m[3u];') +
+          'let s=gp.w;' +
           `let q2=gr.xyz+gr.xyz;let xx=gr.x*q2.x;let yy=gr.y*q2.y;let zz=gr.z*q2.z;` +
           `let xy=gr.x*q2.y;let xz=gr.x*q2.z;let yz=gr.y*q2.z;` +
           `let wx=gr.w*q2.x;let wy=gr.w*q2.y;let wz=gr.w*q2.z;` +
@@ -396,7 +412,8 @@ class SdfStreamVertexNode extends Node {
     } else {
       code +=
         `let bp=vec3f(px,${z})*gp.w;let bt=cross(gr.xyz,bp)*2.0;` +
-        `let bpl=bp+gr.w*bt+cross(gr.xyz,bt)+gp.xyz;let clip=m*vec4f(bpl,1.0);`
+        `let bpl=bp+gr.w*bt+cross(gr.xyz,bt)+gp.xyz;` +
+        (p.v ? 'let clip=m0*bpl.x+m1*bpl.y+m2*bpl.z+m3;' : 'let clip=m*vec4f(bpl,1.0);')
     }
     b.addLineFlowCode(code + '\n', this)
     return 'clip'
@@ -411,6 +428,8 @@ class SdfStreamFragmentNode extends Node {
   readonly #dl: UniformNode<'vec4', Vector4> | null
   readonly #t: boolean
   readonly #h: UniformNode<'vec4', Vector4> | null
+  readonly #size: Column | null
+  readonly #stride: UniformNode<'uint', number> | null
 
   constructor(
     texNode: Node,
@@ -419,9 +438,13 @@ class SdfStreamFragmentNode extends Node {
     dilation: UniformNode<'vec4', Vector4> | null,
     hasTone: boolean,
     high: UniformNode<'vec4', Vector4> | null,
+    size: Column | null,
+    stride: UniformNode<'uint', number> | null,
   ) {
     super('vec4')
     this.#h = high
+    this.#size = size
+    this.#stride = stride
     this.#tx = texNode
     this.#pm = params
     this.#cv = curve
@@ -441,6 +464,8 @@ class SdfStreamFragmentNode extends Node {
     p.d = this.#cv
     if (this.#dl) p.e = this.#dl
     if (this.#h) p.f = this.#h
+    if (this.#size) p.g = this.#size
+    if (this.#stride) p.h = this.#stride
     setupStreamVaryings(b, this.#t)
     return null
   }
@@ -450,8 +475,20 @@ class SdfStreamFragmentNode extends Node {
     const p = b.getNodeProperties(this)
     const hasTone = this.#t
     const sn = (n: Node | undefined, o?: string) => (n ? snip(n, builder, o) : '')
-    const tex = sn(p.a, 'texture')
-    const samp = sn(p.a, 'sampler')
+    const tex = sn(p.a, p.g ? undefined : 'texture')
+    const samp = p.g ? '' : sn(p.a, 'sampler')
+    // Linear, clamp-to-edge filtering over the same R8 texels. Both neighbours stay in
+    // the row, including the last word, and a GPU copy may have padded rows.
+    const read = (at: string) => {
+      if (!p.g) return `let d=textureSample(${tex},${samp},${at}).x;`
+      const tap = (x: string, y: string) => `f32((${tex}[${y}*fw+(${x}>>2u)]>>((${x}&3u)*8u))&255u)`
+      return (
+        `let fs=${sn(p.g)}.xy;let fg=clamp((${at})*fs-0.5,vec2f(0.0),fs-1.0);` +
+        `let fw=${sn(p.h)}>>2u;let fi=vec2u(fg);let fj=min(fi+1u,vec2u(fs)-1u);let fr=fract(fg);` +
+        `let fa=mix(${tap('fi.x', 'fi.y')},${tap('fj.x', 'fi.y')},fr.x);` +
+        `let fb=mix(${tap('fi.x', 'fj.y')},${tap('fj.x', 'fj.y')},fr.x);let d=mix(fa,fb,fr.y)/255.0;`
+      )
+    }
     const pm = sn(p.c, 'vec4')
     const crv = sn(p.d, 'vec4')
     const uv = vary(b, 0, 'fragment')
@@ -481,8 +518,8 @@ class SdfStreamFragmentNode extends Node {
       cov = 'd'
     } else {
       pre = p.e
-        ? `${sampleBase}${derivCore}${dilate}let d=textureSample(${tex},${samp},${uv}+dy*rs).x;`
-        : `let d=textureSample(${tex},${samp},${uv}).x;${sampleBase}`
+        ? `${sampleBase}${derivCore}${dilate}${read(`${uv}+dy*rs`)}`
+        : `${read(uv)}${sampleBase}`
     }
     let code: string
     if (!hasTone) {
@@ -585,7 +622,8 @@ export class SdfTextMaterial extends GlyphTextMaterial {
   readonly #px: number
   readonly #bs: number
   #ld: number | null = null
-  #mv: UniformNode<'mat4', Matrix4> | null = null
+  #mv: Projection | null = null
+  #stride: UniformNode<'uint', number> | null = null
   #dp: UniformNode<'float', number> | null = null
   #vt: UniformNode<'vec4', Vector4> | null = null
   #vr: UniformNode<'vec4', Vector4> | null = null
@@ -595,6 +633,7 @@ export class SdfTextMaterial extends GlyphTextMaterial {
   #fd: UniformNode<'vec4', Vector4> | null = null
   #sg: StorageBufferNode<'vec4'> | null = null
   #sn: Node | null = null
+  #fieldNode: Node | null = null
   #sr = 1
   #re: ToneFrameRenderer | null = null
   #ss: ToneFrameScene | null = null
@@ -653,7 +692,7 @@ export class SdfTextMaterial extends GlyphTextMaterial {
       see(seen, 1, this.#sd.value) |
       see(seen, 2, range.x) |
       see(seen, 3, range.y) |
-      see(seen, 19, this.#at.version)
+      see(seen, 19, atlasVersion(this.#at))
     if (tone) {
       changed |=
         see3(seen, 4, tone.ink.value) |
@@ -688,7 +727,7 @@ export class SdfTextMaterial extends GlyphTextMaterial {
     camera: unknown,
     renderer: unknown,
     scene: unknown,
-  ): Texture | undefined {
+  ): Texture {
     const m = material instanceof SdfTextMaterial ? material : this
     const cam = camera as {
       readonly projectionMatrix?: Matrix4
@@ -696,7 +735,11 @@ export class SdfTextMaterial extends GlyphTextMaterial {
     } | null
     const mw = (object as { readonly matrixWorld?: Matrix4 } | null)?.matrixWorld
     if (this.#mv && cam?.projectionMatrix && cam.matrixWorldInverse && mw) {
-      this.#mv.value.multiplyMatrices(cam.projectionMatrix, cam.matrixWorldInverse).multiply(mw)
+      const matrix = 'value' in this.#mv ? this.#mv.value : projection
+      matrix.multiplyMatrices(cam.projectionMatrix, cam.matrixWorldInverse).multiply(mw)
+      if (!('value' in this.#mv)) {
+        for (let i = 0; i < 4; i++) this.#mv[i]!.value.fromArray(matrix.elements, i * 4)
+      }
     }
     const stem = m.#sd.value
     const threshold = m.#th.value
@@ -712,6 +755,7 @@ export class SdfTextMaterial extends GlyphTextMaterial {
           : 0,
       0.54 + stem,
     )
+    if (this.#stride) this.#stride.value = atlasField(m.#at)?.stride ?? 0
     const z =
       m.#ld ?? (object as { geometry?: GlyphGeometry } | null)?.geometry?.[UNIFORM_DEPTH] ?? 0
     if (this.#dp && this.#dp.value !== z) this.#dp.value = z
@@ -791,7 +835,7 @@ export class SdfTextMaterial extends GlyphTextMaterial {
     const tone = this.tone
     const motionKey = this.animated ? (this.#rm ? 'r' : 'm') : 's'
     this.#sharedKey = true
-    return `${this.type}:${this.#cs ? 1 : 0}:${motionKey}:${tone ? (tone.dilates ? 'd' : 't') : '0'}${this.quality === 'high' ? 'h' : ''}`
+    return `${this.type}:${this.#cs ? 1 : 0}:${motionKey}:${tone ? (tone.dilates ? 'd' : 't') : '0'}${this.quality === 'high' ? 'h' : fieldSource(this.#at) ? 'f' : ''}`
   }
 
   #cu(builder: NodeBuilder): boolean {
@@ -893,6 +937,17 @@ export class SdfTextMaterial extends GlyphTextMaterial {
 
   #su(builder: NodeBuilder): void {
     const b = builder as unknown as {
+      readonly renderer: {
+        backend: {
+          device?: {
+            limits?: {
+              maxStorageBuffersInFragmentStage?: number
+              maxStorageBuffersPerShaderStage?: number
+            }
+          }
+        }
+      }
+      isAvailable?(name: string): boolean
       readonly geometry?: GlyphGeometry
       readonly context: {
         clipSpace?: Node<'vec4'>
@@ -916,9 +971,17 @@ export class SdfTextMaterial extends GlyphTextMaterial {
     const tone = this.tone
 
     // Every value below is written by `#fs` for the material an object draws with.
-    const mvpUniform = (this.#mv ??= uniform(new Matrix4()))
-    let depthUniform: UniformNode<'float', number> | null = null
+    const limits = b.renderer.backend.device?.limits
+    const field =
+      !high &&
+      limits?.maxStorageBuffersInFragmentStage !== 0 &&
+      limits?.maxStorageBuffersPerShaderStage !== 0 &&
+      b.isAvailable?.('storageBuffer')
+        ? atlasField(this.#at, b.renderer)
+        : undefined
     const uv4 = () => uniform(new Vector4())
+    const mvpUniform = (this.#mv ??= field ? [uv4(), uv4(), uv4(), uv4()] : uniform(new Matrix4()))
+    let depthUniform: UniformNode<'float', number> | null = null
     let vertToneNode: UniformNode<'vec4', Vector4> | null = null
     if (tone) vertToneNode = this.#vt ??= uv4()
     else if (!hasMeta) depthUniform = this.#dp ??= uniform(0)
@@ -961,10 +1024,21 @@ export class SdfTextMaterial extends GlyphTextMaterial {
     b.addFlow('vertex', b.removeStack())
 
     b.addStack()
-    const texNode = (this.#sn ??= texture(this.#at, vec2(0)).onObjectUpdate(
-      ({ material, object, camera, renderer, scene }) =>
-        this.#fs(material, object, camera, renderer, scene),
-    ) as unknown as Node)
+    const size = field ? (this.#vr ??= uv4()) : null
+    const stride = field ? (this.#stride ??= uniform(0, 'uint')) : null
+    // The same material may also be drawn by a renderer without fragment storage.
+    const texNode = field
+      ? (this.#fieldNode ??= attributeStorage(field.attribute, 'uint')
+          .toReadOnly()
+          .setName('sdfField')
+          .onObjectUpdate(
+            ({ material, object, camera, renderer, scene }) =>
+              atlasField(this.#fs(material, object, camera, renderer, scene), renderer)?.attribute,
+          ))
+      : (this.#sn ??= texture(this.#at, vec2(0)).onObjectUpdate(
+          ({ material, object, camera, renderer, scene }) =>
+            this.#fs(material, object, camera, renderer, scene),
+        ) as unknown as Node)
     this.#fs(this, null, null, null, null)
     const fragNode = new SdfStreamFragmentNode(
       texNode,
@@ -973,6 +1047,8 @@ export class SdfTextMaterial extends GlyphTextMaterial {
       fragDilation,
       hasTone,
       high ? (this.#vr ??= uv4()) : null,
+      size,
+      stride,
     )
     const getOutput = b.context.getOutput
     b.stack.outputNode = getOutput ? getOutput(fragNode, builder) : fragNode

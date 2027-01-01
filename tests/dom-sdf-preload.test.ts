@@ -49,8 +49,8 @@ const withRect: DomLayoutSnapshot = {
   rects: [{ rect: [0, 0, 20, 20], color: [1, 1, 1, 1], radius: 0, z: 0, receiveShadow: false }],
 }
 
-it('loads the GPU upload code with DomSdf and leaves incremental patches for edits', () => {
-  expect(mocks.uploadLoaded).toBe(true)
+it('defers GPU upload and patch code until needed', () => {
+  expect(mocks.uploadLoaded).toBe(false)
   expect(mocks.patchLoaded).toBe(false)
 })
 

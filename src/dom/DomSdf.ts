@@ -13,14 +13,11 @@ import type * as AppendAtlas from '../atlas/appendAtlas.js'
 import { buildSdfAtlas } from '../atlas/buildAtlas.js'
 import { isWebGpuReady, prefersColdCpu } from '../atlas/coldAtlas.js'
 import type { PreparedCpuWorker } from '../atlas/cpuWorker.js'
+import { shouldUseCpuWorker } from '../atlas/cpuWorkerPolicy.js'
+import type { AtlasDevice } from '../atlas/gpuAtlas.js'
+import { prepareGpuAtlas, prepareGpuAtlasDevice } from '../atlas/gpuLoader.js'
+import { TILED_MAX_TEXELS } from '../atlas/gpuState.js'
 import {
-  prepareAtlasDevicePasses,
-  prepareAtlasPasses,
-  type AtlasDevice,
-} from '../atlas/gpuAtlas.js'
-import { TILED_MAX_TEXELS } from '../atlas/gpuCommon.js'
-import {
-  isColorCandidate,
   prewarmColorGlyphs,
   rasterizeGlyphAtlas,
   sdfAtlasCovers,
@@ -65,7 +62,8 @@ import type { AnalyticBuildCallbacks, AnalyticContentBundle } from './domAnalyti
 import type * as DomAnalyticModule from '../windfoil/mixed.js'
 import type { ContentExtrasController } from './domExtras.js'
 import type * as DomExtrasModule from './domExtras.js'
-import { lateFonts, readFirstLayout } from './fontCanvas.js'
+import { startTextPipeline } from './earlyPipeline.js'
+import { lateFonts, needsGpuEncoder, readFirstLayout } from './fontCanvas.js'
 import type * as SvgCaptureModule from './svgCapture.js'
 import {
   DEFAULT_RECT_SELECTOR,
@@ -79,6 +77,8 @@ import type * as SnapshotIncrementalModule from './snapshotIncremental.js'
 import type { SnapshotIncrementalPatch } from './snapshotIncremental.js'
 import { snapshotsEqual } from './snapshotsEqual.js'
 import { capturedRootStyles, parseCssColor, resolveDomTextTone, showsBackground } from './tone.js'
+
+const drawnEarly = new WeakMap<WebGPURenderer, Object3D>()
 
 const EMPTY_STATS: Readonly<DomSdfStats> = Object.freeze({
   atlasBuildMs: 0,
@@ -185,7 +185,8 @@ function now(): number {
 function prepareCpuAtlas(
   cpuWorker: boolean | undefined,
   expectedTexels: number,
-): Promise<PreparedCpuWorker | null> {
+): Promise<PreparedCpuWorker | null> | null {
+  if (!shouldUseCpuWorker(expectedTexels, cpuWorker)) return null
   return import('../atlas/cpuAtlas.js')
     .then((mod) => mod.prepareCpuAtlas(cpuWorker, expectedTexels))
     .catch(() => null)
@@ -634,11 +635,13 @@ export class DomSdf extends Group {
       signal?.aborted ||
       atlasMode === 'cpu' ||
       !isWebGpuReady(renderer) ||
-      (atlasMode === 'auto' && prefersColdCpu(renderer, 'auto', mipmaps, padding ?? 12))
+      (atlasMode === 'auto' &&
+        expectedTexels <= TILED_MAX_TEXELS &&
+        prefersColdCpu(renderer, 'auto', mipmaps, padding ?? 12))
     ) {
       return
     }
-    prepareAtlasPasses(
+    prepareGpuAtlas(
       renderer,
       padding,
       mipmaps,
@@ -680,7 +683,7 @@ export class DomSdf extends Group {
             )
         }
       } else if (device) {
-        prepareAtlasDevicePasses(
+        prepareGpuAtlasDevice(
           device as AtlasDevice,
           options.padding,
           options.quality === 'high',
@@ -942,7 +945,7 @@ export class DomSdf extends Group {
       const prewarmGpu = (useGpu: boolean): void => {
         if (useGpu && !this.#gp && !signal.aborted) {
           this.#gp = true
-          prepareAtlasPasses(this.renderer, opts.padding, mipmaps, signal, estimate() || undefined)
+          prepareGpuAtlas(this.renderer, opts.padding, mipmaps, signal, estimate() || undefined)
         }
       }
       const prewarm = mayBuildSdf && !this.#r && !sharedAtlas
@@ -968,6 +971,27 @@ export class DomSdf extends Group {
       // first await: the device compiles them while this call reads the DOM. The later
       // `prewarmGpu()` still covers a renderer that only initialises after that await.
       if (prewarm && !prewarmCpu) prewarmGpu(isWebGpu())
+      if (!isAnalyticOption && !this.#r) {
+        startTextPipeline(
+          this.renderer,
+          drawnEarly,
+          opts,
+          (layout, atlas) =>
+            createContent(
+              layout,
+              atlas,
+              {
+                ...(opts.quality && { quality: opts.quality }),
+                ...(opts.side !== undefined && { side: opts.side }),
+                ...(opts.castShadow !== undefined && { castShadow: opts.castShadow }),
+              },
+              this.#m,
+              resolveDomTextTone(this.source, opts.tone),
+              null,
+              true,
+            ).g,
+        )
+      }
 
       let preloadAnalytic: Promise<typeof DomAnalyticModule> | null = null
       let preloadBackend: AnalyticBuildCallbacks['preloadBackend'] = null
@@ -1178,13 +1202,11 @@ export class DomSdf extends Group {
           appendable?: RasterizeOptions['appendable'],
           allowProvisional = false,
         ): Promise<SdfAtlas> => {
-          const hasColor = requests.some((request) => isColorCandidate(request, opts.colorGlyphs))
+          const wantsGpu = needsGpuEncoder(requests, opts.colorGlyphs)
           // Start the optional texture helper with colour detection. buildSdfAtlas still
           // owns the texture and only requires the import if a colour band survives.
-          if (hasColor) void import('../atlas/colorTexture.js').catch(() => undefined)
-          const cpuRaster =
-            opts.atlasMode === 'cpu' ||
-            (!hasColor && cpuUpload() && !requests.some((request) => request.shape))
+          if (wantsGpu) void import('../atlas/colorTexture.js').catch(() => undefined)
+          const cpuRaster = opts.atlasMode === 'cpu' || (!wantsGpu && cpuUpload())
           const isGpuUpload = !cpuRaster && isWebGpu()
           prewarmGpu(isGpuUpload)
           const raster = await rasterizeGlyphAtlas(this.source.ownerDocument, requests, {
@@ -1196,7 +1218,7 @@ export class DomSdf extends Group {
             large,
             ...(isGpuUpload
               ? { gpuUpload: true, deferColorBleed: true }
-              : cpuRaster
+              : cpuRaster || this.renderer.initialized
                 ? { gpuUpload: false }
                 : {}),
           })

@@ -6,6 +6,13 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- Shortened the first live SDF frame in Three.js by deferring GPU encoder loading for
+  small monochrome atlases, sampling eligible Apple WebGPU atlases from a buffer and
+  starting pipeline compilation during capture on Windows and supported mobile GPUs.
+  Explicit encoder choices and GPU prewarming still take precedence.
+
 ## [1.8.0] - 2026-12-29
 
 ### Added

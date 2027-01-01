@@ -30,6 +30,15 @@ describe('first-frame compile hints', () => {
 
   it('puts the hint on first-frame modules and nothing on the others', () => {
     expect(COMPILE_HINT).toBe('//# allFunctionsCalledOnLoad')
+    for (const name of [
+      'atlas/atlasField.js',
+      'atlas/cpuSmall.js',
+      'atlas/cpuWorkerPolicy.js',
+      'atlas/gpuLoader.js',
+      'atlas/gpuState.js',
+      'dom/earlyPipeline.js',
+    ])
+      expect(firstFrameBanner(name)).toBe(COMPILE_HINT)
     expect(firstFrameBanner('atlas/gpuEncode.js')).toBe(COMPILE_HINT)
     expect(firstFrameBanner('atlas/gpuUpload.js')).toBe(COMPILE_HINT)
     expect(firstFrameBanner('atlas/gpuPatch.js')).toBe('')
@@ -50,6 +59,24 @@ describe('first-frame compile hints', () => {
     })
     const bundle = Array.isArray(result) ? result[0]! : result
     if (!('output' in bundle)) throw new Error('Expected a single build, received a watcher')
+    // The caller can still opt in to GPU preparation. A cold small atlas needs neither
+    // the GPU passes nor a worker before the resolver selects its encoder.
+    const imports = new Map(
+      bundle.output.flatMap((file) =>
+        file.type === 'chunk' ? [[file.fileName, file.imports] as const] : [],
+      ),
+    )
+    const eager = new Set(['index.js'])
+    for (const name of eager)
+      for (const dependency of imports.get(name) ?? []) eager.add(dependency)
+    expect(eager.has('atlas/cpuSmall.js')).toBe(true)
+    for (const name of [
+      'atlas/gpuEncode.js',
+      'atlas/gpuAtlas.js',
+      'atlas/gpuUpload.js',
+      'atlas/cpuAtlas.js',
+    ])
+      expect(eager.has(name), name).toBe(false)
     const chunk = bundle.output.find((file) => file.fileName === 'dom/DomSdf.js')
     if (chunk?.type !== 'chunk' || !chunk.map) throw new Error('Missing DomSdf module or map')
     expect(chunk.code.startsWith(`${COMPILE_HINT}\n`)).toBe(true)

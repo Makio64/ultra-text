@@ -20,7 +20,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type * as AppendAtlasModule from '../src/atlas/appendAtlas.js'
 import type * as BuildAtlasModule from '../src/atlas/buildAtlas.js'
-import * as gpuAtlas from '../src/atlas/gpuAtlas.js'
+import * as gpuLoader from '../src/atlas/gpuLoader.js'
 import type * as RasterModule from '../src/atlas/rasterize.js'
 import type { RasterizeOptions } from '../src/atlas/rasterize.js'
 import type * as SnapshotModule from '../src/dom/snapshot.js'
@@ -806,7 +806,7 @@ describe('TextBatch', () => {
   })
 
   it('starts GPU preparation before capture, respecting CPU and cold Windows auto choices', async () => {
-    const prepare = vi.spyOn(gpuAtlas, 'prepareAtlasPasses').mockImplementation(() => undefined)
+    const prepare = vi.spyOn(gpuLoader, 'prepareGpuAtlas').mockImplementation(() => undefined)
     const renderer = makeRenderer()
     const entries = [{ text: 'A' }]
     vi.spyOn(navigator, 'platform', 'get').mockReturnValue('Win32')

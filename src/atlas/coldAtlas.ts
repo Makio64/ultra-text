@@ -1,3 +1,4 @@
+import type { AtlasDevice } from './gpuAtlas.js'
 import type { SdfAtlasMode } from '../types.js'
 
 /** GPU work requested by a caller may already be compiling when DOM capture begins. */
@@ -20,16 +21,19 @@ export function prefersColdCpuDevice(
   padding: number,
 ): boolean {
   if ((mode && mode !== 'auto') || mipmaps || padding > 12) return false
-  const info = device?.adapterInfo
-  if (
-    !device ||
-    !info ||
-    info.isFallbackAdapter ||
-    !(globalThis as { navigator?: { platform?: string } }).navigator?.platform?.startsWith('Win') ||
-    gpuAtlasDevices.has(device) ||
-    Symbol.for('ultraTextPrewarmedAtlas') in device
+  return (
+    !!device &&
+    !gpuAtlasDevices.has(device) &&
+    !(Symbol.for('ultraTextPrewarmedAtlas') in device) &&
+    usesWindowsCpuEdt(device)
   )
-    return false
+}
+
+/** Keep the original ink weights wherever automatic mode previously selected CPU EDT.
+ * A prewarm after the canvas was drawn should not change which CPU encoder reads it. */
+export function usesWindowsCpuEdt(device: ColdAtlasDevice | undefined): boolean {
+  const info = device?.adapterInfo
+  if (!info || info.isFallbackAdapter || !onPlatform(/^Win/)) return false
   const nvidia = info.vendor === 'nvidia'
   if (!nvidia && info.vendor !== 'amd') return false
   if (info.device) return Number(info.device) === (nvidia ? 0x2d59 : 0x1900)
@@ -49,14 +53,37 @@ export function isWebGpuReady(renderer: {
   )
 }
 
+export const onWebGpu = isWebGpuReady
+
+/** Every browser names the system it runs on here, though iPads call themselves Macs. */
+export const onPlatform = (name: RegExp): boolean =>
+  name.test((globalThis as { navigator?: Navigator }).navigator?.platform ?? '')
+
+/** @internal The device behind a WebGPU-backend renderer, or `undefined`. */
+export const atlasDevice = (renderer: { readonly backend?: unknown }): AtlasDevice | undefined =>
+  (renderer.backend as { device?: AtlasDevice } | null | undefined)?.device
+
+/** About how large an atlas of that many letters gets, before their measures are known. */
+export const estimateTexels = (letters: number, bakeSize: number, padding: number): number =>
+  letters * Math.ceil(bakeSize * 0.55 + padding * 2) * Math.ceil(bakeSize * 0.8 + padding * 2)
+
+/** Three.js can avoid compiling an encoder for a device's first small monochrome atlas.
+ * The raw WebGPU entry continues to use its measured device policy above. */
 export function prefersColdCpu(
   renderer: { readonly backend?: unknown },
   mode: SdfAtlasMode | undefined,
   mipmaps: boolean,
   padding: number,
 ): boolean {
-  const backend = renderer.backend as
-    { isWebGPUBackend?: boolean; device?: ColdAtlasDevice } | undefined
-  if (!backend?.isWebGPUBackend) return false
-  return prefersColdCpuDevice(backend.device, mode, mipmaps, padding)
+  const backend = renderer.backend as { isWebGPUBackend?: boolean; device?: object } | undefined
+  const device = backend?.device
+  return (
+    !!backend?.isWebGPUBackend &&
+    !!device &&
+    (!mode || mode === 'auto') &&
+    !mipmaps &&
+    padding <= 12 &&
+    !gpuAtlasDevices.has(device) &&
+    !(Symbol.for('ultraTextPrewarmedAtlas') in device)
+  )
 }

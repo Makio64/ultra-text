@@ -510,7 +510,7 @@ describe('Three.js compatibility boundary', () => {
     } as unknown as WebGPURenderer
 
     expect(atlasDevice(bareRenderer)).toBeUndefined()
-    expect(atlasDevice({ backend: null } as unknown as WebGPURenderer)).toBeUndefined()
+    expect(atlasDevice({ backend: null })).toBeUndefined()
 
     const tex = new Texture()
     await expect(generateAtlasMips(bareRenderer, tex)).resolves.toBeUndefined()

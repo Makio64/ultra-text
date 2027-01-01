@@ -13,10 +13,11 @@ import type { DomSdfOptions, GlyphRequest, SdfAtlas } from '../types.js'
 import type * as BrowserShapingModule from '../dom/browserShaping.js'
 import { allFontsLoaded, createSharedMeasureContext, isNativeCanvas } from '../dom/fontCanvas.js'
 import { atlasBaseMap, atlasRootOf } from '../dom/markup.js'
+import { patchAtlasField } from './atlasField.js'
+import { encodeGustavsonSdfPatch, prepareSmallEncoder, type SmallField } from './cpuSmall.js'
 import type * as ColorGlyphsModule from './colorGlyphs.js'
 import type * as CpuSdfModule from './cpuSdf.js'
 import type { AtlasGpuTexture } from './gpuAtlas.js'
-import { encodeGpuAtlasPatch } from './gpuPatch.js'
 import {
   appendCursors,
   createCanvas,
@@ -47,69 +48,7 @@ const PATCH_TEXELS = 1 << 18
 const DIRECT_GPU_PATCH_TEXELS = 24_576
 const SCRATCH_ALIGN = 64
 
-// Compiled from `gustavson_v7.wat` via `wasm-as` + `wasm-opt -Oz --converge` (WebAssembly 1.0 MVP).
-// Imports `e.m` (WebAssembly.Memory), exports `e(w, h, r, maxD, invRange)` writing SDF bytes at 0..w*h.
-const GUSTAVSON_WASM_B64 =
-  'AGFzbQEAAAABFQNgAn9/AX9gA39/fwBgBX9/f399AAIIAQFlAW0CAAEDBAMAAQIHBQEBZQACCrUIAxQAIAEgACAAIAFKG0EAIABBAE4bCx0AA0AgACABSQRAIAAgAjYCACAAQQRqIQAMAQsLC/8HAhh/CH0gAEEBayERIAFBAWshEiAAQQJ0IQ8gACABbCIXQQJ0IRMgF0EDdCIQIABBBHRqIRggEyAQIAMgA2wiGRABA0AgASALSgRAIAsgD2whG0EAIQ5BACEDA0AgACADSgRAAkAgGyADQQJ0ai0AAyIIRQ0AQYABIQxBACENQQAhCkEAIRRBACEVQQAhFkEAIQVBfyEGA0AgBkEBTARAIAYgC2ogEhAAIA9sIRxBfyEHA0AgB0EBTARAIAYgB3IEQCAcIAMgB2ogERAAQQJ0ai0AAyIJIAxxIQwgCSANciENIAogCUEBanIhCiAHIAlsIRogBgRAIBQgGmohFAUgFSAaaiEVCyAGIAlsIQkgBwRAIAkgFmohFgUgBSAJaiEFCwsgB0EBaiEHDAELCyAGQQFqIQYMAQsLIAwgDUGAAXFFIAhBgAFPIgYbDQAgCEH/AUkgFLIgFbJD8wS1P5SSIiAgIJQgFrIgBbJD8wS1P5SSIiEgIZSSkSIdQwAAzEJgcQR9ICCLIh8gIYsiI5cgHZUhHiAIs0MAAH9DlSIiQwAAAD9dIQUgIkMAAIA/ICKTIAUbIiQgHyAjliAdlSIfQwAAAD+UIB6VXQR9IB4gH5JDAAAAP5QgHiAekiAfICSUlEMAAAAAl5GTIh4gHowgBRsFQwAAAD8gIpMgHpQLQwAAAEOUIB2VBSAGRSAKQf4BcXINAUMAAIDCIB2VQwAAAAAgCEH/AUYgHUMAAAAAXnEbCyEdICAgHZSQqCEJICEgHZSQqCEGIA5FBEAgECAYIBkQAUEBIQ4LIAYgBmwhDCAQIAMgAmsgERAAIgdBBHRqIQUgECACIANqIBEQAEEEdGohDSADIAdrQQd0IQcDQCAFIA1NBEAgByAJaiIIIAhsIAxqIgogBSgCAEgEQCAFIAo2AgAgBSAINgIEIAUgBjYCCAsgBUEQaiEFIAdBgAFrIQcMAQsLCyADQQFqIQMMAQsLIA4EQCALIAJrIBIQACEIIAIgC2ogEhAAIAhrIA9sIQkgECEFIBMgCCAPbGohAwNAIAUgGEkEQCAFKAIAIBlIBEAgBSgCBCIGIAZsIQ4gBSgCCCEMIAsgCGtBB3QhByAJIAMiBmohDQNAIAYgDU0EQCAOIAcgDGoiCiAKbGoiCiAGKAIASARAIAYgCjYCAAsgB0GAAWshByAGIA9qIQYMAQsLCyAFQRBqIQUgA0EEaiEDDAELCwsgC0EBaiELDAELC0EAIQEDQCABIBdJBEAgASABQQJ0IgAgE2ooAgCykSAEIASMIAAtAANBgAFPG5RDAAAAP5JDAAAAAJdDAACAP5ZDAAB/Q5RDAAAAP5KoOgAAIAFBAWohAQwBCwsL'
-
-type GustavsonWasmFn = (w: number, h: number, r: number, maxD: number, invRange: number) => void
-let gpWasmFailed = false
-let gpWasmMem: WebAssembly.Memory | null = null
-let gpWasmFn: GustavsonWasmFn | null = null
-
-function getGustavsonWasm(neededPages: number): GustavsonWasmFn | null {
-  if (
-    gpWasmFailed ||
-    neededPages > 1024 ||
-    typeof WebAssembly === 'undefined' ||
-    typeof atob !== 'function'
-  )
-    return null
-  try {
-    if (!gpWasmMem || !gpWasmFn) {
-      const bytes = Uint8Array.from(atob(GUSTAVSON_WASM_B64), (c) => c.charCodeAt(0))
-      gpWasmMem = new WebAssembly.Memory({ initial: Math.max(4, neededPages), maximum: 1024 })
-      gpWasmFn = new WebAssembly.Instance(new WebAssembly.Module(bytes), {
-        e: { m: gpWasmMem },
-      }).exports['e'] as GustavsonWasmFn
-    } else {
-      const cur = gpWasmMem.buffer.byteLength >>> 16
-      if (neededPages > cur) gpWasmMem.grow(neededPages - cur)
-    }
-    return gpWasmFn
-  } catch {
-    gpWasmFailed = true
-    gpWasmMem = gpWasmFn = null
-    return null
-  }
-}
-
-/**
- * @internal Exact-match WASM encoder for small monochrome patches into a live GPU SDF atlas,
- * matching `jfaWgslCore.ts`'s Scharr/Sobel + Gustavson sub-pixel seeding and separable radius-<=7
- * 2D Euclidean distance math so `queue.writeTexture` replaces `copyExternalImageToTexture` +
- * GPU compute without visual or ink-weight drift. Returns `null` if WebAssembly is unavailable.
- */
-export function encodeGustavsonSdfPatch(
-  rgba: Uint8ClampedArray,
-  w: number,
-  h: number,
-  pxRange: number,
-): Uint8Array | null {
-  const n = w * h
-  const fn = getGustavsonWasm(Math.max(1, Math.ceil((n * 8 + w * 16) / 65_536)))
-  if (!fn || !gpWasmMem) return null
-  const mem = new Uint8Array(gpWasmMem.buffer)
-  mem.set(rgba, 0)
-  fn(
-    w,
-    h,
-    Math.max(1, Math.min(7, Math.ceil(pxRange * 0.5) + 1)),
-    Math.ceil(64 * pxRange) + 2,
-    0.0078125 / pxRange,
-  )
-  return mem.slice(0, n)
-}
+export { encodeGustavsonSdfPatch }
 
 function alignScratch(value: number): number {
   return Math.ceil(value / SCRATCH_ALIGN) * SCRATCH_ALIGN
@@ -321,15 +260,18 @@ export function applyDataTextureRuns(
     try {
       writeTextureRuns(queue, targetGpu, field, patchWidth, runs, bpp, srcTopOffset, dstYOffset)
       if (target.generateMipmaps) backend.generateMipmaps?.(target)
+      patchAtlasField(target)
       return true
     } catch {
       if (!bytes) return false
       target.needsUpdate = true
+      patchAtlasField(target, 1)
       return true
     }
   }
   if ((backend || typeof renderer.copyTextureToTexture !== 'function') && !targetGpu && bytes) {
     target.needsUpdate = true
+    patchAtlasField(target, 1)
     return true
   }
   const patch = new DataTexture(
@@ -355,11 +297,13 @@ export function applyDataTextureRuns(
         new Vector2(run.x, run.y - dstYOffset),
       )
     })
+    patchAtlasField(target)
     return true
   } catch {
     // A renderer that cannot copy between textures uploads the atlas's bytes again, whole.
     if (!bytes) return false
     target.needsUpdate = true
+    patchAtlasField(target, 1)
     return true
   } finally {
     if (autoMipmaps) target.mipmapsAutoUpdate = true
@@ -372,7 +316,7 @@ export function applyDataTextureRuns(
  * its live texture, so a rebuild keeps the texture and every material that samples it. Only
  * the new glyphs are measured and drawn, row by row of the atlas, on one small canvas, by the
  * full build's rules and slot formulas (`glyphPainter`, `slotOf`). Their distance field comes
- * from the atlas's own encoder, a jump flood of the patch alone for a GPU atlas and the exact
+ * from the atlas's own encoder, a jump flood of the patch alone for a GPU atlas and the matching
  * transform for a CPU one, so the new slots hold the bytes a full build would give them; each
  * row's box is then copied into the texture, whose mipmaps three regenerates, and a CPU
  * atlas's bytes follow.
@@ -415,11 +359,13 @@ export async function appendGlyphs(
   if (!requests.length) return null
   const fontsReady = allFontsLoaded(document)
   const needsCpu = atlas.mode !== 'gpu'
-  const cpuEncoderPromise: Promise<typeof CpuSdfModule> | undefined = needsCpu
-    ? cachedCpuMod
-      ? Promise.resolve(cachedCpuMod)
-      : import('./cpuSdf.js').then((m) => (cachedCpuMod = m))
-    : undefined
+  const { encodeSmall } = atlas.texture as SmallField
+  const cpuEncoderPromise: Promise<typeof CpuSdfModule> | undefined =
+    needsCpu && !encodeSmall
+      ? cachedCpuMod
+        ? Promise.resolve(cachedCpuMod)
+        : import('./cpuSdf.js').then((m) => (cachedCpuMod = m))
+      : undefined
   let shapingModule: typeof BrowserShapingModule | undefined
   let magnifier: Awaited<ReturnType<typeof loadLargeText>>
   const largeText = loadLargeText(large, cursor.bakeSize)
@@ -670,7 +616,7 @@ export async function appendGlyphs(
       patchWidth * patchHeight <= DIRECT_GPU_PATCH_TEXELS &&
       liveTarget?.mipLevelCount === 1 &&
       typeof directQueue?.writeTexture === 'function' &&
-      getGustavsonWasm(4) !== null
+      prepareSmallEncoder(4) !== null
     const drawPainter = getPainter(needsCpu || useDirectGpuWrite, patchWidth, patchHeight)
     if (!drawPainter) return null
     const drawCanvas = canvas!
@@ -753,16 +699,19 @@ export async function appendGlyphs(
       signal.throwIfAborted()
       try {
         writeTextureRuns(directQueue!, liveTarget, directField, patchWidth, runs, 1, 0, 0)
+        patchAtlasField(target)
       } catch {
         return null
       }
-    } else if (!cpuEncoderPromise) {
+    } else if (!needsCpu) {
       // A patch takes the encoder its atlas was baked with. The jump flood and the exact
       // transform disagree by up to 25/255 of the range even at the edge, so a CPU patch
       // in a GPU atlas would draw its glyphs a shade off a full build's. The patch's field
       // and its copies into the live texture go out in one submission on the device's cached
       // passes, then three regenerates the texture's mips. A device that fails here leaves
       // the full build to fall back, as `auto` does, or to throw.
+      const { encodeGpuAtlasPatch } = await import('./gpuPatch.js')
+      signal.throwIfAborted()
       const ok = await encodeGpuAtlasPatch(
         renderer,
         target,
@@ -792,6 +741,7 @@ export async function appendGlyphs(
       }
       signal.throwIfAborted()
       if (!ok) return null
+      patchAtlasField(target)
       if (colorRuns.length && !liveColor && colorTex && !applyColorData(encodeColorCpu())) {
         return null
       }
@@ -804,9 +754,10 @@ export async function appendGlyphs(
         drawCanvas.width = 0
         drawCanvas.height = 0
       }
-      const cpuEncoder = await cpuEncoderPromise
+      const encode = encodeSmall ?? (await cpuEncoderPromise!).encodeSdfFromRgba
       signal.throwIfAborted()
-      const field = cpuEncoder.encodeSdfFromRgba(pixels, patchWidth, patchHeight, padding)
+      const field = encode(pixels, patchWidth, patchHeight, padding)
+      if (!field) return null
       magnified?.refine(field, pixels, padding)
       const cpuColorField =
         colorRuns.length && colorMod && cWhite && cBlack ? encodeColorCpu() : undefined

@@ -884,7 +884,7 @@ export interface DomSdfOptions {
   maxAtlasSize?: number
   /**
    * How the distance field is generated: `'gpu'`, `'cpu'`, or `'auto'` (default).
-   * Can choose CPU for a small, cold monochrome atlas on Windows.
+   * Can choose CPU for a small, cold monochrome atlas before GPU preparation.
    */
   atlasMode?: SdfAtlasMode
   /** Set true to offload all CPU encoding strips when workers are available. Omit for automatic scheduling. */
@@ -1021,7 +1021,7 @@ export interface BuildSdfAtlasOptions {
    * Generator selection. `'gpu'` fails without a real WebGPU backend, or on a
    * device whose limits cannot hold the passes or that reports an error for
    * them. `'cpu'` runs the CPU encoder. `'auto'` (default) can choose CPU for
-   * small, cold monochrome atlases on Windows, and otherwise tries GPU with CPU
+   * small, cold monochrome atlases and otherwise tries GPU with CPU
    * fallback when GPU generation fails.
    */
   mode?: SdfAtlasMode

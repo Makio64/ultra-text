@@ -1,6 +1,6 @@
 import type { WebGPURenderer } from 'three/webgpu'
 
-import { isColorCandidate } from '../dom/fontCanvas.js'
+import { needsGpuEncoder } from '../dom/fontCanvas.js'
 import type {
   BuildSdfAtlasOptions,
   GlyphRequest,
@@ -8,23 +8,19 @@ import type {
   SdfAtlas,
   TextBatchOptions,
 } from '../types.js'
-import { prefersColdCpu } from './coldAtlas.js'
+import {
+  atlasDevice,
+  estimateTexels,
+  onWebGpu,
+  prefersColdCpu,
+  usesWindowsCpuEdt,
+} from './coldAtlas.js'
+import { encodeSmallCpuAtlas } from './cpuSmall.js'
 import type { PreparedCpuWorker } from './cpuWorker.js'
-import { prepareAtlasPasses } from './gpuAtlas.js'
-import { peekDeferredColorBleed, takeReadyGpuColorTexture, TILED_MAX_TEXELS } from './gpuCommon.js'
-// Keep the first GPU atlas in the static graph. A deferred import stalls first draw on mobile.
-import { buildGpuSdfAtlas } from './gpuEncode.js'
-import type { RasterizeOptions } from './rasterize.js'
-
-function prefersColdBatchCpu(
-  renderer: WebGPURenderer,
-  mode: BuildSdfAtlasOptions['mode'],
-  mipmaps: boolean,
-  padding: number,
-  estimatedTexels: number,
-): boolean {
-  return estimatedTexels <= TILED_MAX_TEXELS && prefersColdCpu(renderer, mode, mipmaps, padding)
-}
+import { shouldUseCpuWorker } from './cpuWorkerPolicy.js'
+import { loadGpuEncode, prepareGpuAtlas } from './gpuLoader.js'
+import { peekDeferredColorBleed, takeReadyGpuColorTexture, TILED_MAX_TEXELS } from './gpuState.js'
+import type { RasterizeOptions, RasterUpload } from './rasterize.js'
 
 /** @internal Resolves batch rasterization and atlas build options using cold-CPU policy. */
 export function planBatchAtlasOptions(
@@ -39,30 +35,14 @@ export function planBatchAtlasOptions(
   rasterOptions: RasterizeOptions,
   atlasOptions: BuildSdfAtlasOptions,
 ] {
-  const isWebGpu =
-    renderer.initialized &&
-    (renderer.backend as { readonly isWebGPUBackend?: boolean } | undefined)?.isWebGPUBackend ===
-      true
   const padding = options.padding ?? 12
   const bakeSize = options.bakeSize ?? 96
-  const estimatedTexels =
-    requests.length *
-    Math.ceil(bakeSize * 0.55 + padding * 2) *
-    Math.ceil(bakeSize * 0.8 + padding * 2)
-  const hasColorOrShape = requests.some(
-    (r) => Boolean(r.shape) || isColorCandidate(r, options.colorGlyphs),
-  )
   const cpuRaster =
     options.atlasMode === 'cpu' ||
-    (!hasColorOrShape &&
-      prefersColdBatchCpu(
-        renderer,
-        options.atlasMode,
-        options.quality === 'high',
-        padding,
-        estimatedTexels,
-      ))
-  const isGpuUpload = !cpuRaster && isWebGpu
+    (!needsGpuEncoder(requests, options.colorGlyphs) &&
+      estimateTexels(requests.length, bakeSize, padding) <= TILED_MAX_TEXELS &&
+      prefersColdCpu(renderer, options.atlasMode, options.quality === 'high', padding))
+  const isGpuUpload = !cpuRaster && onWebGpu(renderer)
   const rasterOptions: RasterizeOptions = {
     signal,
     previousAtlas,
@@ -70,7 +50,7 @@ export function planBatchAtlasOptions(
     appendable,
     ...(isGpuUpload
       ? { gpuUpload: true, deferColorBleed: true }
-      : cpuRaster
+      : cpuRaster || renderer.initialized
         ? { gpuUpload: false }
         : {}),
     ...(options.colorGlyphs !== undefined ? { colorGlyphs: options.colorGlyphs } : {}),
@@ -154,29 +134,18 @@ async function withColorLayer(
 
 let warnedGpuFallback = false
 
-/** @internal Start compiling for live labels before DOM capture knows the atlas dimensions. */
+/** @internal Starts the GPU encoder that labels need, before the DOM capture knows their atlas. */
 export function prepareBatchAtlas(
   renderer: WebGPURenderer,
   mode: BuildSdfAtlasOptions['mode'],
   padding: number,
   mipmaps: boolean,
-  signal: AbortSignal,
+  signal?: AbortSignal,
 ): void {
-  // Preparing marks the device warm. Defer any possible cold CPU choice to the packed
-  // raster, where its actual area and colour layers are known.
-  if (
-    mode === 'cpu' ||
-    !renderer.initialized ||
-    !(renderer.backend as { isWebGPUBackend?: boolean } | undefined)?.isWebGPUBackend ||
-    prefersColdCpu(renderer, mode, mipmaps, padding)
-  )
+  if (mode === 'cpu' || !onWebGpu(renderer) || prefersColdCpu(renderer, mode, mipmaps, padding))
     return
-  try {
-    // Same medium-atlas hint as DomSdf.prewarmGpu. The encoder uses the actual dimensions.
-    prepareAtlasPasses(renderer, padding, mipmaps, signal, 512 * 512)
-  } catch {
-    // Speculative setup cannot bypass the normal GPU failure and CPU fallback paths.
-  }
+  // Same medium-atlas hint as DomSdf.prewarmGpu. The encoder uses the actual dimensions.
+  prepareGpuAtlas(renderer, padding, mipmaps, signal, 512 * 512)
 }
 
 /** @internal Hook for overlapping GPU SDF validation with downstream geometry creation. */
@@ -191,7 +160,7 @@ export interface ProvisionalAtlasHook {
  * `mode: 'gpu'` runs the WebGPU compute encoder and rethrows if a real WebGPU
  * backend is unavailable, if the device's limits cannot hold the passes, or if
  * the device reports an error for them; `'cpu'` runs the exact Euclidean
- * distance transform. Auto can choose CPU for a small cold Windows atlas.
+ * distance transform. Auto can choose CPU for a small cold monochrome atlas.
  * Elsewhere it tries GPU and falls back to CPU with a warning once per page.
  * An aborted `signal` rejects with the abort reason and disposes any atlas
  * that was already produced. The caller owns the returned atlas.
@@ -221,9 +190,35 @@ export async function buildSdfAtlas(
   const mode = options.mode
   options.signal?.throwIfAborted()
 
+  const { width, height, pxRange } = raster
+  const { gpuUpload } = raster as RasterAtlas & RasterUpload
+  const cold =
+    (!mode || mode === 'auto') &&
+    !raster.colorBand &&
+    !('shapeTop' in raster) &&
+    !options.mipmaps &&
+    pxRange <= 12 &&
+    width * height <= TILED_MAX_TEXELS &&
+    (gpuUpload === undefined ? prefersColdCpu(renderer, mode, false, pxRange) : !gpuUpload)
+
   const buildCpu = async (useWorkerPolicy = controllerPolicy): Promise<SdfAtlas> => {
-    const { buildCpuSdfAtlas } = await import('./cpuAtlas.js')
     const worker = preparedWorker ? await preparedWorker : undefined
+    if (options.signal?.aborted) {
+      worker?.dispose()
+      options.signal.throwIfAborted()
+    }
+    // Keep explicit CPU requests and WebGL fallback on the original distance transform.
+    const device = cold && onWebGpu(renderer) && atlasDevice(renderer)
+    if (
+      device &&
+      !worker &&
+      !shouldUseCpuWorker(width * height, options.cpuWorker) &&
+      !usesWindowsCpuEdt(device)
+    ) {
+      const small = encodeSmallCpuAtlas(raster, options)
+      if (small) return small
+    }
+    const { buildCpuSdfAtlas } = await import('./cpuAtlas.js')
     if (options.signal?.aborted) {
       worker?.dispose()
       options.signal.throwIfAborted()
@@ -236,15 +231,12 @@ export async function buildSdfAtlas(
     )
   }
   let atlas: SdfAtlas
-  if (mode === 'cpu') atlas = await buildCpu()
-  else if (
-    !raster.colorBand &&
-    !('shapeTop' in raster) &&
-    raster.width * raster.height <= TILED_MAX_TEXELS &&
-    prefersColdCpu(renderer, mode, options.mipmaps === true, raster.pxRange)
-  ) {
+  // The WebGL fallback keeps the caller's worker policy and needs no GPU imports.
+  const fallback = renderer.initialized && !onWebGpu(renderer) && gpuUpload === false
+  if (mode === 'cpu' || (mode !== 'gpu' && fallback)) atlas = await buildCpu()
+  else if (cold) {
     try {
-      atlas = await buildCpu(true)
+      atlas = retainAtlas(await buildCpu(true), options.signal)
     } catch {
       options.signal?.throwIfAborted()
       return buildSdfAtlas(renderer, raster, { ...options, mode: 'gpu' }, provisional)
@@ -258,10 +250,10 @@ export async function buildSdfAtlas(
     let stagedCandidate: SdfAtlas | undefined
     let stagedColorLayer: SdfAtlas['colorLayer']
     try {
-      const colorMod =
-        canStageProvisional && raster.colorBand
-          ? (cachedColorMod ?? (await loadColorMod()))
-          : undefined
+      const [{ buildGpuSdfAtlas }, colorMod] = await Promise.all([
+        loadGpuEncode(),
+        canStageProvisional && raster.colorBand ? loadColorMod() : undefined,
+      ])
       options.signal?.throwIfAborted()
       const built = canStageProvisional
         ? await buildGpuSdfAtlas(renderer, raster, options, (candidate) => {

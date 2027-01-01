@@ -633,12 +633,18 @@ console.log(domText.width, domText.height, domText.atlasTexture)
 
 ### Early GPU warmup and static HUDs
 
-Leave `atlasMode` at its default, `'auto'`, for live text. On the Windows RTX 5060 Laptop
-and Radeon 780M, a small cold atlas is faster to generate on the CPU. Both the Three.js
-and `ultra-text/vanilla` entries select the CPU distance transform for monochrome glyph masks
-up to 1,048,576 texels with padding up to 12 and no mipmaps. Ordinary Chrome can hide the
-model, in which case the Windows policy uses the reported NVIDIA Blackwell or AMD RDNA 3
-architecture. Text still renders on the GPU. See `text.stats.atlasMode` for the encoder used.
+Leave `atlasMode` at its default, `'auto'`, for live text. Three.js can build the first
+monochrome SDF atlas on the CPU while the GPU draws the scene. This avoids compiling the
+GPU encoder for masks up to 1,048,576 texels with padding up to 12 and no mipmaps. Larger
+masks, colour layers, shapes and high-quality text still use the GPU when available.
+On Apple WebGPU devices that support fragment storage, standard text can sample the small
+atlas from a buffer to shorten shader compilation. The public atlas texture remains available.
+See `text.stats.atlasMode` for the encoder used.
+
+The Three.js and `ultra-text/vanilla` entries retain the existing CPU distance transform
+on Windows RTX 5060 Laptop and Radeon 780M devices. When Chrome hides the model, the
+selection uses NVIDIA Blackwell or AMD RDNA 3. The broader cold CPU selection applies
+only to the Three.js entry. Explicit `'cpu'` and `'gpu'` requests keep their own encoders.
 
 ```ts
 await renderer.init()
@@ -663,10 +669,12 @@ const hud = await DomText.create(renderer, hudElement)
 hudScene.add(hud)
 ```
 
-With `atlasMode: 'auto'`, warmup skips devices where the first atlas may use the CPU.
+With `atlasMode: 'auto'`, warmup skips small cold atlases that may use the CPU.
 Pass the text's `quality` and `padding` if customized. The optional `expectedTexels` hint
 selects which GPU pipeline to prepare. Calling `prewarmGpu(renderer)` without options
 still explicitly prepares the GPU and influences subsequent automatic atlas selection.
+On repeat visits, cached GPU pipelines can beat a fresh CPU build. If your app has time
+during font loading, compare that explicit warmup against the default on your target devices.
 Passing `atlasMode: 'cpu'` to warmup does nothing. To force an encoder for the actual
 build, set `atlasMode` on the text itself.
 

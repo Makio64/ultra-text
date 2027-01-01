@@ -79,14 +79,14 @@ it('releases both textures once if cancellation arrives during colour texture cr
   expect(dispose).toHaveBeenCalledOnce()
 })
 
-it('starts the standard GPU build in the same turn as the request', async () => {
+it('loads the GPU encoder only when needed and starts the build once it arrives', async () => {
   const atlas = base()
   mocks.gpu.mockReset().mockResolvedValue(atlas)
   const { buildSdfAtlas } = await import('../src/atlas/buildAtlas.js')
   const pending = buildSdfAtlas(renderer, raster, { mode: 'auto' })
-  // A lazy encoder adds a network round trip after the application has imported the library.
-  expect(mocks.gpu).toHaveBeenCalledOnce()
+  expect(mocks.gpu).not.toHaveBeenCalled()
   await expect(pending).resolves.toBe(atlas)
+  expect(mocks.gpu).toHaveBeenCalledOnce()
 })
 
 it('stops before GPU dispatch when cancellation arrives during colour module loading', async () => {
@@ -149,5 +149,34 @@ it('loads the Three.js mipmap helper only for fallback mipmaps and respects canc
     expect(warm).toHaveBeenCalledWith(target, device)
   } finally {
     vi.doUnmock('../src/atlas/threeMips.js')
+  }
+})
+
+it('honours prewarming before the GPU module arrives, and cancels deferred work', async () => {
+  const { prepareGpuAtlas, prepareGpuAtlasDevice } = await import('../src/atlas/gpuLoader.js')
+  const { gpuAtlasDevices } = await import('../src/atlas/coldAtlas.js')
+  const prepare = vi.fn()
+  const prepareDevice = vi.fn()
+  vi.doMock('../src/atlas/gpuAtlas.js', () => ({
+    prepareAtlasPasses: prepare,
+    prepareAtlasDevicePasses: prepareDevice,
+  }))
+  try {
+    const device = {} as AtlasDevice
+    const renderer = { backend: { device } } as unknown as WebGPURenderer
+    const controller = new AbortController()
+    prepareGpuAtlas(renderer, 12, false, controller.signal)
+    expect(gpuAtlasDevices.has(device)).toBe(true)
+    controller.abort()
+    await vi.dynamicImportSettled()
+    expect(prepare).not.toHaveBeenCalled()
+    prepareGpuAtlasDevice(device, 6, true, undefined, 100)
+    expect(prepareDevice).toHaveBeenCalledWith(device, 6, true, undefined, 100)
+    const cancelled = {} as AtlasDevice
+    prepareGpuAtlasDevice(cancelled, 6, true, AbortSignal.abort())
+    expect(gpuAtlasDevices.has(cancelled)).toBe(false)
+    expect(prepareDevice).toHaveBeenCalledOnce()
+  } finally {
+    vi.doUnmock('../src/atlas/gpuAtlas.js')
   }
 })

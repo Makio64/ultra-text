@@ -17,11 +17,16 @@ const slugVanillaEntry = fileURLToPath(new URL('./src/slug-vanilla.ts', import.m
  * calls early costs load time and memory for nothing.
  */
 export const FIRST_FRAME_MODULES: readonly string[] = [
+  'atlas/atlasField.js',
   'atlas/buildAtlas.js',
   'atlas/coldAtlas.js',
+  'atlas/cpuSmall.js',
+  'atlas/cpuWorkerPolicy.js',
   'atlas/gpuAtlas.js',
   'atlas/gpuCommon.js',
   'atlas/gpuEncode.js',
+  'atlas/gpuLoader.js',
+  'atlas/gpuState.js',
   'atlas/gpuUpload.js',
   'atlas/jfaWgslCore.js',
   'atlas/rasterize.js',
@@ -29,6 +34,7 @@ export const FIRST_FRAME_MODULES: readonly string[] = [
   'dom/DomSdf.js',
   'dom/DomSlug.js',
   'dom/clusters.js',
+  'dom/earlyPipeline.js',
   'dom/fontCanvas.js',
   'dom/markup.js',
   'dom/snapshot.js',
